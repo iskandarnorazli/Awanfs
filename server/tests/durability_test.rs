@@ -252,7 +252,7 @@ mod during_a_sync {
                 "{:?}: no new write lands in a poisoned volume",
                 mode
             );
-            vm.sync_now().unwrap();
+            assert!(vm.sync_now().is_err(), "{:?}: a sync of a poisoned volume still reports the failure", mode);
             assert_eq!(reopened_keys(&fs, dir), vec!["before"], "{:?}: only the acknowledged write survives", mode);
         }
     }

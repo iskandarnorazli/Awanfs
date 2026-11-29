@@ -2652,7 +2652,7 @@ impl S3ServiceState {
         let outcome = async {
             // Sync the sealed source volume once before FICLONERANGE/aligned copies (#524).
             let old_sync = Arc::clone(&old);
-            tokio::task::spawn_blocking(move || old_sync.sync_now())
+            tokio::task::spawn_blocking(move || old_sync.sync_for_copy())
                 .await
                 .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))??;
             let mut needles = Vec::new();
@@ -4953,14 +4953,19 @@ impl S3ServiceState {
     /// Syncs every open volume, whatever the durability mode: the last step of a graceful
     /// shutdown, so `fast` mode loses nothing on a clean stop (#49).
     pub fn sync_all_volumes(&self) -> Result<(), VolumeError> {
-        let vols: Vec<_> = self.volumes.read().values().cloned().collect();
+        // Every volume is synced even when one fails: a poisoned volume (#542) answers with an
+        // error but must not keep the others from reaching the disk.
+        let mut vols: Vec<_> = self.volumes.read().values().cloned().collect();
+        vols.extend(self.volume_manager.read().clone());
+        let mut first = Ok(());
         for vm in vols {
-            vm.sync_now()?;
+            if let Err(e) = vm.sync_now() {
+                if first.is_ok() {
+                    first = Err(e);
+                }
+            }
         }
-        if let Some(vm) = self.volume_manager.read().clone() {
-            vm.sync_now()?;
-        }
-        Ok(())
+        first
     }
 
     /// Marks the server not ready (for example while recovering), or ready again with `None`.

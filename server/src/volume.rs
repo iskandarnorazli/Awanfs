@@ -460,6 +460,13 @@ impl Durability {
 
 use crate::fsm::{group_commit_step, SyncAction, SyncEvent, SyncState};
 
+/// Why `sync_files_once` failed: `fsync` when a sync of the volume or the journal failed
+/// (which poisons the volume, #542), not when a pending journal record could not be written.
+struct SyncFailure {
+    error: VolumeError,
+    fsync: bool,
+}
+
 /// A needle found by `scan_needles`.
 #[derive(Debug, Clone)]
 pub struct ScannedNeedle {
@@ -1250,36 +1257,54 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Syncs the volume, then the journal (two counted syncs), and marks every write that had
     /// finished before the sync started as durable.
     fn sync_files(&self) -> Result<(), VolumeError> {
-        let event = match self.sync_files_once() {
-            Ok(target) => SyncEvent::Synced { target },
-            Err(e) => {
-                self.sync_event(SyncEvent::SyncFailed);
-                return Err(e);
+        let poisoned = self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).poisoned;
+        match self.sync_files_once(!poisoned) {
+            // The bytes are synced, but none of them is reported durable any more (#542).
+            Ok(_) if poisoned => Err(Self::poisoned_error()),
+            Ok(target) => {
+                self.sync_event(SyncEvent::Synced { target });
+                Ok(())
             }
-        };
-        self.sync_event(event);
-        Ok(())
+            Err(SyncFailure { error, fsync }) => {
+                // Only a failed sync poisons: a journal write that fails stays pending and is
+                // written by the next sync (#184).
+                if fsync {
+                    self.sync_event(SyncEvent::SyncFailed);
+                }
+                Err(error)
+            }
+        }
     }
 
-    /// One sync of the volume and the journal; returns the last write it covers.
-    fn sync_files_once(&self) -> Result<u64, VolumeError> {
+    /// Compaction's sync of the volume it copies from: as `sync_now`, but a poisoned volume
+    /// is still synced as far as it goes and its live needles copied out (#542).
+    pub fn sync_for_copy(&self) -> Result<(), VolumeError> {
+        if !self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).poisoned {
+            return self.sync_files();
+        }
+        self.sync_files_once(false).map(|_| ()).map_err(|f| f.error)
+    }
+
+    /// One sync of the volume and the journal; returns the last write it covers. With
+    /// `flush_journal` false the pending journal records stay unwritten: after a failed sync
+    /// a record on disk could name a needle that is not (#412, #542), and recovery finds those
+    /// needles by their header CRC instead.
+    fn sync_files_once(&self, flush_journal: bool) -> Result<u64, SyncFailure> {
+        let fsync = |error: VolumeError| SyncFailure { error, fsync: true };
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure")));
+            return Err(fsync(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure"))));
         }
         // A write's seq is taken after its record is queued, so every write up to `target` has
         // its record numbered below `limit`, and its bytes were written before this sync.
         let target = self.written_seq.load(Ordering::SeqCst);
         let limit = self.journal_pushed.load(Ordering::SeqCst);
-        let poisoned = self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).poisoned;
-        self.file.sync_data()?;
+        self.file.sync_data().map_err(|e| fsync(e.into()))?;
         self.work.disk_sync();
         // Records only after the volume sync: a record on disk names a needle on disk (#412).
-        // After a failed sync that is no longer known for the writes since (#542): their
-        // records stay unwritten, and recovery finds those needles by their header CRC.
-        if !poisoned {
-            self.flush_pending_journal(limit)?;
+        if flush_journal {
+            self.flush_pending_journal(limit).map_err(|error| SyncFailure { error, fsync: false })?;
         }
-        self.journal.sync_data()?;
+        self.journal.sync_data().map_err(|e| fsync(e.into()))?;
         self.work.disk_sync();
         Ok(target)
     }
