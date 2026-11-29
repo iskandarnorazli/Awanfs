@@ -426,6 +426,11 @@ struct SimState {
     bytes_read: u64,
     /// How many times `clone_range_from` ran on this file (#524).
     clone_calls: u64,
+    /// The next sync that fails also loses the writes it was syncing (#542).
+    lose_on_failed_sync: bool,
+    /// Some writes were lost by a failed sync: reads still see them, but no later sync
+    /// writes them, as after a failed `fsync` on Linux.
+    diverged: bool,
     /// Total bytes succeeded on clone calls (#524).
     bytes_cloned: u64,
 }
@@ -529,6 +534,13 @@ impl SimFile {
     /// Arms an `io::ErrorKind` on the next `clone_range_from` call (FIFO) (#524).
     pub fn arm_clone_error(&self, kind: io::ErrorKind) {
         self.state.lock().clone_errors.push(kind);
+    }
+
+    /// The next armed sync fault also loses the writes that sync was making durable: they
+    /// stay readable, and no later sync writes them (the page cache after a failed `fsync`
+    /// on Linux, #542).
+    pub fn lose_writes_on_next_failed_sync(&self) {
+        self.state.lock().lose_on_failed_sync = true;
     }
 
     /// Runs `f` once, right after the next successful `sync_data` of this file.
@@ -664,9 +676,23 @@ impl VolFile for SimFile {
     fn sync_data(&self) -> io::Result<()> {
         {
             let mut st = self.state.lock();
-            st.check(SimOp::Sync)?;
-            st.durable = st.current.clone();
-            st.pending.clear();
+            if let Err(e) = st.check(SimOp::Sync) {
+                if st.lose_on_failed_sync {
+                    st.lose_on_failed_sync = false;
+                    st.pending.clear();
+                    st.diverged = true;
+                }
+                return Err(e);
+            }
+            if st.diverged {
+                let pending = std::mem::take(&mut st.pending);
+                for op in &pending {
+                    apply(&mut st.durable, op);
+                }
+            } else {
+                st.durable = st.current.clone();
+                st.pending.clear();
+            }
         }
         let hooks = std::mem::take(&mut *self.after_sync.0.lock());
         for f in hooks {

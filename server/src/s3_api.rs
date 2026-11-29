@@ -2978,10 +2978,18 @@ impl S3ServiceState {
         if vm.durability() == Durability::Fast {
             return Ok(());
         }
-        let vm = Arc::clone(vm);
-        tokio::task::spawn_blocking(move || vm.make_durable(seq))
+        let blocking = Arc::clone(vm);
+        let r = tokio::task::spawn_blocking(move || blocking.make_durable(seq))
             .await
-            .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?
+            .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        // A failed sync poisoned the volume (#542): roll over now, so the next write does not
+        // first run into the refusal.
+        if r.is_err() && vm.phase() == crate::fsm::VolumePhase::Poisoned {
+            if let Err(e) = self.roll_volume(vm) {
+                tracing::warn!("volume {} is poisoned and the roll-over failed: {:?}", vm.id(), e);
+            }
+        }
+        r
     }
 
     /// Sets the durability mode of the open volume; `Fast` also starts its flusher.

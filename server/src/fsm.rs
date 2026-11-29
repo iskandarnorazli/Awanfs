@@ -2291,15 +2291,19 @@ pub enum VolumePhase {
     Compacting,
     /// Its live needles are copied and its files removed.
     Removed,
+    /// A sync of it failed (#542): no new write lands here; reads go on, and compaction may
+    /// copy its live needles out like a sealed volume's.
+    Poisoned,
 }
 
 impl VolumePhase {
-    pub const ALL: [VolumePhase; 5] = [
+    pub const ALL: [VolumePhase; 6] = [
         VolumePhase::Active,
         VolumePhase::Full,
         VolumePhase::Sealed,
         VolumePhase::Compacting,
         VolumePhase::Removed,
+        VolumePhase::Poisoned,
     ];
 
     pub const fn code(self) -> u8 {
@@ -2309,6 +2313,7 @@ impl VolumePhase {
             VolumePhase::Sealed => 2,
             VolumePhase::Compacting => 3,
             VolumePhase::Removed => 4,
+            VolumePhase::Poisoned => 5,
         }
     }
 
@@ -2318,6 +2323,7 @@ impl VolumePhase {
             2 => VolumePhase::Sealed,
             3 => VolumePhase::Compacting,
             4 => VolumePhase::Removed,
+            5 => VolumePhase::Poisoned,
             _ => VolumePhase::Active,
         }
     }
@@ -2346,6 +2352,8 @@ pub enum VolumeEvent {
     CompactDone,
     /// Copying stopped with an error: the next pass starts again.
     CompactFailed,
+    /// A sync of this volume or its journal failed (#542).
+    Poison,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2370,17 +2378,21 @@ pub fn volume_step(state: VolumeState, event: VolumeEvent) -> Result<(VolumePhas
     use VolumePhase::*;
     match (state.phase, event) {
         (Active, VolumeEvent::Roll) => Ok((Full, VolumeAction::RetireBuffers)),
+        (Poisoned, VolumeEvent::Roll) => Ok((Poisoned, VolumeAction::RetireBuffers)),
         (_, VolumeEvent::Roll) => Err(VOLUME_ROLL_NOT_ACTIVE),
         (Active | Full, VolumeEvent::Reserve) => Ok((state.phase, VolumeAction::None)),
         (_, VolumeEvent::Reserve) => Err(VOLUME_SEALED),
         (Active | Full | Sealed, VolumeEvent::Seal) => Ok((Sealed, VolumeAction::RetireBuffers)),
+        (Poisoned, VolumeEvent::Seal) => Ok((Poisoned, VolumeAction::RetireBuffers)),
         (Compacting | Removed, VolumeEvent::Seal) => Err(VOLUME_SEAL_GONE),
-        (Sealed, VolumeEvent::CompactStart) if state.in_flight > 0 => Ok((Sealed, VolumeAction::Busy)),
-        (Sealed, VolumeEvent::CompactStart) => Ok((Compacting, VolumeAction::None)),
+        (Sealed | Poisoned, VolumeEvent::CompactStart) if state.in_flight > 0 => Ok((state.phase, VolumeAction::Busy)),
+        (Sealed | Poisoned, VolumeEvent::CompactStart) => Ok((Compacting, VolumeAction::None)),
         (_, VolumeEvent::CompactStart) => Err(VOLUME_COMPACT_NOT_SEALED),
         (Compacting, VolumeEvent::CompactDone) => Ok((Removed, VolumeAction::None)),
         (Compacting, VolumeEvent::CompactFailed) => Ok((Sealed, VolumeAction::None)),
         (_, VolumeEvent::CompactDone | VolumeEvent::CompactFailed) => Err(VOLUME_NOT_COMPACTING),
+        (Active | Full | Sealed, VolumeEvent::Poison) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+        (Compacting | Removed | Poisoned, VolumeEvent::Poison) => Ok((state.phase, VolumeAction::None)),
     }
 }
 
@@ -2389,13 +2401,14 @@ mod volume_tests {
     use super::*;
     use VolumePhase::*;
 
-    const EVENTS: [VolumeEvent; 6] = [
+    const EVENTS: [VolumeEvent; 7] = [
         VolumeEvent::Roll,
         VolumeEvent::Reserve,
         VolumeEvent::Seal,
         VolumeEvent::CompactStart,
         VolumeEvent::CompactDone,
         VolumeEvent::CompactFailed,
+        VolumeEvent::Poison,
     ];
 
     /// Every (phase, in-flight, event) triple, against the table in `STATE_MACHINES.md`.
@@ -2407,19 +2420,23 @@ mod volume_tests {
                 for e in EVENTS {
                     let want: Result<(VolumePhase, VolumeAction), Refusal> = match (phase, e) {
                         (Active, VolumeEvent::Roll) => Ok((Full, VolumeAction::RetireBuffers)),
+                        (Poisoned, VolumeEvent::Roll) => Ok((Poisoned, VolumeAction::RetireBuffers)),
                         (_, VolumeEvent::Roll) => Err(VOLUME_ROLL_NOT_ACTIVE),
                         (Active, VolumeEvent::Reserve) => Ok((Active, VolumeAction::None)),
                         (Full, VolumeEvent::Reserve) => Ok((Full, VolumeAction::None)),
                         (_, VolumeEvent::Reserve) => Err(VOLUME_SEALED),
                         (Active | Full | Sealed, VolumeEvent::Seal) => Ok((Sealed, VolumeAction::RetireBuffers)),
+                        (Poisoned, VolumeEvent::Seal) => Ok((Poisoned, VolumeAction::RetireBuffers)),
                         (_, VolumeEvent::Seal) => Err(VOLUME_SEAL_GONE),
-                        (Sealed, VolumeEvent::CompactStart) => {
+                        (Sealed | Poisoned, VolumeEvent::CompactStart) => {
                             if in_flight == 0 {
                                 Ok((Compacting, VolumeAction::None))
                             } else {
-                                Ok((Sealed, VolumeAction::Busy))
+                                Ok((phase, VolumeAction::Busy))
                             }
                         }
+                        (Active | Full | Sealed, VolumeEvent::Poison) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+                        (_, VolumeEvent::Poison) => Ok((phase, VolumeAction::None)),
                         (_, VolumeEvent::CompactStart) => Err(VOLUME_COMPACT_NOT_SEALED),
                         (Compacting, VolumeEvent::CompactDone) => Ok((Removed, VolumeAction::None)),
                         (Compacting, VolumeEvent::CompactFailed) => Ok((Sealed, VolumeAction::None)),
@@ -2464,6 +2481,21 @@ mod volume_tests {
         assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::CompactDone), Ok((Removed, VolumeAction::None)));
         assert_eq!(volume_step(at(Removed, 0), VolumeEvent::Reserve), Err(VOLUME_SEALED));
     }
+
+    /// #542: a failed sync poisons the volume. No new write lands in it, rolling over still
+    /// retires its buffers, and compaction may take it once no write is in flight.
+    #[test]
+    fn volume_a_poisoned_volume_takes_no_writes_and_can_be_compacted() {
+        let at = |phase, in_flight| VolumeState { phase, in_flight };
+        for phase in [Active, Full, Sealed] {
+            assert_eq!(volume_step(at(phase, 1), VolumeEvent::Poison), Ok((Poisoned, VolumeAction::RetireBuffers)));
+        }
+        assert_eq!(volume_step(at(Poisoned, 0), VolumeEvent::Reserve), Err(VOLUME_SEALED));
+        assert_eq!(volume_step(at(Poisoned, 0), VolumeEvent::Roll), Ok((Poisoned, VolumeAction::RetireBuffers)));
+        assert_eq!(volume_step(at(Poisoned, 2), VolumeEvent::CompactStart), Ok((Poisoned, VolumeAction::Busy)));
+        assert_eq!(volume_step(at(Poisoned, 0), VolumeEvent::CompactStart), Ok((Compacting, VolumeAction::None)));
+        assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::Poison), Ok((Compacting, VolumeAction::None)));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2497,6 +2529,10 @@ pub struct SyncState {
     pub synced: u64,
     /// A writer is running the shared sync.
     pub syncing: bool,
+    /// A sync of this volume failed (#542). After a failed `fsync` the kernel may have dropped
+    /// the dirty pages and marked them clean, so a later sync can succeed without them: no
+    /// write after `synced` is ever reported durable again.
+    pub poisoned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2512,6 +2548,9 @@ pub enum SyncEvent {
     SyncFailed,
     /// The writer running the shared sync is done with it, whether it succeeded or failed.
     SyncerFinished,
+    /// After its own sync (`Strict`), a writer asks whether write `seq` is durable. Changes
+    /// nothing.
+    Check { seq: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2524,20 +2563,29 @@ pub enum SyncAction {
     StartSync,
     /// Wake every waiting writer.
     WakeWaiters,
+    /// The write is not durable and never will be in this volume: answer with an error.
+    Failed,
+    /// The first failed sync of this volume: poison the volume (`VolumeEvent::Poison`).
+    Poison,
     /// Nothing to do.
     None,
 }
 
-/// Group commit (#29, #538). A failed sync leaves `synced` where it was; each woken writer
-/// asks again and one of them starts a new sync (today's behaviour: #542 decides what a
-/// failure should mean).
+/// Group commit (#29, #538). A failed sync poisons the volume (#542, owner decision
+/// https://github.com/iskandarnorazli/Awanfs/issues/542#issuecomment-7233453361): writes
+/// already durable stay so, every other writer of this volume is answered with an error, and
+/// no later sync raises `synced`.
 pub fn group_commit_step(state: SyncState, event: SyncEvent) -> (SyncState, SyncAction) {
     match event {
-        SyncEvent::Request { seq } if seq <= state.synced => (state, SyncAction::Durable),
+        SyncEvent::Request { seq } | SyncEvent::Check { seq } if seq <= state.synced => (state, SyncAction::Durable),
+        SyncEvent::Request { .. } | SyncEvent::Check { .. } if state.poisoned => (state, SyncAction::Failed),
+        SyncEvent::Check { .. } => (state, SyncAction::Failed),
         SyncEvent::Request { .. } if state.syncing => (state, SyncAction::Wait),
         SyncEvent::Request { .. } => (SyncState { syncing: true, ..state }, SyncAction::StartSync),
+        SyncEvent::Synced { .. } if state.poisoned => (state, SyncAction::None),
         SyncEvent::Synced { target } => (SyncState { synced: state.synced.max(target), ..state }, SyncAction::None),
-        SyncEvent::SyncFailed => (state, SyncAction::None),
+        SyncEvent::SyncFailed if state.poisoned => (state, SyncAction::None),
+        SyncEvent::SyncFailed => (SyncState { poisoned: true, ..state }, SyncAction::Poison),
         SyncEvent::SyncerFinished => (SyncState { syncing: false, ..state }, SyncAction::WakeWaiters),
     }
 }
@@ -2551,7 +2599,9 @@ mod durability_tests {
         let mut out = Vec::new();
         for synced in [0u64, 4, 5, 6] {
             for syncing in [false, true] {
-                out.push(SyncState { synced, syncing });
+                for poisoned in [false, true] {
+                    out.push(SyncState { synced, syncing, poisoned });
+                }
             }
         }
         out
@@ -2565,6 +2615,7 @@ mod durability_tests {
             SyncEvent::Synced { target: 9 },
             SyncEvent::SyncFailed,
             SyncEvent::SyncerFinished,
+            SyncEvent::Check { seq: 5 },
         ]
     }
 
@@ -2585,13 +2636,18 @@ mod durability_tests {
                     SyncEvent::Request { seq } => {
                         if seq <= s.synced {
                             (s, SyncAction::Durable)
+                        } else if s.poisoned {
+                            (s, SyncAction::Failed)
                         } else if s.syncing {
                             (s, SyncAction::Wait)
                         } else {
                             (SyncState { syncing: true, ..s }, SyncAction::StartSync)
                         }
                     }
-                    SyncEvent::Synced { target } => (SyncState { synced: s.synced.max(target), ..s }, SyncAction::None),
+                    SyncEvent::Check { seq } => (s, if seq <= s.synced { SyncAction::Durable } else { SyncAction::Failed }),
+                    SyncEvent::Synced { target } if !s.poisoned => (SyncState { synced: s.synced.max(target), ..s }, SyncAction::None),
+                    SyncEvent::Synced { .. } => (s, SyncAction::None),
+                    SyncEvent::SyncFailed if !s.poisoned => (SyncState { poisoned: true, ..s }, SyncAction::Poison),
                     SyncEvent::SyncFailed => (s, SyncAction::None),
                     SyncEvent::SyncerFinished => (SyncState { syncing: false, ..s }, SyncAction::WakeWaiters),
                 };
@@ -2608,36 +2664,40 @@ mod durability_tests {
             for e in events() {
                 let (n, a) = group_commit_step(s, e);
                 assert!(n.synced >= s.synced, "{:?} {:?}", s, e);
-                if !matches!(e, SyncEvent::Synced { .. }) {
-                    assert_eq!(n.synced, s.synced, "only a finished sync marks writes durable: {:?} {:?}", s, e);
+                if !matches!(e, SyncEvent::Synced { .. }) || s.poisoned {
+                    assert_eq!(n.synced, s.synced, "only a finished sync of a healthy volume marks writes durable: {:?} {:?}", s, e);
                 }
+                assert!(n.poisoned || !s.poisoned, "a poisoned volume stays poisoned: {:?} {:?}", s, e);
                 if a == SyncAction::StartSync {
                     assert!(!s.syncing && n.syncing, "a second syncer: {:?} {:?}", s, e);
                 }
                 if a == SyncAction::Durable {
-                    assert!(matches!(e, SyncEvent::Request { seq } if seq <= s.synced));
+                    assert!(matches!(e, SyncEvent::Request { seq } | SyncEvent::Check { seq } if seq <= s.synced));
                 }
             }
         }
     }
 
-    /// A failed sync marks nothing durable: the writer that waited asks again, starts its own
-    /// sync, and is durable only after that one succeeds.
+    /// #542: a failed sync poisons the volume. The writer that waited is answered with an
+    /// error instead of starting a new sync, a later successful sync (compaction's) marks
+    /// nothing, and writes durable before the failure stay durable.
     #[test]
-    fn group_commit_a_failed_sync_is_followed_by_a_new_one() {
-        let s = SyncState::default();
-        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 1 });
-        assert_eq!(a, SyncAction::StartSync);
+    fn group_commit_a_failed_sync_poisons_the_volume() {
+        let s = SyncState { synced: 1, ..SyncState::default() };
         let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 2 });
+        assert_eq!(a, SyncAction::StartSync);
+        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 3 });
         assert_eq!(a, SyncAction::Wait);
-        let (s, _) = group_commit_step(s, SyncEvent::SyncFailed);
+        let (s, a) = group_commit_step(s, SyncEvent::SyncFailed);
+        assert_eq!(a, SyncAction::Poison);
         let (s, a) = group_commit_step(s, SyncEvent::SyncerFinished);
         assert_eq!(a, SyncAction::WakeWaiters);
-        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 2 });
-        assert_eq!(a, SyncAction::StartSync, "the woken writer starts a new sync");
-        let (s, _) = group_commit_step(s, SyncEvent::Synced { target: 2 });
-        let (s, _) = group_commit_step(s, SyncEvent::SyncerFinished);
-        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 2 }).1, SyncAction::Durable);
-        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 1 }).1, SyncAction::Durable);
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 3 }).1, SyncAction::Failed, "the woken writer is not told its write is durable");
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 2 }).1, SyncAction::Failed);
+        let (s, _) = group_commit_step(s, SyncEvent::Synced { target: 9 });
+        assert_eq!(s.synced, 1, "a later sync that succeeds marks nothing");
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 1 }).1, SyncAction::Durable, "what was durable stays durable");
+        assert_eq!(group_commit_step(s, SyncEvent::Check { seq: 3 }).1, SyncAction::Failed, "Strict: same rule");
+        assert_eq!(group_commit_step(s, SyncEvent::SyncFailed), (s, SyncAction::None), "poisoned once");
     }
 }

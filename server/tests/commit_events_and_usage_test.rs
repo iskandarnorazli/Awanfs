@@ -615,7 +615,9 @@ async fn late_failure_after_record_emits_no_commit_event() {
     assert_eq!(st, 500);
     assert!(sub.drain().is_empty(), "500 AfterRecord PUT must emit zero commit events");
 
-    // 2. AfterRecord failure on PutObjectTagging journal write emits 0 events.
+    // 2. AfterRecord failure on PutObjectTagging journal write emits 0 events. The failed
+    // sync of step 1 poisoned the volume and rolled the server over (#542): arm the new one.
+    let vm = state.volume_manager.read().clone().unwrap();
     vm.fail_next_index();
     let tag_xml = "<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>";
     let (st, _, _) = raw_http(addr, "PUT", "/lf-bkt/k1?tagging", &[], tag_xml.as_bytes()).await;
@@ -623,6 +625,7 @@ async fn late_failure_after_record_emits_no_commit_event() {
     assert!(sub.drain().is_empty(), "500 AfterRecord AttrUpdate must emit zero commit events");
 
     // 3. AfterRecord failure on DELETE sync emits 0 events.
+    let vm = state.volume_manager.read().clone().unwrap();
     vm.fail_next_sync();
     let (st, _, _) = raw_http(addr, "DELETE", "/lf-bkt/k1", &[], &[]).await;
     assert_eq!(st, 500);
