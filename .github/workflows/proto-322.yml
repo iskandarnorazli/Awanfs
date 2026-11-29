@@ -1,0 +1,27 @@
+# THROWAWAY PROTOTYPE (#322 step 2). Runs on pushes to proto/322-partitions only; never merged.
+name: proto 322 partitions
+on:
+  push:
+    branches: [proto/322-partitions]
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+      - name: Two and four partitions write and read back
+        shell: bash
+        run: |
+          exe=server/target/release/awanfs; [ -f "$exe.exe" ] && exe="$exe.exe"
+          python benchmarks/proto/partition_smoke.py "$exe" 2
+          python benchmarks/proto/partition_smoke.py "$exe" 4 "${RUNNER_TEMP}/rootA" "${RUNNER_TEMP}/rootB"
+      - name: Harness tests
+        run: |
+          python -m pip install -q psutil matplotlib
+          python -m pytest -q benchmarks/test_core_scaling.py

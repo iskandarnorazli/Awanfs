@@ -38,6 +38,7 @@ pub mod precondition;
 pub mod profile;
 pub mod names;
 pub mod object_lock;
+pub mod proto_partition;
 pub mod reactor;
 pub mod iam;
 pub mod request_log;

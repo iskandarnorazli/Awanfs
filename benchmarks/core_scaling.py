@@ -1414,12 +1414,32 @@ def _setup_mc_bucket(mc_bin: str, alias: str, port: int, access_key: str, secret
             raise RuntimeError(f"mc {args[0]} failed: {last_err[:120]}")
 
 
+# PROTOTYPE (#322): partition directories outside the server's data dir, removed with it.
+PROTO_EXTRA_DIRS: Dict[int, List[str]] = {}
+
+
+def _remove_proto_dirs(port: int) -> None:
+    for d in PROTO_EXTRA_DIRS.pop(port, []):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _bench_env(var: str) -> Dict[str, str]:
+    """PROTOTYPE (#322, not merged): extra server environment from `KEY=VAL;KEY=VAL` in `var`."""
+    out: Dict[str, str] = {}
+    for item in os.environ.get(var, "").split(";"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
 def _start_awanfs(
     server_bin: Optional[str],
     n_cores: int,
     data_root: str,
     memory_budget: Optional[str] = None,
     durability: str = "group",
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Tuple[subprocess.Popen, int, str, str]:
     if durability not in DURABILITIES:
         raise ValueError(f"invalid durability {durability!r}; expected one of {', '.join(DURABILITIES)}")
@@ -1437,7 +1457,12 @@ def _start_awanfs(
     ]
     if memory_budget:
         argv.extend(["--memory-budget", memory_budget])
-    proc = _spawn_pinned(argv, n_cores, log_path)
+    env = dict(os.environ, **extra_env) if extra_env else None
+    partitions = int((extra_env or {}).get("AWANFS_PROTO_PARTITIONS", "1") or "1")
+    roots = [r.strip() for r in (extra_env or {}).get("AWANFS_PROTO_ROOTS", "").split(",") if r.strip()]
+    if partitions > 1 and roots:
+        PROTO_EXTRA_DIRS[port] = [os.path.join(roots[(i - 1) % len(roots)], f"awanfs-proto-{port}-p{i}") for i in range(1, partitions)]
+    proc = _spawn_pinned(argv, n_cores, log_path, env=env) if env else _spawn_pinned(argv, n_cores, log_path)
     err = _wait_port(proc, port)
     if err:
         _stop_proc(proc)
@@ -1445,13 +1470,14 @@ def _start_awanfs(
         shutil.rmtree(data, ignore_errors=True)
         raise RuntimeError(f"awanfs {err}" + (f": {tail}" if tail else ""))
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-        conn.request("PUT", f"/{BUCKET}")
-        resp = conn.getresponse()
-        resp.read()
-        conn.close()
-        if resp.status not in (200, 409):
-            raise RuntimeError(f"bucket PUT returned HTTP {resp.status}")
+        for part in range(max(1, partitions)):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            conn.request("PUT", f"/{BUCKET}", headers={"x-proto-partition": str(part)})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            if resp.status not in (200, 409):
+                raise RuntimeError(f"bucket PUT (partition {part}) returned HTTP {resp.status}")
     except Exception as e:
         _stop_proc(proc)
         shutil.rmtree(data, ignore_errors=True)
@@ -2565,6 +2591,7 @@ def measure_server_for_cores(
     finally:
         _stop_proc(proc)
         shutil.rmtree(data_dir, ignore_errors=True)
+        _remove_proto_dirs(port)
         try:
             os.remove(log_path)
         except OSError:
@@ -3310,6 +3337,7 @@ def measure_server_matrix_for_cores(
     finally:
         _stop_proc(proc)
         shutil.rmtree(data_dir, ignore_errors=True)
+        _remove_proto_dirs(port)
         try:
             os.remove(log_path)
         except OSError:
@@ -4246,9 +4274,13 @@ def _starter_for(
     awanfs_bin_b: Optional[str] = None,
 ) -> Callable[[], Tuple]:
     if srv == "AwanFS":
-        return lambda: _start_awanfs(awanfs_bin, n, data_root, memory_budget=memory_budget, durability=durability)
+        env_a = _bench_env("AWANFS_BENCH_ENV_A")
+        extra_a = {"extra_env": env_a} if env_a else {}
+        return lambda: _start_awanfs(awanfs_bin, n, data_root, memory_budget=memory_budget, durability=durability, **extra_a)
     if srv == BUILD_B:
-        return lambda: _start_awanfs(awanfs_bin_b, n, data_root, memory_budget=memory_budget, durability=durability)
+        env_b = _bench_env("AWANFS_BENCH_ENV_B")
+        extra_b = {"extra_env": env_b} if env_b else {}
+        return lambda: _start_awanfs(awanfs_bin_b, n, data_root, memory_budget=memory_budget, durability=durability, **extra_b)
     if srv == "MinIO":
         return lambda: _start_minio(minio_bin, mc_bin, n, data_root)
     if srv == "RustFS":

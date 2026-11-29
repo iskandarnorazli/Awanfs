@@ -179,7 +179,7 @@ pub async fn start_s3_reactor_with_listener_and_max_connections<L: AcceptListene
                             let state_clone = Arc::clone(&state);
                             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
-                                handle_s3_request(Arc::clone(&state_clone), req)
+                                handle_s3_request(crate::proto_partition::pick(&state_clone, &req), req)
                             });
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();

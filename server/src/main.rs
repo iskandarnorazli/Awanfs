@@ -433,6 +433,50 @@ async fn serve(
     state.is_https = https;
     let state = Arc::new(state);
     let state_for_stop = Arc::clone(&state);
+    // THROWAWAY PROTOTYPE (#322 step 2, never merged): AWANFS_PROTO_PARTITIONS=P serves P
+    // independent stores, partition i > 0 in AWANFS_PROTO_ROOTS[(i - 1) % n]/awanfs-proto-<port>-p<i>
+    // (comma-separated roots), else in <data-dir>/p<i>. See server/src/proto_partition.rs.
+    if let Some(p) = std::env::var("AWANFS_PROTO_PARTITIONS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|p| *p > 1) {
+        let Some(base) = data_dir.clone() else {
+            eprintln!("AWANFS_PROTO_PARTITIONS needs --data-dir");
+            std::process::exit(2);
+        };
+        let roots: Vec<PathBuf> = std::env::var("AWANFS_PROTO_ROOTS")
+            .ok()
+            .map(|v| v.split(',').filter(|r| !r.trim().is_empty()).map(|r| PathBuf::from(r.trim())).collect())
+            .unwrap_or_default();
+        let mut parts = vec![Arc::clone(&state)];
+        let mut dirs = vec![base.clone()];
+        for i in 1..p {
+            let dir = if roots.is_empty() {
+                base.join(format!("p{}", i))
+            } else {
+                roots[(i - 1) % roots.len()].join(format!("awanfs-proto-{}-p{}", port, i))
+            };
+            let mut s = match S3ServiceState::try_with_data_dir(&dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("prototype partition {} in {}: {}", i, dir.display(), e);
+                    std::process::exit(2);
+                }
+            };
+            s.auth = state.auth.clone();
+            s.default_bucket_ownership = state.default_bucket_ownership;
+            s.region = state.region.clone();
+            s.is_https = state.is_https;
+            *s.iam.write() = state.iam.read().clone();
+            *s.access_log.write() = state.access_log.read().clone();
+            *s.audit_log.write() = state.audit_log.read().clone();
+            s.set_durability(durability);
+            s.set_body_idle_timeout(body_idle_timeout);
+            s.multipart.enforce_min_part_size.store(!allow_small_parts, std::sync::atomic::Ordering::SeqCst);
+            s.compaction_rate.store(compaction_rate_mb * 1_000_000, std::sync::atomic::Ordering::Relaxed);
+            parts.push(Arc::new(s));
+            dirs.push(dir);
+        }
+        println!("PROTOTYPE: {} partitions in {}", p, dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
+        s3_server::proto_partition::install(parts);
+    }
     // Automatic compaction (owner decision 15): on unless --auto-compaction off.
     if auto_compaction {
         state.start_auto_compaction(std::time::Duration::from_secs(600), 0.20, 1 << 30);
