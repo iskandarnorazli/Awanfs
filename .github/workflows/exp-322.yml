@@ -1,0 +1,108 @@
+# EXPERIMENT (#322): where AwanFS stops. Runs on pushes to exp/322-bottlenecks only; never merged.
+name: exp 322 bottlenecks
+on:
+  push:
+    branches: [exp/322-bottlenecks]
+jobs:
+  warp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build warp for Linux and Windows
+        run: |
+          git clone -q --depth 1 https://github.com/minio/warp "$RUNNER_TEMP/warp-src"
+          cd "$RUNNER_TEMP/warp-src"
+          echo "warp commit $(git rev-parse HEAD)"
+          mkdir -p "$GITHUB_WORKSPACE/warp"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$GITHUB_WORKSPACE/warp/warp" .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o "$GITHUB_WORKSPACE/warp/warp.exe" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warp
+          path: warp
+          retention-days: 3
+
+  linux-profile:
+    needs: warp
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: warp
+          path: warp
+      - name: Build awanfs with symbols and frame pointers
+        env:
+          RUSTFLAGS: "-C force-frame-pointers=yes"
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+      - name: Install perf, bcc and inferno
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" bpfcc-tools || sudo apt-get install -y -q linux-tools-azure bpfcc-tools
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          cargo install -q inferno --locked
+          python -m pip install -q psutil
+          chmod +x warp/warp
+          lscpu | head -20
+      - name: Run and profile (put-group, put-fast, get)
+        run: python benchmarks/proto/bottleneck.py --server server/target/release/awanfs --warp warp/warp --out "$RUNNER_TEMP/bneck" --duration 30 --profile
+      - name: Flame graphs
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/bneck"
+          for d in *.perf.data; do
+            [ -f "$d" ] || continue
+            base="${d%.perf.data}"
+            sudo perf script -i "$d" 2>/dev/null | inferno-collapse-perf > "$base.oncpu.folded" || true
+            inferno-flamegraph --title "$base on-CPU" < "$base.oncpu.folded" > "$base.oncpu.svg" || true
+          done
+          for f in *.offcpu.folded; do
+            [ -s "$f" ] || continue
+            inferno-flamegraph --title "${f%.folded} off-CPU (us)" --colors io --countname us < "$f" > "${f%.folded}.svg" || true
+          done
+          sudo rm -f *.perf.data
+          ls -la
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bneck-linux
+          path: ${{ runner.temp }}/bneck
+
+  # The laptop: one physical core at a time for the server, warp on the other half of the
+  # machine; only for a commit whose message has [run-laptop].
+  laptop:
+    needs: warp
+    if: contains(github.event.head_commit.message, '[run-laptop]')
+    runs-on: [ self-hosted, bench ]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: warp
+          path: warp
+      - name: Build awanfs (--release)
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+      - name: Use the runner's Python 3.12
+        run: py -3.12 -c "import os, sys; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(sys.executable) + '\n')"
+      - name: Install Python dependencies
+        run: python -m pip install -q psutil matplotlib
+      - name: CPU topology
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+          python benchmarks/proto/cpu_topology.py
+      - name: The Python load generator's own ceiling (trivial server)
+        continue-on-error: true
+        run: python -u benchmarks/core_scaling.py --ceiling-probe --ceiling-procs 1,4,8 --ceiling-concurrency 64 --output "$env:RUNNER_TEMP\bneck\ceiling.md"
+      - name: warp against AwanFS, server on 1, 2 and 4 physical cores
+        run: python benchmarks/proto/bottleneck.py --server server/target/release/awanfs.exe --warp warp/warp.exe --out "$env:RUNNER_TEMP\bneck" --data-root "$env:RUNNER_TEMP" --duration 20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bneck-laptop
+          path: ${{ runner.temp }}/bneck
