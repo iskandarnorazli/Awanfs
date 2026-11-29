@@ -475,6 +475,18 @@ impl SimState {
 #[derive(Debug, Default)]
 pub struct SimFile {
     state: Mutex<SimState>,
+    after_sync: AfterSync,
+}
+
+/// Callbacks run once, by the next successful `sync_data`, after the sync took its snapshot
+/// and released the file: a test uses one to make a write land while a sync is in progress.
+#[derive(Default)]
+struct AfterSync(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for AfterSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AfterSync({})", self.0.lock().len())
+    }
 }
 
 /// How a crash treats the writes that were not synced.
@@ -493,7 +505,7 @@ impl SimFile {
     }
 
     fn new_with(role: SimFileRole, tracker: Option<Arc<FaultTracker>>) -> Self {
-        SimFile { state: Mutex::new(SimState { role, tracker, ..Default::default() }) }
+        SimFile { state: Mutex::new(SimState { role, tracker, ..Default::default() }), after_sync: AfterSync::default() }
     }
 
     fn with_bytes(bytes: Vec<u8>, role: SimFileRole, tracker: Option<Arc<FaultTracker>>) -> Self {
@@ -505,6 +517,7 @@ impl SimFile {
                 durable: bytes,
                 ..Default::default()
             }),
+            after_sync: AfterSync::default(),
         }
     }
 
@@ -516,6 +529,11 @@ impl SimFile {
     /// Arms an `io::ErrorKind` on the next `clone_range_from` call (FIFO) (#524).
     pub fn arm_clone_error(&self, kind: io::ErrorKind) {
         self.state.lock().clone_errors.push(kind);
+    }
+
+    /// Runs `f` once, right after the next successful `sync_data` of this file.
+    pub fn after_next_sync(&self, f: Box<dyn FnOnce() + Send>) {
+        self.after_sync.0.lock().push(f);
     }
 
     /// Arms `fault` on the next run of `op` (several arms fire in order).
@@ -644,10 +662,16 @@ impl VolFile for SimFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        let mut st = self.state.lock();
-        st.check(SimOp::Sync)?;
-        st.durable = st.current.clone();
-        st.pending.clear();
+        {
+            let mut st = self.state.lock();
+            st.check(SimOp::Sync)?;
+            st.durable = st.current.clone();
+            st.pending.clear();
+        }
+        let hooks = std::mem::take(&mut *self.after_sync.0.lock());
+        for f in hooks {
+            f();
+        }
         Ok(())
     }
 

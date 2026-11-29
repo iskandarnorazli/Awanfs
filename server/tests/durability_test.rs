@@ -152,3 +152,65 @@ fn an_unknown_mode_stops_the_binary() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// #538: a failed sync marks nothing durable. The writer that ran it gets the error, and the
+/// next writer for the same write runs a new sync and is answered only after it.
+#[test]
+fn a_failed_group_sync_is_reported_and_the_next_writer_syncs_again() {
+    let vm = volume("failed_sync", Durability::Group);
+    let seq = vm.write_needle(1, "k", b"payload", 1, 0, 0).unwrap().seq;
+    vm.fail_next_sync();
+    assert!(vm.make_durable(seq).is_err(), "the writer that ran the failed sync gets the error");
+    assert_eq!(syncs(&vm), 0, "the failed sync counted no disk sync");
+    vm.make_durable(seq).unwrap();
+    assert_eq!(syncs(&vm), 2, "the write was not marked durable, so it gets its own sync");
+    vm.make_durable(seq).unwrap();
+    assert_eq!(syncs(&vm), 2, "now it is durable");
+}
+
+mod during_a_sync {
+    use s3_server::clock::{Clock, SystemClock};
+    use s3_server::sim::{CrashMode, SimFs, SimOp, SimRng};
+    use s3_server::{Durability, VolumeManager};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    fn keys(vm: &VolumeManager<SimFs>) -> Vec<String> {
+        let mut out = Vec::new();
+        vm.recover_needles(|_, key, _, _, _, _, _, _| out.push(key)).unwrap();
+        out.sort();
+        out
+    }
+
+    /// #538: a sync covers only the writes that finished before it started. A write that lands
+    /// after the volume's sync took its snapshot is not marked durable by that sync: it gets
+    /// a sync of its own, and both writes survive a crash that drops everything unsynced.
+    /// (Reading the last write number after the sync instead of before marks it durable, and
+    /// the crash loses it.)
+    #[test]
+    fn a_write_that_lands_during_a_sync_is_not_marked_durable_by_it() {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let dir = Path::new("sim/during_sync");
+        let fs = SimFs::new();
+        let vm = Arc::new(VolumeManager::open_with(&fs, dir, 1, false, Arc::clone(&clock)).unwrap());
+        vm.set_durability(Durability::Group);
+        let a = vm.write_needle(1, "a", b"first", 1, 0, 0).unwrap().seq;
+        let data = fs.file(&dir.join("volume_0001.dat")).unwrap();
+        let late = Arc::new(Mutex::new(None));
+        {
+            let vm = Arc::clone(&vm);
+            let late = Arc::clone(&late);
+            data.after_next_sync(Box::new(move || {
+                *late.lock().unwrap() = Some(vm.write_needle(1, "b", b"second", 1, 0, 0).unwrap().seq);
+            }));
+        }
+        vm.make_durable(a).unwrap();
+        let b = late.lock().unwrap().expect("the write ran during the sync");
+        let before = data.calls(SimOp::Sync);
+        vm.make_durable(b).unwrap();
+        assert_eq!(data.calls(SimOp::Sync), before + 1, "b landed after the sync's snapshot, so it needs its own sync");
+        let after = fs.crashed(CrashMode::DropUnsynced, &mut SimRng::new(7));
+        let reopened = VolumeManager::open_with(&after, dir, 1, false, clock).unwrap();
+        assert_eq!(keys(&reopened), vec!["a", "b"], "every acknowledged write survives");
+    }
+}
