@@ -916,8 +916,9 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     write_pool: Mutex<WritePool>,
     /// Needle buffers allocated, not taken from `write_pool` (#454).
     needle_buffer_allocs: AtomicU64,
-    /// Set by compaction before it lists the needles: no new reservation lands here after it.
-    sealed: std::sync::atomic::AtomicBool,
+    /// `fsm::VolumePhase` as its code: active, full, sealed, compacting or removed (#539).
+    /// Changed only through `volume_event`; read without a lock by every write.
+    phase: std::sync::atomic::AtomicU8,
     /// Reservations made in this process that may never get a header: a streamed needle from
     /// `begin_needle` until `finish` indexes it, and a `write_needle_at` that failed after it
     /// reserved. `scan_needles` steps over them; `indexed` covers only what the journal held
@@ -1139,7 +1140,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             writers_in_flight: std::sync::atomic::AtomicUsize::new(0),
             write_pool: Mutex::new(WritePool::default()),
             needle_buffer_allocs: AtomicU64::new(0),
-            sealed: std::sync::atomic::AtomicBool::new(false),
+            phase: std::sync::atomic::AtomicU8::new(crate::fsm::VolumePhase::Active.code()),
             gaps: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             open_gaps,
             max_indexed_at_open: max_indexed,
@@ -1807,7 +1808,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     fn enter_write(&self, len: u64) -> Result<InFlight<'_>, VolumeError> {
         self.writers_in_flight.fetch_add(1, Ordering::SeqCst);
         let guard = InFlight(&self.writers_in_flight);
-        if self.sealed.load(Ordering::SeqCst) {
+        if self.volume_event(crate::fsm::VolumeEvent::Reserve).is_err() {
             return Err(VolumeError::VolumeFull { offset: self.current_offset.load(Ordering::SeqCst), len });
         }
         Ok(guard)
@@ -1816,8 +1817,37 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// No reservation lands in this volume after this returns (#167). Compaction seals the
     /// volume it is about to list; writers still holding it are sent to the active volume.
     pub fn seal(&self) {
-        self.sealed.store(true, Ordering::SeqCst);
-        self.retire_write_buffers();
+        let sealed = self.volume_event(crate::fsm::VolumeEvent::Seal);
+        debug_assert!(sealed.is_ok(), "seal refused: {:?}", sealed);
+    }
+
+    /// Where this volume is in its life (#539).
+    pub fn phase(&self) -> crate::fsm::VolumePhase {
+        crate::fsm::VolumePhase::from_code(self.phase.load(Ordering::SeqCst))
+    }
+
+    /// Applies `event` to this volume's phase (`fsm::volume_step`) and carries out its action.
+    /// The phase is stored only when it changes, so a write's `Reserve` is a load, not a store.
+    /// `in_flight` is read after the phase, both SeqCst: a write counts itself before it reads
+    /// the phase, and compaction seals before it reads the count, so either the write sees the
+    /// seal or compaction sees the write.
+    pub fn volume_event(&self, event: crate::fsm::VolumeEvent) -> Result<crate::fsm::VolumeAction, crate::fsm::Refusal> {
+        use crate::fsm::{volume_step, VolumeAction, VolumePhase, VolumeState};
+        let mut current = self.phase.load(Ordering::SeqCst);
+        loop {
+            let state = VolumeState { phase: VolumePhase::from_code(current), in_flight: self.writers_in_flight.load(Ordering::SeqCst) };
+            let (next, action) = volume_step(state, event)?;
+            if next.code() != current {
+                if let Err(actual) = self.phase.compare_exchange(current, next.code(), Ordering::SeqCst, Ordering::SeqCst) {
+                    current = actual;
+                    continue;
+                }
+            }
+            if action == VolumeAction::RetireBuffers {
+                self.retire_write_buffers();
+            }
+            return Ok(action);
+        }
     }
 
     /// Drops all pooled needle buffers and prevents buffers returned later (from in-flight
