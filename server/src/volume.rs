@@ -458,13 +458,7 @@ impl Durability {
     }
 }
 
-#[derive(Default)]
-struct SyncState {
-    /// Every write with a sequence number up to this one is on stable storage.
-    synced: u64,
-    /// A writer is running the shared sync.
-    syncing: bool,
-}
+use crate::fsm::{group_commit_step, SyncAction, SyncEvent, SyncState};
 
 /// A needle found by `scan_needles`.
 #[derive(Debug, Clone)]
@@ -1255,6 +1249,19 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Syncs the volume, then the journal (two counted syncs), and marks every write that had
     /// finished before the sync started as durable.
     fn sync_files(&self) -> Result<(), VolumeError> {
+        let event = match self.sync_files_once() {
+            Ok(target) => SyncEvent::Synced { target },
+            Err(e) => {
+                self.sync_event(SyncEvent::SyncFailed);
+                return Err(e);
+            }
+        };
+        self.sync_event(event);
+        Ok(())
+    }
+
+    /// One sync of the volume and the journal; returns the last write it covers.
+    fn sync_files_once(&self) -> Result<u64, VolumeError> {
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
             return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure")));
         }
@@ -1268,9 +1275,20 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         self.flush_pending_journal(limit)?;
         self.journal.sync_data()?;
         self.work.disk_sync();
+        Ok(target)
+    }
+
+    /// Applies `event` to the shared sync state (`fsm::group_commit_step`) and carries out
+    /// its action.
+    fn sync_event(&self, event: SyncEvent) -> SyncAction {
         let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.synced = st.synced.max(target);
-        Ok(())
+        let (next, action) = group_commit_step(*st, event);
+        *st = next;
+        drop(st);
+        if action == SyncAction::WakeWaiters {
+            self.sync_done.notify_all();
+        }
+        action
     }
 
     /// Appends one record to the `.idx` journal. A record that cannot be written stays pending
@@ -1322,27 +1340,24 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Returns once the write numbered `seq` is as durable as the mode promises: on disk for
     /// `Group` and `Strict`, immediately for `Fast`. Blocking; call it off the async executor.
     pub fn make_durable(&self, seq: u64) -> Result<(), VolumeError> {
-        match self.durability() {
-            Durability::Fast => Ok(()),
-            Durability::Strict => self.sync_files(),
-            Durability::Group => {
+        match crate::fsm::durability_route(self.durability()) {
+            crate::fsm::DurabilityRoute::Done => Ok(()),
+            crate::fsm::DurabilityRoute::SyncNow => self.sync_files(),
+            crate::fsm::DurabilityRoute::Shared => {
                 let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if st.synced >= seq {
-                        return Ok(());
+                    let (next, action) = group_commit_step(*st, SyncEvent::Request { seq });
+                    *st = next;
+                    match action {
+                        SyncAction::Durable => return Ok(()),
+                        SyncAction::Wait => st = self.sync_done.wait(st).unwrap_or_else(|e| e.into_inner()),
+                        SyncAction::StartSync => break,
+                        SyncAction::WakeWaiters | SyncAction::None => unreachable!("Request gives {:?}", action),
                     }
-                    if !st.syncing {
-                        break;
-                    }
-                    st = self.sync_done.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
-                st.syncing = true;
                 drop(st);
                 let r = self.sync_files();
-                let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
-                st.syncing = false;
-                drop(st);
-                self.sync_done.notify_all();
+                self.sync_event(SyncEvent::SyncerFinished);
                 r
             }
         }
