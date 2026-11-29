@@ -2465,3 +2465,179 @@ mod volume_tests {
         assert_eq!(volume_step(at(Removed, 0), VolumeEvent::Reserve), Err(VOLUME_SEALED));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Durability of a write (#538): when `make_durable` answers, and who runs the shared sync.
+
+/// What a writer asking for durability does, decided by the mode before any shared state is
+/// read (so `Fast` and `Strict` take no lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurabilityRoute {
+    /// Answer now (`Fast`: the flusher syncs later).
+    Done,
+    /// Sync now, alone (`Strict`).
+    SyncNow,
+    /// Join the shared sync (`Group`): run `group_commit_step` under the sync-state lock.
+    Shared,
+}
+
+pub fn durability_route(mode: crate::volume::Durability) -> DurabilityRoute {
+    use crate::volume::Durability;
+    match mode {
+        Durability::Fast => DurabilityRoute::Done,
+        Durability::Strict => DurabilityRoute::SyncNow,
+        Durability::Group => DurabilityRoute::Shared,
+    }
+}
+
+/// The shared sync of one volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncState {
+    /// Every write with a sequence number up to this one is on stable storage.
+    pub synced: u64,
+    /// A writer is running the shared sync.
+    pub syncing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncEvent {
+    /// A writer in `Group` mode asks for write `seq` to be durable (first ask, or again after
+    /// being woken).
+    Request { seq: u64 },
+    /// A sync of the volume and the journal finished (any caller: the shared sync, `Strict`,
+    /// the `Fast` flusher, `sync_now`). `target` is the last write sequence number read
+    /// *before* the sync started.
+    Synced { target: u64 },
+    /// A sync failed. Nothing is marked durable.
+    SyncFailed,
+    /// The writer running the shared sync is done with it, whether it succeeded or failed.
+    SyncerFinished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncAction {
+    /// The write is durable: answer.
+    Durable,
+    /// Another writer is syncing: wait to be woken, then send `Request` again.
+    Wait,
+    /// Run the shared sync now, then send `Synced` or `SyncFailed`, then `SyncerFinished`.
+    StartSync,
+    /// Wake every waiting writer.
+    WakeWaiters,
+    /// Nothing to do.
+    None,
+}
+
+/// Group commit (#29, #538). A failed sync leaves `synced` where it was; each woken writer
+/// asks again and one of them starts a new sync (today's behaviour: #542 decides what a
+/// failure should mean).
+pub fn group_commit_step(state: SyncState, event: SyncEvent) -> (SyncState, SyncAction) {
+    match event {
+        SyncEvent::Request { seq } if seq <= state.synced => (state, SyncAction::Durable),
+        SyncEvent::Request { .. } if state.syncing => (state, SyncAction::Wait),
+        SyncEvent::Request { .. } => (SyncState { syncing: true, ..state }, SyncAction::StartSync),
+        SyncEvent::Synced { target } => (SyncState { synced: state.synced.max(target), ..state }, SyncAction::None),
+        SyncEvent::SyncFailed => (state, SyncAction::None),
+        SyncEvent::SyncerFinished => (SyncState { syncing: false, ..state }, SyncAction::WakeWaiters),
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use crate::volume::Durability;
+
+    fn states() -> Vec<SyncState> {
+        let mut out = Vec::new();
+        for synced in [0u64, 4, 5, 6] {
+            for syncing in [false, true] {
+                out.push(SyncState { synced, syncing });
+            }
+        }
+        out
+    }
+
+    fn events() -> Vec<SyncEvent> {
+        vec![
+            SyncEvent::Request { seq: 5 },
+            SyncEvent::Synced { target: 3 },
+            SyncEvent::Synced { target: 5 },
+            SyncEvent::Synced { target: 9 },
+            SyncEvent::SyncFailed,
+            SyncEvent::SyncerFinished,
+        ]
+    }
+
+    #[test]
+    fn durability_route_every_mode_is_decided() {
+        assert_eq!(durability_route(Durability::Fast), DurabilityRoute::Done);
+        assert_eq!(durability_route(Durability::Strict), DurabilityRoute::SyncNow);
+        assert_eq!(durability_route(Durability::Group), DurabilityRoute::Shared);
+    }
+
+    /// Every (state, event) pair, against the table in `STATE_MACHINES.md`.
+    #[test]
+    fn group_commit_every_pair_is_decided() {
+        for s in states() {
+            for e in events() {
+                let (n, a) = group_commit_step(s, e);
+                let want = match e {
+                    SyncEvent::Request { seq } => {
+                        if seq <= s.synced {
+                            (s, SyncAction::Durable)
+                        } else if s.syncing {
+                            (s, SyncAction::Wait)
+                        } else {
+                            (SyncState { syncing: true, ..s }, SyncAction::StartSync)
+                        }
+                    }
+                    SyncEvent::Synced { target } => (SyncState { synced: s.synced.max(target), ..s }, SyncAction::None),
+                    SyncEvent::SyncFailed => (s, SyncAction::None),
+                    SyncEvent::SyncerFinished => (SyncState { syncing: false, ..s }, SyncAction::WakeWaiters),
+                };
+                assert_eq!((n, a), want, "state {:?} event {:?}", s, e);
+            }
+        }
+    }
+
+    /// Properties that hold whatever the pair: `synced` never goes down, only `Synced` raises
+    /// it, and only `Request` with nothing running starts a sync.
+    #[test]
+    fn group_commit_synced_only_rises_and_one_syncer_at_a_time() {
+        for s in states() {
+            for e in events() {
+                let (n, a) = group_commit_step(s, e);
+                assert!(n.synced >= s.synced, "{:?} {:?}", s, e);
+                if !matches!(e, SyncEvent::Synced { .. }) {
+                    assert_eq!(n.synced, s.synced, "only a finished sync marks writes durable: {:?} {:?}", s, e);
+                }
+                if a == SyncAction::StartSync {
+                    assert!(!s.syncing && n.syncing, "a second syncer: {:?} {:?}", s, e);
+                }
+                if a == SyncAction::Durable {
+                    assert!(matches!(e, SyncEvent::Request { seq } if seq <= s.synced));
+                }
+            }
+        }
+    }
+
+    /// A failed sync marks nothing durable: the writer that waited asks again, starts its own
+    /// sync, and is durable only after that one succeeds.
+    #[test]
+    fn group_commit_a_failed_sync_is_followed_by_a_new_one() {
+        let s = SyncState::default();
+        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 1 });
+        assert_eq!(a, SyncAction::StartSync);
+        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 2 });
+        assert_eq!(a, SyncAction::Wait);
+        let (s, _) = group_commit_step(s, SyncEvent::SyncFailed);
+        let (s, a) = group_commit_step(s, SyncEvent::SyncerFinished);
+        assert_eq!(a, SyncAction::WakeWaiters);
+        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 2 });
+        assert_eq!(a, SyncAction::StartSync, "the woken writer starts a new sync");
+        let (s, _) = group_commit_step(s, SyncEvent::Synced { target: 2 });
+        let (s, _) = group_commit_step(s, SyncEvent::SyncerFinished);
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 2 }).1, SyncAction::Durable);
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 1 }).1, SyncAction::Durable);
+    }
+}
