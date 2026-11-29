@@ -460,6 +460,13 @@ impl Durability {
 
 use crate::fsm::{group_commit_step, SyncAction, SyncEvent, SyncState};
 
+/// Why `sync_files_once` failed: `fsync` when a sync of the volume or the journal failed
+/// (which poisons the volume, #542), not when a pending journal record could not be written.
+struct SyncFailure {
+    error: VolumeError,
+    fsync: bool,
+}
+
 /// A needle found by `scan_needles`.
 #[derive(Debug, Clone)]
 pub struct ScannedNeedle {
@@ -1250,31 +1257,54 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Syncs the volume, then the journal (two counted syncs), and marks every write that had
     /// finished before the sync started as durable.
     fn sync_files(&self) -> Result<(), VolumeError> {
-        let event = match self.sync_files_once() {
-            Ok(target) => SyncEvent::Synced { target },
-            Err(e) => {
-                self.sync_event(SyncEvent::SyncFailed);
-                return Err(e);
+        let poisoned = self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).poisoned;
+        match self.sync_files_once(!poisoned) {
+            // The bytes are synced, but none of them is reported durable any more (#542).
+            Ok(_) if poisoned => Err(Self::poisoned_error()),
+            Ok(target) => {
+                self.sync_event(SyncEvent::Synced { target });
+                Ok(())
             }
-        };
-        self.sync_event(event);
-        Ok(())
+            Err(SyncFailure { error, fsync }) => {
+                // Only a failed sync poisons: a journal write that fails stays pending and is
+                // written by the next sync (#184).
+                if fsync {
+                    self.sync_event(SyncEvent::SyncFailed);
+                }
+                Err(error)
+            }
+        }
     }
 
-    /// One sync of the volume and the journal; returns the last write it covers.
-    fn sync_files_once(&self) -> Result<u64, VolumeError> {
+    /// Compaction's sync of the volume it copies from: as `sync_now`, but a poisoned volume
+    /// is still synced as far as it goes and its live needles copied out (#542).
+    pub fn sync_for_copy(&self) -> Result<(), VolumeError> {
+        if !self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).poisoned {
+            return self.sync_files();
+        }
+        self.sync_files_once(false).map(|_| ()).map_err(|f| f.error)
+    }
+
+    /// One sync of the volume and the journal; returns the last write it covers. With
+    /// `flush_journal` false the pending journal records stay unwritten: after a failed sync
+    /// a record on disk could name a needle that is not (#412, #542), and recovery finds those
+    /// needles by their header CRC instead.
+    fn sync_files_once(&self, flush_journal: bool) -> Result<u64, SyncFailure> {
+        let fsync = |error: VolumeError| SyncFailure { error, fsync: true };
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure")));
+            return Err(fsync(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure"))));
         }
         // A write's seq is taken after its record is queued, so every write up to `target` has
         // its record numbered below `limit`, and its bytes were written before this sync.
         let target = self.written_seq.load(Ordering::SeqCst);
         let limit = self.journal_pushed.load(Ordering::SeqCst);
-        self.file.sync_data()?;
+        self.file.sync_data().map_err(|e| fsync(e.into()))?;
         self.work.disk_sync();
         // Records only after the volume sync: a record on disk names a needle on disk (#412).
-        self.flush_pending_journal(limit)?;
-        self.journal.sync_data()?;
+        if flush_journal {
+            self.flush_pending_journal(limit).map_err(|error| SyncFailure { error, fsync: false })?;
+        }
+        self.journal.sync_data().map_err(|e| fsync(e.into()))?;
         self.work.disk_sync();
         Ok(target)
     }
@@ -1286,10 +1316,20 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         let (next, action) = group_commit_step(*st, event);
         *st = next;
         drop(st);
-        if action == SyncAction::WakeWaiters {
-            self.sync_done.notify_all();
+        match action {
+            SyncAction::WakeWaiters => self.sync_done.notify_all(),
+            SyncAction::Poison => {
+                // No new write lands here; the next write rolls the service to a new volume.
+                let poisoned = self.volume_event(crate::fsm::VolumeEvent::Poison);
+                debug_assert!(poisoned.is_ok(), "{:?}", poisoned);
+            }
+            _ => {}
         }
         action
+    }
+
+    fn poisoned_error() -> VolumeError {
+        VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "an earlier sync of this volume failed; its later writes are never reported durable (#542)"))
     }
 
     /// Appends one record to the `.idx` journal. A record that cannot be written stays pending
@@ -1343,7 +1383,16 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     pub fn make_durable(&self, seq: u64) -> Result<(), VolumeError> {
         match crate::fsm::durability_route(self.durability()) {
             crate::fsm::DurabilityRoute::Done => Ok(()),
-            crate::fsm::DurabilityRoute::SyncNow => self.sync_files(),
+            crate::fsm::DurabilityRoute::SyncNow => {
+                // A write durable before a failure stays durable, even when this sync fails or
+                // the volume is poisoned (#542).
+                let synced = self.sync_files();
+                match (self.sync_event(SyncEvent::Check { seq }), synced) {
+                    (SyncAction::Durable, _) => Ok(()),
+                    (_, Err(e)) => Err(e),
+                    (_, Ok(())) => Err(Self::poisoned_error()),
+                }
+            }
             crate::fsm::DurabilityRoute::Shared => {
                 let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -1351,9 +1400,10 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                     *st = next;
                     match action {
                         SyncAction::Durable => return Ok(()),
+                        SyncAction::Failed => return Err(Self::poisoned_error()),
                         SyncAction::Wait => st = self.sync_done.wait(st).unwrap_or_else(|e| e.into_inner()),
                         SyncAction::StartSync => break,
-                        SyncAction::WakeWaiters | SyncAction::None => unreachable!("Request gives {:?}", action),
+                        SyncAction::WakeWaiters | SyncAction::Poison | SyncAction::None => unreachable!("Request gives {:?}", action),
                     }
                 }
                 drop(st);
@@ -1367,8 +1417,10 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Syncs when a write is not yet durable. Returns whether it synced. The `Fast` mode's
     /// background flusher calls this; it is harmless in the other modes.
     pub fn flush_if_dirty(&self) -> Result<bool, VolumeError> {
-        let synced = self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).synced;
-        if self.written_seq.load(Ordering::SeqCst) <= synced {
+        let st = *self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+        // A poisoned volume's later writes are never marked durable, so syncing it again
+        // every second would change nothing (#542).
+        if st.poisoned || self.written_seq.load(Ordering::SeqCst) <= st.synced {
             return Ok(false);
         }
         self.sync_files()?;
