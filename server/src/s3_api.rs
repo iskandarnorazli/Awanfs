@@ -2645,138 +2645,154 @@ impl S3ServiceState {
         // verification/tla, compact_no_wait.cfg). Seal it first, so no new write lands in it,
         // then list it only when no write is in flight. A busy volume is left for the next pass.
         old.seal();
-        if old.writers_in_flight() > 0 {
-            return Ok(CompactionReport { busy: true, ..CompactionReport::default() });
+        match old.volume_event(crate::fsm::VolumeEvent::CompactStart) {
+            Ok(crate::fsm::VolumeAction::Busy) | Err(_) => return Ok(CompactionReport { busy: true, ..CompactionReport::default() }),
+            Ok(_) => {}
         }
-        // Sync the sealed source volume once before FICLONERANGE/aligned copies (#524).
-        let old_sync = Arc::clone(&old);
-        tokio::task::spawn_blocking(move || old_sync.sync_now())
-            .await
-            .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))??;
-        let mut needles = Vec::new();
-        old.scan_needles(|n| {
-            needles.push((
-                n.bucket_id as u32,
-                n.key,
-                n.offset,
-                n.payload_size,
-                n.flags,
-                n.payload_crc32c,
-                n.created_at_ns,
-                n.header,
-            ))
-        })?;
-
-        let mut report = CompactionReport::default();
-        let mut written: BTreeMap<u32, Arc<VolumeManager>> = BTreeMap::new();
-        let mut throttle = crate::throttle::Throttle::new(self.compaction_rate.load(Ordering::Relaxed));
-        for (b_id, key, local, size, flags, crc, created_at, hdr) in needles {
-            let g_old = global_offset(old_id, local);
-            // Compacts live 0x200 attribute-update needles, keeping only the latest live group
-            // entries whose target version still exists and dropping superseded/deleted ones (#203).
-            if flags & crate::meta_index::FLAG_ATTR_UPDATE != 0 {
-                let raw_bytes = old.read_needle_bytes(old_id, local, crc)?;
-                let Ok((target_vid, upd_attrs)) = crate::attrs::decode_attr_update(&raw_bytes) else {
-                    report.dead_needles_reclaimed += 1;
-                    continue;
-                };
-                let _guard = self.lock_key(b_id, &key).await;
-                let target_alive = {
-                    let vs = self.versions.read();
-                    if vs.has(b_id, &key) {
-                        vs.find(b_id, &key, target_vid).is_some_and(|v| !v.marker)
-                    } else {
-                        target_vid == 0 && self.engine.read().get_object(b_id, key.as_bytes()).is_ok()
-                    }
-                };
-                let live_groups = if target_alive {
-                    self.attr_updates.live_groups_at(b_id, &key, target_vid, g_old)
-                } else {
-                    Vec::new()
-                };
-                if live_groups.is_empty() {
-                    if !target_alive {
-                        let _ = self.attr_updates.remove_target(b_id, &key, target_vid, Some(&self.payload_cache));
-                    }
-                    report.dead_needles_reclaimed += 1;
-                    continue;
-                }
-                let mut filtered = crate::attrs::Attrs::new();
-                for (tag, val) in upd_attrs.iter() {
-                    if live_groups.contains(&crate::attrs::AttrGroup::from_tag(tag)) {
-                        filtered.set(tag, val);
-                    }
-                }
-                let copy_payload = crate::attrs::encode_attr_update(target_vid, &filtered)
-                    .map_err(|_| VolumeError::CorruptIndex)?;
-                let copied = copy_payload.len() as u64;
-                let (vm, loc, g_new) = self.write_to_active_with(
-                    b_id,
-                    &key,
-                    &[],
-                    &copy_payload,
-                    flags,
-                    0,
-                    0,
-                    Some(created_at),
-                )?;
-                self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
-                written.insert(vm.id(), Arc::clone(&vm));
-                self.attr_updates.move_offset(b_id, &key, target_vid, g_old, g_new, loc.total_len);
-                report.live_needles_copied += 1;
-                report.new_locations.insert(key, loc);
-                drop(_guard);
-                tokio::task::yield_now().await;
-                throttle.spend(copied).await;
-                continue;
-            }
-            // An unversioned tombstone only matters until the needles it covers are gone, and
-            // those are older, so already compacted. A delete marker is a version (#31): whether
-            // a history holds it is decided under the key lock below, like any needle, because
-            // its DELETE writes it first and records it later, under that lock (#182 review).
-            if flags & AWAN_FLAG_TOMBSTONE != 0 && flags & crate::meta_index::FLAG_VERSIONED == 0 {
-                report.dead_needles_reclaimed += 1;
-                continue;
-            }
-            let _guard = self.lock_key(b_id, &key).await;
-            let current = self.engine.read().get_object(b_id, key.as_bytes()).map(|m| m.vol_offset == g_old).unwrap_or(false);
-            let live = current || self.versions.read().holds_offset(b_id, &key, g_old);
-            if !live {
-                report.dead_needles_reclaimed += 1;
-                continue;
-            }
-            self.hook("compact_copy", &key);
-            // Compaction clones the needle directly via FICLONERANGE on Linux XFS/Btrfs and falls
-            // back automatically to sector-aligned read+write on unsupported filesystems (#524).
-            let (vm, loc, g_new, cloned) = self.copy_needle_to_active(&old, local, &key, &hdr)?;
-            self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
-            written.insert(vm.id(), Arc::clone(&vm));
-            self.versions.write().move_offset(b_id, &key, g_old, g_new);
-            if current {
-                if let Err(code) = self.engine.write().update_object_offset(b_id, key.as_bytes(), g_new) {
-                    return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("index error {} while moving {}", code, key))));
-                }
-            }
-            self.payload_cache.remove(b_id, g_old);
-            report.live_needles_copied += 1;
-            if cloned {
-                report.live_needles_cloned += 1;
-            }
-            report.new_locations.insert(key, loc);
-            drop(_guard);
-            // Let requests run between copies, and pace the copies (#28), with no key locked.
-            // Cloned needles pay metadata cost only; read+write fallback paces full payload bytes.
-            tokio::task::yield_now().await;
-            let paced = if cloned { crate::direct_io::SECTOR_SIZE as u64 } else { size };
-            throttle.spend(paced).await;
-        }
-
-        // The copies must be on disk before the only other copy goes, in every durability mode.
-        for vm in written.into_values() {
-            tokio::task::spawn_blocking(move || vm.sync_now())
+        let outcome = async {
+            // Sync the sealed source volume once before FICLONERANGE/aligned copies (#524).
+            let old_sync = Arc::clone(&old);
+            tokio::task::spawn_blocking(move || old_sync.sync_now())
                 .await
                 .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))??;
+            let mut needles = Vec::new();
+            old.scan_needles(|n| {
+                needles.push((
+                    n.bucket_id as u32,
+                    n.key,
+                    n.offset,
+                    n.payload_size,
+                    n.flags,
+                    n.payload_crc32c,
+                    n.created_at_ns,
+                    n.header,
+                ))
+            })?;
+
+            let mut report = CompactionReport::default();
+            let mut written: BTreeMap<u32, Arc<VolumeManager>> = BTreeMap::new();
+            let mut throttle = crate::throttle::Throttle::new(self.compaction_rate.load(Ordering::Relaxed));
+            for (b_id, key, local, size, flags, crc, created_at, hdr) in needles {
+                let g_old = global_offset(old_id, local);
+                // Compacts live 0x200 attribute-update needles, keeping only the latest live group
+                // entries whose target version still exists and dropping superseded/deleted ones (#203).
+                if flags & crate::meta_index::FLAG_ATTR_UPDATE != 0 {
+                    let raw_bytes = old.read_needle_bytes(old_id, local, crc)?;
+                    let Ok((target_vid, upd_attrs)) = crate::attrs::decode_attr_update(&raw_bytes) else {
+                        report.dead_needles_reclaimed += 1;
+                        continue;
+                    };
+                    let _guard = self.lock_key(b_id, &key).await;
+                    let target_alive = {
+                        let vs = self.versions.read();
+                        if vs.has(b_id, &key) {
+                            vs.find(b_id, &key, target_vid).is_some_and(|v| !v.marker)
+                        } else {
+                            target_vid == 0 && self.engine.read().get_object(b_id, key.as_bytes()).is_ok()
+                        }
+                    };
+                    let live_groups = if target_alive {
+                        self.attr_updates.live_groups_at(b_id, &key, target_vid, g_old)
+                    } else {
+                        Vec::new()
+                    };
+                    if live_groups.is_empty() {
+                        if !target_alive {
+                            let _ = self.attr_updates.remove_target(b_id, &key, target_vid, Some(&self.payload_cache));
+                        }
+                        report.dead_needles_reclaimed += 1;
+                        continue;
+                    }
+                    let mut filtered = crate::attrs::Attrs::new();
+                    for (tag, val) in upd_attrs.iter() {
+                        if live_groups.contains(&crate::attrs::AttrGroup::from_tag(tag)) {
+                            filtered.set(tag, val);
+                        }
+                    }
+                    let copy_payload = crate::attrs::encode_attr_update(target_vid, &filtered)
+                        .map_err(|_| VolumeError::CorruptIndex)?;
+                    let copied = copy_payload.len() as u64;
+                    let (vm, loc, g_new) = self.write_to_active_with(
+                        b_id,
+                        &key,
+                        &[],
+                        &copy_payload,
+                        flags,
+                        0,
+                        0,
+                        Some(created_at),
+                    )?;
+                    self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                    written.insert(vm.id(), Arc::clone(&vm));
+                    self.attr_updates.move_offset(b_id, &key, target_vid, g_old, g_new, loc.total_len);
+                    report.live_needles_copied += 1;
+                    report.new_locations.insert(key, loc);
+                    drop(_guard);
+                    tokio::task::yield_now().await;
+                    throttle.spend(copied).await;
+                    continue;
+                }
+                // An unversioned tombstone only matters until the needles it covers are gone, and
+                // those are older, so already compacted. A delete marker is a version (#31): whether
+                // a history holds it is decided under the key lock below, like any needle, because
+                // its DELETE writes it first and records it later, under that lock (#182 review).
+                if flags & AWAN_FLAG_TOMBSTONE != 0 && flags & crate::meta_index::FLAG_VERSIONED == 0 {
+                    report.dead_needles_reclaimed += 1;
+                    continue;
+                }
+                let _guard = self.lock_key(b_id, &key).await;
+                let current = self.engine.read().get_object(b_id, key.as_bytes()).map(|m| m.vol_offset == g_old).unwrap_or(false);
+                let live = current || self.versions.read().holds_offset(b_id, &key, g_old);
+                if !live {
+                    report.dead_needles_reclaimed += 1;
+                    continue;
+                }
+                self.hook("compact_copy", &key);
+                // Compaction clones the needle directly via FICLONERANGE on Linux XFS/Btrfs and falls
+                // back automatically to sector-aligned read+write on unsupported filesystems (#524).
+                let (vm, loc, g_new, cloned) = self.copy_needle_to_active(&old, local, &key, &hdr)?;
+                self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                written.insert(vm.id(), Arc::clone(&vm));
+                self.versions.write().move_offset(b_id, &key, g_old, g_new);
+                if current {
+                    if let Err(code) = self.engine.write().update_object_offset(b_id, key.as_bytes(), g_new) {
+                        return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("index error {} while moving {}", code, key))));
+                    }
+                }
+                self.payload_cache.remove(b_id, g_old);
+                report.live_needles_copied += 1;
+                if cloned {
+                    report.live_needles_cloned += 1;
+                }
+                report.new_locations.insert(key, loc);
+                drop(_guard);
+                // Let requests run between copies, and pace the copies (#28), with no key locked.
+                // Cloned needles pay metadata cost only; read+write fallback paces full payload bytes.
+                tokio::task::yield_now().await;
+                let paced = if cloned { crate::direct_io::SECTOR_SIZE as u64 } else { size };
+                throttle.spend(paced).await;
+            }
+
+            // The copies must be on disk before the only other copy goes, in every durability mode.
+            for vm in written.into_values() {
+                tokio::task::spawn_blocking(move || vm.sync_now())
+                    .await
+                    .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))??;
+            }
+            Ok::<CompactionReport, VolumeError>(report)
         }
+        .await;
+        let mut report = match outcome {
+            Ok(report) => report,
+            Err(e) => {
+                // The volume stays sealed; the next pass starts again (#539).
+                let failed = old.volume_event(crate::fsm::VolumeEvent::CompactFailed);
+                debug_assert!(failed.is_ok(), "{:?}", failed);
+                return Err(e);
+            }
+        };
+        let done = old.volume_event(crate::fsm::VolumeEvent::CompactDone);
+        debug_assert!(done.is_ok(), "{:?}", done);
         self.volumes.write().remove(&old_id);
         let reclaimed = old.offset();
         let dir = old.dir().to_path_buf();
@@ -3484,9 +3500,11 @@ impl S3ServiceState {
         self.volumes.write().insert(next_id, Arc::clone(&vm));
         *self.volume_manager.write() = Some(vm);
         self.active_volume_id.store(next_id, Ordering::SeqCst);
-        // Only the active volume needs pooled write buffers (#527); drop the full volume's
-        // pool and refuse any buffers returned later by in-flight writes.
-        full.retire_write_buffers();
+        // Only the active volume needs pooled write buffers (#527): rolling over retires the
+        // full volume's pool and refuses any buffers returned later by in-flight writes.
+        if full.volume_event(crate::fsm::VolumeEvent::Roll).is_err() {
+            full.retire_write_buffers();
+        }
         Ok(())
     }
 

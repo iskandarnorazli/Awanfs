@@ -2274,6 +2274,199 @@ mod expiry_tests {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Volume lifecycle (#539): which writes and which compaction steps a volume accepts.
+
+/// Where a volume is in its life. Stored in `VolumeManager` as one atomic byte, so the check
+/// on every write takes no lock; `VolumeManager::volume_event` applies `volume_step` to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumePhase {
+    /// Takes new writes (opened, or the newest volume at boot).
+    Active,
+    /// Rolled over: a newer volume takes new writes; writers that already hold this one may
+    /// still reserve here, and reads go on.
+    Full,
+    /// Compaction is about to list it: no reservation lands here any more.
+    Sealed,
+    /// Compaction is copying its live needles out.
+    Compacting,
+    /// Its live needles are copied and its files removed.
+    Removed,
+}
+
+impl VolumePhase {
+    pub const ALL: [VolumePhase; 5] = [
+        VolumePhase::Active,
+        VolumePhase::Full,
+        VolumePhase::Sealed,
+        VolumePhase::Compacting,
+        VolumePhase::Removed,
+    ];
+
+    pub const fn code(self) -> u8 {
+        match self {
+            VolumePhase::Active => 0,
+            VolumePhase::Full => 1,
+            VolumePhase::Sealed => 2,
+            VolumePhase::Compacting => 3,
+            VolumePhase::Removed => 4,
+        }
+    }
+
+    pub const fn from_code(c: u8) -> Self {
+        match c {
+            1 => VolumePhase::Full,
+            2 => VolumePhase::Sealed,
+            3 => VolumePhase::Compacting,
+            4 => VolumePhase::Removed,
+            _ => VolumePhase::Active,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeState {
+    pub phase: VolumePhase,
+    /// Writes that reserved an offset here and have not written their header yet
+    /// (`writers_in_flight`). The counter changes without this function: only `CompactStart`
+    /// reads it.
+    pub in_flight: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeEvent {
+    /// The service opened a newer volume and made it the active one (`roll_volume`).
+    Roll,
+    /// A writer asks for an offset (`enter_write`, after counting itself in flight).
+    Reserve,
+    /// Compaction chose this volume (`seal`).
+    Seal,
+    /// Compaction is ready to list it.
+    CompactStart,
+    /// Its live needles are copied and synced, and it is dropped from the service.
+    CompactDone,
+    /// Copying stopped with an error: the next pass starts again.
+    CompactFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeAction {
+    None,
+    /// Drop the pooled write buffers and keep no buffer returned later (#527).
+    RetireBuffers,
+    /// A write still holds an offset here: leave the volume for the next pass.
+    Busy,
+}
+
+pub const VOLUME_SEALED: Refusal = refuse_because("VolumeFull", 503, "the volume is sealed: use the active volume");
+pub const VOLUME_ROLL_NOT_ACTIVE: Refusal = refuse_because("InternalError", 500, "only the active volume rolls over");
+pub const VOLUME_SEAL_GONE: Refusal = refuse_because("InternalError", 500, "a volume being compacted or removed is not sealed again");
+pub const VOLUME_COMPACT_NOT_SEALED: Refusal = refuse_because("InternalError", 500, "compaction lists only a sealed volume");
+pub const VOLUME_NOT_COMPACTING: Refusal = refuse_because("InternalError", 500, "no compaction of this volume is running");
+
+/// The volume lifecycle (#167, #527, #539). `Seal` is accepted from `Active` because a lone
+/// `VolumeManager` does not know whether the service holds it as the active volume; the
+/// service never compacts its active volume (`compact_oldest_volume` checks the id).
+pub fn volume_step(state: VolumeState, event: VolumeEvent) -> Result<(VolumePhase, VolumeAction), Refusal> {
+    use VolumePhase::*;
+    match (state.phase, event) {
+        (Active, VolumeEvent::Roll) => Ok((Full, VolumeAction::RetireBuffers)),
+        (_, VolumeEvent::Roll) => Err(VOLUME_ROLL_NOT_ACTIVE),
+        (Active | Full, VolumeEvent::Reserve) => Ok((state.phase, VolumeAction::None)),
+        (_, VolumeEvent::Reserve) => Err(VOLUME_SEALED),
+        (Active | Full | Sealed, VolumeEvent::Seal) => Ok((Sealed, VolumeAction::RetireBuffers)),
+        (Compacting | Removed, VolumeEvent::Seal) => Err(VOLUME_SEAL_GONE),
+        (Sealed, VolumeEvent::CompactStart) if state.in_flight > 0 => Ok((Sealed, VolumeAction::Busy)),
+        (Sealed, VolumeEvent::CompactStart) => Ok((Compacting, VolumeAction::None)),
+        (_, VolumeEvent::CompactStart) => Err(VOLUME_COMPACT_NOT_SEALED),
+        (Compacting, VolumeEvent::CompactDone) => Ok((Removed, VolumeAction::None)),
+        (Compacting, VolumeEvent::CompactFailed) => Ok((Sealed, VolumeAction::None)),
+        (_, VolumeEvent::CompactDone | VolumeEvent::CompactFailed) => Err(VOLUME_NOT_COMPACTING),
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    use VolumePhase::*;
+
+    const EVENTS: [VolumeEvent; 6] = [
+        VolumeEvent::Roll,
+        VolumeEvent::Reserve,
+        VolumeEvent::Seal,
+        VolumeEvent::CompactStart,
+        VolumeEvent::CompactDone,
+        VolumeEvent::CompactFailed,
+    ];
+
+    /// Every (phase, in-flight, event) triple, against the table in `STATE_MACHINES.md`.
+    #[test]
+    fn volume_every_pair_is_decided() {
+        for phase in VolumePhase::ALL {
+            for in_flight in [0usize, 1, 3] {
+                let s = VolumeState { phase, in_flight };
+                for e in EVENTS {
+                    let want: Result<(VolumePhase, VolumeAction), Refusal> = match (phase, e) {
+                        (Active, VolumeEvent::Roll) => Ok((Full, VolumeAction::RetireBuffers)),
+                        (_, VolumeEvent::Roll) => Err(VOLUME_ROLL_NOT_ACTIVE),
+                        (Active, VolumeEvent::Reserve) => Ok((Active, VolumeAction::None)),
+                        (Full, VolumeEvent::Reserve) => Ok((Full, VolumeAction::None)),
+                        (_, VolumeEvent::Reserve) => Err(VOLUME_SEALED),
+                        (Active | Full | Sealed, VolumeEvent::Seal) => Ok((Sealed, VolumeAction::RetireBuffers)),
+                        (_, VolumeEvent::Seal) => Err(VOLUME_SEAL_GONE),
+                        (Sealed, VolumeEvent::CompactStart) => {
+                            if in_flight == 0 {
+                                Ok((Compacting, VolumeAction::None))
+                            } else {
+                                Ok((Sealed, VolumeAction::Busy))
+                            }
+                        }
+                        (_, VolumeEvent::CompactStart) => Err(VOLUME_COMPACT_NOT_SEALED),
+                        (Compacting, VolumeEvent::CompactDone) => Ok((Removed, VolumeAction::None)),
+                        (Compacting, VolumeEvent::CompactFailed) => Ok((Sealed, VolumeAction::None)),
+                        (_, _) => Err(VOLUME_NOT_COMPACTING),
+                    };
+                    assert_eq!(volume_step(s, e), want, "{:?} {:?}", s, e);
+                }
+            }
+        }
+    }
+
+    /// The rules compaction depends on (#167): no reservation is accepted once compaction has
+    /// chosen the volume, and listing never starts while a write holds an offset.
+    #[test]
+    fn volume_no_write_lands_once_sealed_and_no_listing_with_writes_in_flight() {
+        for phase in VolumePhase::ALL {
+            for in_flight in [0usize, 2] {
+                let s = VolumeState { phase, in_flight };
+                let reserve = volume_step(s, VolumeEvent::Reserve);
+                assert_eq!(reserve.is_ok(), matches!(phase, Active | Full), "{:?}", s);
+                if let Ok((next, _)) = volume_step(s, VolumeEvent::CompactStart) {
+                    assert!(next != Compacting || in_flight == 0, "listing with writes in flight: {:?}", s);
+                }
+            }
+        }
+        assert!(VolumePhase::ALL.iter().all(|p| VolumePhase::from_code(p.code()) == *p));
+    }
+
+    /// The path a volume takes: active, rolled over, sealed, busy once, compacting, a failed
+    /// pass, compacting again, removed.
+    #[test]
+    fn volume_lifecycle_from_active_to_removed() {
+        let at = |phase, in_flight| VolumeState { phase, in_flight };
+        assert_eq!(volume_step(at(Active, 0), VolumeEvent::Roll), Ok((Full, VolumeAction::RetireBuffers)));
+        assert_eq!(volume_step(at(Full, 1), VolumeEvent::Reserve), Ok((Full, VolumeAction::None)), "a writer that held it may still reserve");
+        assert_eq!(volume_step(at(Full, 1), VolumeEvent::Seal), Ok((Sealed, VolumeAction::RetireBuffers)));
+        assert_eq!(volume_step(at(Sealed, 1), VolumeEvent::CompactStart), Ok((Sealed, VolumeAction::Busy)));
+        assert_eq!(volume_step(at(Sealed, 0), VolumeEvent::Seal), Ok((Sealed, VolumeAction::RetireBuffers)), "the next pass seals again");
+        assert_eq!(volume_step(at(Sealed, 0), VolumeEvent::CompactStart), Ok((Compacting, VolumeAction::None)));
+        assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::CompactFailed), Ok((Sealed, VolumeAction::None)));
+        assert_eq!(volume_step(at(Sealed, 0), VolumeEvent::CompactStart), Ok((Compacting, VolumeAction::None)));
+        assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::CompactDone), Ok((Removed, VolumeAction::None)));
+        assert_eq!(volume_step(at(Removed, 0), VolumeEvent::Reserve), Err(VOLUME_SEALED));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Durability of a write (#538): when `make_durable` answers, and who runs the shared sync.
 
 /// What a writer asking for durability does, decided by the mode before any shared state is
