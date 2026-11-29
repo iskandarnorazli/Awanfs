@@ -1384,10 +1384,13 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         match crate::fsm::durability_route(self.durability()) {
             crate::fsm::DurabilityRoute::Done => Ok(()),
             crate::fsm::DurabilityRoute::SyncNow => {
-                self.sync_files()?;
-                match self.sync_event(SyncEvent::Check { seq }) {
-                    SyncAction::Durable => Ok(()),
-                    _ => Err(Self::poisoned_error()),
+                // A write durable before a failure stays durable, even when this sync fails or
+                // the volume is poisoned (#542).
+                let synced = self.sync_files();
+                match (self.sync_event(SyncEvent::Check { seq }), synced) {
+                    (SyncAction::Durable, _) => Ok(()),
+                    (_, Err(e)) => Err(e),
+                    (_, Ok(())) => Err(Self::poisoned_error()),
                 }
             }
             crate::fsm::DurabilityRoute::Shared => {
