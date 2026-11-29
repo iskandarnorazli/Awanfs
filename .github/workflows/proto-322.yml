@@ -25,3 +25,79 @@ jobs:
         run: |
           python -m pip install -q psutil matplotlib
           python -m pytest -q benchmarks/test_core_scaling.py
+
+  # The laptop: 8 cores / 16 threads, NVMe on C:, a USB SSD on D: (owner, 2026-11-29).
+  # Each pair runs build A and build B alternately at every core count (same binary, its own
+  # environment). Partition data on D: lives only under D:\awanfs-bench and is removed.
+  laptop:
+    needs: smoke
+    # Only when the owner has the runner free: a commit whose message has [run-laptop].
+    if: contains(github.event.head_commit.message, '[run-laptop]')
+    runs-on: [ self-hosted, bench ]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build awanfs (--release)
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+      - name: Use the runner's Python 3.12
+        run: py -3.12 -c "import os, sys; open(os.environ['GITHUB_PATH'], 'a').write(os.path.dirname(sys.executable) + '\n')"
+      - name: Install Python benchmark dependencies
+        run: python -m pip install -q psutil matplotlib
+      - name: Sync probe on C and D
+        shell: python
+        run: |
+          import os, subprocess, sys
+          c = os.path.join(os.environ["RUNNER_TEMP"], "probe_c")
+          d = r"D:\awanfs-bench\probe_d"
+          os.makedirs(c, exist_ok=True); os.makedirs(d, exist_ok=True)
+          subprocess.run([sys.executable, "benchmarks/sync_probe.py", "--dir", c, "--dir", d], check=False)
+      - name: Partition pairs
+        shell: python
+        run: |
+          import os, subprocess, sys
+          tmp = os.environ["RUNNER_TEMP"]
+          dbench = r"D:\awanfs-bench"
+          os.makedirs(dbench, exist_ok=True)
+          crest = os.path.join(tmp, "proto_c_extra")
+          os.makedirs(crest, exist_ok=True)
+          exe = os.path.abspath(os.path.join("server", "target", "release", "awanfs.exe"))
+          out = os.path.join(tmp, "proto322")
+          os.makedirs(out, exist_ok=True)
+          base = [sys.executable, "-u", "benchmarks/core_scaling.py", "--matrix", "--servers", "AwanFS",
+                  "--pattern", "seq-write,seq-read", "--sizes", "4KiB,1MiB", "--concurrencies", "16,64,256",
+                  "--cores", "1,2,4,8", "--runs", "2", "--duration", "3", "--client-procs", "4",
+                  "--no-compare-fast", "--skip-sync-probe", "--no-fetch-minio", "--seed", "42", "--server-bin", exe]
+          # name, data root, env A, env B (None: one build only)
+          pairs = [
+              ("c2_vs_c1", tmp, "AWANFS_PROTO_PARTITIONS=2", "AWANFS_PROTO_PARTITIONS=1"),
+              ("c4_vs_c1", tmp, "AWANFS_PROTO_PARTITIONS=4", "AWANFS_PROTO_PARTITIONS=1"),
+              ("split2_vs_c1", tmp, f"AWANFS_PROTO_PARTITIONS=2;AWANFS_PROTO_ROOTS={dbench}", "AWANFS_PROTO_PARTITIONS=1"),
+              ("split4_vs_c1", tmp, f"AWANFS_PROTO_PARTITIONS=4;AWANFS_PROTO_ROOTS={dbench},{crest}", "AWANFS_PROTO_PARTITIONS=1"),
+              ("d1_alone", dbench, "AWANFS_PROTO_PARTITIONS=1", None),
+          ]
+          for name, root, env_a, env_b in pairs:
+              cmd = base + ["--data-dir", root, "--output", os.path.join(out, f"{name}.md")]
+              env = dict(os.environ, AWANFS_BENCH_ENV_A=env_a)
+              if env_b is not None:
+                  cmd += ["--server-bin-b", exe]
+                  env["AWANFS_BENCH_ENV_B"] = env_b
+              print(f"===== {name}: A [{env_a}] B [{env_b}] root {root}", flush=True)
+              r = subprocess.run(cmd, env=env)
+              print(f"===== {name}: exit {r.returncode}", flush=True)
+              rep = os.path.join(out, f"{name}.md")
+              if os.path.exists(rep):
+                  print(open(rep, encoding="utf-8").read(), flush=True)
+      - name: Remove partition data on D
+        if: always()
+        shell: python
+        run: |
+          import glob, os, shutil
+          for d in glob.glob(r"D:\awanfs-bench\awanfs-proto-*") + glob.glob(r"D:\awanfs-bench\scaling_*") + [r"D:\awanfs-bench\probe_d"]:
+              shutil.rmtree(d, ignore_errors=True) if os.path.isdir(d) else os.remove(d)
+          print("left in D:\\awanfs-bench:", os.listdir(r"D:\awanfs-bench") if os.path.isdir(r"D:\awanfs-bench") else "nothing")
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proto322-laptop
+          path: ${{ runner.temp }}/proto322
