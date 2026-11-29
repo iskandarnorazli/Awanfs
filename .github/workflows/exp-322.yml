@@ -67,6 +67,13 @@ jobs:
           done
           sudo rm -f *.perf.data
           ls -la
+      - name: Profile summaries (text)
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/bneck"
+          for f in *.oncpu.folded *.offcpu.folded; do
+            [ -s "$f" ] && python "$GITHUB_WORKSPACE/benchmarks/proto/folded_summary.py" "$f" 30
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
