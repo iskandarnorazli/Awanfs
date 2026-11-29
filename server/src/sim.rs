@@ -451,6 +451,8 @@ impl Default for SimState {
             bytes_read: 0,
             clone_calls: 0,
             bytes_cloned: 0,
+            lose_on_failed_sync: false,
+            diverged: false,
         }
     }
 }
