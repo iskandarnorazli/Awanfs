@@ -191,7 +191,6 @@ def _run_case(
         return f"| {label} | not measured ({str(e)[:120]}) | - | - | - | - | - | - |"
 
     cs.pin_process(os.getpid(), cli_cores)
-    row_cells = [label]
     try:
         put_res, put_err = _run_driver(driver_bin, port, "put", size, count, conc, "seq", 42, prefix)
         step_rows.append(_snapshot(label, "1. after_write", proc, port))
@@ -267,7 +266,7 @@ def main() -> int:
     total_cores = os.cpu_count() or 4
     cli_cores = list(range(2, total_cores)) if total_cores >= 4 else list(range(total_cores))
     minio_bin, mc_bin = cs.ensure_minio_binaries(None, None, auto_fetch=True)
-    rustfs_bin = cs.find_rustfs_binary()
+    rustfs_bin = cs.rwb.find_rustfs_binary()
 
     cases = [
         ("4 KiB", 4096, 32768),
