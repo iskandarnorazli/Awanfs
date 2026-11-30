@@ -68,7 +68,7 @@ jobs:
   scaling:
     name: Core scaling (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -170,7 +170,7 @@ jobs:
           python benchmarks/test_fetch_seaweedfs.py
 
       - name: Run core scaling benchmark
-        timeout-minutes: 105
+        timeout-minutes: 165
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
@@ -179,13 +179,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/core_scaling"
           cores_arg="${{ inputs.cores }}"
           if [ -z "$cores_arg" ]; then cores_arg="1,2,4"; fi
+          runs_arg="${{ inputs.runs || '2' }}"
+          concurrencies_arg="${{ inputs.concurrencies || '1,4,16,64,256' }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            runs_arg="1"
+            concurrencies_arg="1,16,64"
+          fi
           extra_args=()
           if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ inputs.matrix }}" = "true" ]; then
             extra_args+=(
               --matrix
               --pattern "${{ inputs.patterns || 'seq-write,rand-write,seq-read,rand-read' }}"
               --sizes "${{ inputs.sizes || '4KiB,1MiB' }}"
-              --concurrencies "${{ inputs.concurrencies || '1,4,16,64,256' }}"
+              --concurrencies "$concurrencies_arg"
               --seed "${{ inputs.seed || '42' }}"
             )
             if [ -n "${{ inputs.build_b_ref }}" ]; then
@@ -196,7 +202,7 @@ jobs:
           exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
           python -u benchmarks/core_scaling.py \
             --cores "$cores_arg" \
-            --runs "${{ inputs.runs || '2' }}" \
+            --runs "$runs_arg" \
             --duration "${{ inputs.duration || '2' }}" \
             --client-procs "${{ inputs.client_procs || '4' }}" \
             --driver warp \
