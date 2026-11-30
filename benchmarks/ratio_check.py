@@ -253,12 +253,10 @@ def wait_port(port: int, timeout: float = 20.0) -> bool:
 def start_awanfs(server_bin: str, auth: Optional[Tuple[str, str]] = None) -> Tuple[subprocess.Popen, int, str]:
     data = tempfile.mkdtemp(prefix="ratio_awanfs_")
     port = get_free_port()
-    argv = [server_bin, "--port", str(port), "--data-dir", data]
+    argv = [server_bin, "--port", str(port), "--data-dir", data, "--allow-anonymous"]
     env = None
     if auth is not None:
         env = dict(os.environ, AWANFS_ACCESS_KEY=auth[0], AWANFS_SECRET_KEY=auth[1])
-    else:
-        argv.append("--allow-anonymous")
     proc = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if can_pin():
         srv_mask, _ = affinity_masks()
