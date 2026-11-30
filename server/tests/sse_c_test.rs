@@ -1,21 +1,28 @@
 //! #121 PR 1/3: Server-Side Encryption with Customer-Provided Keys (SSE-C).
 
 use md5::{Digest, Md5};
-use reqwest::StatusCode;
+use reqwest::{Certificate, StatusCode};
 use ring::hmac;
 use s3_server::bucket_config::base64_encode;
 use s3_server::iam::ReloadingIam;
+use s3_server::reactor::{start_s3_reactor_with_config, ReactorConfig};
 use s3_server::request_log::clf_time;
 use s3_server::sse::{
     parse_read_sse_headers, parse_write_sse_headers, SseAttr, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
     HDR_SSE_C_KEY_MD5, HDR_SSE_KMS_KEY_ID,
 };
-use s3_server::{compute_sigv4_signature, sha256_hex, start_s3_reactor, AuthConfig, S3ServiceState, ServerHandle, SigV4KeyCache};
+use s3_server::tls::{server_config, ReloadingCert};
+use s3_server::{
+    compute_sigv4_signature, sha256_hex, start_s3_reactor, start_s3_reactor_with, AuthConfig,
+    S3ServiceState, ServerHandle, SigV4KeyCache,
+};
 use sha2::Sha256;
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KEY_A_B64: &str = "pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=";
 const MD5_A_B64: &str = "DWygnHRtgiJ77HCm+1rvHw==";
@@ -39,7 +46,11 @@ impl Drop for DirGuard {
 async fn spawn(dir: &Path) -> (String, ServerHandle, Arc<S3ServiceState>) {
     let st = Arc::new(S3ServiceState::with_data_dir(dir));
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let h = start_s3_reactor(addr, Arc::clone(&st)).await.unwrap();
+    let cfg = ReactorConfig {
+        allow_ssec_over_http: true,
+        ..Default::default()
+    };
+    let h = start_s3_reactor_with_config(addr, Arc::clone(&st), cfg).await.unwrap();
     (format!("http://{}", h.local_addr), h, st)
 }
 
@@ -55,7 +66,11 @@ async fn spawn_compressed(dir: &Path) -> (String, ServerHandle, Arc<S3ServiceSta
     let st = Arc::new(S3ServiceState::with_data_dir(dir));
     *st.iam.write() = Some(iam);
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let h = start_s3_reactor(addr, Arc::clone(&st)).await.unwrap();
+    let rcfg = ReactorConfig {
+        allow_ssec_over_http: true,
+        ..Default::default()
+    };
+    let h = start_s3_reactor_with_config(addr, Arc::clone(&st), rcfg).await.unwrap();
     (format!("http://{}", h.local_addr), h, st)
 }
 
@@ -864,7 +879,11 @@ async fn test_encryption_sse_c_post_object_authenticated_request() {
         allow_anonymous: false,
     };
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let handle = start_s3_reactor(addr, Arc::new(state)).await.unwrap();
+    let cfg = ReactorConfig {
+        allow_ssec_over_http: true,
+        ..Default::default()
+    };
+    let handle = start_s3_reactor_with_config(addr, Arc::new(state), cfg).await.unwrap();
     let host = handle.local_addr.to_string();
     let c = reqwest::Client::new();
 
@@ -1113,6 +1132,260 @@ async fn ssec_preconditions_never_bypass_key_authorization() {
             .unwrap();
         assert_eq!(cp_precond.status(), StatusCode::PRECONDITION_FAILED, "copy right key precondition {}", src);
     }
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn ssec_over_plain_http_is_refused_by_default() {
+    let dir = temp_dir("plain_refused");
+    let _guard = DirGuard(dir.clone());
+    let st = Arc::new(S3ServiceState::with_data_dir(&dir));
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let handle = start_s3_reactor(addr, Arc::clone(&st)).await.unwrap();
+    let base = format!("http://{}", handle.local_addr);
+    let c = reqwest::Client::new();
+
+    assert_eq!(c.put(format!("{}/ssec-tls", base)).send().await.unwrap().status(), StatusCode::OK);
+    // Plain request without SSE-C headers is unaffected.
+    assert_eq!(
+        c.put(format!("{}/ssec-tls/plain.txt", base)).body("plain-ok").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let plain_get = c.get(format!("{}/ssec-tls/plain.txt", base)).send().await.unwrap();
+    assert_eq!(plain_get.status(), StatusCode::OK);
+    assert_eq!(plain_get.text().await.unwrap(), "plain-ok");
+
+    let want_msg = "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.";
+
+    // PUT with SSE-C headers on plain HTTP -> 400 InvalidRequest, object not created.
+    let put = with_ssec(c.put(format!("{}/ssec-tls/secret.txt", base)), KEY_A_B64, MD5_A_B64)
+        .body("secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::BAD_REQUEST, "plain-HTTP PUT with SSE-C must be 400");
+    let put_body = put.text().await.unwrap();
+    assert!(put_body.contains("<Code>InvalidRequest</Code>") && put_body.contains(want_msg), "PUT body: {}", put_body);
+
+    let missing = c.get(format!("{}/ssec-tls/secret.txt", base)).send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND, "refused PUT must not create object");
+
+    // GET with SSE-C headers on plain HTTP -> 400 InvalidRequest, object not read.
+    let get = with_ssec(c.get(format!("{}/ssec-tls/plain.txt", base)), KEY_A_B64, MD5_A_B64)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::BAD_REQUEST, "plain-HTTP GET with SSE-C must be 400");
+    let get_body = get.text().await.unwrap();
+    assert!(get_body.contains("<Code>InvalidRequest</Code>") && get_body.contains(want_msg), "GET body: {}", get_body);
+
+    // HEAD with SSE-C headers on plain HTTP -> 400 Bad Request.
+    let head = with_ssec(c.head(format!("{}/ssec-tls/plain.txt", base)), KEY_A_B64, MD5_A_B64)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::BAD_REQUEST, "plain-HTTP HEAD with SSE-C must be 400");
+
+    // CopyObject with source SSE-C triplet only -> 400 InvalidRequest, destination not created.
+    let copy = with_copy_ssec(c.put(format!("{}/ssec-tls/copied.txt", base)), KEY_A_B64, MD5_A_B64)
+        .header("x-amz-copy-source", "/ssec-tls/plain.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy.status(), StatusCode::BAD_REQUEST, "plain-HTTP CopyObject with source SSE-C must be 400");
+    let copy_body = copy.text().await.unwrap();
+    assert!(copy_body.contains("<Code>InvalidRequest</Code>") && copy_body.contains(want_msg), "Copy body: {}", copy_body);
+    assert_eq!(c.get(format!("{}/ssec-tls/copied.txt", base)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // UploadPart with SSE-C headers on plain HTTP -> 400 InvalidRequest.
+    let init = c.post(format!("{}/ssec-tls/mp.bin?uploads", base)).send().await.unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let uid = extract_tag(&init.text().await.unwrap(), "UploadId").unwrap();
+    let up = with_ssec(c.put(format!("{}/ssec-tls/mp.bin?partNumber=1&uploadId={}", base, uid)), KEY_A_B64, MD5_A_B64)
+        .body("part1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::BAD_REQUEST, "plain-HTTP UploadPart with SSE-C must be 400");
+    let up_body = up.text().await.unwrap();
+    assert!(up_body.contains("<Code>InvalidRequest</Code>") && up_body.contains(want_msg), "UploadPart body: {}", up_body);
+    let _ = c.delete(format!("{}/ssec-tls/mp.bin?uploadId={}", base, uid)).send().await;
+
+    handle.shutdown();
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_awanfs_cli(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (ChildGuard, u16, Vec<String>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_awanfs"));
+    cmd.args(["--port", "0", "--listen", "127.0.0.1", "--allow-anonymous", "--data-dir"])
+        .arg(dir)
+        .args(args)
+        .env_remove("AWANFS_ALLOW_SSEC_OVER_HTTP")
+        .env("AWANFS_LOG", "off")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = ChildGuard(cmd.spawn().expect("spawn awanfs"));
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let done = line.strip_prefix("S3 Storage Server listening on ").and_then(|rest| {
+                let addr_part = rest.split_whitespace().next()?;
+                let (_, port_s) = addr_part.rsplit_once(':')?;
+                port_s.parse::<u16>().ok()
+            });
+            lines.push(line);
+            if let Some(port) = done {
+                let _ = tx.send((port, lines));
+                return;
+            }
+        }
+    });
+    let (port, lines) = rx.recv_timeout(Duration::from_secs(30)).expect("awanfs did not print listening port");
+    (child, port, lines)
+}
+
+#[tokio::test]
+async fn ssec_over_plain_http_works_when_explicitly_allowed() {
+    let c = reqwest::Client::new();
+
+    // 1. ReactorConfig { allow_ssec_over_http: true }
+    let dir = temp_dir("plain_allowed");
+    let _guard = DirGuard(dir.clone());
+    let (base, handle, _st) = spawn(&dir).await;
+    assert_eq!(c.put(format!("{}/ssec-allow", base)).send().await.unwrap().status(), StatusCode::OK);
+    let put = with_ssec(c.put(format!("{}/ssec-allow/k.txt", base)), KEY_A_B64, MD5_A_B64)
+        .body("allowed-over-http")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let get = with_ssec(c.get(format!("{}/ssec-allow/k.txt", base)), KEY_A_B64, MD5_A_B64)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.text().await.unwrap(), "allowed-over-http");
+    handle.shutdown();
+
+    // 2. CLI default prints nothing for SSE-C and refuses SSE-C over plain HTTP.
+    let dir_off = temp_dir("cli_off");
+    let _g_off = DirGuard(dir_off.clone());
+    let (_child_off, port_off, lines_off) = spawn_awanfs_cli(&dir_off, &[], &[]);
+    assert!(
+        !lines_off.iter().any(|l| l.contains("SSE-C over plain HTTP: allowed")),
+        "default startup must not advertise SSE-C over plain HTTP: {:?}",
+        lines_off
+    );
+    let base_off = format!("http://127.0.0.1:{}", port_off);
+    assert_eq!(c.put(format!("{}/bkt-off", base_off)).send().await.unwrap().status(), StatusCode::OK);
+    let refused = with_ssec(c.put(format!("{}/bkt-off/k", base_off)), KEY_A_B64, MD5_A_B64)
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(refused.text().await.unwrap().contains("<Code>InvalidRequest</Code>"));
+
+    // 3. CLI --allow-ssec-over-http prints startup line and allows SSE-C over plain HTTP.
+    let dir_flag = temp_dir("cli_flag");
+    let _g_flag = DirGuard(dir_flag.clone());
+    let (_child_flag, port_flag, lines_flag) = spawn_awanfs_cli(&dir_flag, &["--allow-ssec-over-http"], &[]);
+    assert!(
+        lines_flag.iter().any(|l| l == "SSE-C over plain HTTP: allowed"),
+        "flag startup must print 'SSE-C over plain HTTP: allowed': {:?}",
+        lines_flag
+    );
+    let base_flag = format!("http://127.0.0.1:{}", port_flag);
+    assert_eq!(c.put(format!("{}/bkt-flag", base_flag)).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        with_ssec(c.put(format!("{}/bkt-flag/k", base_flag)), KEY_A_B64, MD5_A_B64)
+            .body("cli-flag-ok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let g_flag = with_ssec(c.get(format!("{}/bkt-flag/k", base_flag)), KEY_A_B64, MD5_A_B64)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_flag.status(), StatusCode::OK);
+    assert_eq!(g_flag.text().await.unwrap(), "cli-flag-ok");
+
+    // 4. Env AWANFS_ALLOW_SSEC_OVER_HTTP=1 prints startup line and allows SSE-C over plain HTTP.
+    let dir_env = temp_dir("cli_env");
+    let _g_env = DirGuard(dir_env.clone());
+    let (_child_env, port_env, lines_env) = spawn_awanfs_cli(&dir_env, &[], &[("AWANFS_ALLOW_SSEC_OVER_HTTP", "1")]);
+    assert!(
+        lines_env.iter().any(|l| l == "SSE-C over plain HTTP: allowed"),
+        "env startup must print 'SSE-C over plain HTTP: allowed': {:?}",
+        lines_env
+    );
+    let base_env = format!("http://127.0.0.1:{}", port_env);
+    assert_eq!(c.put(format!("{}/bkt-env", base_env)).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        with_ssec(c.put(format!("{}/bkt-env/k", base_env)), KEY_A_B64, MD5_A_B64)
+            .body("cli-env-ok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let g_env = with_ssec(c.get(format!("{}/bkt-env/k", base_env)), KEY_A_B64, MD5_A_B64)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_env.status(), StatusCode::OK);
+    assert_eq!(g_env.text().await.unwrap(), "cli-env-ok");
+}
+
+#[tokio::test]
+async fn ssec_over_tls_works_without_plain_http_switch() {
+    let dir = temp_dir("tls_ok");
+    let _guard = DirGuard(dir.clone());
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    let pem = std::fs::read(fixtures.join("cert.pem")).unwrap();
+    let rc = ReloadingCert::open(&fixtures.join("cert.pem"), &fixtures.join("key.pem")).unwrap();
+    let st = Arc::new(S3ServiceState::with_data_dir(&dir));
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let handle = start_s3_reactor_with(addr, Arc::clone(&st), Some(server_config(rc)))
+        .await
+        .unwrap();
+    let base = format!("https://localhost:{}", handle.local_addr.port());
+
+    let c = reqwest::Client::builder()
+        .add_root_certificate(Certificate::from_pem(&pem).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(c.put(format!("{}/ssec-https", base)).send().await.unwrap().status(), StatusCode::OK);
+    let put = with_ssec(c.put(format!("{}/ssec-https/secret.txt", base)), KEY_A_B64, MD5_A_B64)
+        .body("tls-protected-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let get = with_ssec(c.get(format!("{}/ssec-https/secret.txt", base)), KEY_A_B64, MD5_A_B64)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.text().await.unwrap(), "tls-protected-secret");
 
     handle.shutdown();
 }

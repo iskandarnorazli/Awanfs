@@ -1606,3 +1606,73 @@ policy = '{{"Statement":[{{"Effect":"Allow","Action":"{old_action}","Resource":"
         );
     }
 }
+
+#[test]
+fn delete_bucket_ignores_acl_full_control_and_write_grants() {
+    let caller = Principal::User {
+        account: "acct-other".to_string(),
+        name: "other".to_string(),
+        id: "id-other".to_string(),
+    };
+    let owner = Principal::User {
+        account: "acct-owner".to_string(),
+        name: "owner".to_string(),
+        id: "id-owner".to_string(),
+    };
+    let acl = AclGrants {
+        grants: vec![
+            AclGrant {
+                grantee: Grantee::CanonicalUser("id-other".to_string()),
+                permission: AclPermission::FullControl,
+            },
+            AclGrant {
+                grantee: Grantee::CanonicalUser("id-other".to_string()),
+                permission: AclPermission::Write,
+            },
+        ],
+    };
+    let ctx = AuthzContext {
+        identity_policy: PolicyMatch::Allow,
+        _marker: PhantomData,
+    };
+
+    for ownership in [BucketOwnership::ObjectWriter, BucketOwnership::BucketOwnerPreferred] {
+        let b_no_pol = BucketTarget {
+            name: "del-bkt",
+            owner_account: "acct-owner",
+            ownership,
+            public_access_block: PublicAccessBlock::default(),
+            policy: BucketPolicyDecision::none(),
+            acl: &acl,
+        };
+        assert_eq!(
+            authorize(&caller, Operation::DeleteBucket, Some(&b_no_pol), None, &ctx),
+            Decision::Deny {
+                code: "AccessDenied",
+                reason: Reason::DefaultDeny,
+            },
+            "non-owner with FULL_CONTROL and WRITE ACL must be denied DeleteBucket under {:?}",
+            ownership
+        );
+        assert_eq!(
+            authorize(&owner, Operation::DeleteBucket, Some(&b_no_pol), None, &ctx),
+            Decision::Allow(Reason::OwnerAndIdentityPolicy),
+            "owner must still succeed for DeleteBucket"
+        );
+        let b_pol = BucketTarget {
+            policy: BucketPolicyDecision {
+                explicit_deny: false,
+                allow: true,
+                is_public: false,
+                conditions_hold: true,
+            },
+            ..b_no_pol.clone()
+        };
+        assert_eq!(
+            authorize(&caller, Operation::DeleteBucket, Some(&b_pol), None, &ctx),
+            Decision::Allow(Reason::BucketPolicy),
+            "explicit bucket policy Allow must still allow DeleteBucket"
+        );
+    }
+    assert_eq!(spec(Operation::DeleteBucket).acl_permission, None);
+}

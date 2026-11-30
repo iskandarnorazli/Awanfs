@@ -141,7 +141,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::DeleteBucket,
         name: "DeleteBucket",
         iam_action: Some("s3:DeleteBucket"),
-        acl_permission: Some(AclPermission::FullControl),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -1941,8 +1941,42 @@ fn authorize_bypass_key(
     authorize_key_action(state, principal, iam, b_id, bucket_cfg, bucket, key, vid, source_ip, referer, true)
 }
 
+fn has_ssec_header(headers: &HeaderMap, form: Option<&post_object::PostForm>) -> bool {
+    const SSEC_HEADERS: &[&str] = &[
+        crate::sse::HDR_SSE_C_ALGO,
+        crate::sse::HDR_SSE_C_KEY,
+        crate::sse::HDR_SSE_C_KEY_MD5,
+        crate::sse::HDR_COPY_SSE_C_ALGO,
+        crate::sse::HDR_COPY_SSE_C_KEY,
+        crate::sse::HDR_COPY_SSE_C_KEY_MD5,
+    ];
+    if SSEC_HEADERS.iter().any(|name| headers.contains_key(*name)) {
+        return true;
+    }
+    form.is_some_and(|f| SSEC_HEADERS.iter().any(|name| f.fields.has(name)))
+}
+
 pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
     let c = &a.resolved.auth.classified;
+    if has_ssec_header(&c.parts.headers, c.form.as_deref()) {
+        let conn = c
+            .parts
+            .extensions
+            .get::<crate::reactor::ConnectionInfo>()
+            .copied()
+            .unwrap_or_default();
+        if !conn.tls && !conn.allow_ssec_over_http {
+            let mut resp = crate::s3_api::bad_request(
+                "InvalidRequest",
+                "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.",
+                c.parts.uri.path(),
+            );
+            if c.parts.method == Method::HEAD {
+                *resp.body_mut() = empty_body();
+            }
+            return Err(resp);
+        }
+    }
     if let Some(ref key) = c.key {
         let host_hdr = c.parts.headers.get(HOST).and_then(|v| v.to_str().ok());
         let invalid_utf8 = raw_s3_key(c.parts.uri.path(), host_hdr)

@@ -59,6 +59,8 @@ jobs:
         run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
       - name: Start AwanFS
         if: steps.changes.outputs.run == 'true'
+        env:
+          AWANFS_ALLOW_SSEC_OVER_HTTP: "1"
         run: bash tests/s3tests/start_server.sh
       - name: Get s3-tests
         if: steps.changes.outputs.run == 'true'
@@ -245,6 +247,8 @@ jobs:
         run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
       - name: Start AwanFS
         if: steps.changes.outputs.run == 'true'
+        env:
+          AWANFS_ALLOW_SSEC_OVER_HTTP: "1"
         run: bash tests/s3tests/start_server.sh
       - name: Get s3-tests
         if: steps.changes.outputs.run == 'true'
