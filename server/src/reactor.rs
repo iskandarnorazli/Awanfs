@@ -97,11 +97,26 @@ impl ServerHandle {
     }
 }
 
+/// Connection transport metadata attached to every request (#543).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnectionInfo {
+    pub tls: bool,
+    pub allow_ssec_over_http: bool,
+}
+
+/// Options for starting the S3 HTTP/HTTPS reactor (#543).
+#[derive(Default)]
+pub struct ReactorConfig {
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    pub max_connections: usize,
+    pub allow_ssec_over_http: bool,
+}
+
 pub async fn start_s3_reactor(
     addr: SocketAddr,
     state: Arc<S3ServiceState>,
 ) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
-    start_s3_reactor_with(addr, state, None).await
+    start_s3_reactor_with_config(addr, state, ReactorConfig::default()).await
 }
 
 /// `start_s3_reactor`, serving HTTPS with `tls` when it is given (#30).
@@ -110,7 +125,7 @@ pub async fn start_s3_reactor_with(
     state: Arc<S3ServiceState>,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
-    start_s3_reactor_with_max_connections(addr, state, tls, 0).await
+    start_s3_reactor_with_config(addr, state, ReactorConfig { tls, ..Default::default() }).await
 }
 
 /// Like `start_s3_reactor_with`, capping open client connections at `max_connections` (`0` = no limit, #532).
@@ -120,8 +135,26 @@ pub async fn start_s3_reactor_with_max_connections(
     tls: Option<Arc<rustls::ServerConfig>>,
     max_connections: usize,
 ) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
+    start_s3_reactor_with_config(
+        addr,
+        state,
+        ReactorConfig {
+            tls,
+            max_connections,
+            allow_ssec_over_http: false,
+        },
+    )
+    .await
+}
+
+/// Starts the S3 reactor over `addr` with explicit [`ReactorConfig`] (#543).
+pub async fn start_s3_reactor_with_config(
+    addr: SocketAddr,
+    state: Arc<S3ServiceState>,
+    config: ReactorConfig,
+) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(addr).await?;
-    start_s3_reactor_with_listener_and_max_connections(listener, state, tls, max_connections).await
+    start_s3_reactor_with_listener_config(listener, state, config).await
 }
 
 /// Starts the S3 reactor over an injected `AcceptListener` (#531).
@@ -130,7 +163,7 @@ pub async fn start_s3_reactor_with_listener<L: AcceptListener>(
     state: Arc<S3ServiceState>,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
-    start_s3_reactor_with_listener_and_max_connections(listener, state, tls, 0).await
+    start_s3_reactor_with_listener_config(listener, state, ReactorConfig { tls, ..Default::default() }).await
 }
 
 /// Starts the S3 reactor over an injected `AcceptListener`, with an optional open-connection cap (#532).
@@ -140,6 +173,30 @@ pub async fn start_s3_reactor_with_listener_and_max_connections<L: AcceptListene
     tls: Option<Arc<rustls::ServerConfig>>,
     max_connections: usize,
 ) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
+    start_s3_reactor_with_listener_config(
+        listener,
+        state,
+        ReactorConfig {
+            tls,
+            max_connections,
+            allow_ssec_over_http: false,
+        },
+    )
+    .await
+}
+
+/// Starts the S3 reactor over an injected `AcceptListener` with explicit [`ReactorConfig`] (#543).
+pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
+    listener: L,
+    state: Arc<S3ServiceState>,
+    config: ReactorConfig,
+) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
+    let ReactorConfig {
+        tls,
+        max_connections,
+        allow_ssec_over_http,
+    } = config;
+    let is_tls = tls.is_some();
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
@@ -177,8 +234,10 @@ pub async fn start_s3_reactor_with_listener_and_max_connections<L: AcceptListene
                             last_logged = None;
                             let _ = stream.set_nodelay(true);
                             let state_clone = Arc::clone(&state);
+                            let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http };
                             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
+                                req.extensions_mut().insert(conn_info);
                                 handle_s3_request(Arc::clone(&state_clone), req)
                             });
                             let builder = auto_builder.clone();

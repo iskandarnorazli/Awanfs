@@ -47,6 +47,8 @@ jobs:
         run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
       - name: Start AwanFS
         if: steps.changes.outputs.run == 'true'
+        env:
+          AWANFS_ALLOW_SSEC_OVER_HTTP: "1"
         run: bash tests/mint/start_server.sh
       - name: Run Mint
         id: run

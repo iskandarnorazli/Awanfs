@@ -1,7 +1,7 @@
 //! awan-storage/server/src/main.rs
 //! S3 Storage Server binary entry point
 
-use s3_server::{start_s3_reactor_with_max_connections, AuthConfig, Durability, S3ServiceState};
+use s3_server::{AuthConfig, Durability, S3ServiceState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +63,7 @@ Options:
                                    not record (or AWANFS_VERIFY_PAYLOADS_AT_BOOT=1); use it for the first start
                                    after upgrading from a build before #412, and after disk trouble
       --allow-small-parts          Allow multipart non-final parts under 5 MiB (off by default; for benchmarks)
+      --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
@@ -129,6 +130,7 @@ async fn serve(
     let mut body_idle_timeout = s3_server::body_timeout::DEFAULT_BODY_IDLE_TIMEOUT;
     let mut region = std::env::var("AWANFS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
     let mut allow_small_parts = false;
+    let mut allow_ssec_over_http = std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1");
     let mut per_bucket_metrics = std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1");
     let mut verify_payloads_at_boot = std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1");
     let mut default_ownership_raw = std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
@@ -221,6 +223,8 @@ async fn serve(
             }
         } else if arg == "--allow-small-parts" {
             allow_small_parts = true;
+        } else if arg == "--allow-ssec-over-http" {
+            allow_ssec_over_http = true;
         } else if arg == "--per-bucket-metrics" {
             per_bucket_metrics = true;
         } else if arg == "--worker-threads" {
@@ -474,9 +478,32 @@ async fn serve(
         }
     }
     s3_server::profile::set_active(profile);
-    let handle = start_s3_reactor_with_max_connections(addr, Arc::clone(&state), tls, max_connections).await?;
+    if allow_ssec_over_http {
+        println!("SSE-C over plain HTTP: allowed");
+    }
+    let handle = s3_server::reactor::start_s3_reactor_with_config(
+        addr,
+        Arc::clone(&state),
+        s3_server::reactor::ReactorConfig {
+            tls,
+            max_connections,
+            allow_ssec_over_http,
+        },
+    )
+    .await?;
     let plain = match (https, http_port) {
-        (true, Some(p)) => Some(start_s3_reactor_with_max_connections(format!("{}:{}", listen, p).parse()?, Arc::clone(&state), None, max_connections).await?),
+        (true, Some(p)) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                format!("{}:{}", listen, p).parse()?,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig {
+                    tls: None,
+                    max_connections,
+                    allow_ssec_over_http,
+                },
+            )
+            .await?,
+        ),
         _ => None,
     };
     println!("S3 Storage Server listening on {}://{} (profile {})", if https { "https" } else { "http" }, handle.local_addr, profile.as_str());
