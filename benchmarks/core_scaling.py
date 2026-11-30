@@ -47,6 +47,8 @@ SERVERS: Tuple[str, ...] = ("AwanFS", "MinIO", "RustFS", "Garage", "SeaweedFS")
 # `--server-bin-b`: a second AwanFS build run next to the first, alternating (#459).
 BUILD_B = "AwanFS (B)"
 PATTERNS: Tuple[str, ...] = ("seq-write", "rand-write", "seq-read", "rand-read")
+ALL_PATTERNS: Tuple[str, ...] = PATTERNS + ("mixed",)
+DRIVERS: Tuple[str, ...] = ("auto", "warp", "python")
 
 DEFAULT_SIZES = "4KiB,1MiB"
 DEFAULT_CONCURRENCIES = "1,4,16,64,256"
@@ -512,8 +514,8 @@ def parse_patterns(spec: str) -> List[str]:
         p = part.strip()
         if not p:
             continue
-        if p not in PATTERNS:
-            raise ValueError(f"unknown pattern {p!r}; expected one of {', '.join(PATTERNS)}")
+        if p not in ALL_PATTERNS:
+            raise ValueError(f"unknown pattern {p!r}; expected one of {', '.join(ALL_PATTERNS)}")
         if p not in vals:
             vals.append(p)
     if not vals:
@@ -1414,13 +1416,343 @@ def _setup_mc_bucket(mc_bin: str, alias: str, port: int, access_key: str, secret
             raise RuntimeError(f"mc {args[0]} failed: {last_err[:120]}")
 
 
+def format_median_spread(values: Sequence[float], decimals: int = 1) -> str:
+    """Formats `median` (single value) or `median (min..max)` across repeated runs (#559)."""
+    clean = [float(v) for v in values if v is not None]
+    if not clean:
+        return "-"
+    med = statistics.median(clean)
+    fmt = f"{{:.{decimals}f}}"
+    if len(clean) == 1:
+        return fmt.format(med)
+    lo, hi = min(clean), max(clean)
+    return f"{fmt.format(med)} ({fmt.format(lo)}..{fmt.format(hi)})"
+
+
+def find_warp_binary(explicit: Optional[str] = None) -> Optional[str]:
+    """Locate the MinIO `warp` binary in `.tmp/warp` or on PATH."""
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    exe = ".exe" if os.name == "nt" else ""
+    for cand in (
+        os.path.join(REPO_ROOT, ".tmp", "warp", f"warp{exe}"),
+        shutil.which(f"warp{exe}"),
+        shutil.which("warp"),
+    ):
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def resolve_driver(mode: str, warp_bin: Optional[str] = None) -> str:
+    """Resolves `--driver {auto,warp,python}` to `'warp'` or `'python'`."""
+    if mode not in DRIVERS:
+        raise ValueError(f"unknown driver {mode!r}; expected one of {', '.join(DRIVERS)}")
+    if mode == "warp":
+        if not warp_bin:
+            raise RuntimeError("--driver warp requested, but warp binary was not found")
+        return "warp"
+    if mode == "python":
+        return "python"
+    return "warp" if warp_bin else "python"
+
+
+def _warp_op_for_pattern(pattern: str) -> str:
+    if pattern in ("seq-write", "rand-write", "put"):
+        return "put"
+    if pattern in ("seq-read", "rand-read", "get"):
+        return "get"
+    if pattern == "mixed":
+        return "mixed"
+    raise ValueError(f"unsupported warp pattern {pattern!r}")
+
+
+def build_warp_command(
+    warp_bin: str,
+    op: str,
+    host_port: str,
+    access_key: str,
+    secret_key: str,
+    bucket: str,
+    concurrent: int,
+    duration_sec: float,
+    obj_size: str,
+    objects: Optional[int] = None,
+    get_distrib: int = 70,
+    put_distrib: int = 30,
+    benchdata_path: Optional[str] = None,
+) -> List[str]:
+    """Constructs a `warp` CLI command line (#559)."""
+    dur = f"{max(1, int(round(duration_sec)))}s"
+    cmd = [
+        warp_bin,
+        op,
+        "--host", host_port,
+        "--access-key", access_key,
+        "--secret-key", secret_key,
+        "--bucket", bucket,
+        "--concurrent", str(concurrent),
+        "--duration", dur,
+        "--noclear",
+        "--quiet",
+        "--no-color",
+        "--json",
+    ]
+    if benchdata_path:
+        cmd.extend(["--benchdata", benchdata_path])
+    if op in ("put", "get", "mixed", "delete", "stat"):
+        cmd.extend(["--obj.size", obj_size])
+    if op in ("get", "mixed"):
+        n_objs = objects if (objects and objects > 0) else max(256, concurrent * 4)
+        cmd.extend(["--objects", str(n_objs)])
+    if op == "mixed":
+        cmd.extend([
+            "--get-distrib", str(get_distrib),
+            "--put-distrib", str(put_distrib),
+            "--stat-distrib", "0",
+            "--delete-distrib", "0",
+        ])
+    return cmd
+
+
+def _extract_warp_json_payload(raw_text: str) -> Optional[dict]:
+    stripped = raw_text.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw_text):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(raw_text, idx)
+                if isinstance(obj, dict) and (
+                    "operations" in obj or "total" in obj or "mixed_server_stats" in obj or "error" in obj
+                ):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def parse_warp_json(raw_text: str, server_cpu_pct: Optional[float] = None, concurrency: Optional[int] = None) -> PointResult:
+    """Parses `warp --json` (`v: 2` Realtime or `Aggregated` schema) into a `PointResult` (#559)."""
+    payload = _extract_warp_json_payload(raw_text)
+    if payload is None:
+        return PointResult(reason="invalid warp JSON", concurrency=concurrency)
+    if payload.get("status") == "error" and isinstance(payload.get("error"), dict):
+        msg = payload["error"].get("message") or "warp error"
+        cause = payload["error"].get("cause", {})
+        if isinstance(cause, dict) and cause.get("message"):
+            msg = f"{msg}: {cause['message']}"
+        return PointResult(reason=str(msg), concurrency=concurrency)
+
+    def _finish(ops_per_sec: float, mib_per_sec: float, p50: float, p99: float, errors: int, wall_s: float) -> PointResult:
+        if errors > 0 or (ops_per_sec <= 0 and mib_per_sec <= 0):
+            note = f"{errors} warp errors" if errors > 0 else "0 warp ops"
+            return PointResult(reason=note, concurrency=concurrency)
+        return PointResult(
+            ops_per_sec=ops_per_sec,
+            mib_per_sec=mib_per_sec,
+            p50_ms=p50,
+            p99_ms=p99,
+            cpu_pct=server_cpu_pct,
+            ops_per_busy_core=ops_per_busy_core(ops_per_sec, server_cpu_pct),
+            wall_sec=wall_s,
+            concurrency=concurrency,
+        )
+
+    total_v2 = payload.get("total")
+    if isinstance(total_v2, dict) and (
+        "throughput_by_host" in total_v2 or "throughput_by_client" in total_v2 or "total_requests" in total_v2
+    ):
+        by_host = total_v2.get("throughput_by_host") or total_v2.get("throughput_by_client") or {}
+        dur_vals = [float(v.get("measure_duration_millis", 0) or 0) for v in by_host.values() if isinstance(v, dict)]
+        dur_s = (max(dur_vals) / 1000.0) if dur_vals and max(dur_vals) > 0 else 0.0
+        total_bytes = sum(float(v.get("bytes", 0.0) or 0.0) for v in by_host.values() if isinstance(v, dict))
+        total_ops = sum(float(v.get("ops", 0) or 0) for v in by_host.values() if isinstance(v, dict))
+        errors = int(total_v2.get("total_errors", 0) or 0)
+        if total_ops == 0 and total_v2.get("total_requests", 0):
+            total_ops = float(total_v2.get("total_requests", 0) or 0)
+            total_bytes = float(total_v2.get("total_bytes", 0.0) or 0.0)
+        ops_per_sec = (total_ops / dur_s) if dur_s > 0 else 0.0
+        mib_per_sec = ((total_bytes / float(MIB)) / dur_s) if dur_s > 0 else 0.0
+        weight_sum = 0
+        p50_sum = p99_sum = 0.0
+        for entries in (total_v2.get("requests_by_client") or {}).values():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                reqs = entry.get("single_sized_requests") if isinstance(entry, dict) else None
+                if isinstance(reqs, dict) and reqs.get("requests", 0) > 0:
+                    w = int(reqs["requests"])
+                    weight_sum += w
+                    p50_sum += float(reqs.get("dur_median_millis", 0.0) or 0.0) * w
+                    p99_sum += float(reqs.get("dur_99_millis", 0.0) or 0.0) * w
+        p50 = p50_sum / weight_sum if weight_sum > 0 else 0.0
+        p99 = p99_sum / weight_sum if weight_sum > 0 else 0.0
+        return _finish(ops_per_sec, mib_per_sec, p50, p99, errors, dur_s)
+
+    ops_list = payload.get("operations")
+    if isinstance(ops_list, list) and ops_list:
+        mixed_stats = payload.get("mixed_server_stats") if payload.get("mixed") else None
+        if isinstance(mixed_stats, dict) and mixed_stats.get("measure_duration_millis", 0) > 0:
+            dur_s = float(mixed_stats["measure_duration_millis"]) / 1000.0
+            total_bytes = float(mixed_stats.get("bytes", 0.0) or 0.0)
+            total_ops = float(mixed_stats.get("ops", 0) or 0)
+            errors = int(mixed_stats.get("errors", 0) or 0)
+        else:
+            tp = ops_list[0].get("throughput", {}) if isinstance(ops_list[0], dict) else {}
+            dur_s = float(tp.get("measure_duration_millis", 0) or 0) / 1000.0
+            total_bytes = float(tp.get("bytes", 0.0) or 0.0)
+            total_ops = float(tp.get("ops", 0) or 0)
+            errors = int(ops_list[0].get("errors", 0) or tp.get("errors", 0) or 0)
+        ops_per_sec = (total_ops / dur_s) if dur_s > 0 else 0.0
+        mib_per_sec = ((total_bytes / float(MIB)) / dur_s) if dur_s > 0 else 0.0
+        weight_sum = 0
+        p50_sum = p99_sum = 0.0
+        for op_entry in ops_list:
+            if not isinstance(op_entry, dict) or op_entry.get("skipped"):
+                continue
+            reqs = op_entry.get("single_sized_requests")
+            if isinstance(reqs, dict) and reqs.get("requests", 0) > 0:
+                w = int(reqs["requests"])
+                weight_sum += w
+                p50_sum += float(reqs.get("dur_median_millis", 0.0) or 0.0) * w
+                p99_sum += float(reqs.get("dur_99_millis", 0.0) or 0.0) * w
+        p50 = p50_sum / weight_sum if weight_sum > 0 else 0.0
+        p99 = p99_sum / weight_sum if weight_sum > 0 else 0.0
+        return _finish(ops_per_sec, mib_per_sec, p50, p99, errors, dur_s)
+
+    return PointResult(reason="invalid warp JSON", concurrency=concurrency)
+
+
+def default_s3_auth_for(server_name: str) -> S3Auth:
+    if "MinIO" in server_name or "AwanFS" in server_name:
+        return S3Auth("minioadmin", "minioadmin")
+    if "RustFS" in server_name:
+        return S3Auth("rustfsadmin", "rustfsadmin")
+    return S3Auth("minioadmin", "minioadmin")
+
+
+def _spawn_pinned_stdio(
+    cmd: List[str],
+    cores: Sequence[int],
+    env: Optional[dict] = None,
+    stdout=None,
+    stderr=None,
+) -> subprocess.Popen:
+    core_list = [int(c) for c in cores] if cores else []
+    use_taskset = bool(core_list) and sys.platform.startswith("linux") and shutil.which("taskset") is not None
+    launch_argv = ["taskset", "-c", ",".join(str(c) for c in core_list), *cmd] if use_taskset else cmd
+    with _InheritedAffinity(core_list, enabled=bool(core_list) and sys.platform == "win32"):
+        proc = subprocess.Popen(launch_argv, env=env, stdout=stdout, stderr=stderr)
+    if core_list:
+        pin_process(proc.pid, core_list)
+    return proc
+
+
+def _run_warp_phase_with_cpu(
+    warp_bin: str,
+    host: str,
+    port: int,
+    bucket: str,
+    op: str,
+    size: int,
+    concurrency: int,
+    duration_sec: float,
+    server_pid: Optional[int],
+    n_cores: int,
+    shares_cores: bool,
+    cli_cores: Optional[Sequence[int]] = None,
+    access_key: str = "minioadmin",
+    secret_key: str = "minioadmin",
+    objects: Optional[int] = None,
+    profile_threads: bool = False,
+    data_root: Optional[str] = None,
+) -> PointResult:
+    """Runs one MinIO `warp` phase pinned to `cli_cores` and measures server CPU (#559)."""
+    warp_op = _warp_op_for_pattern(op)
+    size_str = f"{size // MIB}MiB" if (size >= MIB and size % MIB == 0) else (
+        f"{size // KIB}KiB" if (size >= KIB and size % KIB == 0) else f"{size}B"
+    )
+    with tempfile.NamedTemporaryFile(prefix="cs_warp_out_", suffix=".json", delete=False, dir=data_root) as tf:
+        out_path = tf.name
+    with tempfile.NamedTemporaryFile(prefix="cs_warp_err_", suffix=".log", delete=False, dir=data_root) as ef:
+        err_path = ef.name
+    bench_prefix = out_path[:-5] + "_data"
+    cmd = build_warp_command(
+        warp_bin=warp_bin,
+        op=warp_op,
+        host_port=f"{host}:{port}",
+        access_key=access_key,
+        secret_key=secret_key,
+        bucket=bucket,
+        concurrent=concurrency,
+        duration_sec=duration_sec,
+        obj_size=size_str,
+        objects=objects,
+        benchdata_path=bench_prefix,
+    )
+    n_cli_cores = len(cli_cores) if cli_cores else None
+    thread_sampler = ThreadCpuSampler(server_pid) if (profile_threads and server_pid) else None
+    if thread_sampler is not None:
+        thread_sampler.__enter__()
+    t0 = time.perf_counter()
+    cpu_0 = process_cpu_times_total(server_pid) if server_pid else None
+    try:
+        with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
+            proc = _spawn_pinned_stdio(cmd, cli_cores or [], stdout=out_fh, stderr=err_fh)
+            try:
+                rc = proc.wait(timeout=max(120.0, duration_sec * 10 + 120.0))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return PointResult(reason="warp timed out", shares_cores=shares_cores, client_cores_given=n_cli_cores, concurrency=concurrency)
+        wall_sec = max(1e-6, time.perf_counter() - t0)
+        cpu_1 = process_cpu_times_total(server_pid) if server_pid else None
+        srv_cpu = cpu_percent(cpu_0, cpu_1, wall_sec) if (cpu_0 is not None and cpu_1 is not None) else None
+        with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+        with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+            err_raw = fh.read().strip()
+        pt = parse_warp_json(raw, server_cpu_pct=srv_cpu, concurrency=concurrency)
+        pt.shares_cores = shares_cores
+        pt.client_cores_given = n_cli_cores
+        pt.wall_sec = wall_sec
+        if thread_sampler is not None:
+            pt.thread_cpu = thread_sampler.samples()
+        if not pt.measured and err_raw:
+            tail = err_raw.splitlines()[-1].strip()
+            pt.reason = f"{pt.reason}: {tail}" if pt.reason else tail
+        elif rc != 0 and not pt.measured and not pt.reason:
+            pt.reason = f"warp exited {rc}"
+        return pt
+    finally:
+        if thread_sampler is not None:
+            try:
+                thread_sampler.__exit__(None, None, None)
+            except Exception:
+                pass
+        for p in (out_path, err_path, bench_prefix + ".csv.zst", bench_prefix + ".profiles.zip"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def _start_awanfs(
     server_bin: Optional[str],
     n_cores: int,
     data_root: str,
     memory_budget: Optional[str] = None,
     durability: str = "group",
-) -> Tuple[subprocess.Popen, int, str, str]:
+    auth: Optional[S3Auth] = None,
+) -> Tuple:
     if durability not in DURABILITIES:
         raise ValueError(f"invalid durability {durability!r}; expected one of {', '.join(DURABILITIES)}")
     if not server_bin or not os.path.isfile(server_bin):
@@ -1432,12 +1764,16 @@ def _start_awanfs(
         server_bin,
         "--port", str(port),
         "--data-dir", data,
-        "--allow-anonymous",
         "--durability", durability,
     ]
+    env = None
+    if auth is not None:
+        env = dict(os.environ, AWANFS_ACCESS_KEY=auth.access_key, AWANFS_SECRET_KEY=auth.secret_key)
+    else:
+        argv.append("--allow-anonymous")
     if memory_budget:
         argv.extend(["--memory-budget", memory_budget])
-    proc = _spawn_pinned(argv, n_cores, log_path)
+    proc = _spawn_pinned(argv, n_cores, log_path, env=env) if env is not None else _spawn_pinned(argv, n_cores, log_path)
     err = _wait_port(proc, port)
     if err:
         _stop_proc(proc)
@@ -1446,7 +1782,9 @@ def _start_awanfs(
         raise RuntimeError(f"awanfs {err}" + (f": {tail}" if tail else ""))
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-        conn.request("PUT", f"/{BUCKET}")
+        bpath = f"/{BUCKET}"
+        headers = SigV4Signer(auth).sign_headers("PUT", bpath, f"127.0.0.1:{port}", {"Content-Length": "0"}) if auth is not None else {}
+        conn.request("PUT", bpath, body=b"", headers=headers)
         resp = conn.getresponse()
         resp.read()
         conn.close()
@@ -1456,6 +1794,8 @@ def _start_awanfs(
         _stop_proc(proc)
         shutil.rmtree(data, ignore_errors=True)
         raise RuntimeError(f"awanfs bucket setup failed: {e}") from e
+    if auth is not None:
+        return proc, port, data, log_path, auth
     return proc, port, data, log_path
 
 
@@ -2530,6 +2870,9 @@ def measure_server_for_cores(
     profile_workload: str = "put_4k",
     client_procs: int = 1,
     data_root: Optional[str] = None,
+    driver: str = "python",
+    warp_bin: Optional[str] = None,
+    prefill_objects: int = 0,
 ) -> Dict[str, PointResult]:
     """Starts one server, pins the load generator to `cli_cores`, runs all workloads, cleans up."""
     concurrency = 16 * n_cores
@@ -2552,13 +2895,36 @@ def measure_server_for_cores(
     out: Dict[str, PointResult] = {}
     try:
         pin_process(os.getpid(), cli_cores)
+        use_warp = (driver == "warp" and bool(warp_bin))
+        eff_auth = auth if auth is not None else default_s3_auth_for(server_name)
         for wkey, label, mode, size in workloads:
-            print(f"    {server_name} N={n_cores} (c={concurrency}, procs={client_procs}): {label}...", flush=True)
+            print(f"    {server_name} N={n_cores} (c={concurrency}, driver={'warp' if use_warp else f'python/{client_procs}p'}): {label}...", flush=True)
             sample_here = profile_threads and wkey == profile_workload
-            pt = _run_phase_with_cpu(
-                "127.0.0.1", port, BUCKET, size, concurrency, duration_sec, mode, proc.pid, shares_cores,
-                profile_threads=sample_here, auth=auth, client_procs=client_procs, cli_cores=cli_cores, data_root=data_root,
-            )
+            if use_warp:
+                pt = _run_warp_phase_with_cpu(
+                    warp_bin=warp_bin,  # type: ignore[arg-type]
+                    host="127.0.0.1",
+                    port=port,
+                    bucket=BUCKET,
+                    op=mode,
+                    size=size,
+                    concurrency=concurrency,
+                    duration_sec=duration_sec,
+                    server_pid=proc.pid,
+                    n_cores=n_cores,
+                    shares_cores=shares_cores,
+                    cli_cores=cli_cores,
+                    access_key=eff_auth.access_key,
+                    secret_key=eff_auth.secret_key,
+                    objects=prefill_objects or None,
+                    profile_threads=sample_here,
+                    data_root=data_root,
+                )
+            else:
+                pt = _run_phase_with_cpu(
+                    "127.0.0.1", port, BUCKET, size, concurrency, duration_sec, mode, proc.pid, shares_cores,
+                    profile_threads=sample_here, auth=auth, client_procs=client_procs, cli_cores=cli_cores, data_root=data_root,
+                )
             out[wkey] = pt
             if sample_here and pt.thread_cpu:
                 _log_thread_samples(server_name, n_cores, concurrency, pt.thread_cpu, pt.wall_sec)
@@ -3234,6 +3600,9 @@ def measure_server_matrix_for_cores(
     client_procs: int = 1,
     data_root: Optional[str] = None,
     scrape_work: bool = False,
+    driver: str = "python",
+    warp_bin: Optional[str] = None,
+    prefill_objects: int = 0,
 ) -> Dict[Tuple[str, int, int], PointResult]:
     """Starts one server, prefills reads once, runs the `(pattern, size, concurrency)` sweep, cleans up.
 
@@ -3258,47 +3627,72 @@ def measure_server_matrix_for_cores(
 
     profile_set = set(profile_threads_points or ())
     out: Dict[Tuple[str, int, int], PointResult] = {}
+    use_warp = (driver == "warp" and bool(warp_bin))
+    eff_auth = auth if auth is not None else default_s3_auth_for(server_name)
     try:
         pin_process(os.getpid(), cli_cores)
-        print(f"    {server_name} N={n_cores}: prefilling ({describe_prefill_sets(prefill_bytes, patterns, sizes)})...", flush=True)
-        prefill_err = _prefill_server("127.0.0.1", port, BUCKET, seed, prefill_bytes, patterns, sizes, auth=auth)
-        if prefill_err:
-            print(f"    {server_name} N={n_cores}: prefill failed: {prefill_err}", flush=True)
-            for pat, sz, c in all_keys:
-                out[(pat, sz, c)] = PointResult(
-                    reason=prefill_err,
-                    shares_cores=shares_cores,
-                    client_cores_given=n_cli_cores,
-                    client_procs=client_procs,
-                    concurrency=c,
-                )
-            return out
+        if not use_warp:
+            print(f"    {server_name} N={n_cores}: prefilling ({describe_prefill_sets(prefill_bytes, patterns, sizes)})...", flush=True)
+            prefill_err = _prefill_server("127.0.0.1", port, BUCKET, seed, prefill_bytes, patterns, sizes, auth=auth)
+            if prefill_err:
+                print(f"    {server_name} N={n_cores}: prefill failed: {prefill_err}", flush=True)
+                for pat, sz, c in all_keys:
+                    out[(pat, sz, c)] = PointResult(
+                        reason=prefill_err,
+                        shares_cores=shares_cores,
+                        client_cores_given=n_cli_cores,
+                        client_procs=client_procs,
+                        concurrency=c,
+                    )
+                return out
 
         for pat in patterns:
             for sz in sizes:
                 for c in concurrencies:
-                    print(f"    {server_name} N={n_cores} {pat} {format_size(sz)} c={c} (procs={client_procs})...", flush=True)
+                    print(f"    {server_name} N={n_cores} {pat} {format_size(sz)} c={c} (driver={'warp' if use_warp else f'python/{client_procs}p'})...", flush=True)
                     sample_here = (pat, sz, c) in profile_set
                     before = scrape_awanfs_metrics("127.0.0.1", port) if scrape_work else None
                     t0 = time.monotonic()
-                    pt = _run_pattern_phase_with_cpu(
-                        "127.0.0.1",
-                        port,
-                        BUCKET,
-                        pat,
-                        sz,
-                        c,
-                        duration_sec,
-                        seed,
-                        prefill_bytes,
-                        proc.pid,
-                        shares_cores,
-                        profile_threads=sample_here,
-                        auth=auth,
-                        client_procs=client_procs,
-                        cli_cores=cli_cores,
-                        data_root=data_root,
-                    )
+                    if use_warp:
+                        n_objs = prefill_objects if prefill_objects > 0 else None
+                        pt = _run_warp_phase_with_cpu(
+                            warp_bin=warp_bin,  # type: ignore[arg-type]
+                            host="127.0.0.1",
+                            port=port,
+                            bucket=BUCKET,
+                            op=pat,
+                            size=sz,
+                            concurrency=c,
+                            duration_sec=duration_sec,
+                            server_pid=proc.pid,
+                            n_cores=n_cores,
+                            shares_cores=shares_cores,
+                            cli_cores=cli_cores,
+                            access_key=eff_auth.access_key,
+                            secret_key=eff_auth.secret_key,
+                            objects=n_objs,
+                            profile_threads=sample_here,
+                            data_root=data_root,
+                        )
+                    else:
+                        pt = _run_pattern_phase_with_cpu(
+                            "127.0.0.1",
+                            port,
+                            BUCKET,
+                            pat,
+                            sz,
+                            c,
+                            duration_sec,
+                            seed,
+                            prefill_bytes,
+                            proc.pid,
+                            shares_cores,
+                            profile_threads=sample_here,
+                            auth=auth,
+                            client_procs=client_procs,
+                            cli_cores=cli_cores,
+                            data_root=data_root,
+                        )
                     if scrape_work:
                         elapsed = time.monotonic() - t0
                         after = scrape_awanfs_metrics("127.0.0.1", port)
@@ -4244,10 +4638,15 @@ def _starter_for(
     memory_budget: Optional[str] = None,
     durability: str = "group",
     awanfs_bin_b: Optional[str] = None,
+    awanfs_auth: Optional[S3Auth] = None,
 ) -> Callable[[], Tuple]:
     if srv == "AwanFS":
+        if awanfs_auth is not None:
+            return lambda: _start_awanfs(awanfs_bin, n, data_root, memory_budget=memory_budget, durability=durability, auth=awanfs_auth)
         return lambda: _start_awanfs(awanfs_bin, n, data_root, memory_budget=memory_budget, durability=durability)
     if srv == BUILD_B:
+        if awanfs_auth is not None:
+            return lambda: _start_awanfs(awanfs_bin_b, n, data_root, memory_budget=memory_budget, durability=durability, auth=awanfs_auth)
         return lambda: _start_awanfs(awanfs_bin_b, n, data_root, memory_budget=memory_budget, durability=durability)
     if srv == "MinIO":
         return lambda: _start_minio(minio_bin, mc_bin, n, data_root)
@@ -4272,6 +4671,9 @@ def _run_matrix_mode(
     rustfs_bin: Optional[str],
     garage_bin: Optional[str],
     seaweedfs_bin: Optional[str],
+    driver: str = "python",
+    warp_bin: Optional[str] = None,
+    prefill_objects: int = 0,
 ) -> int:
     patterns = parse_patterns(a.pattern)
     sizes = parse_sizes(a.sizes)
@@ -4279,6 +4681,7 @@ def _run_matrix_mode(
     prefill_bytes = parse_size(a.prefill_size)
     prefill_cache_check(a.memory_budget, a.prefill_size)
     durability, profile_cores, compare_fast = _resolve_profile_config(a, cores, total_cores)
+    awanfs_auth = default_s3_auth_for("AwanFS") if driver == "warp" else None
     put_pat = "seq-write" if "seq-write" in patterns else ("rand-write" if "rand-write" in patterns else None)
     servers = parse_servers(getattr(a, "servers", "") or "")
     fast_every = bool(getattr(a, "fast_every_concurrency", False))
@@ -4348,7 +4751,7 @@ def _run_matrix_mode(
                     starter = _starter_for(
                         srv, n, data_root, awanfs_bin, minio_bin, mc_bin, rustfs_bin,
                         garage_bin, seaweedfs_bin, memory_budget=a.memory_budget, durability=durability,
-                        awanfs_bin_b=awanfs_bin_b,
+                        awanfs_bin_b=awanfs_bin_b, awanfs_auth=awanfs_auth,
                     )
                     srv_prof = prof_points if srv == "AwanFS" else None
 
@@ -4368,6 +4771,9 @@ def _run_matrix_mode(
                         client_procs=a.client_procs,
                         data_root=data_root,
                         scrape_work=(srv in ("AwanFS", BUILD_B)),
+                        driver=driver,
+                        warp_bin=warp_bin,
+                        prefill_objects=prefill_objects,
                     )
                     for (pat, sz, c), pt in phase_map.items():
                         raw_runs[pat][sz][srv][n][c].append(pt)
@@ -4384,7 +4790,7 @@ def _run_matrix_mode(
                     fast_map = measure_server_matrix_for_cores(
                         server_name="AwanFS (--durability fast)",
                         starter=lambda n=n: _start_awanfs(
-                            awanfs_bin, n, data_root, memory_budget=a.memory_budget, durability="fast"
+                            awanfs_bin, n, data_root, memory_budget=a.memory_budget, durability="fast", auth=awanfs_auth
                         ),
                         n_cores=n,
                         cli_cores=cli_cores,
@@ -4399,6 +4805,9 @@ def _run_matrix_mode(
                         client_procs=a.client_procs,
                         data_root=data_root,
                         scrape_work=True,
+                        driver=driver,
+                        warp_bin=warp_bin,
+                        prefill_objects=prefill_objects,
                     )
                     for (_pat, sz, c), pt in fast_map.items():
                         fast_raw[sz][n][c].append(pt)
@@ -4473,7 +4882,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--client-worker", default="", help=argparse.SUPPRESS)
     ap.add_argument("--trivial-http-server", nargs=2, metavar=("PORT_FILE", "BODY_SIZE"), help=argparse.SUPPRESS)
     ap.add_argument("--matrix", action="store_true", help="Run pattern x size x concurrency x cores matrix (#251)")
-    ap.add_argument("--pattern", default="", help="Comma-separated patterns: seq-write,rand-write,seq-read,rand-read")
+    ap.add_argument("--pattern", default="", help="Comma-separated patterns: seq-write,rand-write,seq-read,rand-read,mixed")
+    ap.add_argument("--driver", default="auto", choices=DRIVERS, help="Load generator: auto (warp if found), warp, or python (#559)")
+    ap.add_argument("--warp-bin", default="", help="Path to MinIO warp binary (#559)")
+    ap.add_argument("--prefill-objects", type=int, default=0, help="Object count for warp GET/mixed phases (0 = auto)")
     ap.add_argument("--sizes", default="", help="Comma-separated object sizes (e.g. 4KiB,1MiB or 4096,1048576)")
     ap.add_argument("--concurrencies", default="", help="Comma-separated concurrencies (e.g. 1,4,16,64,256)")
     ap.add_argument("--servers", default="", help=f"Matrix only: comma-separated subset of {', '.join(SERVERS)} (default: all)")
@@ -4557,6 +4969,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rustfs_bin = a.rustfs_bin or rwb.find_rustfs_binary()
     garage_bin = a.garage_bin or find_garage_binary()
     seaweedfs_bin = a.seaweedfs_bin or find_seaweedfs_binary()
+    warp_bin = find_warp_binary(a.warp_bin or None)
+    driver = resolve_driver(a.driver, warp_bin=warp_bin)
+    awanfs_auth = default_s3_auth_for("AwanFS") if driver == "warp" else None
 
     if a.matrix or a.pattern or a.sizes or a.concurrencies:
         return _run_matrix_mode(
@@ -4571,6 +4986,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rustfs_bin=rustfs_bin,
             garage_bin=garage_bin,
             seaweedfs_bin=seaweedfs_bin,
+            driver=driver,
+            warp_bin=warp_bin,
+            prefill_objects=a.prefill_objects,
         )
 
     durability, profile_cores, compare_fast = _resolve_profile_config(a, cores, total_cores)
@@ -4610,7 +5028,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"[N={n}, run {run_idx + 1}/{a.runs}] Starting {srv} (client cores={cli_cores}, shares={shares}, client_procs={a.client_procs})...", flush=True)
                     starter = _starter_for(
                         srv, n, data_root, awanfs_bin, minio_bin, mc_bin, rustfs_bin,
-                        garage_bin, seaweedfs_bin, durability=durability,
+                        garage_bin, seaweedfs_bin, durability=durability, awanfs_auth=awanfs_auth,
                     )
                     sample_srv_threads = srv == "AwanFS" and n in profile_cores
 
@@ -4619,6 +5037,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         profile_threads=sample_srv_threads,
                         client_procs=a.client_procs,
                         data_root=data_root,
+                        driver=driver,
+                        warp_bin=warp_bin,
+                        prefill_objects=a.prefill_objects,
                     )
                     for wkey, pt in phase_map.items():
                         raw_runs[wkey][srv][n].append(pt)
@@ -4628,7 +5049,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"[N={n}, run {run_idx + 1}/{a.runs}] Starting AwanFS (--durability fast) (client cores={cli_cores}, shares={shares}, client_procs={a.client_procs})...", flush=True)
                     fast_map = measure_server_for_cores(
                         "AwanFS (--durability fast)",
-                        lambda n=n: _start_awanfs(awanfs_bin, n, data_root, durability="fast"),
+                        lambda n=n: _start_awanfs(awanfs_bin, n, data_root, durability="fast", auth=awanfs_auth),
                         n,
                         cli_cores,
                         shares,
@@ -4637,6 +5058,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         profile_threads=(n in profile_cores),
                         client_procs=a.client_procs,
                         data_root=data_root,
+                        driver=driver,
+                        warp_bin=warp_bin,
+                        prefill_objects=a.prefill_objects,
                     )
                     for wk in raw_fast_runs:
                         raw_fast_runs[wk][n].append(fast_map[wk])
