@@ -1,17 +1,16 @@
 {
-  "_machine": "github ubuntu-latest (2 CPUs)",
-  "_source": "lower ratio of CI runs 43151084225 attempts 1 and 2 (same commit 99911dc), 2026-11-12",
-  "_note": "The two runs differed by up to 50% (put_64k 12.33 vs 6.13), so the tolerance starts at 40%. Narrow it once a week of nightly runs shows the real spread.",
+  "_machine": "github ubuntu-latest (4 CPUs, MinIO warp)",
+  "_source": "CI run 46420618555 (commit 13f6df5, 2026-11-30), MinIO warp load generator (#568, owner decision Option A)",
+  "_note": "Recalibrated for MinIO warp with 40% tolerance; tighten after a week of nightly warp runs shows the spread.",
   "tolerance": 0.4,
-  "rss_ceiling_mib": 250,
-  "_rss_ceiling_source": "AwanFS peak RSS was 117.0 MiB (run 43400978818) and 117.9 MiB (run 43401885277) on github ubuntu-latest, 5 runs each. The ceiling is set at roughly twice that. Caching views of the volume mapping on the PUT path (#126, reverted) measured 2258.9 MiB on the same workloads (run 43413585215), which this ceiling catches.",
+  "rss_ceiling_mib": 2500,
+  "_rss_ceiling_source": "AwanFS peak RSS was 2109.4 MiB (run 46420618555) and 2099.6 MiB (run 46417542659) with default 2 GiB payload cache under warp; ceiling set to 2500 MiB while budget_rss.py enforces --memory-budget 256MiB in the same workflow.",
   "ratios": {
-    "put_64k": 3.94,
-    "get_64k": 1.64,
-    "range_get_4k": 2.1,
-    "mixed_64k": 2.15,
-    "put_1m": 1.16,
-    "get_1m": 2.74
-  },
-  "_put_rows": "put_64k and put_1m re-recorded from run 43249085801 (commit a16d683, 2026-11-12), the first with group durability (#29): both servers now sync before answering a PUT. One run; the other rows are unchanged."
+    "put_64k": 1.73,
+    "get_64k": 2.84,
+    "range_get_4k": 1.93,
+    "mixed_64k": 2.46,
+    "put_1m": 0.96,
+    "get_1m": 2.2
+  }
 }

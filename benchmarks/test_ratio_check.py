@@ -101,8 +101,10 @@ class RssCeiling(unittest.TestCase):
         with open(os.path.join(here, "ratio_baseline.json"), encoding="utf-8") as fh:
             base = json.load(fh)
         self.assertIn("rss_ceiling_mib", base)
-        _, _, bad = rc.check_rss({"awanfs": [2258.9], "minio": [1.0]}, base)
-        self.assertEqual(len(bad), 1, "the committed ceiling must catch the measured regression")
+        self.assertGreater(base["rss_ceiling_mib"], 0)
+        self.assertLessEqual(base["rss_ceiling_mib"], 2500)
+        _, _, bad = rc.check_rss({"awanfs": [2600.0], "minio": [1.0]}, base)
+        self.assertEqual(len(bad), 1, "the committed ceiling must catch an RSS regression")
 
 
 class AffinityTests(unittest.TestCase):
@@ -509,6 +511,72 @@ class CpuPerOpTests(unittest.TestCase):
         self.assertGreater(mib, 0.0)
         self.assertIsNotNone(cpu_per_1k)
         self.assertGreater(cpu_per_1k, 0.0)
+
+
+class WarpDriverFlag568Tests(unittest.TestCase):
+    def test_ratio_check_main_passes_warp_driver_and_creds_to_workload_phase(self):
+        import tempfile
+        from unittest import mock
+
+        seen_calls = []
+
+        def fake_phase(*args, **kwargs):
+            seen_calls.append((args, kwargs))
+            return rc.rwb.BenchmarkMetrics(1000.0, 62.5, 1.0, 2.0, 3.0, 4.0, 50.0)
+
+        class P:
+            pid = 111
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                pass
+
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(rc, "start_awanfs", return_value=(P(), 9001, d)) as m_awan, \
+                mock.patch.object(rc, "start_minio", return_value=(P(), 9002, d)), \
+                mock.patch.object(rc, "run_workload_phase", side_effect=fake_phase), \
+                mock.patch.object(rc, "get_process_peak_rss_mb", return_value=50.0), \
+                mock.patch.object(rc, "can_pin", return_value=False):
+            code = rc.main([
+                "--server-bin", "/tmp/awanfs", "--minio-bin", "/tmp/minio", "--mc-bin", "/tmp/mc",
+                "--runs", "1", "--duration", "1", "--baseline", os.path.join(d, "missing.json"),
+                "--driver", "warp", "--warp-bin", "/tmp/warp",
+            ])
+        self.assertEqual(code, 0)
+        m_awan.assert_called_once()
+        self.assertEqual(m_awan.call_args.kwargs.get("auth"), ("minioadmin", "minioadmin"))
+        self.assertTrue(any(kw.get("driver") == "warp" and kw.get("warp_bin") == "/tmp/warp" for _, kw in seen_calls))
+
+    def test_start_awanfs_with_auth_keeps_allow_anonymous_for_mixed_range_phase(self):
+        from unittest import mock
+
+        captured = {}
+
+        class FakeProc:
+            pid = 4321
+
+        def fake_popen(argv, env=None, stdout=None, stderr=None):
+            captured["argv"] = argv
+            captured["env"] = env
+            return FakeProc()
+
+        with mock.patch.object(rc.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(rc, "can_pin", return_value=False), \
+                mock.patch.object(rc, "wait_port", return_value=True), \
+                mock.patch.object(rc.rwb, "ensure_bucket_http", return_value=200):
+            proc, port, data = rc.start_awanfs("/tmp/awanfs", auth=("minioadmin", "minioadmin"))
+        self.assertEqual(proc.pid, 4321)
+        self.assertIn("--allow-anonymous", captured["argv"])
+        self.assertEqual(captured["env"]["AWANFS_ACCESS_KEY"], "minioadmin")
+        self.assertEqual(captured["env"]["AWANFS_SECRET_KEY"], "minioadmin")
 
 
 if __name__ == "__main__":

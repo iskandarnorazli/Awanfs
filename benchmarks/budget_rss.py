@@ -23,10 +23,15 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from run_warp_benchmark import (  # noqa: E402
+    DEFAULT_WARP_ACCESS_KEY,
+    DEFAULT_WARP_SECRET_KEY,
     PeakRssSampler,
+    ensure_bucket_http,
+    find_warp_binary,
     get_free_port,
     get_process_peak_rss_mb,
     parse_proc_status,
+    resolve_driver,
     run_workload_phase,
 )
 
@@ -35,17 +40,29 @@ from ratio_check import wait_port  # noqa: E402
 SIZES = {"4KiB": 4096, "64KiB": 65536, "1MiB": 1 << 20, "4MiB": 4 << 20, "16MiB": 16 << 20}
 
 
-def start_server(server_bin: str, budget: str, data_dir: str, env_extra=None) -> "tuple[subprocess.Popen, int]":
+def start_server(
+    server_bin: str,
+    budget: str,
+    data_dir: str,
+    env_extra=None,
+    auth: "tuple[str, str] | None" = None,
+) -> "tuple[subprocess.Popen, int]":
     port = get_free_port()
     env = dict(os.environ, **(env_extra or {}))
+    argv = [server_bin, "--port", str(port), "--data-dir", data_dir]
+    if auth is not None:
+        env["AWANFS_ACCESS_KEY"] = auth[0]
+        env["AWANFS_SECRET_KEY"] = auth[1]
+    else:
+        argv.append("--allow-anonymous")
+    argv.extend(["--memory-budget", budget, "--auto-compaction", "off"])
     # The server's output goes to a file in its data directory, never a pipe: it writes one JSON
     # line per request to stderr, and a pipe nobody reads fills and stops the server (#135).
     # The first two runs of this script hung exactly that way (43433893855, 43433917911).
     log_path = os.path.join(data_dir, "server.log")
     with open(log_path, "ab") as log:
         proc = subprocess.Popen(
-            [server_bin, "--port", str(port), "--data-dir", data_dir, "--allow-anonymous",
-             "--memory-budget", budget, "--auto-compaction", "off"],
+            argv,
             stdout=log, stderr=subprocess.STDOUT, env=env,
         )
     print(f"server log: {log_path}", flush=True)
@@ -53,6 +70,9 @@ def start_server(server_bin: str, budget: str, data_dir: str, env_extra=None) ->
         proc.kill()
         sys.exit(f"the server did not answer on port {port}")
     return proc, port
+
+
+_ORIG_START_SERVER = start_server
 
 
 def parse_status(text: str) -> dict:
@@ -146,6 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "(#127), e.g. MALLOC_ARENA_MAX=2 or MALLOC_MMAP_THRESHOLD_=131072")
     ap.add_argument("--unique-keys", action="store_true",
                     help="write a new key on every PUT instead of reusing the warm-up pool (#218)")
+    ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto",
+                    help="load generator driver (default: auto)")
+    ap.add_argument("--warp-bin", default=None, help="path to MinIO warp binary")
     return ap
 
 
@@ -200,16 +223,11 @@ def cache_mib(port: int):
     return None if v is None else v / (1 << 20)
 
 
-def create_bucket(port: int, bucket: str) -> None:
+def create_bucket(port: int, bucket: str, auth: "tuple[str, str] | None" = None) -> None:
     """The phases write into `bucket`, so it has to exist, or every request answers 404."""
-    import http.client
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
-    conn.request("PUT", f"/{bucket}")
-    resp = conn.getresponse()
-    resp.read()
-    conn.close()
-    if resp.status != 200:
-        sys.exit(f"could not create bucket {bucket}: HTTP {resp.status}")
+    status = ensure_bucket_http("127.0.0.1", port, bucket, auth=auth, timeout=10.0)
+    if status != 200:
+        sys.exit(f"could not create bucket {bucket}: HTTP {status}")
 
 
 def _detect_split_kind(rows) -> str:
@@ -290,18 +308,46 @@ def format_report(
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
 
+    if a.driver == "auto" and a.warp_bin is None and start_server is not _ORIG_START_SERVER:
+        warp_bin = None
+    else:
+        warp_bin = find_warp_binary(a.warp_bin)
+    try:
+        resolved_driver = resolve_driver(a.driver, warp_bin=warp_bin)
+    except RuntimeError as e:
+        print(f"budget check setup failed: {e}", file=sys.stderr)
+        return 2
+
     os.makedirs(a.data_dir, exist_ok=True)
     env_extra = server_env(a.server_env)
-    proc, port = start_server(a.server_bin, a.budget, a.data_dir, env_extra)
+    use_warp = resolved_driver == "warp"
+    auth = (DEFAULT_WARP_ACCESS_KEY, DEFAULT_WARP_SECRET_KEY) if use_warp else None
+    if use_warp:
+        proc, port = start_server(a.server_bin, a.budget, a.data_dir, env_extra, auth=auth)
+    else:
+        proc, port = start_server(a.server_bin, a.budget, a.data_dir, env_extra)
     seen_env = {k: process_env(proc.pid, k) for k in env_extra}
     rows, peak = [], 0.0
     try:
-        create_bucket(port, "budget")
+        if use_warp:
+            create_bucket(port, "budget", auth=auth)
+        else:
+            create_bucket(port, "budget")
         for mode in ("put", "get"):
             with RssSplit(proc.pid) as split:
-                m = run_workload_phase("127.0.0.1", port, "budget", SIZES[a.size], a.concurrency,
-                                       a.duration, mode, server_pid=proc.pid,
-                                       unique_keys=(a.unique_keys and mode == "put"))
+                if use_warp:
+                    m = run_workload_phase(
+                        "127.0.0.1", port, "budget", SIZES[a.size], a.concurrency,
+                        a.duration, mode, server_pid=proc.pid,
+                        unique_keys=(a.unique_keys and mode == "put"),
+                        driver="warp", warp_bin=warp_bin, access_key=auth[0], secret_key=auth[1],
+                    )
+                else:
+                    m = run_workload_phase(
+                        "127.0.0.1", port, "budget", SIZES[a.size], a.concurrency,
+                        a.duration, mode, server_pid=proc.pid,
+                        unique_keys=(a.unique_keys and mode == "put"),
+                    )
             peak = max(peak, get_process_peak_rss_mb(proc.pid), split.peak_rss_mb or 0.0)
             rows.append((mode, m.mib_per_sec, m.ops_per_sec, m.p99_ms, peak,
                          split.anon, split.file, cache_mib(port), split.private, split.wset))

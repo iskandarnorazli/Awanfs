@@ -52,5 +52,20 @@ class AwanfsOnly(unittest.TestCase):
         self.assertIn("Peak RSS over all workloads: 64.0 MiB", text)
 
 
+class BenchWarpFlags568Tests(unittest.TestCase):
+    def test_main_forwards_driver_and_warp_bin(self):
+        from unittest import mock
+
+        seen = []
+        with mock.patch.object(bench, "build_server", return_value="/tmp/awanfs"), \
+                mock.patch.object(bench, "ensure_minio", return_value=("/tmp/minio", "/tmp/mc")), \
+                mock.patch.object(bench.ratio_check, "main", side_effect=lambda argv: seen.append(argv) or 0):
+            rc = bench.main(["--runs", "1", "--driver", "warp", "--warp-bin", "/tmp/warp", "--output", "out.md"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--driver", seen[0])
+        self.assertIn("warp", seen[0])
+        self.assertIn("--warp-bin", seen[0])
+
+
 if __name__ == "__main__":
     unittest.main()
