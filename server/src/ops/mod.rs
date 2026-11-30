@@ -172,7 +172,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::ListObjectVersions,
         name: "ListObjectVersions",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:ListBucketVersions"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -180,7 +180,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketLocation,
         name: "ListObjects",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketLocation"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -188,7 +188,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketVersioning,
         name: "GetBucketVersioning",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketVersioning"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -196,7 +196,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketVersioning,
         name: "PutBucketVersioning",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketVersioning"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -228,7 +228,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketCors,
         name: "GetBucketCors",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketCORS"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -236,7 +236,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketCors,
         name: "PutBucketCors",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketCORS"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -244,7 +244,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::DeleteBucketCors,
         name: "DeleteBucketCors",
-        iam_action: Some("s3:DeleteBucket"),
+        iam_action: Some("s3:PutBucketCORS"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -252,7 +252,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketTagging,
         name: "GetBucketTagging",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketTagging"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -260,7 +260,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketTagging,
         name: "PutBucketTagging",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketTagging"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -268,7 +268,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::DeleteBucketTagging,
         name: "DeleteBucketTagging",
-        iam_action: Some("s3:DeleteBucket"),
+        iam_action: Some("s3:PutBucketTagging"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -333,7 +333,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetObjectAttributes,
         name: "GetObjectAttributes",
-        iam_action: Some("s3:GetObject"),
+        iam_action: Some("s3:GetObjectAttributes"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Object,
         requires_existing_bucket: true,
@@ -2252,27 +2252,6 @@ mod tests {
         assert_eq!(seen.len(), OPS.len(), "every OpSpec row must be covered by the table test");
         for s in OPS {
             assert!(seen.contains(&s.op), "missing {:?}", s.op);
-        }
-    }
-
-    #[test]
-    fn iam_requirements_parity_with_old_function() {
-        for (_, method, b, k, q, copy) in table_cases() {
-            let mut hdrs = HeaderMap::new();
-            if let Some(c) = copy {
-                hdrs.insert("x-amz-copy-source", c.parse().unwrap());
-            }
-            if method == Method::POST && b.is_some() && k.is_none() && q.is_empty() {
-                // PostObject (#119): its key is in the form, so the old path-based function has no row.
-                continue;
-            }
-            let op = classify(&method, b, k, q, &hdrs).unwrap();
-            if op == Operation::CorsPreflight {
-                continue;
-            }
-            let new_reqs = iam_requirements(op, b, k, copy);
-            let old_reqs = crate::iam::requirements(method.as_str(), b, k, q, copy);
-            assert_eq!(new_reqs, old_reqs, "parity mismatch for {:?} ({} ?{})", op, method, q);
         }
     }
 

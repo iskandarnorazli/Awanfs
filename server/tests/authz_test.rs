@@ -7,8 +7,8 @@ use s3_server::authz::{
     BucketTarget, Decision, Grantee, ObjectTarget, PolicyMatch, PublicAccessBlock, Reason,
     DEFAULT_BUCKET_OWNERSHIP,
 };
-use s3_server::iam::{Principal, ReloadingIam};
-use s3_server::ops::{spec, AclPermission, Operation, TargetKind, OPS};
+use s3_server::iam::{Iam, Principal, ReloadingIam};
+use s3_server::ops::{iam_requirements, spec, AclPermission, Operation, TargetKind, OPS};
 use s3_server::request_log::{clf_time, LogSink};
 use s3_server::{
     compute_sigv4_signature, sha256_hex, start_s3_reactor, AuthConfig, S3ServiceState,
@@ -1456,4 +1456,153 @@ fn a_deny_all_bucket_policy_cannot_lock_root_out_of_the_policy() {
         },
         "the exception is for root only"
     );
+}
+
+fn expected_aws_iam_action(op: Operation) -> Option<&'static str> {
+    match op {
+        Operation::ListBuckets => Some("s3:ListAllMyBuckets"),
+        Operation::CreateBucket => Some("s3:CreateBucket"),
+        Operation::DeleteBucket => Some("s3:DeleteBucket"),
+        Operation::HeadBucket | Operation::ListObjects | Operation::ListObjectsV2 => Some("s3:ListBucket"),
+        Operation::ListObjectVersions => Some("s3:ListBucketVersions"),
+        Operation::GetBucketLocation => Some("s3:GetBucketLocation"),
+        Operation::GetBucketVersioning => Some("s3:GetBucketVersioning"),
+        Operation::PutBucketVersioning => Some("s3:PutBucketVersioning"),
+        Operation::GetBucketLifecycle => Some("s3:GetLifecycleConfiguration"),
+        Operation::PutBucketLifecycle | Operation::DeleteBucketLifecycle => Some("s3:PutLifecycleConfiguration"),
+        Operation::GetBucketCors => Some("s3:GetBucketCORS"),
+        Operation::PutBucketCors | Operation::DeleteBucketCors => Some("s3:PutBucketCORS"),
+        Operation::GetBucketTagging => Some("s3:GetBucketTagging"),
+        Operation::PutBucketTagging | Operation::DeleteBucketTagging => Some("s3:PutBucketTagging"),
+        Operation::CorsPreflight => None,
+        Operation::ListMultipartUploads => Some("s3:ListBucketMultipartUploads"),
+        Operation::DeleteObjects => None,
+        Operation::PutObject
+        | Operation::PostObject
+        | Operation::CopyObject
+        | Operation::CreateMultipartUpload
+        | Operation::UploadPart
+        | Operation::UploadPartCopy
+        | Operation::CompleteMultipartUpload => Some("s3:PutObject"),
+        Operation::GetObject | Operation::HeadObject => Some("s3:GetObject"),
+        Operation::GetObjectAttributes => Some("s3:GetObjectAttributes"),
+        Operation::DeleteObject => Some("s3:DeleteObject"),
+        Operation::AbortMultipartUpload => Some("s3:AbortMultipartUpload"),
+        Operation::ListParts => Some("s3:ListMultipartUploadParts"),
+        Operation::GetObjectTagging => Some("s3:GetObjectTagging"),
+        Operation::PutObjectTagging => Some("s3:PutObjectTagging"),
+        Operation::DeleteObjectTagging => Some("s3:DeleteObjectTagging"),
+        Operation::GetObjectLockConfiguration => Some("s3:GetBucketObjectLockConfiguration"),
+        Operation::PutObjectLockConfiguration => Some("s3:PutBucketObjectLockConfiguration"),
+        Operation::GetObjectRetention => Some("s3:GetObjectRetention"),
+        Operation::PutObjectRetention => Some("s3:PutObjectRetention"),
+        Operation::GetObjectLegalHold => Some("s3:GetObjectLegalHold"),
+        Operation::PutObjectLegalHold => Some("s3:PutObjectLegalHold"),
+        Operation::GetBucketPolicy => Some("s3:GetBucketPolicy"),
+        Operation::PutBucketPolicy => Some("s3:PutBucketPolicy"),
+        Operation::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
+        Operation::GetBucketPolicyStatus => Some("s3:GetBucketPolicyStatus"),
+        Operation::GetBucketAcl => Some("s3:GetBucketAcl"),
+        Operation::PutBucketAcl => Some("s3:PutBucketAcl"),
+        Operation::GetObjectAcl => Some("s3:GetObjectAcl"),
+        Operation::PutObjectAcl => Some("s3:PutObjectAcl"),
+        Operation::GetBucketOwnershipControls => Some("s3:GetBucketOwnershipControls"),
+        Operation::PutBucketOwnershipControls => Some("s3:PutBucketOwnershipControls"),
+        Operation::DeleteBucketOwnershipControls => Some("s3:DeleteBucketOwnershipControls"),
+        Operation::GetPublicAccessBlock => Some("s3:GetBucketPublicAccessBlock"),
+        Operation::PutPublicAccessBlock => Some("s3:PutBucketPublicAccessBlock"),
+        Operation::DeletePublicAccessBlock => Some("s3:DeleteBucketPublicAccessBlock"),
+    }
+}
+
+#[test]
+fn every_operation_maps_to_expected_aws_iam_action() {
+    let mut seen = HashSet::new();
+    for row in OPS {
+        let expected = expected_aws_iam_action(row.op);
+        assert_eq!(
+            row.iam_action, expected,
+            "{:?}: OPS has {:?}, AWS Service Authorization Reference expects {:?}",
+            row.op, row.iam_action, expected
+        );
+        seen.insert(row.op);
+    }
+    assert_eq!(seen.len(), OPS.len(), "every OPS entry must be unique and covered");
+}
+
+#[test]
+fn changed_ops_allow_only_aws_iam_action_and_deny_old_action() {
+    let cases: &[(Operation, Option<&str>, &str, &str)] = &[
+        (Operation::PutBucketVersioning, None, "s3:PutBucketVersioning", "s3:CreateBucket"),
+        (Operation::GetBucketVersioning, None, "s3:GetBucketVersioning", "s3:ListBucket"),
+        (Operation::PutBucketCors, None, "s3:PutBucketCORS", "s3:CreateBucket"),
+        (Operation::DeleteBucketCors, None, "s3:PutBucketCORS", "s3:DeleteBucket"),
+        (Operation::PutBucketTagging, None, "s3:PutBucketTagging", "s3:CreateBucket"),
+        (Operation::DeleteBucketTagging, None, "s3:PutBucketTagging", "s3:DeleteBucket"),
+        (Operation::GetBucketLocation, None, "s3:GetBucketLocation", "s3:ListBucket"),
+        (Operation::GetBucketCors, None, "s3:GetBucketCORS", "s3:ListBucket"),
+        (Operation::GetBucketTagging, None, "s3:GetBucketTagging", "s3:ListBucket"),
+        (Operation::ListObjectVersions, None, "s3:ListBucketVersions", "s3:ListBucket"),
+        (Operation::GetObjectAttributes, Some("obj"), "s3:GetObjectAttributes", "s3:GetObject"),
+    ];
+    let acl = AclGrants::default();
+    let bkt = BucketTarget {
+        name: "bkt",
+        owner_account: "acct-owner",
+        ownership: BucketOwnership::BucketOwnerEnforced,
+        public_access_block: PublicAccessBlock::default(),
+        policy: BucketPolicyDecision::none(),
+        acl: &acl,
+    };
+    let obj = ObjectTarget {
+        key: "obj",
+        owner_account: "acct-owner",
+        acl: &acl,
+    };
+    let owner = Principal::User {
+        account: "acct-owner".to_string(),
+        name: "owner".to_string(),
+        id: "id-owner".to_string(),
+    };
+
+    for &(op, key, aws_action, old_action) in cases {
+        let toml_cfg = format!(
+            r#"
+[[users]]
+name = "aws-user"
+access_key = "AKAWS"
+secret_key = "SKAWS"
+policy = '{{"Statement":[{{"Effect":"Allow","Action":"{aws_action}","Resource":"*"}}]}}'
+
+[[users]]
+name = "old-user"
+access_key = "AKOLD"
+secret_key = "SKOLD"
+policy = '{{"Statement":[{{"Effect":"Allow","Action":"{old_action}","Resource":"*"}}]}}'
+"#
+        );
+        let iam = Iam::parse(&toml_cfg).unwrap();
+        let reqs = iam_requirements(op, Some("bkt"), key, None);
+        assert_eq!(reqs.len(), 1, "{:?}: expected single IAM requirement, got {:?}", op, reqs);
+        let (req_action, req_res) = &reqs[0];
+
+        let aws_match = iam.evaluate_user("aws-user", req_action, req_res);
+        let old_match = iam.evaluate_user("old-user", req_action, req_res);
+
+        let obj_ref = key.map(|_| &obj);
+        assert_eq!(
+            authorize(&owner, op, Some(&bkt), obj_ref, &AuthzContext { identity_policy: aws_match, _marker: PhantomData }),
+            Decision::Allow(Reason::OwnerAndIdentityPolicy),
+            "{:?}: policy granting AWS action {} must allow owner",
+            op,
+            aws_action
+        );
+        assert_eq!(
+            authorize(&owner, op, Some(&bkt), obj_ref, &AuthzContext { identity_policy: old_match, _marker: PhantomData }),
+            Decision::Deny { code: "AccessDenied", reason: Reason::DefaultDeny },
+            "{:?}: policy granting only old action {} must be denied",
+            op,
+            old_action
+        );
+    }
 }
