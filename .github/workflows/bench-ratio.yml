@@ -38,19 +38,21 @@ jobs:
       - uses: actions/cache@v4
         id: minio-cache
         with:
-          path: .tmp/minio
-          key: minio-${{ env.MINIO_RELEASE }}-mc-${{ env.MC_RELEASE }}-v1-${{ runner.os }}
+          path: |
+            .tmp/minio
+            .tmp/warp
+          key: minio-${{ env.MINIO_RELEASE }}-mc-${{ env.MC_RELEASE }}-warp-v1-${{ runner.os }}
       - uses: actions/setup-go@v5
         if: steps.minio-cache.outputs.cache-hit != 'true'
         with:
           go-version: stable
           cache: false
-      - name: Fetch MinIO and mc
+      - name: Fetch MinIO, mc, and warp
         if: steps.minio-cache.outputs.cache-hit != 'true'
         # dl.min.io answers 410 for the archived binaries and Docker Hub no longer has minio/minio
         # (checked 2026-11-12), so try quay.io, then build the pinned release from source.
         run: |
-          mkdir -p .tmp/minio
+          mkdir -p .tmp/minio .tmp/warp
           from_image() { # image, path in image, output
             docker pull "$1" >/dev/null 2>&1 || return 1
             id=$(docker create "$1") && docker cp "$id:$2" "$3" && docker rm "$id" >/dev/null
@@ -63,9 +65,11 @@ jobs:
             git clone -q --depth 1 --branch "${MC_RELEASE}" https://github.com/minio/mc /tmp/mc-src
             (cd /tmp/mc-src && commit=$(git rev-parse HEAD) && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/minio/mc/cmd.Version=${MC_RELEASE} -X github.com/minio/mc/cmd.ReleaseTag=${MC_RELEASE} -X github.com/minio/mc/cmd.CommitID=${commit} -X github.com/minio/mc/cmd.ShortCommitID=${commit:0:12}" -o "$GITHUB_WORKSPACE/.tmp/minio/mc" .)
           fi
-          chmod +x .tmp/minio/minio .tmp/minio/mc
-      - name: MinIO versions
-        run: .tmp/minio/minio --version && .tmp/minio/mc --version
+          git clone -q --depth 1 https://github.com/minio/warp /tmp/warp-src
+          (cd /tmp/warp-src && CGO_ENABLED=0 go build -trimpath -o "$GITHUB_WORKSPACE/.tmp/warp/warp" .)
+          chmod +x .tmp/minio/minio .tmp/minio/mc .tmp/warp/warp
+      - name: MinIO and warp versions
+        run: .tmp/minio/minio --version && .tmp/minio/mc --version && (.tmp/warp/warp --version || true)
 
       # ratio_check.py reads each server's CPU seconds with psutil (#267); the runner image does
       # not ship it.
@@ -81,7 +85,7 @@ jobs:
           set +e
           python benchmarks/ratio_check.py --server-bin server/target/release/awanfs \
             --minio-bin .tmp/minio/minio --mc-bin .tmp/minio/mc --runs 5 --duration 3 \
-            --report ratio_report.md
+            --driver warp --warp-bin .tmp/warp/warp --report ratio_report.md
           code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
           [ -f ratio_report.md ] && cat ratio_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -99,7 +103,7 @@ jobs:
           set +e
           python -u benchmarks/budget_rss.py --server-bin server/target/release/awanfs \
             --budget 256MiB --budget-mib 256 --concurrency 64 --size 1MiB --duration 10 \
-            --overhead 200 --report budget_report.md
+            --overhead 200 --driver warp --warp-bin .tmp/warp/warp --report budget_report.md
           code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
           [ -f budget_report.md ] && cat budget_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -114,7 +118,7 @@ jobs:
           set +e
           python -u benchmarks/budget_rss.py --server-bin server/target/release/awanfs \
             --budget 256MiB --budget-mib 256 --size 4KiB --unique-keys --concurrency 64 --duration 20 \
-            --overhead 200 --report budget_unique_keys_report.md
+            --overhead 200 --driver warp --warp-bin .tmp/warp/warp --report budget_unique_keys_report.md
           code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
           [ -f budget_unique_keys_report.md ] && cat budget_unique_keys_report.md >> "$GITHUB_STEP_SUMMARY"

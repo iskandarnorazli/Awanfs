@@ -12,8 +12,12 @@ Supports:
 import argparse
 import ctypes
 from ctypes import wintypes
+import datetime
+import hashlib
+import hmac
 import http.client
 import http.server
+import json
 import os
 import platform
 import re
@@ -849,6 +853,385 @@ def format_markdown_report(
     return "\n".join(lines) + "\n"
 
 
+DEFAULT_WARP_ACCESS_KEY = "minioadmin"
+DEFAULT_WARP_SECRET_KEY = "minioadmin"
+
+
+def find_warp_binary(explicit: Optional[str] = None) -> Optional[str]:
+    """Locate a MinIO `warp` binary from an explicit path, env, `.tmp/warp`, or PATH."""
+    if explicit:
+        return explicit
+    env_bin = os.environ.get("WARP_BIN")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    exe = ".exe" if sys.platform == "win32" else ""
+    candidates = [
+        os.path.join(repo_root, ".tmp", "warp", f"warp{exe}"),
+        os.path.join(repo_root, ".tmp", "warp", "warp"),
+        os.path.expanduser(os.path.join("~", "go", "bin", f"warp{exe}")),
+        f"/usr/local/bin/warp{exe}",
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("warp")
+
+
+def resolve_driver(driver: str = "auto", warp_bin: Optional[str] = None) -> str:
+    """Resolve benchmark load driver ('auto' | 'warp' | 'python')."""
+    if driver == "python":
+        return "python"
+    if driver == "warp":
+        if not warp_bin:
+            raise RuntimeError("warp binary not found; pass --warp-bin or install MinIO warp")
+        return "warp"
+    if driver == "auto":
+        return "warp" if warp_bin else "python"
+    raise ValueError(f"unsupported driver: {driver!r}")
+
+
+def format_size_for_warp(size_bytes: int) -> str:
+    if size_bytes >= 1024 * 1024 and size_bytes % (1024 * 1024) == 0:
+        return f"{size_bytes // (1024 * 1024)}MiB"
+    if size_bytes >= 1024 and size_bytes % 1024 == 0:
+        return f"{size_bytes // 1024}KiB"
+    return f"{size_bytes}B"
+
+
+def sign_s3_v4_headers(
+    method: str,
+    path: str,
+    body: bytes,
+    host: str,
+    port: int,
+    access_key: str,
+    secret_key: str,
+    region: str = "us-east-1",
+) -> Dict[str, str]:
+    """Build AWS Signature Version 4 HTTP headers for a single S3 request."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    host_hdr = f"{host}:{port}"
+    payload_hash = hashlib.sha256(body).hexdigest()
+    canonical_headers = (
+        f"host:{host_hdr}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join([
+        method,
+        path,
+        "",
+        canonical_headers,
+        signed_headers,
+        payload_hash,
+    ])
+    scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        scope,
+        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+    ])
+
+    def _sign(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    k_date = _sign(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _sign(k_date, region)
+    k_service = _sign(k_region, "s3")
+    k_signing = _sign(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    auth_header = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return {
+        "Host": host_hdr,
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_hash,
+        "Authorization": auth_header,
+    }
+
+
+def ensure_bucket_http(
+    host: str,
+    port: int,
+    bucket: str,
+    auth: Optional[Tuple[str, str]] = None,
+    timeout: float = 5.0,
+) -> int:
+    """Create `bucket` over HTTP, using SigV4 when `(access_key, secret_key)` is supplied."""
+    path = f"/{bucket}"
+    headers = sign_s3_v4_headers("PUT", path, b"", host, port, auth[0], auth[1]) if auth else {}
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("PUT", path, body=b"", headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
+def build_warp_command(
+    warp_bin: str,
+    op: str,
+    host_port: str,
+    access_key: str,
+    secret_key: str,
+    bucket: str,
+    concurrent: int,
+    duration_sec: float,
+    obj_size: str,
+    benchdata_path: Optional[str] = None,
+    objects: Optional[int] = None,
+) -> List[str]:
+    dur = f"{max(1, int(round(duration_sec)))}s"
+    warp_op = "get" if op == "range_get_4k" else op
+    cmd = [
+        warp_bin,
+        warp_op,
+        "--host", host_port,
+        "--access-key", access_key,
+        "--secret-key", secret_key,
+        "--bucket", bucket,
+        "--concurrent", str(concurrent),
+        "--duration", dur,
+        "--noclear",
+        "--quiet",
+        "--no-color",
+        "--json",
+    ]
+    if benchdata_path:
+        cmd.extend(["--benchdata", benchdata_path])
+    if warp_op in ("put", "get", "mixed", "delete", "stat"):
+        cmd.extend(["--obj.size", obj_size])
+    if warp_op in ("get", "mixed"):
+        n_obj = objects if objects is not None else max(256, concurrent * 4)
+        cmd.extend(["--objects", str(n_obj)])
+    if warp_op == "mixed":
+        cmd.extend(["--get-distrib", "80", "--put-distrib", "20", "--stat-distrib", "0", "--delete-distrib", "0"])
+    elif warp_op == "list":
+        cmd.extend(["--objects", "1000"])
+    return cmd
+
+
+def _extract_warp_json_payload(raw_text: str) -> Optional[dict]:
+    stripped = raw_text.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw_text):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(raw_text, idx)
+                if isinstance(obj, dict) and (
+                    "operations" in obj
+                    or "total" in obj
+                    or "mixed_server_stats" in obj
+                    or "by_op_type" in obj
+                    or "error" in obj
+                ):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def parse_warp_json(raw_text: str, server_pid: Optional[int] = None) -> BenchmarkMetrics:
+    """Parse MinIO `warp --json` output into `BenchmarkMetrics`."""
+    payload = _extract_warp_json_payload(raw_text)
+    if payload is None:
+        return BenchmarkMetrics(0, 0, 0, 0, 0, 0, 0, measured=False, note="invalid warp JSON")
+
+    if payload.get("status") == "error" and isinstance(payload.get("error"), dict):
+        msg = payload["error"].get("message") or "warp error"
+        cause = payload["error"].get("cause", {})
+        if isinstance(cause, dict) and cause.get("message"):
+            msg = f"{msg}: {cause['message']}"
+        return BenchmarkMetrics(0, 0, 0, 0, 0, 0, 0, measured=False, note=str(msg))
+
+    mib_div = float(1024 * 1024)
+    rss = get_process_peak_rss_mb(server_pid) if server_pid else 0.0
+
+    total_v2 = payload.get("total")
+    if isinstance(total_v2, dict) and (
+        "throughput_by_host" in total_v2 or "throughput_by_client" in total_v2 or "total_requests" in total_v2
+    ):
+        by_host = total_v2.get("throughput_by_host") or total_v2.get("throughput_by_client") or {}
+        dur_ms_vals = [
+            float(v.get("measure_duration_millis", 0) or 0)
+            for v in by_host.values()
+            if isinstance(v, dict)
+        ]
+        dur_s = (max(dur_ms_vals) / 1000.0) if dur_ms_vals and max(dur_ms_vals) > 0 else 0.0
+        total_bytes = sum(float(v.get("bytes", 0.0) or 0.0) for v in by_host.values() if isinstance(v, dict))
+        total_ops = sum(float(v.get("ops", 0) or 0) for v in by_host.values() if isinstance(v, dict))
+        errors = int(total_v2.get("total_errors", 0) or 0)
+        if total_ops == 0 and total_v2.get("total_requests", 0):
+            total_ops = float(total_v2.get("total_requests", 0) or 0)
+            total_bytes = float(total_v2.get("total_bytes", 0.0) or 0.0)
+
+        ops_per_sec = (total_ops / dur_s) if dur_s > 0 else 0.0
+        mib_per_sec = ((total_bytes / mib_div) / dur_s) if dur_s > 0 else 0.0
+
+        weight_sum = 0
+        p50_sum = p90_sum = p99_sum = 0.0
+        req_by_cli = total_v2.get("requests_by_client") or {}
+        if isinstance(req_by_cli, dict):
+            for entries in req_by_cli.values():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    reqs = entry.get("single_sized_requests")
+                    if isinstance(reqs, dict) and reqs.get("requests", 0) > 0:
+                        w = int(reqs["requests"])
+                        weight_sum += w
+                        p50_sum += float(reqs.get("dur_median_millis", 0.0) or 0.0) * w
+                        p90_sum += float(reqs.get("dur_90_millis", 0.0) or 0.0) * w
+                        p99_sum += float(reqs.get("dur_99_millis", 0.0) or 0.0) * w
+        p50 = p50_sum / weight_sum if weight_sum > 0 else 0.0
+        p90 = p90_sum / weight_sum if weight_sum > 0 else 0.0
+        p99 = p99_sum / weight_sum if weight_sum > 0 else 0.0
+        measured = (errors == 0) and (ops_per_sec > 0 or mib_per_sec > 0)
+        note = f"{errors} warp errors" if errors > 0 else ""
+        return BenchmarkMetrics(ops_per_sec, mib_per_sec, p50, p90, p99, 0.0, rss, measured=measured, note=note)
+
+    ops_list = payload.get("operations")
+    if isinstance(ops_list, list) and ops_list:
+        mixed_stats = payload.get("mixed_server_stats") if payload.get("mixed") else None
+        if isinstance(mixed_stats, dict) and mixed_stats.get("measure_duration_millis", 0) > 0:
+            dur_s = float(mixed_stats["measure_duration_millis"]) / 1000.0
+            total_bytes = float(mixed_stats.get("bytes", 0.0) or 0.0)
+            total_ops = float(mixed_stats.get("ops", 0) or 0)
+            errors = int(mixed_stats.get("errors", 0) or 0)
+        else:
+            first_tp = ops_list[0].get("throughput", {}) if isinstance(ops_list[0], dict) else {}
+            dur_s = float(first_tp.get("measure_duration_millis", 0) or 0) / 1000.0
+            total_bytes = float(first_tp.get("bytes", 0.0) or 0.0)
+            total_ops = float(first_tp.get("ops", 0) or 0)
+            errors = int(ops_list[0].get("errors", 0) or first_tp.get("errors", 0) or 0)
+
+        ops_per_sec = (total_ops / dur_s) if dur_s > 0 else 0.0
+        mib_per_sec = ((total_bytes / mib_div) / dur_s) if dur_s > 0 else 0.0
+
+        weight_sum = 0
+        p50_sum = p90_sum = p99_sum = 0.0
+        for op_entry in ops_list:
+            if not isinstance(op_entry, dict) or op_entry.get("skipped"):
+                continue
+            reqs = op_entry.get("single_sized_requests")
+            if isinstance(reqs, dict) and reqs.get("requests", 0) > 0:
+                w = int(reqs["requests"])
+                weight_sum += w
+                p50_sum += float(reqs.get("dur_median_millis", 0.0) or 0.0) * w
+                p90_sum += float(reqs.get("dur_90_millis", 0.0) or 0.0) * w
+                p99_sum += float(reqs.get("dur_99_millis", 0.0) or 0.0) * w
+        p50 = p50_sum / weight_sum if weight_sum > 0 else 0.0
+        p90 = p90_sum / weight_sum if weight_sum > 0 else 0.0
+        p99 = p99_sum / weight_sum if weight_sum > 0 else 0.0
+        measured = (errors == 0) and (ops_per_sec > 0 or mib_per_sec > 0)
+        note = f"{errors} warp errors" if errors > 0 else ""
+        return BenchmarkMetrics(ops_per_sec, mib_per_sec, p50, p90, p99, 0.0, rss, measured=measured, note=note)
+
+    total = payload.get("total", payload)
+    tp = total.get("throughput", {}) if isinstance(total.get("throughput"), dict) else {}
+    ops_obj = total.get("operations", {}) if isinstance(total.get("operations"), dict) else {}
+    lat = total.get("latencies", {}) if isinstance(total.get("latencies"), dict) else {}
+    bps = float(tp.get("bytes_per_sec", total.get("throughput_bps", 0.0)) or 0.0)
+    mib_per_sec = bps / mib_div if bps > 0 else float(total.get("mib_per_sec", 0.0) or 0.0)
+    ops_per_sec = float(ops_obj.get("ops_per_sec", total.get("ops_per_sec", total.get("requests_per_sec", 0.0))) or 0.0)
+    p50 = float(lat.get("p50_ms", lat.get("median_ms", total.get("p50_ms", 0.0))) or 0.0)
+    p90 = float(lat.get("p90_ms", total.get("p90_ms", 0.0)) or 0.0)
+    p99 = float(lat.get("p99_ms", total.get("p99_ms", 0.0)) or 0.0)
+    p999 = float(lat.get("p999_ms", total.get("p999_ms", 0.0)) or 0.0)
+    measured = ops_per_sec > 0 or mib_per_sec > 0
+    return BenchmarkMetrics(ops_per_sec, mib_per_sec, p50, p90, p99, p999, rss, measured=measured)
+
+
+def run_warp_phase(
+    warp_bin: str,
+    host: str,
+    port: int,
+    bucket: str,
+    payload_size: int,
+    concurrency: int,
+    duration_sec: float,
+    mode: str,
+    access_key: str = DEFAULT_WARP_ACCESS_KEY,
+    secret_key: str = DEFAULT_WARP_SECRET_KEY,
+    server_pid: Optional[int] = None,
+    timeout_sec: float = 300.0,
+) -> BenchmarkMetrics:
+    """Execute one benchmark phase via MinIO `warp`, sampling server RSS and CPU."""
+    with tempfile.NamedTemporaryFile(prefix="warp_out_", suffix=".json", delete=False) as tf:
+        out_path = tf.name
+    with tempfile.NamedTemporaryFile(prefix="warp_err_", suffix=".log", delete=False) as ef:
+        err_path = ef.name
+    bench_prefix = out_path[:-5] + "_data"
+    cmd = build_warp_command(
+        warp_bin,
+        mode,
+        f"{host}:{port}",
+        access_key,
+        secret_key,
+        bucket,
+        concurrency,
+        duration_sec,
+        format_size_for_warp(payload_size),
+        benchdata_path=bench_prefix,
+    )
+    try:
+        with CpuSampler(server_pid) as cpu_sampler, PeakRssSampler(server_pid) as rss_sampler:
+            with open(out_path, "wb") as sink, open(err_path, "wb") as err_sink:
+                proc = subprocess.Popen(cmd, stdout=sink, stderr=err_sink)
+                try:
+                    rc = proc.wait(timeout=timeout_sec)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    return BenchmarkMetrics(0, 0, 0, 0, 0, 0, 0, measured=False, note="warp timed out")
+        with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+        with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+            err_raw = fh.read().strip()
+        m = parse_warp_json(raw, server_pid=server_pid)
+        if server_pid is not None:
+            for k, v in _rss_split_fields(server_pid, rss_sampler).items():
+                setattr(m, k, v)
+        m.server_cpu_s = cpu_sampler.server_cpu_s
+        m.client_cpu_s = cpu_sampler.client_cpu_s
+        m.system_cpu_s = cpu_sampler.system_cpu_s
+        m.server_cpu_pct = cpu_sampler.server_cpu_pct
+        m.client_cpu_pct = cpu_sampler.client_cpu_pct
+        m.system_cpu_pct = cpu_sampler.system_cpu_pct
+        if not m.measured:
+            err_tail = err_raw.splitlines()[-1].strip() if err_raw else ""
+            if rc != 0 and not m.note:
+                m.note = f"warp exited {rc}"
+            if err_tail:
+                m.note = f"{m.note}: {err_tail}" if m.note else err_tail
+        return m
+    finally:
+        for p in (out_path, err_path, bench_prefix + ".csv.zst", bench_prefix + ".profiles.zip"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def build_awanfs_server_argv(
     server_bin: str,
     port: int,
@@ -875,7 +1258,7 @@ def wait_for_port(host: str, port: int, timeout_sec: float = 10.0) -> bool:
     return False
 
 
-def start_logged(argv: List[str], log_path: str) -> subprocess.Popen:
+def start_logged(argv: List[str], log_path: str, env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
     """Starts `argv` with stdout and stderr appended to `log_path`.
 
     Never a pipe: a pipe nobody drains fills, and the child blocks on its next write. AwanFS
@@ -886,7 +1269,7 @@ def start_logged(argv: List[str], log_path: str) -> subprocess.Popen:
     """
     log = open(log_path, "ab")
     try:
-        return subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
+        return subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
     finally:
         log.close()  # the child holds its own handle
 
@@ -1257,11 +1640,31 @@ def run_workload_phase(
     payload_size: int,
     concurrency: int,
     duration_sec: float,
-    mode: str,  # "put", "get", or "range_get_4k"
+    mode: str,  # "put", "get", "mixed", or "range_get_4k"
     server_pid: Optional[int] = None,
     warmup_timeout_sec: float = WARMUP_TIMEOUT_SEC,
     unique_keys: bool = False,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
 ) -> BenchmarkMetrics:
+    resolved_driver = resolve_driver(driver, warp_bin=warp_bin)
+    if resolved_driver == "warp" and mode in ("put", "get", "mixed"):
+        assert warp_bin is not None
+        return run_warp_phase(
+            warp_bin,
+            host,
+            port,
+            bucket,
+            payload_size,
+            concurrency,
+            duration_sec,
+            mode,
+            access_key=access_key or DEFAULT_WARP_ACCESS_KEY,
+            secret_key=secret_key or DEFAULT_WARP_SECRET_KEY,
+            server_pid=server_pid,
+        )
     use_unique = unique_keys and mode == "put"
     payload = os.urandom(payload_size)
     phase_label = f"{mode} {payload_size}B c={concurrency}"
@@ -2032,11 +2435,25 @@ def run_server_suite(
     fallback_mpu_1g: bool = False,
     record_inflight: bool = False,
     large_key: str = "large_1gib.dat",
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
 ) -> Tuple[Dict[str, BenchmarkMetrics], Dict[int, BenchmarkMetrics]]:
     """Runs the standard Warp matrix against one live server instance."""
     results: Dict[str, BenchmarkMetrics] = {}
     conc_results: Dict[int, BenchmarkMetrics] = {}
     sweep_dur = 1.0 if fallback_mpu_1g else 1.5
+    phase_kw = (
+        {
+            "driver": driver,
+            "warp_bin": warp_bin,
+            "access_key": access_key,
+            "secret_key": secret_key,
+        }
+        if resolve_driver(driver, warp_bin=warp_bin) == "warp"
+        else {}
+    )
 
     def record(key: str, m: BenchmarkMetrics) -> None:
         if record_inflight:
@@ -2044,19 +2461,19 @@ def run_server_suite(
         results[key] = m
 
     print(f"  [1/10] {label}: Running 64 KiB PUT phase ({dur_sec}s, {concurrent} workers)...")
-    record("put_64k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "put", server_pid))
+    record("put_64k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "put", server_pid, **phase_kw))
 
     print(f"  [2/10] {label}: Running 64 KiB GET phase ({dur_sec}s, {concurrent} workers)...")
-    record("get_64k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "get", server_pid))
+    record("get_64k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "get", server_pid, **phase_kw))
 
     print(f"  [3/10] {label}: Running 64 KiB Range GET (bytes=0-4095, 206 Partial Content) phase ({dur_sec}s, {concurrent} workers)...")
     record("range_get_4k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "range_get_4k", server_pid))
 
     print(f"  [4/10] {label}: Running 1 MiB PUT phase ({dur_sec}s, {min(concurrent, 32)} workers)...")
-    record("put_1m", run_workload_phase(host, port, bucket, 1024 * 1024, min(concurrent, 32), dur_sec, "put", server_pid))
+    record("put_1m", run_workload_phase(host, port, bucket, 1024 * 1024, min(concurrent, 32), dur_sec, "put", server_pid, **phase_kw))
 
     print(f"  [5/10] {label}: Running 1 MiB GET phase ({dur_sec}s, {min(concurrent, 32)} workers)...")
-    record("get_1m", run_workload_phase(host, port, bucket, 1024 * 1024, min(concurrent, 32), dur_sec, "get", server_pid))
+    record("get_1m", run_workload_phase(host, port, bucket, 1024 * 1024, min(concurrent, 32), dur_sec, "get", server_pid, **phase_kw))
 
     if skip_mpu_1m:
         pass  # measured on its own server by the caller (#111: AwanFS runs it with --allow-small-parts)
@@ -2068,14 +2485,14 @@ def run_server_suite(
         record("mpu_1m", run_multipart_upload_duration_phase(host, port, bucket, 256 * 1024, 4, 16, dur_sec, server_pid))
 
     print(f"  {label}: Running 64 KiB Mixed (80% GET / 20% PUT) phase ({dur_sec}s, {concurrent} workers)...")
-    record("mixed_64k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "mixed", server_pid))
+    record("mixed_64k", run_workload_phase(host, port, bucket, 64 * 1024, concurrent, dur_sec, "mixed", server_pid, **phase_kw))
 
     print(f"  {label}: Running 1 MiB Mixed (80% GET / 20% PUT) phase ({dur_sec}s, {min(concurrent, 32)} workers)...")
-    record("mixed_1m", run_workload_phase(host, port, bucket, 1024 * 1024, min(concurrent, 32), dur_sec, "mixed", server_pid))
+    record("mixed_1m", run_workload_phase(host, port, bucket, 1024 * 1024, min(concurrent, 32), dur_sec, "mixed", server_pid, **phase_kw))
 
     print(f"  {label}: Running Concurrency Scaling Sweep (64 KiB Mixed 80/20, C in [8, 32, 64, 128])...")
     for c in [8, 32, 64, 128]:
-        conc_results[c] = run_workload_phase(host, port, bucket, 64 * 1024, c, sweep_dur, "mixed", server_pid)
+        conc_results[c] = run_workload_phase(host, port, bucket, 64 * 1024, c, sweep_dur, "mixed", server_pid, **phase_kw)
 
     # 1 GiB and 10 GiB are separate requests (#57): bench-full asks for 1GiB without 10GiB.
     size_set = {x.strip() for x in sizes.split(",") if x.strip()}
@@ -2107,28 +2524,34 @@ def run_awanfs_round(
     args,
     dur_sec: float,
     srv_mask: Optional[int] = None,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
 ) -> Tuple[Dict[str, BenchmarkMetrics], Dict[int, BenchmarkMetrics]]:
     if srv_mask is None:
         srv_mask, _ = affinity_masks()
+    resolved_driver = resolve_driver(driver, warp_bin=warp_bin)
     host = "127.0.0.1"
     bucket = "warp-bench-bucket"
     s3_data_dir = tempfile.mkdtemp(prefix="s3_server_bench_")
     port = get_free_port()
     server_log = os.path.join(tempfile.gettempdir(), f"awanfs_bench_{port}.log")
+    srv_env = None
+    ak = sk = None
+    if resolved_driver == "warp":
+        ak, sk = DEFAULT_WARP_ACCESS_KEY, DEFAULT_WARP_SECRET_KEY
+        srv_env = dict(os.environ, AWANFS_ACCESS_KEY=ak, AWANFS_SECRET_KEY=sk)
     server_proc = start_logged(
         build_awanfs_server_argv(server_bin, port, s3_data_dir),
         server_log,
+        env=srv_env,
     )
     print(f"AwanFS log: {server_log}", flush=True)
     set_affinity_mask(server_proc.pid, srv_mask)
     wait_for_port(host, port)
     time.sleep(0.5)
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=5.0)
-        conn.request("PUT", f"/{bucket}")
-        conn.getresponse().read()
-        conn.close()
-        print(f"Executing HTTP/1.1 keep-alive Warp benchmark against S3 Storage Server (--release) on {host}:{port}...")
+        ensure_bucket_http(host, port, bucket, auth=(ak, sk) if ak and sk else None)
+        print(f"Executing {resolved_driver} benchmark against S3 Storage Server (--release) on {host}:{port}...")
         results, conc = run_server_suite(
             "AwanFS",
             host,
@@ -2141,6 +2564,10 @@ def run_awanfs_round(
             skip_mpu_1m=True,
             record_inflight=True,
             large_key="large_1gib_model.safetensors",
+            driver=resolved_driver,
+            warp_bin=warp_bin,
+            access_key=ak,
+            secret_key=sk,
         )
     finally:
         server_proc.terminate()
@@ -2161,9 +2588,12 @@ def run_minio_or_fallback_round(
     args,
     dur_sec: float,
     srv_mask: Optional[int] = None,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
 ) -> Tuple[Dict[str, BenchmarkMetrics], Dict[int, BenchmarkMetrics], str, str]:
     if srv_mask is None:
         srv_mask, _ = affinity_masks()
+    resolved_driver = resolve_driver(driver, warp_bin=warp_bin)
     host = "127.0.0.1"
     bucket = "warp-bench-bucket"
     if minio_bin and mc_bin:
@@ -2205,6 +2635,10 @@ def run_minio_or_fallback_round(
                 dur_sec,
                 mpu_1m_spec_limit=True,
                 large_key="large_1gib_minio.dat",
+                driver=resolved_driver,
+                warp_bin=warp_bin,
+                access_key="minioadmin",
+                secret_key="minioadmin",
             )
             return res, conc, baseline_server_label, minio_status
         finally:
@@ -2232,6 +2666,10 @@ def run_minio_or_fallback_round(
             args.concurrent,
             min(dur_sec, 2.5),
             fallback_mpu_1g=True,
+            driver=resolved_driver,
+            warp_bin=warp_bin,
+            access_key=DEFAULT_WARP_ACCESS_KEY,
+            secret_key=DEFAULT_WARP_SECRET_KEY,
         )
         return res, conc, baseline_server_label, "not measured"
     finally:
@@ -2246,9 +2684,12 @@ def run_rustfs_round(
     args,
     dur_sec: float,
     srv_mask: Optional[int] = None,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
 ) -> Tuple[Dict[str, BenchmarkMetrics], Dict[int, BenchmarkMetrics], str]:
     if srv_mask is None:
         srv_mask, _ = affinity_masks()
+    resolved_driver = resolve_driver(driver, warp_bin=warp_bin)
     host = "127.0.0.1"
     bucket = "warp-bench-bucket"
     print(f"Executing identical workload against real RustFS ({rustfs_bin})...")
@@ -2285,6 +2726,10 @@ def run_rustfs_round(
             dur_sec,
             mpu_1m_spec_limit=True,
             large_key="large_1gib_rustfs.dat",
+            driver=resolved_driver,
+            warp_bin=warp_bin,
+            access_key="rustfsadmin",
+            secret_key="rustfsadmin",
         )
         return res, conc, rustfs_status
     finally:
@@ -2300,14 +2745,21 @@ def main():
     parser.add_argument("--duration", type=str, default="3s", help="Duration per phase (e.g. 3s or 5s)")
     parser.add_argument("--runs", type=int, default=1, help="Number of rounds per server (reports median and min..max RSS spread)")
     parser.add_argument("--rss-ceiling-mib", type=float, default=None, help="Fail if AwanFS median peak RSS exceeds this ceiling (MiB)")
+    parser.add_argument("--driver", choices=("auto", "warp", "python"), default="auto", help="Load generator driver (default: auto)")
+    parser.add_argument("--warp-bin", default=None, help="Path to MinIO warp binary")
     parser.add_argument("--output", type=str, default="measurements/s3_warp_minio_vs_awan.md", help="Report path")
     args = parser.parse_args()
 
     if args.runs < 1:
         parser.error("--runs must be >= 1")
 
+    warp_bin = find_warp_binary(args.warp_bin)
+    resolved_driver = resolve_driver(args.driver, warp_bin=warp_bin)
+
     dur_sec = float(args.duration.rstrip("s"))
-    cmd = f"python benchmarks/run_warp_benchmark.py --sizes {args.sizes} --concurrent {args.concurrent} --duration {args.duration} --runs {args.runs}"
+    cmd = f"python benchmarks/run_warp_benchmark.py --sizes {args.sizes} --concurrent {args.concurrent} --duration {args.duration} --runs {args.runs} --driver {resolved_driver}"
+    if warp_bin and resolved_driver == "warp":
+        cmd += f" --warp-bin {warp_bin}"
     if args.rss_ceiling_mib is not None:
         cmd += f" --rss-ceiling-mib {args.rss_ceiling_mib}"
     cmd += f" --output {args.output}"
@@ -2348,17 +2800,21 @@ def main():
         order = ("awanfs", "minio") if r_idx % 2 == 0 else ("minio", "awanfs")
         for target in order:
             if target == "awanfs":
-                res, conc = run_awanfs_round(server_bin, args, dur_sec, srv_mask=srv_mask)
+                res, conc = run_awanfs_round(
+                    server_bin, args, dur_sec, srv_mask=srv_mask, driver=resolved_driver, warp_bin=warp_bin
+                )
                 awan_rounds.append(res)
                 awan_conc_rounds.append(conc)
             else:
                 res, conc, baseline_server_label, minio_status = run_minio_or_fallback_round(
-                    minio_bin, mc_bin, args, dur_sec, srv_mask=srv_mask
+                    minio_bin, mc_bin, args, dur_sec, srv_mask=srv_mask, driver=resolved_driver, warp_bin=warp_bin
                 )
                 baseline_rounds.append(res)
                 minio_conc_rounds.append(conc)
         if rustfs_bin and mc_bin:
-            res, conc, rustfs_status = run_rustfs_round(rustfs_bin, mc_bin, args, dur_sec, srv_mask=srv_mask)
+            res, conc, rustfs_status = run_rustfs_round(
+                rustfs_bin, mc_bin, args, dur_sec, srv_mask=srv_mask, driver=resolved_driver, warp_bin=warp_bin
+            )
             rustfs_rounds.append(res)
             rustfs_conc_rounds.append(conc)
 

@@ -279,12 +279,33 @@ def build_commits(
     return built
 
 
-def measure_one_get_64k(start_fn: Callable[[], Tuple[object, int, str]], duration: float) -> Tuple[float, float, Optional[float]]:
+def measure_one_get_64k(
+    start_fn: Callable[[], Tuple[object, int, str]],
+    duration: float,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Tuple[float, float, Optional[float]]:
     """Run only `ratio_check.WORKLOADS['get_64k']` against one server instance and clean up."""
     size, conc, mode = rc.WORKLOADS[WORKLOAD_NAME]
     proc, port, data = start_fn()
     try:
-        mib_val, cpu_val = rc._measure_phase(proc, port, size, conc, duration, mode)
+        if rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp":
+            mib_val, cpu_val = rc._measure_phase(
+                proc,
+                port,
+                size,
+                conc,
+                duration,
+                mode,
+                driver="warp",
+                warp_bin=warp_bin,
+                access_key=access_key,
+                secret_key=secret_key,
+            )
+        else:
+            mib_val, cpu_val = rc._measure_phase(proc, port, size, conc, duration, mode)
         peak = rc.get_process_peak_rss_mb(proc.pid)
         return float(mib_val), float(peak), cpu_val
     finally:
@@ -302,10 +323,13 @@ def measure_bisect(
     mc_bin: str,
     rounds: int = DEFAULT_ROUNDS,
     duration: float = DEFAULT_DURATION,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
 ) -> Tuple[List[BuildSummary], List[Dict[str, object]]]:
     """Measure every build and MinIO for `rounds` rounds in rotating order."""
     if not builds:
         raise ValueError("at least one build is required")
+    resolved_driver = rwb.resolve_driver(driver, warp_bin=warp_bin)
     participants: List[Tuple[str, str, Optional[BuiltCommit]]] = [
         ("build", b.commit, b) for b in builds
     ] + [("minio", "minio", None)]
@@ -327,21 +351,40 @@ def measure_bisect(
         round_build_mibs: Dict[str, float] = {}
         round_minio_mib = 0.0
 
+        phase_kw = (
+            {
+                "driver": "warp",
+                "warp_bin": warp_bin,
+                "access_key": "minioadmin",
+                "secret_key": "minioadmin",
+            }
+            if resolved_driver == "warp"
+            else {}
+        )
+
         for kind, label, built in order:
             print(f"  round {r_idx + 1}/{rounds}: {label}", flush=True)
             if kind == "minio":
                 mib_val, _peak, _cpu = measure_one_get_64k(
                     lambda: rc.start_minio(minio_bin, mc_bin),
                     duration,
+                    **phase_kw,
                 )
                 if mib_val <= 0.0:
                     raise RuntimeError(f"MinIO moved no bytes in round {r_idx + 1} ({mib_val})")
                 round_minio_mib = mib_val
             else:
                 assert built is not None
+                if resolved_driver == "warp":
+                    def start_fn(bp=built.bin_path):
+                        return rc.start_awanfs(bp, auth=("minioadmin", "minioadmin"))
+                else:
+                    def start_fn(bp=built.bin_path):
+                        return rc.start_awanfs(bp)
                 mib_val, _peak, _cpu = measure_one_get_64k(
-                    lambda bp=built.bin_path: rc.start_awanfs(bp),
+                    start_fn,
                     duration,
+                    **phase_kw,
                 )
                 if mib_val <= 0.0:
                     raise RuntimeError(f"AwanFS {label} moved no bytes in round {r_idx + 1} ({mib_val})")
@@ -467,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--duration", type=float, default=DEFAULT_DURATION, help="Seconds per get_64k phase (default 3.0)")
     ap.add_argument("--work-dir", default=None, help="Temp directory for git worktrees and build artifacts (defaults to RUNNER_TEMP)")
     ap.add_argument("--repo-root", default=ROOT, help="Git repository root")
+    ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto", help="Load generator driver (default: auto)")
+    ap.add_argument("--warp-bin", default=None, help="Path to MinIO warp binary")
     ap.add_argument("--output", "--report", dest="output", help="Write the markdown report here")
     ap.add_argument("--results", help="Write JSON results here")
     ap.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID") or None, help="CI run id for the report")
@@ -487,6 +532,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if a.duration <= 0:
         print("duration must be > 0", file=sys.stderr)
         return 1
+
+    warp_bin = rwb.find_warp_binary(a.warp_bin)
+    try:
+        resolved_driver = rwb.resolve_driver(a.driver, warp_bin=warp_bin)
+    except RuntimeError as e:
+        print(f"driver setup failed: {e}", file=sys.stderr)
+        return 2
 
     minio_bin, mc_bin = a.minio_bin, a.mc_bin
     if not minio_bin or not mc_bin:
@@ -522,13 +574,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
 
         try:
-            summaries, rounds_data = measure_bisect(
-                builds,
-                minio_bin=minio_bin,
-                mc_bin=mc_bin,
-                rounds=a.rounds,
-                duration=a.duration,
-            )
+            if resolved_driver == "warp":
+                summaries, rounds_data = measure_bisect(
+                    builds,
+                    minio_bin=minio_bin,
+                    mc_bin=mc_bin,
+                    rounds=a.rounds,
+                    duration=a.duration,
+                    driver="warp",
+                    warp_bin=warp_bin,
+                )
+            else:
+                summaries, rounds_data = measure_bisect(
+                    builds,
+                    minio_bin=minio_bin,
+                    mc_bin=mc_bin,
+                    rounds=a.rounds,
+                    duration=a.duration,
+                )
         except RuntimeError as e:
             print(f"measurement failed: {e}", file=sys.stderr)
             return 2

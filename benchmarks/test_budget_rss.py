@@ -439,5 +439,12 @@ class WindowsAndReportSplitTests(unittest.TestCase):
         self.assertIn("ceiling of 456.0 MiB", win_md)
 
 
+class BudgetRssWarpFlags568Tests(unittest.TestCase):
+    def test_parser_accepts_driver_and_warp_bin(self):
+        a = br.build_parser().parse_args(["--server-bin", "/tmp/awanfs", "--driver", "warp", "--warp-bin", "/tmp/warp"])
+        self.assertEqual(a.driver, "warp")
+        self.assertEqual(a.warp_bin, "/tmp/warp")
+
+
 if __name__ == "__main__":
     unittest.main()

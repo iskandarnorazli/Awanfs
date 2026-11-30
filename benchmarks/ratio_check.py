@@ -250,22 +250,23 @@ def wait_port(port: int, timeout: float = 20.0) -> bool:
     return False
 
 
-def start_awanfs(server_bin: str) -> Tuple[subprocess.Popen, int, str]:
+def start_awanfs(server_bin: str, auth: Optional[Tuple[str, str]] = None) -> Tuple[subprocess.Popen, int, str]:
     data = tempfile.mkdtemp(prefix="ratio_awanfs_")
     port = get_free_port()
-    proc = subprocess.Popen([server_bin, "--port", str(port), "--data-dir", data, "--allow-anonymous"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    argv = [server_bin, "--port", str(port), "--data-dir", data]
+    env = None
+    if auth is not None:
+        env = dict(os.environ, AWANFS_ACCESS_KEY=auth[0], AWANFS_SECRET_KEY=auth[1])
+    else:
+        argv.append("--allow-anonymous")
+    proc = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if can_pin():
         srv_mask, _ = affinity_masks()
         set_affinity_mask(proc.pid, srv_mask)
     if not wait_port(port):
         proc.kill()
         raise RuntimeError("awanfs did not start")
-    import http.client
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-    conn.request("PUT", f"/{BUCKET}")
-    conn.getresponse().read()
-    conn.close()
+    rwb.ensure_bucket_http("127.0.0.1", port, BUCKET, auth=auth)
     return proc, port, data
 
 
@@ -310,6 +311,10 @@ def _measure_phase(
     conc: int,
     duration: float,
     mode: str,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
 ) -> Tuple[float, Optional[float]]:
     """Run one workload phase and return `(mib_per_sec, cpu_s_per_1k_ops)`."""
     caller_thread = threading.current_thread()
@@ -324,10 +329,27 @@ def _measure_phase(
             return ct if ct is not None else (0.0, 0.0)
         return orig_cpu_fn(pid)
 
+    use_warp = rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp"
     cpu_before = None if use_hook else _proc_cpu_seconds_if_running(proc)
     rwb.get_process_cpu_times = hooked_cpu
     try:
-        metrics = run_workload_phase("127.0.0.1", port, BUCKET, size, conc, duration, mode, proc.pid)
+        if use_warp:
+            metrics = run_workload_phase(
+                "127.0.0.1",
+                port,
+                BUCKET,
+                size,
+                conc,
+                duration,
+                mode,
+                proc.pid,
+                driver="warp",
+                warp_bin=warp_bin,
+                access_key=access_key,
+                secret_key=secret_key,
+            )
+        else:
+            metrics = run_workload_phase("127.0.0.1", port, BUCKET, size, conc, duration, mode, proc.pid)
     finally:
         rwb.get_process_cpu_times = orig_cpu_fn
     cpu_after = None if use_hook else _proc_cpu_seconds_if_running(proc)
@@ -346,14 +368,36 @@ def _measure_phase(
     return metrics.mib_per_sec, cpu_seconds_per_1k_ops(cpu_before, cpu_after, ops)
 
 
-def measure_run(start, duration: float) -> Tuple[Dict[str, float], float, Dict[str, Optional[float]]]:
+def measure_run(
+    start,
+    duration: float,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Tuple[Dict[str, float], float, Dict[str, Optional[float]]]:
     """MiB/s per workload, server peak RSS in MiB, and server CPU s / 1k ops per workload."""
+    use_warp = rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp"
     proc, port, data = start()
     try:
         mib: Dict[str, float] = {}
         cpu_per_1k: Dict[str, Optional[float]] = {}
         for name, (size, conc, mode) in WORKLOADS.items():
-            m_val, c_val = _measure_phase(proc, port, size, conc, duration, mode)
+            if use_warp:
+                m_val, c_val = _measure_phase(
+                    proc,
+                    port,
+                    size,
+                    conc,
+                    duration,
+                    mode,
+                    driver="warp",
+                    warp_bin=warp_bin,
+                    access_key=access_key,
+                    secret_key=secret_key,
+                )
+            else:
+                m_val, c_val = _measure_phase(proc, port, size, conc, duration, mode)
             mib[name] = m_val
             cpu_per_1k[name] = c_val
         return mib, get_process_peak_rss_mb(proc.pid), cpu_per_1k
@@ -366,9 +410,26 @@ def measure_run(start, duration: float) -> Tuple[Dict[str, float], float, Dict[s
         shutil.rmtree(data, ignore_errors=True)
 
 
-def measure(start, duration: float) -> Tuple[Dict[str, float], float]:
+def measure(
+    start,
+    duration: float,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Tuple[Dict[str, float], float]:
     """MiB/s per workload, and the server's peak RSS in MiB after all of them (0 if unknown)."""
-    mib, peak, _ = measure_run(start, duration)
+    if rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp":
+        mib, peak, _ = measure_run(
+            start,
+            duration,
+            driver="warp",
+            warp_bin=warp_bin,
+            access_key=access_key,
+            secret_key=secret_key,
+        )
+    else:
+        mib, peak, _ = measure_run(start, duration)
     return mib, peak
 
 
@@ -380,9 +441,18 @@ def main(argv=None) -> int:
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--duration", type=float, default=3.0)
     ap.add_argument("--baseline", default=os.path.join(os.path.dirname(__file__), "ratio_baseline.json"))
+    ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto")
+    ap.add_argument("--warp-bin", default=None)
     ap.add_argument("--report", help="write the markdown report here")
     a = ap.parse_args(argv)
     cmd = "python benchmarks/ratio_check.py " + " ".join(argv if argv is not None else sys.argv[1:])
+
+    warp_bin = rwb.find_warp_binary(a.warp_bin)
+    try:
+        resolved_driver = rwb.resolve_driver(a.driver, warp_bin=warp_bin)
+    except RuntimeError as e:
+        print(f"setup failed: {e}")
+        return 2
 
     try:
         import psutil  # type: ignore  # noqa: F401
@@ -400,14 +470,29 @@ def main(argv=None) -> int:
     awanfs_cpu: Dict[str, List[Optional[float]]] = {n: [] for n in WORKLOADS}
     minio_cpu: Dict[str, List[Optional[float]]] = {n: [] for n in WORKLOADS}
     rss: Dict[str, List[float]] = {"awanfs": [], "minio": []}
-    starters = [("awanfs", lambda: start_awanfs(a.server_bin), awanfs, awanfs_cpu),
-                ("minio", lambda: start_minio(a.minio_bin, a.mc_bin), minio, minio_cpu)]
+    if resolved_driver == "warp":
+        ak, sk = rwb.DEFAULT_WARP_ACCESS_KEY, rwb.DEFAULT_WARP_SECRET_KEY
+        starters = [
+            ("awanfs", lambda: start_awanfs(a.server_bin, auth=(ak, sk)), awanfs, awanfs_cpu),
+            ("minio", lambda: start_minio(a.minio_bin, a.mc_bin), minio, minio_cpu),
+        ]
+    else:
+        ak = sk = None
+        starters = [
+            ("awanfs", lambda: start_awanfs(a.server_bin), awanfs, awanfs_cpu),
+            ("minio", lambda: start_minio(a.minio_bin, a.mc_bin), minio, minio_cpu),
+        ]
     try:
         for run in range(a.runs):
             order = starters if run % 2 == 0 else starters[::-1]
             for label, start, sink, cpu_sink in order:
                 print(f"run {run + 1}/{a.runs}: {label}", flush=True)
-                results, peak, cpu_results = measure_run(start, a.duration)
+                if resolved_driver == "warp":
+                    results, peak, cpu_results = measure_run(
+                        start, a.duration, driver="warp", warp_bin=warp_bin, access_key=ak, secret_key=sk
+                    )
+                else:
+                    results, peak, cpu_results = measure_run(start, a.duration)
                 for name, mib in results.items():
                     sink[name].append(mib)
                 for name, cpu_val in cpu_results.items():

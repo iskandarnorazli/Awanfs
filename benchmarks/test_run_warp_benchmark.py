@@ -1111,5 +1111,41 @@ class LargeFixedVolumePhaseTests(unittest.TestCase):
         self.assertIn("404", get_m.note, get_m.note)
 
 
+class WarpDriver568Tests(unittest.TestCase):
+    def test_resolve_driver_and_build_warp_command(self):
+        import run_warp_benchmark as r
+
+        self.assertEqual(r.resolve_driver("auto", warp_bin="/tmp/warp"), "warp")
+        self.assertEqual(r.resolve_driver("auto", warp_bin=None), "python")
+        self.assertEqual(r.resolve_driver("python", warp_bin="/tmp/warp"), "python")
+        with self.assertRaises(RuntimeError):
+            r.resolve_driver("warp", warp_bin=None)
+
+        cmd = r.build_warp_command(
+            "/tmp/warp", "mixed", "127.0.0.1:9000", "ak", "sk", "bkt", 16, 3.0, "64KiB"
+        )
+        self.assertEqual(cmd[:2], ["/tmp/warp", "mixed"])
+        self.assertEqual(cmd[cmd.index("--get-distrib") + 1], "80")
+        self.assertEqual(cmd[cmd.index("--put-distrib") + 1], "20")
+
+    def test_parse_warp_json_and_dispatch_from_run_workload_phase(self):
+        from unittest import mock
+        import run_warp_benchmark as r
+
+        sample_json = '{"v":2,"total":{"throughput_by_host":{"h1":{"bytes":134217728,"ops":2048,"measure_duration_millis":2000}},"total_errors":0,"requests_by_client":{"c1":[{"single_sized_requests":{"requests":2048,"dur_median_millis":1.5,"dur_99_millis":4.0}}]}}}'
+        parsed = r.parse_warp_json(sample_json)
+        self.assertTrue(parsed.measured)
+        self.assertAlmostEqual(parsed.ops_per_sec, 1024.0)
+        self.assertAlmostEqual(parsed.mib_per_sec, 64.0)
+
+        with mock.patch.object(r, "run_warp_phase", return_value=parsed) as m_warp:
+            out = r.run_workload_phase(
+                "127.0.0.1", 9000, "bkt", 64 * 1024, 16, 2.0, "get",
+                driver="warp", warp_bin="/tmp/warp", access_key="ak", secret_key="sk",
+            )
+        m_warp.assert_called_once()
+        self.assertAlmostEqual(out.mib_per_sec, 64.0)
+
+
 if __name__ == "__main__":
     unittest.main()
