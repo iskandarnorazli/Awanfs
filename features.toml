@@ -2537,3 +2537,16 @@ test = [
   "server/tests/reactor_hardening_test.rs::max_connections_failed_tls_handshakes_do_not_leak_permits",
   "server/tests/reactor_hardening_test.rs::max_connections_zero_allows_fifty_idle_connections",
 ]
+
+[[setting]]
+id = "allow-ssec-over-http"
+flags = ["--allow-ssec-over-http"]
+env = ["AWANFS_ALLOW_SSEC_OVER_HTTP"]
+default = "off"
+feature = "encryption"
+what = "allow SSE-C customer-provided key headers over plain HTTP (for a TLS-terminating proxy or conformance suites)"
+test = [
+  "server/tests/sse_c_test.rs::ssec_over_plain_http_is_refused_by_default",
+  "server/tests/sse_c_test.rs::ssec_over_plain_http_works_when_explicitly_allowed",
+  "server/tests/sse_c_test.rs::ssec_over_tls_works_without_plain_http_switch",
+]

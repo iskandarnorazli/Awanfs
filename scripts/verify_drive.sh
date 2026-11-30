@@ -511,30 +511,42 @@ TOML
     grep -q AccessDenied "$EVID/del-acl-denied.err" &&
     AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api delete-bucket --bucket verify-del-acl
   ); }
-j_encryption() { local upid p1 p2 k1 k2;
+j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" ok=0;
   k1="pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=" && k2="6b+WOZ1T3cqZMxgThRcXAQBrS5mXKdDUphvpxptl9/4=" &&
   S3 create-bucket --bucket verify-ssec &&
   echo "sse-c secret payload" >"$EVID/ssec.bin" &&
-  S3 put-object --bucket verify-ssec --key secret --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" >"$EVID/ssec-put.json" &&
-  grep -q '"SSECustomerAlgorithm": "AES256"' "$EVID/ssec-put.json" &&
-  ! S3 get-object --bucket verify-ssec --key secret "$EVID/ssec-nokey.out" 2>"$EVID/ssec-nokey.err" &&
-  ! S3 head-object --bucket verify-ssec --key secret 2>/dev/null &&
-  ! S3 get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-badkey.out" 2>/dev/null &&
-  S3 get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec.out" >"$EVID/ssec-get.json" &&
-  same "$EVID/ssec.bin" "$EVID/ssec.out" &&
-  S3 get-object --bucket verify-ssec --key secret --range "bytes=6-11" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-range.out" >/dev/null &&
-  grep -qx "secret" "$EVID/ssec-range.out" &&
-  S3 copy-object --bucket verify-ssec --key rotated --copy-source "verify-ssec/secret" --copy-source-sse-customer-algorithm AES256 --copy-source-sse-customer-key "$k1" --copy-source-sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" >/dev/null &&
-  S3 get-object --bucket verify-ssec --key rotated --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-rot.out" >/dev/null &&
-  same "$EVID/ssec.bin" "$EVID/ssec-rot.out" &&
-  upid=$(S3 create-multipart-upload --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query UploadId --output text) &&
-  head -c 5242880 /dev/urandom >"$EVID/ssec-p1.bin" &&
-  p1=$(S3 upload-part --bucket verify-ssec --key mp-ssec --part-number 1 --upload-id "$upid" --body "$EVID/ssec-p1.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
-  p2=$(S3 upload-part --bucket verify-ssec --key mp-ssec --part-number 2 --upload-id "$upid" --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
-  S3 complete-multipart-upload --bucket verify-ssec --key mp-ssec --upload-id "$upid" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$p1},{\"PartNumber\":2,\"ETag\":$p2}]}" >/dev/null &&
-  S3 get-object --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-mp.out" >/dev/null &&
-  cat "$EVID/ssec-p1.bin" "$EVID/ssec.bin" >"$EVID/ssec-mp.want" &&
-  same "$EVID/ssec-mp.want" "$EVID/ssec-mp.out"; }
+  ! S3 put-object --bucket verify-ssec --key plain-denied --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" 2>"$EVID/ssec-plain-denied.err" &&
+  grep -q InvalidRequest "$EVID/ssec-plain-denied.err" &&
+  ssec_dir="$(mktemp -d)" &&
+  ssec_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  ssec_url="http://127.0.0.1:$ssec_port" &&
+  (
+    trap '[ -n "${ssec_pid:-}" ] && kill "$ssec_pid" 2>/dev/null; wait "${ssec_pid:-}" 2>/dev/null; rm -rf "$ssec_dir"' EXIT
+    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" AWANFS_ALLOW_SSEC_OVER_HTTP=1 "$BIN" --port "$ssec_port" --data-dir "$ssec_dir" >>"$EVID/ssec-server.log" 2>&1 & ssec_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$ssec_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done &&
+    [ "$ok" -eq 1 ] &&
+    aws --endpoint-url "$ssec_url" s3api create-bucket --bucket verify-ssec &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key secret --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" >"$EVID/ssec-put.json" &&
+    grep -q '"SSECustomerAlgorithm": "AES256"' "$EVID/ssec-put.json" &&
+    ! aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret "$EVID/ssec-nokey.out" 2>"$EVID/ssec-nokey.err" &&
+    ! aws --endpoint-url "$ssec_url" s3api head-object --bucket verify-ssec --key secret 2>/dev/null &&
+    ! aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-badkey.out" 2>/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec.out" >"$EVID/ssec-get.json" &&
+    same "$EVID/ssec.bin" "$EVID/ssec.out" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret --range "bytes=6-11" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-range.out" >/dev/null &&
+    grep -qx "secret" "$EVID/ssec-range.out" &&
+    aws --endpoint-url "$ssec_url" s3api copy-object --bucket verify-ssec --key rotated --copy-source "verify-ssec/secret" --copy-source-sse-customer-algorithm AES256 --copy-source-sse-customer-key "$k1" --copy-source-sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" >/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key rotated --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-rot.out" >/dev/null &&
+    same "$EVID/ssec.bin" "$EVID/ssec-rot.out" &&
+    upid=$(aws --endpoint-url "$ssec_url" s3api create-multipart-upload --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query UploadId --output text) &&
+    head -c 5242880 /dev/urandom >"$EVID/ssec-p1.bin" &&
+    p1=$(aws --endpoint-url "$ssec_url" s3api upload-part --bucket verify-ssec --key mp-ssec --part-number 1 --upload-id "$upid" --body "$EVID/ssec-p1.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
+    p2=$(aws --endpoint-url "$ssec_url" s3api upload-part --bucket verify-ssec --key mp-ssec --part-number 2 --upload-id "$upid" --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
+    aws --endpoint-url "$ssec_url" s3api complete-multipart-upload --bucket verify-ssec --key mp-ssec --upload-id "$upid" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$p1},{\"PartNumber\":2,\"ETag\":$p2}]}" >/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-mp.out" >/dev/null &&
+    cat "$EVID/ssec-p1.bin" "$EVID/ssec.bin" >"$EVID/ssec-mp.want" &&
+    same "$EVID/ssec-mp.want" "$EVID/ssec-mp.out"
+  ); }
 
 # Refuse to run a journey whose && chain is split by a `local x;` (see the note above md5q).
 masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:]]+local [^;]*;|&& *local ' || true)
