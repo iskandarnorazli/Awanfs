@@ -2335,5 +2335,153 @@ class PostMortemMatrixTests(unittest.TestCase):
         self.assertNotIn("| RustFS | seq-write |", md)
 
 
+class TestWarpDriverSupport559(unittest.TestCase):
+    def test_build_warp_command_put_get_and_mixed_70_30(self):
+        put_cmd = cs.build_warp_command(
+            warp_bin="/tmp/warp",
+            op="put",
+            host_port="127.0.0.1:9000",
+            access_key="ak",
+            secret_key="sk",
+            bucket="bkt",
+            concurrent=64,
+            duration_sec=3.0,
+            obj_size="4KiB",
+            benchdata_path="/tmp/bdata",
+        )
+        self.assertEqual(put_cmd[:2], ["/tmp/warp", "put"])
+        self.assertIn("--noclear", put_cmd)
+        self.assertIn("--json", put_cmd)
+        self.assertIn("4KiB", put_cmd)
+        self.assertIn("64", put_cmd)
+
+        mix_cmd = cs.build_warp_command(
+            warp_bin="warp",
+            op="mixed",
+            host_port="127.0.0.1:9001",
+            access_key="ak",
+            secret_key="sk",
+            bucket="bkt",
+            concurrent=256,
+            duration_sec=5.0,
+            obj_size="64KiB",
+            objects=100000,
+            get_distrib=70,
+            put_distrib=30,
+        )
+        self.assertEqual(mix_cmd[:2], ["warp", "mixed"])
+        self.assertEqual(mix_cmd[mix_cmd.index("--objects") + 1], "100000")
+        self.assertEqual(mix_cmd[mix_cmd.index("--get-distrib") + 1], "70")
+        self.assertEqual(mix_cmd[mix_cmd.index("--put-distrib") + 1], "30")
+
+    def test_parse_warp_json_realtime_aggregated_and_errors(self):
+        rt = '{"v":2,"total":{"throughput_by_host":{"h1":{"bytes":41943040,"ops":10240,"measure_duration_millis":2000}},"total_errors":0,"requests_by_client":{"c1":[{"single_sized_requests":{"requests":10240,"dur_median_millis":1.2,"dur_99_millis":4.5}}]}}}'
+        pt = cs.parse_warp_json(rt)
+        self.assertTrue(pt.measured)
+        self.assertAlmostEqual(pt.ops_per_sec, 5120.0)
+        self.assertAlmostEqual(pt.mib_per_sec, 20.0)
+        self.assertAlmostEqual(pt.p50_ms, 1.2)
+        self.assertAlmostEqual(pt.p99_ms, 4.5)
+
+        agg = '{"operations":[{"skipped":false,"throughput":{"bytes":104857600,"ops":100,"measure_duration_millis":1000},"single_sized_requests":{"requests":100,"dur_median_millis":8.0,"dur_99_millis":19.5}}]}'
+        pt2 = cs.parse_warp_json(agg)
+        self.assertTrue(pt2.measured)
+        self.assertAlmostEqual(pt2.ops_per_sec, 100.0)
+        self.assertAlmostEqual(pt2.mib_per_sec, 100.0)
+
+        bad = cs.parse_warp_json("not json")
+        self.assertFalse(bad.measured)
+        self.assertIn("invalid warp JSON", bad.reason)
+
+    def test_format_median_spread(self):
+        self.assertEqual(cs.format_median_spread([100.0, 120.0, 110.0]), "110.0 (100.0..120.0)")
+        self.assertEqual(cs.format_median_spread([110.0]), "110.0")
+        self.assertEqual(cs.format_median_spread([]), "-")
+
+    def test_parse_patterns_accepts_mixed_and_resolve_driver(self):
+        self.assertEqual(cs.parse_patterns("seq-write,mixed"), ["seq-write", "mixed"])
+        self.assertEqual(cs.resolve_driver("auto", warp_bin="/tmp/warp"), "warp")
+        self.assertEqual(cs.resolve_driver("auto", warp_bin=None), "python")
+        self.assertEqual(cs.resolve_driver("python", warp_bin="/tmp/warp"), "python")
+        with self.assertRaises(RuntimeError):
+            cs.resolve_driver("warp", warp_bin=None)
+
+    def test_run_warp_phase_with_cpu_and_matrix_dispatch(self):
+        sample_json = '{"v":2,"total":{"throughput_by_host":{"h1":{"bytes":8388608,"ops":2048,"measure_duration_millis":1000}},"total_errors":0,"requests_by_client":{"c1":[{"single_sized_requests":{"requests":2048,"dur_median_millis":0.8,"dur_99_millis":2.4}}]}}}'
+
+        class FakeProc:
+            def __init__(self, out_fh):
+                self.pid = 5555
+                self._out = out_fh
+
+            def wait(self, timeout=None):
+                self._out.write(sample_json.encode("utf-8"))
+                self._out.flush()
+                return 0
+
+        popen_cmds = []
+
+        def fake_spawn(cmd, cores, log_path=None, env=None, stdout=None, stderr=None):
+            popen_cmds.append(cmd)
+            return FakeProc(stdout)
+
+        cpu_vals = iter([(1.0, 0.5), (1.4, 0.6)])
+        with mock.patch.object(cs, "_spawn_pinned_stdio", side_effect=fake_spawn), \
+                mock.patch.object(cs, "process_cpu_times_total", side_effect=lambda _pid: next(cpu_vals)):
+            pt = cs._run_warp_phase_with_cpu(
+                warp_bin="/tmp/warp",
+                host="127.0.0.1",
+                port=9000,
+                bucket="bkt",
+                op="mixed",
+                size=4 * cs.KIB,
+                concurrency=64,
+                duration_sec=1.0,
+                server_pid=1234,
+                n_cores=2,
+                shares_cores=False,
+                cli_cores=[2, 3],
+                access_key="ak",
+                secret_key="sk",
+                objects=50000,
+            )
+        self.assertTrue(pt.measured)
+        self.assertEqual(len(popen_cmds), 1)
+        self.assertEqual(popen_cmds[0][:2], ["/tmp/warp", "mixed"])
+        self.assertEqual(popen_cmds[0][popen_cmds[0].index("--objects") + 1], "50000")
+        self.assertAlmostEqual(pt.ops_per_sec, 2048.0)
+        self.assertIsNotNone(pt.cpu_pct)
+
+    def test_start_awanfs_passes_credentials_for_warp_and_anonymous_for_python(self):
+        spawn_calls = []
+
+        class P:
+            pid = 99
+
+            def poll(self):
+                return None
+
+        def fake_spawn(argv, n_cores, log_path, env=None):
+            spawn_calls.append((list(argv), dict(env or {})))
+            return P()
+
+        fake_conn = mock.Mock()
+        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda: b"")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cs, "_spawn_pinned", side_effect=fake_spawn), \
+                mock.patch.object(cs, "_wait_port", return_value=None), \
+                mock.patch.object(cs.http.client, "HTTPConnection", return_value=fake_conn):
+            fake_bin = os.path.join(d, "awanfs")
+            with open(fake_bin, "wb") as fh:
+                fh.write(b"")
+            auth = cs.S3Auth("minioadmin", "minioadmin")
+            cs._start_awanfs(fake_bin, 2, d, auth=auth)
+            cs._start_awanfs(fake_bin, 2, d, auth=None)
+
+        self.assertNotIn("--allow-anonymous", spawn_calls[0][0])
+        self.assertEqual(spawn_calls[0][1].get("AWANFS_ACCESS_KEY"), "minioadmin")
+        self.assertIn("--allow-anonymous", spawn_calls[1][0])
+
+
 if __name__ == "__main__":
     unittest.main()
