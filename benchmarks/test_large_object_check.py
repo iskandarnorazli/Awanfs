@@ -197,5 +197,42 @@ class Pure(unittest.TestCase):
         self.assertIn("| 1 MiB range, P99 ms | 4.0 | 8.0 | 2.00x |", loc.render(results, {}, "cmd", 1))
 
 
+class WarpDriver571Tests(WithServer):
+    def test_parser_accepts_driver_and_warp_bin(self):
+        args = loc.build_parser().parse_args(["--server-bin", "/tmp/awanfs", "--driver", "warp", "--warp-bin", "/tmp/warp"])
+        self.assertEqual(args.driver, "warp")
+        self.assertEqual(args.warp_bin, "/tmp/warp")
+
+    def test_measure_size_dispatches_put_c1_put_c4_and_get_again_c4_to_warp(self):
+        from unittest import mock
+        import run_warp_benchmark as rwb
+
+        fake_bm = rwb.BenchmarkMetrics(64.0, 128.0, 10.0, 20.0, 30.0, 40.0, 80.0, measured=True)
+        with mock.patch.object(loc, "_run_warp_large", return_value=fake_bm) as m_warp:
+            m = loc.measure_size(
+                self.port, self.size, self.body, 8 * loc.MIB, 0.2, 7,
+                driver="warp", warp_bin="/tmp/warp", access_key="ak", secret_key="sk",
+            )
+        self.assertEqual(m_warp.call_count, 3)
+        calls = m_warp.call_args_list
+        self.assertEqual([(c.args[7], c.args[5]) for c in calls], [("put", 1), ("put", 4), ("get", 4)])
+        self.assertEqual(calls[2].kwargs.get("objects"), loc.count_for(self.size, 8 * loc.MIB))
+        self.assertAlmostEqual(m["put_c1_mibs"], 128.0)
+        self.assertAlmostEqual(m["put_c4_mibs"], 128.0)
+        self.assertAlmostEqual(m["get_again_c4_mibs"], 128.0)
+        self.assertEqual(sorted(m), sorted(k for k, _, _ in loc.METRICS))
+
+    def test_build_warp_command_bounds_objects_for_large_get(self):
+        import run_warp_benchmark as rwb
+
+        cmd = rwb.build_warp_command(
+            "/tmp/warp", "get", "127.0.0.1:9000", "ak", "sk", "bench", 4, 5.0, "256MiB", objects=4,
+        )
+        idx_obj = cmd.index("--objects")
+        self.assertEqual(cmd[idx_obj:idx_obj + 2], ["--objects", "4"])
+        idx_sz = cmd.index("--obj.size")
+        self.assertEqual(cmd[idx_sz:idx_sz + 2], ["--obj.size", "256MiB"])
+
+
 if __name__ == "__main__":
     unittest.main()

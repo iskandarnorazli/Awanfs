@@ -162,7 +162,7 @@ jobs:
           extra_args=()
           [ -x ".tmp/minio/minio$exe" ] && [ -x ".tmp/minio/mc$exe" ] && extra_args+=(--minio-bin ".tmp/minio/minio$exe" --mc-bin ".tmp/minio/mc$exe")
           [ -x ".tmp/rustfs/rustfs$exe" ] && extra_args+=(--rustfs-bin ".tmp/rustfs/rustfs$exe")
-          python -u benchmarks/small_put_latency.py --server-bin "$server_bin" --runs 2 --duration 2s --data-dir "$RUNNER_TEMP" --output ci_small_put_latency.md "${extra_args[@]}"
+          python -u benchmarks/small_put_latency.py --server-bin "$server_bin" --runs 2 --duration 2s --data-dir "$RUNNER_TEMP" --driver warp --warp-bin ".tmp/warp/warp$exe" --output ci_small_put_latency.md "${extra_args[@]}"
       - name: Report to the job summary
         if: always()
         run: |

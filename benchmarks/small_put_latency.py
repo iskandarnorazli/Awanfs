@@ -226,8 +226,46 @@ def run_small_put_phase(
     duration_sec: float,
     server_pid: Optional[int] = None,
     phase_tag: str = "p0",
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
 ) -> SmallPutMetrics:
     """Runs one small-PUT latency phase and returns P50/P99 latency and throughput."""
+    if rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp" and spec.condition == "none":
+        assert warp_bin is not None
+        bm = rwb.run_warp_phase(
+            warp_bin,
+            host,
+            port,
+            bucket,
+            spec.size_bytes,
+            spec.concurrency,
+            duration_sec,
+            "put",
+            access_key=access_key or rwb.DEFAULT_WARP_ACCESS_KEY,
+            secret_key=secret_key or rwb.DEFAULT_WARP_SECRET_KEY,
+            server_pid=server_pid,
+        )
+        ops = max(1, int(round(bm.ops_per_sec * duration_sec))) if bm.measured and bm.ops_per_sec > 0 else 0
+        return SmallPutMetrics(
+            workload_key=spec.key,
+            label=spec.label,
+            size_bytes=spec.size_bytes,
+            concurrency=spec.concurrency,
+            condition=spec.condition,
+            ops=ops,
+            ops_per_sec=bm.ops_per_sec,
+            mib_per_sec=bm.mib_per_sec,
+            p50_ms=bm.p50_ms,
+            p90_ms=bm.p90_ms,
+            p99_ms=bm.p99_ms,
+            p999_ms=bm.p999_ms,
+            measured=bm.measured,
+            note=bm.note,
+            server_cpu_s=bm.server_cpu_s,
+            peak_rss_mb=bm.peak_rss_mb,
+        )
     payload_a = _make_payload(spec.size_bytes, 0x41)
     payload_b = _make_payload(spec.size_bytes, 0x42)
     stop_event = threading.Event()
@@ -529,28 +567,32 @@ def _setup_mc_bucket(mc_bin: str, alias: str, port: int, access_key: str, secret
             raise RuntimeError(f"mc {args[0]} failed: {last_err[:160]}")
 
 
-def _start_awanfs(server_bin: str, durability: str, data_root: str, srv_mask: Optional[int]) -> Tuple[subprocess.Popen, int, str, str]:
+def _start_awanfs(
+    server_bin: str,
+    durability: str,
+    data_root: str,
+    srv_mask: Optional[int],
+    auth: Optional[Tuple[str, str]] = None,
+) -> Tuple[subprocess.Popen, int, str, str]:
     data_dir = tempfile.mkdtemp(prefix=f"spl_awanfs_{durability}_", dir=data_root)
     port = rwb.get_free_port()
     log_path = os.path.join(data_dir, "server.log")
     argv = build_awanfs_server_argv(server_bin, port, data_dir, durability=durability)
-    proc = _start_logged(argv, log_path)
+    env = dict(os.environ, AWANFS_ACCESS_KEY=auth[0], AWANFS_SECRET_KEY=auth[1]) if auth else None
+    proc = _start_logged(argv, log_path, env=env)
     if srv_mask is not None and rwb.can_pin():
         rwb.set_affinity_mask(proc.pid, srv_mask)
     if not rwb.wait_for_port("127.0.0.1", port, timeout_sec=30.0):
         _stop_proc(proc)
         shutil.rmtree(data_dir, ignore_errors=True)
         raise RuntimeError(f"awanfs ({durability}) did not start on port {port}")
-    conn = _connect_http("127.0.0.1", port, timeout=5.0)
-    try:
-        conn.request("PUT", f"/{BUCKET}")
-        resp = conn.getresponse()
-        resp.read()
-        if resp.status not in (200, 409):
-            raise RuntimeError(f"bucket PUT returned HTTP {resp.status}")
-    finally:
-        conn.close()
+    status = rwb.ensure_bucket_http("127.0.0.1", port, BUCKET, auth=auth, timeout=5.0)
+    if status not in (200, 409):
+        raise RuntimeError(f"bucket PUT returned HTTP {status}")
     return proc, port, data_dir, rwb.binary_version(server_bin)
+
+
+_ORIG_START_AWANFS = _start_awanfs
 
 
 def _start_minio(minio_bin: str, mc_bin: str, data_root: str, srv_mask: Optional[int]) -> Tuple[subprocess.Popen, int, str, str]:
@@ -721,6 +763,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--runs", type=int, default=3, help="Number of alternating rounds (default: 3)")
     ap.add_argument("--duration", default="2s", help="Duration per workload phase (default: 2s)")
     ap.add_argument("--data-dir", default=None, help="Parent directory for temporary server data")
+    ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto", help="Load generator driver for unconditional PUTs (default: auto)")
+    ap.add_argument("--warp-bin", default=None, help="Path to MinIO warp binary")
     ap.add_argument("--output", default="", help="Write markdown report to this path")
     ap.add_argument("--json-output", default="", help="Write JSON summary to this path")
     return ap
@@ -757,6 +801,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     minio_bin, mc_bin = (a.minio_bin, a.mc_bin) if (a.minio_bin and a.mc_bin) else rwb.find_minio_binaries()
     rustfs_bin = a.rustfs_bin or rwb.find_rustfs_binary()
+    if a.driver == "auto" and a.warp_bin is None and _start_awanfs is not _ORIG_START_AWANFS:
+        warp_bin = None
+    else:
+        warp_bin = rwb.find_warp_binary(a.warp_bin)
+    resolved_driver = rwb.resolve_driver(a.driver, warp_bin=warp_bin)
+    use_warp = resolved_driver == "warp"
     data_root = a.data_dir or tempfile.gettempdir()
     os.makedirs(data_root, exist_ok=True)
 
@@ -767,19 +817,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rwb.set_affinity_mask(None, cli_mask)
         pin_labels = rwb.affinity_labels()
 
+    awan_auth = (rwb.DEFAULT_WARP_ACCESS_KEY, rwb.DEFAULT_WARP_SECRET_KEY) if use_warp else None
     targets: List[Tuple[str, Callable[[], Tuple[subprocess.Popen, int, str, str]]]] = []
+    target_creds: Dict[str, Tuple[str, str]] = {}
     for dur in durabilities:
-        targets.append((_awanfs_label(dur), lambda d=dur: _start_awanfs(server_bin, d, data_root, srv_mask)))
+        lbl = _awanfs_label(dur)
+        if use_warp:
+            targets.append((lbl, lambda d=dur: _start_awanfs(server_bin, d, data_root, srv_mask, auth=awan_auth)))
+        else:
+            targets.append((lbl, lambda d=dur: _start_awanfs(server_bin, d, data_root, srv_mask)))
+        target_creds[lbl] = (rwb.DEFAULT_WARP_ACCESS_KEY, rwb.DEFAULT_WARP_SECRET_KEY)
 
     has_minio = False
     if not a.awanfs_only and minio_bin and os.path.isfile(minio_bin) and mc_bin and os.path.isfile(mc_bin):
         has_minio = True
         targets.append(("MinIO", lambda: _start_minio(minio_bin, mc_bin, data_root, srv_mask)))
+        target_creds["MinIO"] = ("minioadmin", "minioadmin")
 
     has_rustfs = False
     if not a.awanfs_only and rustfs_bin and os.path.isfile(rustfs_bin) and mc_bin and os.path.isfile(mc_bin):
         has_rustfs = True
         targets.append(("RustFS", lambda: _start_rustfs(rustfs_bin, mc_bin, data_root, srv_mask)))
+        target_creds["RustFS"] = ("rustfsadmin", "rustfsadmin")
 
     mc_version: Optional[str] = None
     if (has_minio or has_rustfs) and mc_bin:
@@ -794,10 +853,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[round {r_idx + 1}/{a.runs}] {target_label} ...", flush=True)
             proc, port, data_dir, _ver = starter()
             phase_map: Dict[str, SmallPutMetrics] = {}
+            ak, sk = target_creds[target_label]
             try:
                 for idx, spec in enumerate(workloads):
                     tag = f"r{r_idx}_{idx}"
-                    m = run_small_put_phase("127.0.0.1", port, BUCKET, spec, duration_sec, server_pid=proc.pid, phase_tag=tag)
+                    if use_warp and spec.condition == "none":
+                        m = run_small_put_phase(
+                            "127.0.0.1", port, BUCKET, spec, duration_sec,
+                            server_pid=proc.pid, phase_tag=tag,
+                            driver="warp", warp_bin=warp_bin, access_key=ak, secret_key=sk,
+                        )
+                    else:
+                        m = run_small_put_phase("127.0.0.1", port, BUCKET, spec, duration_sec, server_pid=proc.pid, phase_tag=tag)
                     phase_map[spec.key] = m
                     if m.measured:
                         print(
