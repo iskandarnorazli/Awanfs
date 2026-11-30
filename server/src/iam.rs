@@ -150,6 +150,11 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Case-insensitive AWS IAM action pattern match (`*` and `?` wildcards).
+pub fn action_match(pattern: &str, action: &str) -> bool {
+    glob_match(&pattern.to_ascii_lowercase(), &action.to_ascii_lowercase())
+}
+
 fn strings(v: &serde_json::Value, field: &str) -> Result<Vec<String>, String> {
     match v {
         serde_json::Value::String(s) => Ok(vec![s.clone()]),
@@ -335,7 +340,7 @@ impl Iam {
         let hits = |e: Effect| {
             u.statements.iter().any(|s| {
                 s.effect == e
-                    && s.actions.iter().any(|a| glob_match(a, action))
+                    && s.actions.iter().any(|a| action_match(a, action))
                     && s.resources.iter().any(|r| glob_match(r, resource))
             })
         };
@@ -359,7 +364,7 @@ impl Iam {
         let probe_key = format!("{}__awanfs_probe__", key_prefix);
         let blanket_deny = u.statements.iter().any(|s| {
             s.effect == Effect::Deny
-                && s.actions.iter().any(|a| glob_match(a, "s3:DeleteObject"))
+                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
                 && s.resources.iter().any(|r| {
                     r == "*"
                         || r == "arn:aws:s3:::*"
@@ -372,7 +377,7 @@ impl Iam {
         }
         let any_allow = u.statements.iter().any(|s| {
             s.effect == Effect::Allow
-                && s.actions.iter().any(|a| glob_match(a, "s3:DeleteObject"))
+                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
                 && s.resources.iter().any(|r| {
                     glob_match(r, &probe_key)
                         || glob_match(r, &bucket_arn)
@@ -391,7 +396,7 @@ impl Iam {
         let Some(u) = self.users.get(access_key) else { return false };
         let hits = |e: Effect| {
             u.statements.iter().any(|s| {
-                s.effect == e && s.actions.iter().any(|a| glob_match(a, action)) && s.resources.iter().any(|r| glob_match(r, resource))
+                s.effect == e && s.actions.iter().any(|a| action_match(a, action)) && s.resources.iter().any(|r| glob_match(r, resource))
             })
         };
         !hits(Effect::Deny) && hits(Effect::Allow)
