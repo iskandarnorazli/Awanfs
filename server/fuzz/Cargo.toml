@@ -207,3 +207,9 @@ name = "sse_payload"
 path = "fuzz_targets/sse_payload.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "authz"
+path = "fuzz_targets/authz.rs"
+test = false
+doc = false
