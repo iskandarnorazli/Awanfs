@@ -476,6 +476,41 @@ j_root_recovery() {
   S3 delete-bucket-policy --bucket verify-lockout &&
   S3 get-object --bucket verify-lockout --key locked.txt "$EVID/lockout.out" >/dev/null &&
   same "$EVID/lockout.bin" "$EVID/lockout.out"; }
+j_delete_bucket_acl() { local da_dir da_port da_url da_cfg da_pid="" ok=0;
+  da_dir="$(mktemp -d)" &&
+  da_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  da_url="http://127.0.0.1:$da_port" &&
+  da_cfg="$da_dir/users.toml" &&
+  cat >"$da_cfg" <<'TOML' &&
+[[users]]
+name = "alice"
+account = "acct-a"
+id = "alice-id"
+access_key = "AKALICEDEL"
+secret_key = "SKALICEDEL"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+
+[[users]]
+name = "bob"
+account = "acct-b"
+id = "bob-id"
+access_key = "AKBOBDEL00"
+secret_key = "SKBOBDEL00"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+TOML
+  chmod 600 "$da_cfg" &&
+  (
+    trap '[ -n "${da_pid:-}" ] && kill "$da_pid" 2>/dev/null; wait "${da_pid:-}" 2>/dev/null; rm -rf "$da_dir"' EXIT
+    "$BIN" --port "$da_port" --data-dir "$da_dir/data" --config "$da_cfg" >>"$EVID/delete-acl-server.log" 2>&1 & da_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$da_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
+    [ "$ok" -eq 1 ] &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api create-bucket --bucket verify-del-acl --object-ownership ObjectWriter >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api put-bucket-acl --bucket verify-del-acl --grant-full-control id=bob-id &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api get-bucket-acl --bucket verify-del-acl --query 'Grants[?Grantee.ID==`bob-id`].Permission' --output text | grep -qx FULL_CONTROL &&
+    ! AWS_ACCESS_KEY_ID=AKBOBDEL00 AWS_SECRET_ACCESS_KEY=SKBOBDEL00 aws --endpoint-url "$da_url" s3api delete-bucket --bucket verify-del-acl 2>"$EVID/del-acl-denied.err" &&
+    grep -q AccessDenied "$EVID/del-acl-denied.err" &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api delete-bucket --bucket verify-del-acl
+  ); }
 j_encryption() { local upid p1 p2 k1 k2;
   k1="pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=" && k2="6b+WOZ1T3cqZMxgThRcXAQBrS5mXKdDUphvpxptl9/4=" &&
   S3 create-bucket --bucket verify-ssec &&
@@ -507,7 +542,7 @@ masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery encryption)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1
