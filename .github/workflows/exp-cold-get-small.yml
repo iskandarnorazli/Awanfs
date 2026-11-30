@@ -1,0 +1,57 @@
+# EXPERIMENT: true cold-GET small objects (4 KiB and 64 KiB, 100% cache miss vs OS page cache vs warm).
+# Runs on pushes to exp/cold-get-small-objects only; never merged.
+name: exp cold get small objects
+on:
+  push:
+    branches: [exp/cold-get-small-objects]
+jobs:
+  cold-small:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build awanfs (--release) and cold_driver
+        run: |
+          cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+          go build -o "$RUNNER_TEMP/cold_driver" benchmarks/proto/cold_driver.go
+      - name: Fetch RustFS and Python dependencies
+        run: |
+          python -m pip install -q psutil
+          python benchmarks/fetch_rustfs.py
+      - name: Prepare /mnt/bench
+        run: |
+          sudo mkdir -p /mnt/bench && sudo chown "$(id -u):$(id -g)" /mnt/bench
+          df -h / /mnt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Run true cold-GET small-object suite
+        run: |
+          mkdir -p "$RUNNER_TEMP/cold_small"
+          python -u benchmarks/proto/run_cold_small.py \
+            --driver "$RUNNER_TEMP/cold_driver" \
+            --awanfs server/target/release/awanfs \
+            --data-dir /mnt/bench \
+            --output "$RUNNER_TEMP/cold_small/report.md"
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/cold_small/report.md" ]; then
+            cat "$RUNNER_TEMP/cold_small/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No cold-GET report produced." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cold-get-small-report
+          path: ${{ runner.temp }}/cold_small/report.md
+          if-no-files-found: warn
