@@ -141,7 +141,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::DeleteBucket,
         name: "DeleteBucket",
         iam_action: Some("s3:DeleteBucket"),
-        acl_permission: Some(AclPermission::FullControl),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
