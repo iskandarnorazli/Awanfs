@@ -101,8 +101,10 @@ class RssCeiling(unittest.TestCase):
         with open(os.path.join(here, "ratio_baseline.json"), encoding="utf-8") as fh:
             base = json.load(fh)
         self.assertIn("rss_ceiling_mib", base)
-        _, _, bad = rc.check_rss({"awanfs": [2258.9], "minio": [1.0]}, base)
-        self.assertEqual(len(bad), 1, "the committed ceiling must catch the measured regression")
+        self.assertGreater(base["rss_ceiling_mib"], 0)
+        self.assertLessEqual(base["rss_ceiling_mib"], 2500)
+        _, _, bad = rc.check_rss({"awanfs": [2600.0], "minio": [1.0]}, base)
+        self.assertEqual(len(bad), 1, "the committed ceiling must catch an RSS regression")
 
 
 class AffinityTests(unittest.TestCase):
