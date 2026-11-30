@@ -34,6 +34,25 @@ jobs:
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test metadata_spill_test -- --ignored --nocapture
       - name: Release build
         run: cargo build --locked --release --manifest-path server/Cargo.toml
+      - uses: actions/cache@v4
+        id: warp-smoke-cache
+        with:
+          path: .tmp/warp
+          key: warp-${{ runner.os }}-${{ runner.arch }}-v1
+      - uses: actions/setup-go@v5
+        if: steps.warp-smoke-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: stable
+          cache: false
+      - name: Build MinIO warp for smoke benchmark
+        if: steps.warp-smoke-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          mkdir -p .tmp/warp
+          git clone -q --depth 1 https://github.com/minio/warp "$RUNNER_TEMP/warp-src"
+          (cd "$RUNNER_TEMP/warp-src" && CGO_ENABLED=0 go build -trimpath -o "$GITHUB_WORKSPACE/.tmp/warp/warp$exe" .)
+          chmod +x ".tmp/warp/warp$exe" || true
       - name: Benchmark harness self-tests
         run: python benchmarks/test_run_warp_benchmark.py
       - name: Benchmark tooling self-tests
@@ -44,7 +63,10 @@ jobs:
           python benchmarks/test_core_scaling.py
           python benchmarks/test_small_put_latency.py
       - name: Local benchmark smoke run (AwanFS only, 1 round of 1 s)
-        run: python benchmarks/bench.py --awanfs-only --runs 1 --duration 1 --output bench_smoke.md
+        shell: bash
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          python benchmarks/bench.py --awanfs-only --runs 1 --duration 1 --driver warp --warp-bin ".tmp/warp/warp$exe" --output bench_smoke.md
 
   deploy-check:
     name: Dashboard and alert rules

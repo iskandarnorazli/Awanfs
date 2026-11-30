@@ -190,7 +190,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           python -c "import os; p=os.path.join(os.environ['RUNNER_TEMP'],'selfhosted_market_claims.md'); os.path.exists(p) and os.remove(p)"
-          python -u benchmarks/market_claims.py --build --profile ${{ inputs.profile || 'full' }} --runs ${{ inputs.runs || '3' }} --duration ${{ inputs.duration || '30' }} --output ${{runner.temp}}/selfhosted_market_claims.md
+          python -u benchmarks/market_claims.py --build --profile ${{ inputs.profile || 'full' }} --runs ${{ inputs.runs || '3' }} --duration ${{ inputs.duration || '30' }} --warp-bin .tmp/warp/warp.exe --output ${{runner.temp}}/selfhosted_market_claims.md
       - name: Report
         if: always()
         shell: python
