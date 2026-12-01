@@ -13,8 +13,8 @@ use reqwest::StatusCode;
 use s3_server::request_log::clf_time;
 use s3_server::{
     authenticate, compute_sigv4_signature, decode_aws_chunked_with_check, sha256_hex,
-    start_s3_reactor, AuthConfig, ChunkCheck, ChunkVerifier, S3ServiceState, SigV4KeyCache,
-    STREAM_PUT_MIN,
+    start_s3_reactor, AuthConfig, ChunkCheck, ChunkedDecoder, ChunkVerifier, S3ServiceState,
+    SigV4KeyCache, STREAM_PUT_MIN,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -185,6 +185,10 @@ enum TrailerMode {
     DuplicateTrailerSignature,
     ExtraUnsignedTrailerBefore,
     ExtraUnsignedTrailerAfter,
+    MinioGoLfValid,
+    MinioGoLfTamper,
+    MinioGoLfMissingSig,
+    MinioGoLfSmuggledAfterBlank,
 }
 
 fn chunked_trailer_put(
@@ -240,7 +244,7 @@ fn chunked_trailer_put(
         sha256_hex(canon_trailer.as_bytes())
     ));
 
-    let sent_value = if matches!(mode, TrailerMode::TamperTrailerValue) {
+    let sent_value = if matches!(mode, TrailerMode::TamperTrailerValue | TrailerMode::MinioGoLfTamper) {
         "BBBBBB=="
     } else {
         trailer_value
@@ -248,25 +252,45 @@ fn chunked_trailer_put(
     if matches!(mode, TrailerMode::ExtraUnsignedTrailerBefore) {
         body.extend_from_slice(b"x-amz-extra:rogue\r\n");
     }
-    body.extend_from_slice(format!("{}:{}\r\n", trailer_name, sent_value).as_bytes());
     match mode {
-        TrailerMode::MissingTrailerSignature => {}
-        TrailerMode::MalformedTrailerSignature => {
-            body.extend_from_slice(b"x-amz-trailer-signature:not-64-hex\r\n");
+        TrailerMode::MinioGoLfValid => {
+            body.extend_from_slice(format!("{}:{}\n\r\n", trailer_name, sent_value).as_bytes());
+            body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n\r\n", t_sig).as_bytes());
         }
-        TrailerMode::DuplicateTrailerSignature => {
-            body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
-            body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
+        TrailerMode::MinioGoLfTamper => {
+            body.extend_from_slice(format!("{}:{}\n\r\n", trailer_name, sent_value).as_bytes());
+            body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n\r\n", t_sig).as_bytes());
         }
-        TrailerMode::ExtraUnsignedTrailerAfter => {
-            body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
-            body.extend_from_slice(b"x-amz-extra:rogue\r\n");
+        TrailerMode::MinioGoLfMissingSig => {
+            body.extend_from_slice(format!("{}:{}\n\r\n\r\n", trailer_name, sent_value).as_bytes());
         }
-        TrailerMode::Valid | TrailerMode::TamperTrailerValue | TrailerMode::ExtraUnsignedTrailerBefore => {
-            body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
+        TrailerMode::MinioGoLfSmuggledAfterBlank => {
+            body.extend_from_slice(format!("{}:{}\n\r\n", trailer_name, sent_value).as_bytes());
+            body.extend_from_slice(b"x-amz-evil:1\r\n\r\n");
+        }
+        _ => {
+            body.extend_from_slice(format!("{}:{}\r\n", trailer_name, sent_value).as_bytes());
+            match mode {
+                TrailerMode::MissingTrailerSignature => {}
+                TrailerMode::MalformedTrailerSignature => {
+                    body.extend_from_slice(b"x-amz-trailer-signature:not-64-hex\r\n");
+                }
+                TrailerMode::DuplicateTrailerSignature => {
+                    body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
+                    body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
+                }
+                TrailerMode::ExtraUnsignedTrailerAfter => {
+                    body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
+                    body.extend_from_slice(b"x-amz-extra:rogue\r\n");
+                }
+                TrailerMode::Valid | TrailerMode::TamperTrailerValue | TrailerMode::ExtraUnsignedTrailerBefore => {
+                    body.extend_from_slice(format!("x-amz-trailer-signature:{}\r\n", t_sig).as_bytes());
+                }
+                _ => unreachable!(),
+            }
+            body.extend_from_slice(b"\r\n");
         }
     }
-    body.extend_from_slice(b"\r\n");
 
     c.put(format!("http://{}{}", host, path))
         .header("x-amz-date", date)
@@ -445,4 +469,163 @@ fn known_vector_from_aws_sdk_is_accepted_and_tampering_rejected() {
     let mut verifier2 = ChunkVerifier::for_request(&cfg, &headers).unwrap();
     let err = decode_aws_chunked_with_check(&tampered, |ev: ChunkCheck<'_>| verifier2.check_event(&cache, ev)).unwrap_err();
     assert_eq!(err, "SignatureDoesNotMatch");
+}
+
+#[tokio::test]
+async fn minio_go_lf_trailer_wire_format_signed_and_unsigned() {
+    let mut st = S3ServiceState::new();
+    st.auth = AuthConfig {
+        credentials: Some((AK.into(), SK.into())),
+        allow_anonymous: true,
+    };
+    let state = Arc::new(st);
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let handle = start_s3_reactor(addr, state).await.unwrap();
+    let host = handle.local_addr.to_string();
+    let c = reqwest::Client::new();
+    assert_eq!(c.put(format!("http://{}/mgo-bkt", host)).send().await.unwrap().status(), StatusCode::OK);
+
+    let chunks = vec![vec![b'x'; 4096], vec![b'y'; 55]];
+    let want: Vec<u8> = chunks.concat();
+
+    // Signed STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER with minio-go's LF+\r\n+sig+\r\n\r\n framing.
+    let res = chunked_trailer_put(&c, &host, "/mgo-bkt/signed-good", &chunks, "x-amz-checksum-crc32", "AAAAAA==", TrailerMode::MinioGoLfValid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    let got = c.get(format!("http://{}/mgo-bkt/signed-good", host)).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(got.as_ref(), want.as_slice());
+
+    // Tampered trailer value in minio-go LF framing -> 403 SignatureDoesNotMatch.
+    let res = chunked_trailer_put(&c, &host, "/mgo-bkt/signed-tamper", &chunks, "x-amz-checksum-crc32", "AAAAAA==", TrailerMode::MinioGoLfTamper)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.text().await.unwrap().contains("SignatureDoesNotMatch"));
+    assert_eq!(c.get(format!("http://{}/mgo-bkt/signed-tamper", host)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // Missing trailer signature in minio-go LF framing -> 400 InvalidRequest.
+    let res = chunked_trailer_put(&c, &host, "/mgo-bkt/signed-nosig", &chunks, "x-amz-checksum-crc32", "AAAAAA==", TrailerMode::MinioGoLfMissingSig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.text().await.unwrap().contains("InvalidRequest"));
+    assert_eq!(c.get(format!("http://{}/mgo-bkt/signed-nosig", host)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // Smuggled header after blank line -> 400 InvalidRequest.
+    let res = chunked_trailer_put(&c, &host, "/mgo-bkt/signed-smuggle", &chunks, "x-amz-checksum-crc32", "AAAAAA==", TrailerMode::MinioGoLfSmuggledAfterBlank)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.text().await.unwrap().contains("InvalidRequest"));
+    assert_eq!(c.get(format!("http://{}/mgo-bkt/signed-smuggle", host)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // Unsigned STREAMING-UNSIGNED-PAYLOAD-TRAILER with minio-go's LF+\r\n\r\n framing -> 200 OK.
+    let unsigned_body = "5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\n\r\n\r\n";
+    let res = c
+        .put(format!("http://{}/mgo-bkt/unsigned-good", host))
+        .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-decoded-content-length", "11")
+        .header("x-amz-trailer", "x-amz-checksum-crc32")
+        .body(unsigned_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    assert_eq!(c.get(format!("http://{}/mgo-bkt/unsigned-good", host)).send().await.unwrap().text().await.unwrap(), "hello world");
+
+    // Byte-by-byte ChunkedDecoder::push check for both unsigned and signed minio-go wire formats.
+    let mut out = Vec::new();
+    let mut dec = ChunkedDecoder::with_check(|ev| match ev {
+        ChunkCheck::Trailers(t) => {
+            assert_eq!(t, &[("x-amz-checksum-crc32".to_string(), "AAAAAA==".to_string())]);
+            Ok(())
+        }
+        ChunkCheck::Chunk { .. } => Ok(()),
+    });
+    for b in unsigned_body.as_bytes() {
+        dec.push(&[*b], &mut |d| {
+            out.extend_from_slice(d);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    }
+    dec.finish().unwrap();
+    assert_eq!(out, b"hello world");
+
+    // Signed byte-by-byte using aws-sigv4 known vector rewritten into minio-go LF trailer framing.
+    let raw_headers = include_str!("fixtures/sigv4_trailer/put_crc32.headers");
+    let mut headers = HeaderMap::new();
+    for line in raw_headers.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once(':').unwrap();
+        headers.insert(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+    }
+    let identity: Identity = Credentials::new(DOC_AK, DOC_SK, None, None, "vector").into();
+    let mut settings = SigningSettings::default();
+    settings.percent_encoding_mode = PercentEncodingMode::Single;
+    settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+    settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    settings.signature_location = SignatureLocation::Headers;
+    let params: aws_sigv4::http_request::SigningParams = v4::SigningParams::builder()
+        .identity(&identity)
+        .region("us-east-1")
+        .name("s3")
+        .time(UNIX_EPOCH + Duration::from_secs(1_796_083_200))
+        .settings(settings)
+        .build()
+        .unwrap()
+        .into();
+    let payload = bytes::Bytes::from_static(b"hello trailer vector");
+    let signable = SignableRequest::new(
+        "PUT",
+        "http://127.0.0.1:9000/vec-bkt/hello.txt",
+        [
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", "20"),
+            ("x-amz-trailer", "x-amz-checksum-crc32"),
+        ]
+        .into_iter(),
+        SignableBody::StreamingSignedPayloadTrailer,
+    )
+    .unwrap();
+    let (_instr, seed_sig) = sign(signable, &params).unwrap().into_parts();
+    let v4_params = match &params {
+        aws_sigv4::http_request::SigningParams::V4(p) => p,
+        _ => panic!("expected v4 params"),
+    };
+    let ((), c1_sig) = v4::sign_chunk(&payload, &seed_sig, v4_params).unwrap().into_parts();
+    let ((), c0_sig) = v4::sign_chunk(&bytes::Bytes::new(), &c1_sig, v4_params).unwrap().into_parts();
+    let mut th = aws_smithy_runtime_api::http::Headers::new();
+    th.insert("x-amz-checksum-crc32", "LePrVQ==");
+    let ((), t_sig) = v4::sign_trailer(&th, &c0_sig, v4_params).unwrap().into_parts();
+    let minio_signed_wire = format!(
+        "{:x};chunk-signature={}\r\nhello trailer vector\r\n0;chunk-signature={}\r\nx-amz-checksum-crc32:LePrVQ==\n\r\nx-amz-trailer-signature:{}\r\n\r\n",
+        payload.len(),
+        c1_sig,
+        c0_sig,
+        t_sig
+    );
+    let cfg = AuthConfig { credentials: Some((DOC_AK.into(), DOC_SK.into())), allow_anonymous: false };
+    let cache = SigV4KeyCache::new();
+    let mut verifier = ChunkVerifier::for_request(&cfg, &headers).unwrap();
+    let mut signed_out = Vec::new();
+    let mut sdec = ChunkedDecoder::with_check(|ev| verifier.check_event(&cache, ev));
+    for b in minio_signed_wire.as_bytes() {
+        sdec.push(&[*b], &mut |d| {
+            signed_out.extend_from_slice(d);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    }
+    sdec.finish().unwrap();
+    assert_eq!(signed_out, b"hello trailer vector");
 }

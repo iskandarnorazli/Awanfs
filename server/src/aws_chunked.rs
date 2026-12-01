@@ -35,6 +35,11 @@ enum State {
     DataEnd(usize),
     /// Collecting trailer header lines after the zero-size chunk until the terminating CRLF.
     Trailers,
+    /// After the blank CRLF following a minio-go bare-LF trailer line: expects either a
+    /// final `\r\n` (unsigned) or `x-amz-trailer-signature:<sig>\r\n` (signed).
+    TrailerPostBlank,
+    /// Final `\r\n` after `x-amz-trailer-signature:<sig>\r\n` in minio-go framing.
+    TrailerEnd(usize),
     /// The zero-size chunk and trailer terminator were read.
     Done,
 }
@@ -55,6 +60,7 @@ pub struct ChunkedDecoder<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> 
     signature: Option<String>,
     hasher: sha2::Sha256,
     trailers: Vec<(String, String)>,
+    trailer_last_bare_lf: bool,
     check: C,
     decoded: u64,
 }
@@ -68,6 +74,7 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
             signature: None,
             hasher: sha2::Sha256::new(),
             trailers: Vec::new(),
+            trailer_last_bare_lf: false,
             check,
             decoded: 0,
         }
@@ -76,6 +83,24 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
     /// Decoded bytes produced so far.
     pub fn decoded(&self) -> u64 {
         self.decoded
+    }
+
+    fn push_trailer_line(&mut self, line: &[u8], required_name: Option<&str>) -> Result<(), &'static str> {
+        let line_str = std::str::from_utf8(line).map_err(|_| "InvalidRequest")?;
+        let (raw_name, raw_val) = line_str.split_once(':').ok_or("InvalidRequest")?;
+        if !valid_trailer_name(raw_name) || !valid_trailer_value(raw_val) {
+            return Err("InvalidRequest");
+        }
+        if let Some(req) = required_name {
+            if !raw_name.eq_ignore_ascii_case(req) {
+                return Err("InvalidRequest");
+            }
+        }
+        if self.trailers.len() >= MAX_TRAILER_HEADERS {
+            return Err("InvalidRequest");
+        }
+        self.trailers.push((raw_name.to_ascii_lowercase(), raw_val.trim().to_string()));
+        Ok(())
     }
 
     fn end_chunk(&mut self) -> Result<(), &'static str> {
@@ -158,6 +183,38 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                     if self.line.last() != Some(&b'\n') {
                         continue;
                     }
+                    let had_cr = self.line.len() >= 2 && self.line[self.line.len() - 2] == b'\r';
+                    let content_end = self.line.len() - if had_cr { 2 } else { 1 };
+                    if content_end == 0 {
+                        if !had_cr {
+                            return Err(PushError::Decode("InvalidRequest"));
+                        }
+                        self.line.clear();
+                        if self.trailer_last_bare_lf {
+                            self.state = State::TrailerPostBlank;
+                        } else {
+                            (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
+                            self.state = State::Done;
+                        }
+                        continue;
+                    }
+                    let line_bytes = std::mem::take(&mut self.line);
+                    self.push_trailer_line(&line_bytes[..content_end], None).map_err(PushError::Decode)?;
+                    self.trailer_last_bare_lf = !had_cr;
+                }
+                State::TrailerPostBlank => {
+                    let take = match input.iter().position(|&b| b == b'\n') {
+                        Some(i) => i + 1,
+                        None => input.len(),
+                    };
+                    self.line.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.line.len() > MAX_HEADER_LINE {
+                        return Err(PushError::Decode("InvalidRequest"));
+                    }
+                    if self.line.last() != Some(&b'\n') {
+                        continue;
+                    }
                     if self.line.len() < 2 || self.line[self.line.len() - 2] != b'\r' {
                         return Err(PushError::Decode("InvalidRequest"));
                     }
@@ -167,19 +224,24 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                         self.state = State::Done;
                         continue;
                     }
-                    let line_str = std::str::from_utf8(&self.line[..self.line.len() - 2])
-                        .map_err(|_| PushError::Decode("InvalidRequest"))?;
-                    let (raw_name, raw_val) = line_str
-                        .split_once(':')
-                        .ok_or(PushError::Decode("InvalidRequest"))?;
-                    if !valid_trailer_name(raw_name) || !valid_trailer_value(raw_val) {
+                    let content_end = self.line.len() - 2;
+                    let line_bytes = std::mem::take(&mut self.line);
+                    self.push_trailer_line(&line_bytes[..content_end], Some("x-amz-trailer-signature"))
+                        .map_err(PushError::Decode)?;
+                    self.state = State::TrailerEnd(0);
+                }
+                State::TrailerEnd(seen) => {
+                    let want = if seen == 0 { b'\r' } else { b'\n' };
+                    if input[0] != want {
                         return Err(PushError::Decode("InvalidRequest"));
                     }
-                    if self.trailers.len() >= MAX_TRAILER_HEADERS {
-                        return Err(PushError::Decode("InvalidRequest"));
+                    input = &input[1..];
+                    if seen == 0 {
+                        self.state = State::TrailerEnd(1);
+                    } else {
+                        (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
+                        self.state = State::Done;
                     }
-                    self.trailers.push((raw_name.to_ascii_lowercase(), raw_val.trim().to_string()));
-                    self.line.clear();
                 }
             }
         }
