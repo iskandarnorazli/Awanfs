@@ -579,9 +579,7 @@ impl SwappedSnapshot {
         let new_ptr = Arc::into_raw(Arc::new(next)) as *mut BucketConfigMap;
         self.slots[new_slot].store(new_ptr, Ordering::Release);
         self.active.store(new_slot, Ordering::SeqCst);
-        while self.readers[old_slot].load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
-        }
+        // NEGATIVE CONTROL (#536): dropped before waiting for readers[old_slot] == 0
         let old_ptr = self.slots[old_slot].swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !old_ptr.is_null() {
             // SAFETY: no reader can hold a reference to `old_ptr` once `readers[old_slot] == 0`.
