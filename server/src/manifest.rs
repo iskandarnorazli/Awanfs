@@ -171,6 +171,8 @@ pub struct MetaStore<Fs: VolFs> {
     manifest: Manifest,
     /// The slot holding `manifest`; `None` before the first one.
     slot: Option<usize>,
+    /// Strictly monotonic segment sequence allocator across failed flushes/compactions (#589).
+    next_alloc_seq: u64,
 }
 
 impl<Fs: VolFs> MetaStore<Fs> {
@@ -197,7 +199,8 @@ impl<Fs: VolFs> MetaStore<Fs> {
                 }
             }
         }
-        Ok(MetaStore { fs, dir: dir.to_path_buf(), set, manifest, slot })
+        let next_alloc_seq = manifest.next_seq;
+        Ok(MetaStore { fs, dir: dir.to_path_buf(), set, manifest, slot, next_alloc_seq })
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -232,7 +235,8 @@ impl<Fs: VolFs> MetaStore<Fs> {
     /// As `flush`, writing the entries as they come (sorted), so the caller need not hold them
     /// twice. They must fit one segment.
     pub fn flush_from<I: IntoIterator<Item = SegEntry>>(&mut self, entries: I, replay_from: ReplayFrom, created_at_ns: u64) -> Result<u64, SegmentError> {
-        let seq = self.manifest.next_seq;
+        let seq = self.next_alloc_seq;
+        self.next_alloc_seq += 1;
         let path = segment_path(&self.dir, seq);
         let mut w = SegmentWriter::create(&*self.fs, &path, seq, created_at_ns, crate::segment::MAX_SEGMENT_BYTES)?;
         for e in entries {
@@ -241,7 +245,7 @@ impl<Fs: VolFs> MetaStore<Fs> {
         w.finish()?;
         let mut next = self.manifest.clone();
         next.segments.push(Live { seq, level: 0 });
-        next.next_seq = seq + 1;
+        next.next_seq = self.next_alloc_seq;
         next.replay_from = replay_from;
         self.switch(next)?;
         self.set.add(Segment::open(&*self.fs, &path)?, 0)?;
@@ -274,7 +278,6 @@ impl<Fs: VolFs> MetaStore<Fs> {
         if !job.targets.is_empty() {
             groups.push(job.targets.clone());
         }
-        let mut seq = self.manifest.next_seq;
         let mut outputs = Vec::new();
         {
             let mut merged = self.set.merge_of(&groups)?;
@@ -287,9 +290,10 @@ impl<Fs: VolFs> MetaStore<Fs> {
                     w.take().expect("checked").finish()?;
                 }
                 if w.is_none() {
+                    let seq = self.next_alloc_seq;
+                    self.next_alloc_seq += 1;
                     w = Some(SegmentWriter::create(&*self.fs, &segment_path(&self.dir, seq), seq, created_at_ns, policy.segment_bytes)?);
                     outputs.push(seq);
-                    seq += 1;
                 }
                 w.as_mut().expect("just made").push(&e)?;
             }
@@ -301,7 +305,7 @@ impl<Fs: VolFs> MetaStore<Fs> {
         next.segments.retain(|l| !gone.contains(&l.seq));
         next.segments.extend(outputs.iter().map(|&seq| Live { seq, level: to }));
         next.segments.sort_unstable_by_key(|l| l.seq);
-        next.next_seq = seq;
+        next.next_seq = self.next_alloc_seq;
         self.switch(next)?;
         // The manifest that names the inputs is now the older generation: deleting them is safe.
         for &s in &gone {
@@ -702,5 +706,71 @@ mod tests {
         let (_, st) = open(fs);
         assert_eq!(st.manifest().replay_from, ReplayFrom::default());
         assert!(st.segments().is_empty());
+    }
+
+    #[test]
+    fn flush_after_manifest_sync_failure_never_overwrites_previous_segment() {
+        for seed in 0..64u64 {
+            let (fs, mut st) = open(SimFs::new());
+            fs.arm_on_open(&slot_path(dir(), 0), SimOp::Sync, SimFault::NoSpace);
+            assert!(st.flush(&batch(0, 5), at(10), 1).is_err());
+
+            fs.arm_on_open(&segment_path(dir(), 1), SimOp::Sync, SimFault::NoSpace);
+            fs.arm_on_open(&segment_path(dir(), 2), SimOp::Sync, SimFault::NoSpace);
+            let _ = st.flush(&batch(10, 5), at(20), 2);
+            fs.arm_on_open(&segment_path(dir(), 1), SimOp::Sync, SimFault::NoSpace);
+            let _ = st.flush(&batch(20, 200), at(30), 3);
+
+            let crashed = fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed));
+            let reopened = MetaStore::open(
+                Arc::new(crashed),
+                dir(),
+                Arc::new(WorkCounters::default()),
+            );
+            assert!(
+                reopened.is_ok(),
+                "seed {}: MetaStore::open failed after manifest sync failure + retry flush: {:?}",
+                seed,
+                reopened.err()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_after_manifest_sync_failure_never_reuses_output_seq() {
+        for seed in 0..64u64 {
+            let (fs, mut st) = open(SimFs::new());
+            st.flush(&batch(0, 150), at(1), 1).unwrap();
+            st.flush(&batch(100, 150), at(2), 2).unwrap();
+            st.flush(&batch(50, 100), at(3), 3).unwrap();
+            let model = all_rows(&st);
+
+            let p = Policy { segment_bytes: 5 * 4096, ..small(3) };
+            fs.arm_on_open(&slot_path(dir(), 1), SimOp::Sync, SimFault::NoSpace);
+            assert!(st.compact(&p, 4).is_err());
+
+            fs.arm_on_open(&segment_path(dir(), 4), SimOp::Sync, SimFault::NoSpace);
+            fs.arm_on_open(&segment_path(dir(), 6), SimOp::Sync, SimFault::NoSpace);
+            let _ = st.compact(&p, 5);
+            let next_flush_seq = st.flush(&batch(500, 20), at(6), 6).unwrap();
+            assert!(
+                next_flush_seq >= 6,
+                "seed {}: retried flush reused compaction output seq {}",
+                seed,
+                next_flush_seq
+            );
+
+            let crashed = fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed));
+            let st2 = MetaStore::open(
+                Arc::new(crashed),
+                dir(),
+                Arc::new(WorkCounters::default()),
+            )
+            .unwrap_or_else(|e| panic!("seed {}: open failed after compact sync failure: {:?}", seed, e));
+            let rows2 = all_rows(&st2);
+            for (k, v) in &model {
+                assert_eq!(rows2.get(k), Some(v), "seed {}: missing row", seed);
+            }
+        }
     }
 }
