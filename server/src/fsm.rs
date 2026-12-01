@@ -413,6 +413,7 @@ pub enum UploadEncryption {
     None,
     SseC,
     SseS3,
+    SseKms,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,21 +466,22 @@ pub const SSE_C_UNEXPECTED: Refusal = Refusal {
 /// - `Open(None)`: `UploadPart { Absent }` / `ListParts` keep `Open(None)`; `Complete { Absent }` -> `Completed`; `Abort` -> `Aborted`; any SSE-C header on part/complete -> `SSE_C_UNEXPECTED`.
 /// - `Open(SseC)`: `UploadPart { Matched }` keeps `Open(SseC)`; `Complete { Matched }` -> `Completed`; `ListParts` keeps `Open(SseC)`; `Abort` -> `Aborted`; `Absent` -> `SSE_C_REQUIRED`; `Mismatched` -> `SSE_C_MISMATCH`.
 /// - `Open(SseS3)`: `UploadPart { Absent }` / `ListParts` keep `Open(SseS3)`; `Complete { Absent }` -> `Completed`; `Abort` -> `Aborted`; any SSE-C header on part/complete -> `SSE_C_UNEXPECTED`.
+/// - `Open(SseKms)`: same transitions as `Open(SseS3)`.
 /// - `Completed`: `Complete` answers the completed result (`Ok(Completed)`); other events -> `NoSuchUpload`.
 /// - `Aborted`: all events -> `NoSuchUpload`.
 pub fn upload_step(state: UploadState, event: UploadEvent) -> Result<UploadState, Refusal> {
     match (state, event) {
         (
-            UploadState::Open(enc @ (UploadEncryption::None | UploadEncryption::SseS3)),
+            UploadState::Open(enc @ (UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms)),
             UploadEvent::UploadPart { sse_c: PartSseC::Absent },
         ) => Ok(UploadState::Open(enc)),
         (
-            UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3),
+            UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
             UploadEvent::UploadPart { sse_c: PartSseC::Matched | PartSseC::Mismatched }
             | UploadEvent::Complete { sse_c: PartSseC::Matched | PartSseC::Mismatched },
         ) => Err(SSE_C_UNEXPECTED),
         (
-            UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3),
+            UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
             UploadEvent::Complete { sse_c: PartSseC::Absent },
         ) => Ok(UploadState::Completed),
         (UploadState::Open(UploadEncryption::SseC), UploadEvent::UploadPart { sse_c: PartSseC::Matched }) => {
@@ -904,6 +906,7 @@ mod tests {
             UploadState::Open(UploadEncryption::None),
             UploadState::Open(UploadEncryption::SseC),
             UploadState::Open(UploadEncryption::SseS3),
+            UploadState::Open(UploadEncryption::SseKms),
             UploadState::Completed,
             UploadState::Aborted,
         ];
@@ -923,20 +926,20 @@ mod tests {
                 let res = upload_step(s, e);
                 match (s, e) {
                     (
-                        UploadState::Open(enc @ (UploadEncryption::None | UploadEncryption::SseS3)),
+                        UploadState::Open(enc @ (UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms)),
                         UploadEvent::UploadPart { sse_c: PartSseC::Absent },
                     ) => {
                         assert_eq!(res, Ok(UploadState::Open(enc)));
                     }
                     (
-                        UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3),
+                        UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
                         UploadEvent::UploadPart { sse_c: PartSseC::Matched | PartSseC::Mismatched }
                         | UploadEvent::Complete { sse_c: PartSseC::Matched | PartSseC::Mismatched },
                     ) => {
                         assert_eq!(res, Err(SSE_C_UNEXPECTED));
                     }
                     (
-                        UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3),
+                        UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
                         UploadEvent::Complete { sse_c: PartSseC::Absent },
                     ) => {
                         assert_eq!(res, Ok(UploadState::Completed));

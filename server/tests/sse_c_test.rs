@@ -260,7 +260,7 @@ async fn single_part_ssec_roundtrip_all_boundaries_and_errors() {
         assert_eq!(extract_tag(&xml, "ETag").as_deref(), Some(put_etag.as_str()));
     }
 
-    // Bare aws:kms / AES256 pass-through remains preserved until PR 2 / PR 3.
+    // Bare aws:kms without --sse-kms-keys-file now fails closed with 501 NotImplemented (PR 3).
     let kms_res = c
         .put(format!("{}/ssec-bkt/kms-pass", base))
         .header(HDR_SSE, "aws:kms")
@@ -268,10 +268,7 @@ async fn single_part_ssec_roundtrip_all_boundaries_and_errors() {
         .send()
         .await
         .unwrap();
-    assert_eq!(kms_res.status(), StatusCode::OK);
-    let kms_get = c.get(format!("{}/ssec-bkt/kms-pass", base)).send().await.unwrap();
-    assert_eq!(kms_get.status(), StatusCode::OK);
-    assert_eq!(kms_get.text().await.unwrap(), "ok");
+    assert_eq!(kms_res.status(), StatusCode::NOT_IMPLEMENTED);
 
     h.shutdown();
 }

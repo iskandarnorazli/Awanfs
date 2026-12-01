@@ -65,6 +65,7 @@ Options:
       --allow-small-parts          Allow multipart non-final parts under 5 MiB (off by default; for benchmarks)
       --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
       --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (or AWANFS_SSE_MASTER_KEY_FILE)
+      --sse-kms-keys-file <PATH>   TOML SSE-KMS keys file (or AWANFS_SSE_KMS_KEYS_FILE)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
@@ -133,6 +134,10 @@ async fn serve(
     let mut allow_small_parts = false;
     let mut allow_ssec_over_http = std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1");
     let mut sse_master_key_file: Option<PathBuf> = std::env::var("AWANFS_SSE_MASTER_KEY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut sse_kms_keys_file: Option<PathBuf> = std::env::var("AWANFS_SSE_KMS_KEYS_FILE")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
@@ -236,6 +241,12 @@ async fn serve(
                 std::process::exit(2);
             };
             sse_master_key_file = Some(PathBuf::from(p));
+        } else if arg == "--sse-kms-keys-file" {
+            let Some(p) = args.next() else {
+                eprintln!("--sse-kms-keys-file requires a file path");
+                std::process::exit(2);
+            };
+            sse_kms_keys_file = Some(PathBuf::from(p));
         } else if arg == "--per-bucket-metrics" {
             per_bucket_metrics = true;
         } else if arg == "--worker-threads" {
@@ -349,6 +360,16 @@ async fn serve(
         },
         None => None,
     };
+    let sse_kms_store = match sse_kms_keys_file {
+        Some(ref path) => match s3_server::sse::SseKmsStore::from_file(path) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     s3_server::volume::set_verify_payloads_at_boot(verify_payloads_at_boot);
     let mut state = match data_dir {
         Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
@@ -361,6 +382,7 @@ async fn serve(
         None => S3ServiceState::new(),
     };
     state.sse_master_key = sse_master_key;
+    state.sse_kms_store = sse_kms_store;
     let default_bucket_ownership = match s3_server::acl::parse_ownership_str(&default_ownership_raw) {
         Some(o) => o,
         None => {
@@ -505,6 +527,9 @@ async fn serve(
     }
     if state.sse_master_key.is_some() {
         println!("SSE-S3 master key: loaded");
+    }
+    if let Some(ref ks) = state.sse_kms_store {
+        println!("SSE-KMS keys: loaded ({} keys)", ks.len());
     }
     let handle = s3_server::reactor::start_s3_reactor_with_config(
         addr,

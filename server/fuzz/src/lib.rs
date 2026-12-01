@@ -1172,10 +1172,11 @@ pub fn check_precondition_headers(data: &[u8]) {
 pub fn check_sse_headers(data: &[u8]) {
     use s3_server::sse::{
         authorize_read_sse, authorize_read_ssec, bucket_encryption_xml, parse_bucket_encryption_xml,
-        parse_copy_source_sse_c, parse_read_sse_headers, parse_write_sse_headers,
-        parse_write_sse_request, SseAttr, SseMasterKey, HDR_COPY_SSE_C_ALGO,
+        parse_copy_source_sse_c, parse_kms_context, parse_read_sse_headers, parse_write_sse_headers,
+        parse_write_sse_request, SseAttr, SseKmsStore, SseMasterKey, HDR_COPY_SSE_C_ALGO,
         HDR_COPY_SSE_C_KEY, HDR_COPY_SSE_C_KEY_MD5, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
-        HDR_SSE_C_KEY_MD5, HDR_SSE_KMS_KEY_ID, SSE_S3_ATTR_LEN,
+        HDR_SSE_C_KEY_MD5, HDR_SSE_KMS_CONTEXT, HDR_SSE_KMS_KEY_ID, SSE_KMS_MIN_ATTR_LEN,
+        SSE_S3_ATTR_LEN,
     };
 
     let _ = SseAttr::decode(data);
@@ -1183,6 +1184,7 @@ pub fn check_sse_headers(data: &[u8]) {
 
     let text = String::from_utf8_lossy(data);
     let _ = SseMasterKey::parse(data);
+    let _ = SseKmsStore::parse_toml(data);
     if let Ok(cfg) = parse_bucket_encryption_xml(&text) {
         let round = bucket_encryption_xml(&cfg);
         assert_eq!(parse_bucket_encryption_xml(&round).unwrap(), cfg);
@@ -1193,6 +1195,7 @@ pub fn check_sse_headers(data: &[u8]) {
     let md5 = parts.next().unwrap_or("");
     let sse = parts.next();
     let kms = parts.next();
+    let kms_ctx = parts.next();
 
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(alg) {
@@ -1223,6 +1226,12 @@ pub fn check_sse_headers(data: &[u8]) {
             headers.insert(HDR_SSE_KMS_KEY_ID, v);
         }
     }
+    if let Some(ctx) = kms_ctx.filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(ctx) {
+            headers.insert(HDR_SSE_KMS_CONTEXT, v);
+        }
+        let _ = parse_kms_context(ctx);
+    }
 
     let w = parse_write_sse_headers(&headers);
     let wr = parse_write_sse_request(&headers);
@@ -1244,8 +1253,20 @@ pub fn check_sse_headers(data: &[u8]) {
     assert_eq!(s3_enc.len(), SSE_S3_ATTR_LEN);
     assert_eq!(SseAttr::decode(&s3_enc).unwrap(), s3_attr);
     assert_eq!(SseAttr::plaintext_size_from_raw(&s3_enc), Some(data.len() as u64));
-    assert!(authorize_read_sse(Some(&s3_attr), None, Some(&mk)).is_ok());
-    assert!(authorize_read_sse(Some(&s3_attr), None, None).is_err());
+    assert!(authorize_read_sse(Some(&s3_attr), None, Some(&mk), None).is_ok());
+    assert!(authorize_read_sse(Some(&s3_attr), None, None, None).is_err());
+
+    let kms_store =
+        SseKmsStore::from_map([("testkey-1".to_string(), SseMasterKey::from_raw([0x44u8; 32]))].into_iter().collect());
+    let ctx_json = kms_ctx.and_then(|c| parse_kms_context(c).ok()).unwrap_or_default();
+    let (kms_attr, _) =
+        SseAttr::new_ssekms(&kms_store, "testkey-1", &ctx_json, false, data.len() as u64).expect("SseAttr::new_ssekms");
+    let kms_enc = kms_attr.encode();
+    assert!(kms_enc.len() >= SSE_KMS_MIN_ATTR_LEN);
+    assert_eq!(SseAttr::decode(&kms_enc).unwrap(), kms_attr);
+    assert_eq!(SseAttr::plaintext_size_from_raw(&kms_enc), Some(data.len() as u64));
+    assert!(authorize_read_sse(Some(&kms_attr), None, None, Some(&kms_store)).is_ok());
+    assert!(authorize_read_sse(Some(&kms_attr), None, None, None).is_err());
     let _ = (wr, r, cp);
 }
 

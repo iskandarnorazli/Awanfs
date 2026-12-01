@@ -524,14 +524,18 @@ j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" 
   grep -q InvalidRequest "$EVID/ssec-plain-denied.err" &&
   ! S3 put-object --bucket verify-ssec --key sses3-no-mkey --body "$EVID/ssec.bin" --server-side-encryption AES256 2>"$EVID/sses3-501.err" &&
   grep -qE "NotImplemented|501" "$EVID/sses3-501.err" &&
+  ! S3 put-object --bucket verify-ssec --key ssekms-no-keys --body "$EVID/ssec.bin" --server-side-encryption aws:kms --ssekms-key-id testkey-1 2>"$EVID/ssekms-501.err" &&
+  grep -qE "NotImplemented|501" "$EVID/ssekms-501.err" &&
   ssec_dir="$(mktemp -d)" &&
   printf '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n' >"$ssec_dir/master.key" &&
   chmod 600 "$ssec_dir/master.key" &&
+  printf '[keys]\n"testkey-1" = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"\n"testkey-2" = "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"\n' >"$ssec_dir/kms.toml" &&
+  chmod 600 "$ssec_dir/kms.toml" &&
   ssec_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
   ssec_url="http://127.0.0.1:$ssec_port" &&
   (
     trap '[ -n "${ssec_pid:-}" ] && kill "$ssec_pid" 2>/dev/null; wait "${ssec_pid:-}" 2>/dev/null; rm -rf "$ssec_dir"' EXIT
-    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" AWANFS_ALLOW_SSEC_OVER_HTTP=1 "$BIN" --port "$ssec_port" --data-dir "$ssec_dir" --sse-master-key-file "$ssec_dir/master.key" >>"$EVID/ssec-server.log" 2>&1 & ssec_pid=$!
+    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" AWANFS_ALLOW_SSEC_OVER_HTTP=1 "$BIN" --port "$ssec_port" --data-dir "$ssec_dir" --sse-master-key-file "$ssec_dir/master.key" --sse-kms-keys-file "$ssec_dir/kms.toml" >>"$EVID/ssec-server.log" 2>&1 & ssec_pid=$!
     for _ in $(seq 1 100); do if curl -sf "$ssec_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done &&
     [ "$ok" -eq 1 ] &&
     aws --endpoint-url "$ssec_url" s3api create-bucket --bucket verify-ssec &&
@@ -568,7 +572,21 @@ j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" 
     aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key sses3-def "$EVID/sses3-def.out" >/dev/null &&
     same "$EVID/ssec.bin" "$EVID/sses3-def.out" &&
     aws --endpoint-url "$ssec_url" s3api delete-bucket-encryption --bucket verify-ssec &&
-    ! aws --endpoint-url "$ssec_url" s3api get-bucket-encryption --bucket verify-ssec 2>/dev/null
+    ! aws --endpoint-url "$ssec_url" s3api get-bucket-encryption --bucket verify-ssec 2>/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key ssekms-exp --body "$EVID/ssec.bin" --server-side-encryption aws:kms --ssekms-key-id testkey-1 >"$EVID/ssekms-put.json" &&
+    grep -q '"ServerSideEncryption": "aws:kms"' "$EVID/ssekms-put.json" &&
+    grep -q '"SSEKMSKeyId": "testkey-1"' "$EVID/ssekms-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key ssekms-exp "$EVID/ssekms-exp.out" >"$EVID/ssekms-get.json" &&
+    grep -q '"ServerSideEncryption": "aws:kms"' "$EVID/ssekms-get.json" &&
+    same "$EVID/ssec.bin" "$EVID/ssekms-exp.out" &&
+    ! aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key ssekms-bad --body "$EVID/ssec.bin" --server-side-encryption aws:kms --ssekms-key-id missing-key 2>"$EVID/ssekms-unknown.err" &&
+    grep -q "KMS.NotFoundException" "$EVID/ssekms-unknown.err" &&
+    aws --endpoint-url "$ssec_url" s3api put-bucket-encryption --bucket verify-ssec --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"testkey-2"}}]}' &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key ssekms-def --body "$EVID/ssec.bin" >"$EVID/ssekms-def-put.json" &&
+    grep -q '"ServerSideEncryption": "aws:kms"' "$EVID/ssekms-def-put.json" &&
+    grep -q '"SSEKMSKeyId": "testkey-2"' "$EVID/ssekms-def-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key ssekms-def "$EVID/ssekms-def.out" >/dev/null &&
+    same "$EVID/ssec.bin" "$EVID/ssekms-def.out"
   ); }
 
 # Refuse to run a journey whose && chain is split by a `local x;` (see the note above md5q).
