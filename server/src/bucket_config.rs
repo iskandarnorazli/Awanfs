@@ -373,6 +373,25 @@ impl ValidatorRegistry {
                 ))
             }),
         );
+        reg.register(
+            ConfigKind::Encryption,
+            Arc::new(|bytes: &[u8]| {
+                let xml_str = std::str::from_utf8(bytes).map_err(|_| ConfigError::Rejected {
+                    status: 400,
+                    code: "MalformedXML",
+                    message: "Encryption configuration is not valid UTF-8".to_string(),
+                })?;
+                let cfg = crate::sse::parse_bucket_encryption_xml(xml_str).map_err(|e| ConfigError::Rejected {
+                    status: e.status,
+                    code: e.code,
+                    message: e.message.to_string(),
+                })?;
+                Ok(ParsedConfig::with_parsed(
+                    Bytes::copy_from_slice(bytes),
+                    Arc::new(cfg),
+                ))
+            }),
+        );
         reg
     }
 
@@ -498,6 +517,12 @@ impl BucketConfig {
             .and_then(|p| p.parsed.as_ref())
             .and_then(|a| a.downcast_ref::<crate::object_lock::LockConfiguration>())
             .copied()
+    }
+
+    pub fn encryption(&self) -> Option<&crate::sse::BucketEncryptionConfig> {
+        self.get(ConfigKind::Encryption)
+            .and_then(|p| p.parsed.as_ref())
+            .and_then(|a| a.downcast_ref::<crate::sse::BucketEncryptionConfig>())
     }
 }
 

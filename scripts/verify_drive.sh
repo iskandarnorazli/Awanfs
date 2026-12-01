@@ -522,12 +522,16 @@ j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" 
   echo "sse-c secret payload" >"$EVID/ssec.bin" &&
   ! S3 put-object --bucket verify-ssec --key plain-denied --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" 2>"$EVID/ssec-plain-denied.err" &&
   grep -q InvalidRequest "$EVID/ssec-plain-denied.err" &&
+  ! S3 put-object --bucket verify-ssec --key sses3-no-mkey --body "$EVID/ssec.bin" --server-side-encryption AES256 2>"$EVID/sses3-501.err" &&
+  grep -qE "NotImplemented|501" "$EVID/sses3-501.err" &&
   ssec_dir="$(mktemp -d)" &&
+  printf '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n' >"$ssec_dir/master.key" &&
+  chmod 600 "$ssec_dir/master.key" &&
   ssec_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
   ssec_url="http://127.0.0.1:$ssec_port" &&
   (
     trap '[ -n "${ssec_pid:-}" ] && kill "$ssec_pid" 2>/dev/null; wait "${ssec_pid:-}" 2>/dev/null; rm -rf "$ssec_dir"' EXIT
-    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" AWANFS_ALLOW_SSEC_OVER_HTTP=1 "$BIN" --port "$ssec_port" --data-dir "$ssec_dir" >>"$EVID/ssec-server.log" 2>&1 & ssec_pid=$!
+    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" AWANFS_ALLOW_SSEC_OVER_HTTP=1 "$BIN" --port "$ssec_port" --data-dir "$ssec_dir" --sse-master-key-file "$ssec_dir/master.key" >>"$EVID/ssec-server.log" 2>&1 & ssec_pid=$!
     for _ in $(seq 1 100); do if curl -sf "$ssec_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done &&
     [ "$ok" -eq 1 ] &&
     aws --endpoint-url "$ssec_url" s3api create-bucket --bucket verify-ssec &&
@@ -550,7 +554,21 @@ j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" 
     aws --endpoint-url "$ssec_url" s3api complete-multipart-upload --bucket verify-ssec --key mp-ssec --upload-id "$upid" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$p1},{\"PartNumber\":2,\"ETag\":$p2}]}" >/dev/null &&
     aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-mp.out" >/dev/null &&
     cat "$EVID/ssec-p1.bin" "$EVID/ssec.bin" >"$EVID/ssec-mp.want" &&
-    same "$EVID/ssec-mp.want" "$EVID/ssec-mp.out"
+    same "$EVID/ssec-mp.want" "$EVID/ssec-mp.out" &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key sses3-exp --body "$EVID/ssec.bin" --server-side-encryption AES256 >"$EVID/sses3-put.json" &&
+    grep -q '"ServerSideEncryption": "AES256"' "$EVID/sses3-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key sses3-exp "$EVID/sses3-exp.out" >"$EVID/sses3-get.json" &&
+    grep -q '"ServerSideEncryption": "AES256"' "$EVID/sses3-get.json" &&
+    same "$EVID/ssec.bin" "$EVID/sses3-exp.out" &&
+    aws --endpoint-url "$ssec_url" s3api put-bucket-encryption --bucket verify-ssec --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}' &&
+    aws --endpoint-url "$ssec_url" s3api get-bucket-encryption --bucket verify-ssec >"$EVID/sses3-bkt.json" &&
+    grep -q '"SSEAlgorithm": "AES256"' "$EVID/sses3-bkt.json" &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key sses3-def --body "$EVID/ssec.bin" >"$EVID/sses3-def-put.json" &&
+    grep -q '"ServerSideEncryption": "AES256"' "$EVID/sses3-def-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key sses3-def "$EVID/sses3-def.out" >/dev/null &&
+    same "$EVID/ssec.bin" "$EVID/sses3-def.out" &&
+    aws --endpoint-url "$ssec_url" s3api delete-bucket-encryption --bucket verify-ssec &&
+    ! aws --endpoint-url "$ssec_url" s3api get-bucket-encryption --bucket verify-ssec 2>/dev/null
   ); }
 
 # Refuse to run a journey whose && chain is split by a `local x;` (see the note above md5q).

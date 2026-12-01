@@ -752,6 +752,8 @@ pub struct S3ServiceState {
     pub events: Arc<crate::events::CommitEventBus>,
     /// Allows emitting per-bucket usage gauges even above `PER_BUCKET_METRICS_CARDINALITY_CAP` (#159).
     pub per_bucket_metrics: Arc<AtomicBool>,
+    /// Optional 256-bit SSE-S3 master key loaded from `--sse-master-key-file` (#121 PR 2/3).
+    pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
 }
 
 #[inline]
@@ -1081,6 +1083,7 @@ impl S3ServiceState {
             scrub: Arc::new(crate::scrub::ScrubManager::new()),
             events: Arc::new(crate::events::CommitEventBus::new()),
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
+            sse_master_key: None,
         }
     }
 
@@ -1594,6 +1597,7 @@ impl S3ServiceState {
             scrub: Arc::new(crate::scrub::ScrubManager::new()),
             events: Arc::new(crate::events::CommitEventBus::new()),
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
+            sse_master_key: None,
         })
     }
 
@@ -4324,11 +4328,8 @@ impl S3ServiceState {
                     }
                     None => None,
                 };
-                let mut plain_digest = if dst_sse.is_none() {
-                    Some(crate::digest::StreamingDigest::new_md5_only())
-                } else {
-                    None
-                };
+                let want_opaque_etag = dst_sse.as_ref().is_some_and(|(attr, _)| attr.uses_opaque_etag());
+                let mut plain_digest = (!want_opaque_etag).then(crate::digest::StreamingDigest::new_md5_only);
 
                 let piece_max = crate::volume::STREAM_CHUNK as u64;
                 let mut pos = 0u64;
@@ -4340,6 +4341,9 @@ impl S3ServiceState {
                         }
                         None => state.read_object_range_unmapped(src_b_id, &src_key_s, src_vol_offset, src_size, src_flags, pos, take)?,
                     };
+                    if let Some(d) = plain_digest.as_mut() {
+                        d.update(&piece);
+                    }
                     if let Some(ew) = enc_writer.as_mut() {
                         match ew.write(&piece, &mut |ct| writer.write(ct)) {
                             Ok(()) => {}
@@ -4347,20 +4351,20 @@ impl S3ServiceState {
                             Err(Err(e)) => return Err(e),
                         }
                     } else {
-                        if let Some(d) = plain_digest.as_mut() {
-                            d.update(&piece);
-                        }
                         writer.write(&piece)?;
                     }
                     pos += take;
                 }
 
-                let (etag_hi, etag_lo) = if let Some(ew) = enc_writer.take() {
-                    let raw_md5 = match ew.finish(|ct| writer.write(ct)) {
-                        Ok(m) => m,
+                let ct_md5 = match enc_writer.take() {
+                    Some(ew) => match ew.finish(|ct| writer.write(ct)) {
+                        Ok(m) => Some(m),
                         Err(Ok(e)) => return Err(sse_error(e)),
                         Err(Err(e)) => return Err(e),
-                    };
+                    },
+                    None => None,
+                };
+                let (etag_hi, etag_lo) = if let Some(raw_md5) = ct_md5.filter(|_| want_opaque_etag) {
                     (
                         u64::from_be_bytes(raw_md5[0..8].try_into().unwrap()),
                         u64::from_be_bytes(raw_md5[8..16].try_into().unwrap()),
