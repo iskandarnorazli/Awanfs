@@ -1,6 +1,6 @@
 # Verification map
 
-This document maps the six verification layers in AwanFS, what each layer proves, what it leaves uncovered, and the explicit boundaries for single-node deterministic simulation.
+This document maps the seven verification layers in AwanFS, what each layer proves, what it leaves uncovered, and the explicit boundaries for single-node deterministic simulation.
 
 ## Verification layers
 
@@ -12,6 +12,7 @@ This document maps the six verification layers in AwanFS, what each layer proves
 | Coverage-guided fuzzing | 32 libFuzzer targets: 31 stateless parser, SSE and access-control targets (S3 HTTP targets, operation classification, listing queries, object attributes headers, copy sources, precondition headers, SSE headers and `AWE1` payloads, metadata decoders, SigV4, `aws-chunked`, range headers, attribute blocks, XML payloads, bucket policies, ACL, ownership and Public Access Block XML) plus the stateful `sim_storage` target over `VolumeManager<SimFs>` and `SimModel` (`server/fuzz/`) | Stateful `MetaStore<SimFs>` execution and multi-node crashes | [`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml) |
 | Protocol conformance and live-server tests | S3 wire compatibility, error codes, multi-restart metadata indexing, and CLI end-to-end journeys (`tests/s3tests/`, `tests/mint/`, `scripts/verify_drive.sh`, `tests/differential_minio_fuzz.py`, `server/tests/tiered_meta_test.rs`) | Seeded mid-write disk crashes and injected `EIO`/`ENOSPC` faults | `s3tests`, `mint`, and `bash scripts/verify_drive.sh` |
 | Performance and resource gates | Exact per-request disk writes, syncs, reads, and payload copies (`server/tests/work_count_test.rs`), plus real hardware latency, throughput, boot scan, and RSS benchmarks (`benchmarks/`) | Multi-node failover SLAs (Phase 4) and pricing or margin models | `cargo test --locked --manifest-path server/Cargo.toml --test work_count_test` and `benchmarks/` workflows (`bench-ratio.yml`, `bench-boot.yml`, `bench-metaindex.yml`, `bench-compaction-cost.yml`, `bench-scaling.yml`) |
+| Sanitizers (Miri and ThreadSanitizer) | Undefined behaviour in hand-written unsafe code (`bucket_config.rs`, `direct_io.rs`) under Miri (`#536`), and data races across concurrent object/volume/versioning threads (`concurrent_io_test`, `versioning_stream_race_test`) under ThreadSanitizer (`#537`) | OS kernel/filesystem faults and code paths outside the targeted unsafe/race suites | [`.github/workflows/security.yml`](.github/workflows/security.yml) (`Miri (unsafe modules)` and `TSan (race tests)`) |
 
 The `#213` storage simulation already proved its value against real implementation bugs while all TLA+ checks were green. It uncovered `#392` (torn `.idx` tail truncation and torn multi-sector needles), `#396` (Seed 45 incomplete needle verification and mid-volume gap skipping), `#399` (Seed 209 swallowed read errors in `AlignedScanWindow`), and `#403` (Seed 3624 spurious `note_append` on pre-header write failures).
 
