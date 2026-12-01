@@ -2973,15 +2973,9 @@ impl S3ServiceState {
     }
 
     /// Waits until the volume write numbered `seq` is as durable as the volume's mode
-    /// promises (#29). The sync runs on the blocking pool, not on the executor.
+    /// promises (#29, #557). Only an elected syncer runs on the blocking pool.
     pub async fn make_durable(&self, vm: &Arc<VolumeManager>, seq: u64) -> Result<(), VolumeError> {
-        if vm.durability() == Durability::Fast {
-            return Ok(());
-        }
-        let blocking = Arc::clone(vm);
-        let r = tokio::task::spawn_blocking(move || blocking.make_durable(seq))
-            .await
-            .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        let r = vm.make_durable_async(seq).await;
         // A failed sync poisoned the volume (#542): roll over now, so the next write does not
         // first run into the refusal.
         if r.is_err() && vm.phase() == crate::fsm::VolumePhase::Poisoned {
