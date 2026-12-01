@@ -62,4 +62,5 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             --manifest-path server/Cargo.toml \
             --test concurrent_io_test \
-            --test versioning_stream_race_test
+            --test versioning_stream_race_test \
+            --test tsan_neg_control_test
