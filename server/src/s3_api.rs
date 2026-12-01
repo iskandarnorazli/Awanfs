@@ -754,6 +754,8 @@ pub struct S3ServiceState {
     pub per_bucket_metrics: Arc<AtomicBool>,
     /// Optional 256-bit SSE-S3 master key loaded from `--sse-master-key-file` (#121 PR 2/3).
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
+    /// Optional named SSE-KMS keys loaded from `--sse-kms-keys-file` (#121 PR 3/3).
+    pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
 }
 
 #[inline]
@@ -1084,6 +1086,7 @@ impl S3ServiceState {
             events: Arc::new(crate::events::CommitEventBus::new()),
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
+            sse_kms_store: None,
         }
     }
 
@@ -1598,6 +1601,7 @@ impl S3ServiceState {
             events: Arc::new(crate::events::CommitEventBus::new()),
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
+            sse_kms_store: None,
         })
     }
 

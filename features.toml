@@ -223,7 +223,7 @@ mint = [
 [[feature]]
 id = "encryption"
 name = "Server-side encryption (SSE-C, SSE-S3, SSE-KMS, bucket default encryption)"
-status = "partial"
+status = "done"
 issue = "#121"
 area = "encryption"
 design_section = "8.2"
@@ -278,11 +278,21 @@ server_tests = [
   "server/tests/sse_s3_test.rs::sse_s3_copy_and_upload_part_copy_matrix_including_streamed_and_self_copy",
   "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request",
   "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
+  "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
+  "server/tests/sse_kms_test.rs::sse_kms_explicit_default_and_context_roundtrip_opaque_etag_and_ranges",
+  "server/tests/sse_kms_test.rs::sse_kms_plaintext_and_keys_never_on_disk_tampered_context_or_missing_key_fails_closed",
+  "server/tests/sse_kms_test.rs::sse_kms_multipart_explicit_default_key_headers_and_fsm_refusals",
+  "server/tests/sse_kms_test.rs::sse_kms_copy_and_upload_part_copy_matrix_including_key_rotation_and_streamed",
+  "server/tests/sse_kms_test.rs::test_sse_kms_post_object_authenticated_request",
+  "server/tests/sse_kms_test.rs::test_sse_kms_default_post_object_authenticated_request",
+  "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
 ]
 
 [feature.ported]
 "test_s3::test_encryption_sse_c_post_object_authenticated_request" = "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request"
 "test_s3::test_sse_s3_default_post_object_authenticated_request" = "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request"
+"test_s3::test_sse_kms_post_object_authenticated_request" = "server/tests/sse_kms_test.rs::test_sse_kms_post_object_authenticated_request"
+"test_s3::test_sse_kms_default_post_object_authenticated_request" = "server/tests/sse_kms_test.rs::test_sse_kms_default_post_object_authenticated_request"
 
 [[feature]]
 id = "lifecycle"
@@ -2570,4 +2580,16 @@ what = "path to a 256-bit local master key (64 hex chars or 32-byte raw/base64) 
 test = [
   "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
   "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
+]
+
+[[setting]]
+id = "sse-kms-keys-file"
+flags = ["--sse-kms-keys-file"]
+env = ["AWANFS_SSE_KMS_KEYS_FILE"]
+default = "none"
+feature = "encryption"
+what = "path to a TOML [keys] file mapping KMS key IDs to 256-bit keys (64 hex chars or 32-byte base64) for SSE-KMS DEK wrapping; without it SSE-KMS returns 501 NotImplemented"
+test = [
+  "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
+  "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
 ]

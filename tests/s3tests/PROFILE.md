@@ -15,6 +15,7 @@ This document states the exact `awanfs` and client configuration that `tests/s3t
 | `--default-bucket-ownership` | `ObjectWriter` | `BucketOwnerEnforced` | ACL tests assuming ACLs enabled on new buckets (`#122`, D5) | Optional (production recommendation: `BucketOwnerEnforced`) |
 | `--config` | `/tmp/awanfs-users.toml` (copied from `tests/s3tests/users.toml` with mode `0600`) | none | Multi-user and policy tests (`alt`, `tenant`) | Yes (with real keys and scoped policies) |
 | `--sse-master-key-file` | `/tmp/awanfs-sse-master.key` (deterministic 64-hex test key with mode `0600`) | none | SSE-S3 and bucket default encryption (`#121`) | No (use a private high-entropy secret key file in production) |
+| `--sse-kms-keys-file` | `/tmp/awanfs-sse-kms-keys.toml` (`[keys]` with `testkey-1`, `testkey-2`, mode `0600`) | none | SSE-KMS and bucket default `aws:kms` encryption (`#121`) | No (use private high-entropy keys in production) |
 | `--lifecycle-day-seconds` | `2` | `86400` | Lifecycle expiration tests (`lc_debug_interval = 2` in `s3tests.conf`) | No (keep `86400` in production; test-only flag emits startup warning) |
 | `AWANFS_ACCESS_KEY` | `AWANFSMAINKEY0000000` | none | All (`[s3 main]` in `s3tests.conf`) | No (public test credential) |
 | `AWANFS_SECRET_KEY` | `awanfs-main-secret-for-s3-tests-0000000000` | none | All (`[s3 main]` in `s3tests.conf`) | No (public test credential) |
@@ -43,7 +44,7 @@ Area issues that add new profile settings update `start_server.sh` and the **Set
 
 - `#118`: implemented: `--lifecycle-day-seconds 2` (test-only flag with startup warning) matching `lc_debug_interval = 2` in `s3tests.conf`
 - `#122`: implemented: `--default-bucket-ownership ObjectWriter` (production default stays `BucketOwnerEnforced`), `[s3 main]` uses `user_id = root` and `display_name = root` matching `ROOT_ACCOUNT = "root"`, and unsigned requests without `--allow-anonymous` authenticate as `Principal::Anonymous` checked by `authorize()`
-- `#121`: implemented: `--sse-master-key-file` (for SSE-S3); `kms_keyid` in `s3tests.conf` remains for PR 3/3 (SSE-KMS)
+- `#121`: implemented: `--sse-master-key-file` (for SSE-S3) and `--sse-kms-keys-file` with `kms_keyid` / `kms_keyid2` in `s3tests.conf` (for SSE-KMS)
 - `#140`: `--region` matching `api_name`
 - `#151`: implemented: `users.toml` sets `account`, `id`, `display_name`, and `email` matching `s3tests.conf`, with explicit self-account S3 actions instead of `s3:*`
 

@@ -956,6 +956,7 @@ fn version_get_response(
         stored_sse.as_ref(),
         read_sse.as_ref(),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => return sse_error_response(e, key, head),
@@ -1380,6 +1381,7 @@ pub async fn copy_object(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
@@ -1404,6 +1406,7 @@ pub async fn copy_object(
         &dst_sse_req,
         dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
         false,
         src_size,
     ) {
@@ -1905,6 +1908,7 @@ where
             &write_sse_req,
             bkt_cfg.as_deref().and_then(|c| c.encryption()),
             state.sse_master_key.as_deref(),
+            state.sse_kms_store.as_deref(),
             false,
             len,
         ) {
@@ -2486,6 +2490,7 @@ where
         &write_sse_req,
         bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
         false,
         payload_len,
     ) {
@@ -2699,6 +2704,7 @@ pub async fn get_or_head_object(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
@@ -3316,6 +3322,7 @@ pub async fn get_object_attributes(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         return Ok(sse_error_response(e, key, false));
     }

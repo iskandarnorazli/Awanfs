@@ -212,6 +212,7 @@ pub async fn create_multipart_upload(
         &write_sse_req,
         bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
         true,
         0,
     ) {
@@ -306,6 +307,7 @@ pub async fn upload_part(
         crate::multipart::UploadSseOp::UploadPart,
         &req_sse,
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(s) => s,
         Err(r) => return Ok(upload_sse_refusal(r, key, "req-up-part")),
@@ -942,6 +944,7 @@ pub async fn complete_multipart_upload(
         crate::multipart::UploadSseOp::Complete,
         &req_sse,
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(s) => s,
         Err(r) => return Ok(upload_sse_refusal(r, key, "req-cmp-part")),
@@ -1312,6 +1315,7 @@ pub async fn upload_part_copy(
         crate::multipart::UploadSseOp::UploadPart,
         &dst_sse_req,
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(s) => s,
         Err(r) => return Ok(upload_sse_refusal(r, key, "req-upc")),
@@ -1432,6 +1436,7 @@ pub async fn upload_part_copy(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),

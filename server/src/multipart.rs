@@ -212,6 +212,7 @@ impl MultipartManager {
         let fsm_enc = match &sse {
             Some(crate::sse::SseAttr::SseC { .. }) => crate::fsm::UploadEncryption::SseC,
             Some(crate::sse::SseAttr::SseS3 { .. }) => crate::fsm::UploadEncryption::SseS3,
+            Some(crate::sse::SseAttr::SseKms { .. }) => crate::fsm::UploadEncryption::SseKms,
             None => crate::fsm::UploadEncryption::None,
         };
         let upload = MultipartUpload {
@@ -262,6 +263,7 @@ impl MultipartManager {
         op: UploadSseOp,
         provided: &crate::sse::WriteSseRequest,
         master_key: Option<&crate::sse::SseMasterKey>,
+        kms_store: Option<&crate::sse::SseKmsStore>,
     ) -> Result<Option<(crate::sse::SseAttr, crate::sse::SseDek)>, crate::fsm::Refusal> {
         let st = self
             .upload_states
@@ -288,9 +290,11 @@ impl MultipartManager {
             ) => crate::fsm::PartSseC::Absent,
             (Some(crate::sse::SseAttr::SseS3 { .. }), _) => crate::fsm::PartSseC::Mismatched,
             (
-                None,
-                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseKmsPassthrough,
+                Some(crate::sse::SseAttr::SseKms { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseKms { .. },
             ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseKms { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (None, crate::sse::WriteSseRequest::None) => crate::fsm::PartSseC::Absent,
             (None, _) => crate::fsm::PartSseC::Mismatched,
         };
         let event = match op {
@@ -328,6 +332,32 @@ impl MultipartManager {
                         why: "SSE-S3 DEK unwrap failed (master key mismatch or corrupt metadata)",
                     }
                 })?;
+                Ok(Some((attr.clone(), dek)))
+            }
+            (
+                Some(
+                    attr @ crate::sse::SseAttr::SseKms {
+                        wrap_nonce,
+                        wrapped_dek,
+                        key_id,
+                        context_json,
+                        ..
+                    },
+                ),
+                _,
+            ) => {
+                let store = kms_store.ok_or(crate::fsm::Refusal {
+                    status: 500,
+                    code: "InternalError",
+                    why: "SSE-KMS keys file is not loaded for encrypted multipart upload",
+                })?;
+                let dek = store
+                    .unwrap_dek(key_id, *wrap_nonce, wrapped_dek, context_json)
+                    .map_err(|_| crate::fsm::Refusal {
+                        status: 500,
+                        code: "InternalError",
+                        why: "SSE-KMS DEK unwrap failed (key missing, mismatch, or corrupt metadata)",
+                    })?;
                 Ok(Some((attr.clone(), dek)))
             }
             (None, _) => Ok(None),
