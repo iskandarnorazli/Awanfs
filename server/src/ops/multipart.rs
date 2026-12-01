@@ -411,8 +411,8 @@ pub async fn upload_part(
         let cache = &state.sigv4_cache;
         let mut decoder = is_chunked.then(|| {
             let mut verifier = chunk_verifier.take();
-            crate::aws_chunked::ChunkedDecoder::new(move |sha: &str, sig: Option<&str>| {
-                verifier.as_mut().map_or(true, |v| v.check_digest(cache, sha, sig))
+            crate::aws_chunked::ChunkedDecoder::with_check(move |ev: crate::aws_chunked::ChunkCheck<'_>| {
+                verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
             })
         });
         let idle_timeout = state.body_idle_timeout();
@@ -710,8 +710,8 @@ pub async fn upload_part(
     let decoded_bytes = if is_chunked {
         let mut verifier = chunk_verifier.take();
         let cache = &state.sigv4_cache;
-        match crate::aws_chunked::decode_aws_chunked_checked(&raw_bytes, |sha, sig| {
-            verifier.as_mut().map_or(true, |v| v.check_digest(cache, sha, sig))
+        match crate::aws_chunked::decode_aws_chunked_with_check(&raw_bytes, |ev| {
+            verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
         }) {
             Ok(b) => b,
             Err(e) => {

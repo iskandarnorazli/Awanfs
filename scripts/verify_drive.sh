@@ -146,6 +146,11 @@ j_checksums() { local cs; echo "checksum-data" >"$EVID/ck.bin" &&
   [ -n "$cs" ] && [ "$cs" != None ] &&
   S3 head-object --bucket verify-bkt --key ck --checksum-mode ENABLED --query ChecksumSHA256 --output text | grep -qx "$cs" &&
   S3 get-object-attributes --bucket verify-bkt --key ck --object-attributes Checksum ObjectSize --query Checksum.ChecksumSHA256 --output text | grep -qx "$cs"; }
+j_trailer_sig() { local c32; echo "trailer-sig-data" >"$EVID/trl.bin" &&
+  c32=$(S3 put-object --bucket verify-bkt --key trl-crc32 --body "$EVID/trl.bin" --checksum-algorithm CRC32 --query ChecksumCRC32 --output text) &&
+  [ -n "$c32" ] && [ "$c32" != None ] &&
+  S3 get-object --bucket verify-bkt --key trl-crc32 "$EVID/trl.out" --checksum-mode ENABLED --query ChecksumCRC32 --output text | grep -qxF "$c32" &&
+  same "$EVID/trl.bin" "$EVID/trl.out"; }
 j_metadata() { echo "meta-data" >"$EVID/md.bin" &&
   S3 put-object --bucket verify-bkt --key md --body "$EVID/md.bin" --metadata owner=alice --cache-control max-age=60 >/dev/null &&
   S3 head-object --bucket verify-bkt --key md --query 'Metadata.owner' --output text | grep -qx alice &&
@@ -554,7 +559,7 @@ masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1

@@ -30,7 +30,7 @@ Owner decisions after the 2026-11-12 unattended run (#64-#83), each the recommen
 | 11 | **Logging:** the hand-written JSON request line stays until #43; tracing and tracing-subscriber come with OpenTelemetry, with the same field names. | #41, #43 |
 | 12 | **Configuration:** flags and `AWANFS_*` variables for now; a TOML file comes with IAM. | #49, #53 |
 | 13 | **Disk-space alerting:** no "volume above 85 %" alert, because a full volume rolls over (#37); free space comes from node_exporter. | #45 |
-| 14 | **aws-chunked bodies:** every chunk's signature is verified (next Phase 1 item), not left to TLS. | #35, #30 |
+| 14 | **aws-chunked bodies:** every chunk's signature is verified, and for `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` bodies `x-amz-trailer-signature` is verified too ([owner decision on #502](https://github.com/iskandarnorazli/Awanfs/issues/502#issuecomment-7253165459)), not left to TLS. | #35, #30, #550 |
 | 15 | **Compaction:** automatic when the oldest volume is at least 20 % dead space, with a switch to turn it off; manual compaction stays available. | #14 |
 | 16 | **Kept as built:** the journal is synced with the volume (2 syncs per lone write); group commit has no fixed batch window; the library default accepts unsigned requests while the binary needs keys or `--allow-anonymous`; bodies above 4 MiB stream to disk; new volumes are not sparse; ready is 503 only when no write can succeed. | #29, #35, #36, #37, #44 |
 
