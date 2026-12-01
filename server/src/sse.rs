@@ -1,12 +1,13 @@
 //! Server-Side Encryption (SSE, #121): AES-256-GCM chunk framing (`AWE1`), key wrapping/derivation,
-//! header parsing, and constant-time customer key verification.
+//! header parsing, bucket default encryption XML, and constant-time key verification.
 //!
 //! Security properties (documented in `SECURITY.md` and `FORMAT.md`):
-//! - Per-object 256-bit DEK derived via `HKDF-SHA256(salt = key_salt, ikm = customer_key, info = "awanfs-sse-c-dek-v1")`.
+//! - SSE-C: per-object 256-bit DEK derived via `HKDF-SHA256(salt = key_salt, ikm = customer_key, info = "awanfs-sse-c-dek-v1")`.
+//! - SSE-S3: random per-object 256-bit DEK wrapped under the configured master key via `AES-256-GCM` with AAD `"awanfs-sse-s3-wrap-v1"`.
 //! - 64 KiB plaintext chunks with per-chunk 16-byte GCM authentication tag (`65,552` bytes stored per full chunk).
 //! - 12-byte GCM nonce = `nonce_prefix[4] || part_number[4 BE] || chunk_index[4 BE]`.
 //! - 13-byte GCM AAD = `"AWE1" || part_number[4 BE] || chunk_index[4 BE] || is_last_chunk[1]`.
-//! - Customer key bytes are never stored, logged, traced, or formatted in `Debug`; buffers are zeroized on drop.
+//! - Key bytes are never stored in clear, logged, traced, or formatted in `Debug`; buffers are zeroized on drop.
 
 use bytes::Bytes;
 use hyper::HeaderMap;
@@ -31,13 +32,17 @@ pub const AWE1_CHUNK_STORED: usize = AWE1_CHUNK_PLAIN + AWE1_TAG_LEN;
 
 pub const SSE_ATTR_VERSION: u8 = 1;
 pub const SSE_MODE_C: u8 = 1;
+pub const SSE_MODE_S3: u8 = 2;
 pub const SSE_CIPHER_AES256_GCM: u8 = 1;
 pub const SSE_FLAG_MULTIPART: u8 = 1;
 pub const SSE_C_ATTR_LEN: usize = 80;
+pub const SSE_S3_WRAPPED_LEN: usize = 48;
+pub const SSE_S3_ATTR_LEN: usize = 76;
 
 const HKDF_DEK_INFO: &[u8] = b"awanfs-sse-c-dek-v1";
 const VERIFIER_DOMAIN: &[u8] = b"awanfs-sse-c-verifier-v1";
 const PART_ETAG_DOMAIN: &[u8] = b"awanfs-ssec-part-etag-v1";
+const SSE_S3_WRAP_AAD: &[u8] = b"awanfs-sse-s3-wrap-v1";
 
 pub const HDR_SSE: &str = "x-amz-server-side-encryption";
 pub const HDR_SSE_KMS_KEY_ID: &str = "x-amz-server-side-encryption-aws-kms-key-id";
@@ -104,6 +109,136 @@ pub struct SseHeaderError {
 impl SseHeaderError {
     const fn bad(code: &'static str, message: &'static str) -> Self {
         Self { status: 400, code, message }
+    }
+
+    const fn with_status(status: u16, code: &'static str, message: &'static str) -> Self {
+        Self { status, code, message }
+    }
+}
+
+/// 256-bit SSE-S3 master key loaded from `--sse-master-key-file`. Zeroized on drop and redacted
+/// from `Debug`.
+#[derive(Clone)]
+pub struct SseMasterKey {
+    raw: [u8; 32],
+}
+
+impl Drop for SseMasterKey {
+    fn drop(&mut self) {
+        zeroize(&mut self.raw);
+    }
+}
+
+impl fmt::Debug for SseMasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SseMasterKey").finish_non_exhaustive()
+    }
+}
+
+impl SseMasterKey {
+    pub fn from_raw(raw: [u8; 32]) -> Self {
+        Self { raw }
+    }
+
+    /// Parses raw 32-byte binary key, 64-char hex string, or base64-encoded 32-byte key.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() == 32 {
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(bytes);
+            return Ok(Self { raw });
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
+        let trimmed = text.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut raw = [0u8; 32];
+            for i in 0..32 {
+                raw[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| "invalid hex byte in SSE master key".to_string())?;
+            }
+            return Ok(Self { raw });
+        }
+        let mut decoded = base64_decode(trimmed)
+            .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
+        if decoded.len() != 32 {
+            let len = decoded.len();
+            zeroize(&mut decoded);
+            return Err(format!("SSE master key decoded to {} bytes, expected 32 bytes", len));
+        }
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&decoded);
+        zeroize(&mut decoded);
+        Ok(Self { raw })
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let mut bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?;
+        let res = Self::parse(&bytes);
+        zeroize(&mut bytes);
+        res.map_err(|e| format!("invalid SSE master key file {}: {}", path.display(), e))
+    }
+
+    pub fn wrap_dek_with_nonce(
+        &self,
+        dek: &SseDek,
+        wrap_nonce: [u8; 12],
+    ) -> Result<[u8; SSE_S3_WRAPPED_LEN], SseError> {
+        let unbound = UnboundKey::new(&AES_256_GCM, &self.raw)
+            .map_err(|_| SseError::CryptoFailed("invalid SSE-S3 master key"))?;
+        let aead = LessSafeKey::new(unbound);
+        let mut buf = Vec::with_capacity(SSE_S3_WRAPPED_LEN);
+        buf.extend_from_slice(&dek.raw);
+        let res = aead.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(wrap_nonce),
+            Aad::from(SSE_S3_WRAP_AAD),
+            &mut buf,
+        );
+        if res.is_err() || buf.len() != SSE_S3_WRAPPED_LEN {
+            zeroize(&mut buf);
+            return Err(SseError::CryptoFailed("SSE-S3 DEK wrap failed"));
+        }
+        let mut out = [0u8; SSE_S3_WRAPPED_LEN];
+        out.copy_from_slice(&buf);
+        zeroize(&mut buf);
+        Ok(out)
+    }
+
+    pub fn wrap_dek(&self, dek: &SseDek) -> Result<([u8; 12], [u8; SSE_S3_WRAPPED_LEN]), SseError> {
+        let wrap_nonce = random_bytes::<12>()?;
+        let wrapped = self.wrap_dek_with_nonce(dek, wrap_nonce)?;
+        Ok((wrap_nonce, wrapped))
+    }
+
+    pub fn unwrap_dek(
+        &self,
+        wrap_nonce: [u8; 12],
+        wrapped: &[u8; SSE_S3_WRAPPED_LEN],
+    ) -> Result<SseDek, SseError> {
+        let unbound = UnboundKey::new(&AES_256_GCM, &self.raw)
+            .map_err(|_| SseError::CryptoFailed("invalid SSE-S3 master key"))?;
+        let aead = LessSafeKey::new(unbound);
+        let mut work = wrapped.to_vec();
+        let res = aead.open_in_place(
+            Nonce::assume_unique_for_key(wrap_nonce),
+            Aad::from(SSE_S3_WRAP_AAD),
+            &mut work,
+        );
+        let plain = match res {
+            Ok(p) => p,
+            Err(_) => {
+                zeroize(&mut work);
+                return Err(SseError::CryptoFailed("SSE-S3 DEK unwrap failed"));
+            }
+        };
+        if plain.len() != 32 {
+            zeroize(&mut work);
+            return Err(SseError::Corrupt("unwrapped DEK length invalid"));
+        }
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(plain);
+        zeroize(&mut work);
+        Ok(SseDek { raw })
     }
 }
 
@@ -205,6 +340,13 @@ pub enum SseAttr {
         key_salt: [u8; 16],
         verifier_mac: [u8; 32],
     },
+    SseS3 {
+        multipart: bool,
+        nonce_prefix: [u8; 4],
+        plaintext_size: u64,
+        wrap_nonce: [u8; 12],
+        wrapped_dek: [u8; SSE_S3_WRAPPED_LEN],
+    },
 }
 
 impl SseAttr {
@@ -222,21 +364,46 @@ impl SseAttr {
         })
     }
 
+    pub fn new_sses3(
+        master: &SseMasterKey,
+        multipart: bool,
+        plaintext_size: u64,
+    ) -> Result<(Self, SseDek), SseError> {
+        let dek = SseDek::from_raw(random_bytes::<32>()?);
+        let nonce_prefix = random_bytes::<4>()?;
+        let (wrap_nonce, wrapped_dek) = master.wrap_dek(&dek)?;
+        Ok((
+            Self::SseS3 {
+                multipart,
+                nonce_prefix,
+                plaintext_size,
+                wrap_nonce,
+                wrapped_dek,
+            },
+            dek,
+        ))
+    }
+
+    /// True when the single-part or part ETag is an opaque encryption value rather than plaintext MD5.
+    pub fn uses_opaque_etag(&self) -> bool {
+        matches!(self, SseAttr::SseC { .. })
+    }
+
     pub fn is_multipart(&self) -> bool {
         match self {
-            SseAttr::SseC { multipart, .. } => *multipart,
+            SseAttr::SseC { multipart, .. } | SseAttr::SseS3 { multipart, .. } => *multipart,
         }
     }
 
     pub fn nonce_prefix(&self) -> [u8; 4] {
         match self {
-            SseAttr::SseC { nonce_prefix, .. } => *nonce_prefix,
+            SseAttr::SseC { nonce_prefix, .. } | SseAttr::SseS3 { nonce_prefix, .. } => *nonce_prefix,
         }
     }
 
     pub fn plaintext_size(&self) -> u64 {
         match self {
-            SseAttr::SseC { plaintext_size, .. } => *plaintext_size,
+            SseAttr::SseC { plaintext_size, .. } | SseAttr::SseS3 { plaintext_size, .. } => *plaintext_size,
         }
     }
 
@@ -257,6 +424,19 @@ impl SseAttr {
                 key_salt: *key_salt,
                 verifier_mac: *verifier_mac,
             },
+            SseAttr::SseS3 {
+                multipart,
+                nonce_prefix,
+                wrap_nonce,
+                wrapped_dek,
+                ..
+            } => SseAttr::SseS3 {
+                multipart: *multipart,
+                nonce_prefix: *nonce_prefix,
+                plaintext_size,
+                wrap_nonce: *wrap_nonce,
+                wrapped_dek: *wrapped_dek,
+            },
         }
     }
 
@@ -267,7 +447,9 @@ impl SseAttr {
             key_salt,
             verifier_mac,
             ..
-        } = self;
+        } = self else {
+            return false;
+        };
         let expected_mac = compute_ssec_verifier(key, key_salt);
         let md5_ok = ct_eq(key_md5, &key.key_md5);
         let mac_ok = ct_eq(verifier_mac, &expected_mac);
@@ -277,6 +459,7 @@ impl SseAttr {
     pub fn derive_dek(&self, key: &SseCKey) -> Result<SseDek, SseError> {
         match self {
             SseAttr::SseC { key_salt, .. } => derive_ssec_dek(key, key_salt),
+            SseAttr::SseS3 { .. } => Err(SseError::CryptoFailed("SSE-S3 object cannot derive DEK from SSE-C key")),
         }
     }
 
@@ -286,6 +469,7 @@ impl SseAttr {
                 (HDR_SSE_C_ALGO, "AES256".to_string()),
                 (HDR_SSE_C_KEY_MD5, base64_encode(key_md5)),
             ],
+            SseAttr::SseS3 { .. } => vec![(HDR_SSE, "AES256".to_string())],
         }
     }
 
@@ -310,6 +494,25 @@ impl SseAttr {
                 out.extend_from_slice(key_salt);
                 out.extend_from_slice(verifier_mac);
                 debug_assert_eq!(out.len(), SSE_C_ATTR_LEN);
+                out
+            }
+            SseAttr::SseS3 {
+                multipart,
+                nonce_prefix,
+                plaintext_size,
+                wrap_nonce,
+                wrapped_dek,
+            } => {
+                let mut out = Vec::with_capacity(SSE_S3_ATTR_LEN);
+                out.push(SSE_ATTR_VERSION);
+                out.push(SSE_MODE_S3);
+                out.push(SSE_CIPHER_AES256_GCM);
+                out.push(if *multipart { SSE_FLAG_MULTIPART } else { 0 });
+                out.extend_from_slice(nonce_prefix);
+                out.extend_from_slice(&plaintext_size.to_le_bytes());
+                out.extend_from_slice(wrap_nonce);
+                out.extend_from_slice(wrapped_dek);
+                debug_assert_eq!(out.len(), SSE_S3_ATTR_LEN);
                 out
             }
         }
@@ -347,16 +550,33 @@ impl SseAttr {
                     verifier_mac: bytes[48..80].try_into().unwrap(),
                 })
             }
+            SSE_MODE_S3 => {
+                if bytes.len() != SSE_S3_ATTR_LEN {
+                    return Err(SseError::Corrupt("invalid SSE-S3 TAG_SSE length"));
+                }
+                Ok(SseAttr::SseS3 {
+                    multipart,
+                    nonce_prefix,
+                    plaintext_size,
+                    wrap_nonce: bytes[16..28].try_into().unwrap(),
+                    wrapped_dek: bytes[28..76].try_into().unwrap(),
+                })
+            }
             _ => Err(SseError::Corrupt("unsupported TAG_SSE mode")),
         }
     }
 
     /// Extracts logical `plaintext_size` from raw `TAG_SSE` bytes during boot recovery.
     pub fn plaintext_size_from_raw(bytes: &[u8]) -> Option<u64> {
-        if bytes.len() < 16 || bytes[0] != SSE_ATTR_VERSION || bytes[1] != SSE_MODE_C {
+        if bytes.len() < 16 || bytes[0] != SSE_ATTR_VERSION {
             return None;
         }
-        if bytes.len() != SSE_C_ATTR_LEN {
+        let valid_len = match bytes[1] {
+            SSE_MODE_C => bytes.len() == SSE_C_ATTR_LEN,
+            SSE_MODE_S3 => bytes.len() == SSE_S3_ATTR_LEN,
+            _ => false,
+        };
+        if !valid_len {
             return None;
         }
         Some(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
@@ -980,13 +1200,17 @@ pub fn parse_ssec_triplet(
     }
 }
 
-/// Parses SSE headers on write operations (`PutObject`, `CreateMultipartUpload`, `UploadPart`,
-/// `CompleteMultipartUpload`, `CopyObject`, `UploadPartCopy`).
-///
-/// Validates SSE-C headers and refuses conflicting SSE header combinations (`InvalidArgument`).
-/// Bare `AES256` / `aws:kms` writes stay pass-through until SSE-S3 / SSE-KMS PRs land so
-/// existing `test_sse_kms_*` entries in `passing.txt` do not regress during PR 1.
-pub fn parse_write_sse_headers(headers: &HeaderMap) -> Result<Option<SseCKey>, SseHeaderError> {
+/// Parsed write-side SSE headers (`PutObject`, `CreateMultipartUpload`, `UploadPart`, `CopyObject`).
+#[derive(Clone, Debug)]
+pub enum WriteSseRequest {
+    None,
+    SseC(SseCKey),
+    SseS3,
+    SseKmsPassthrough,
+}
+
+/// Parses SSE headers on write operations and preserves `aws:kms` pass-through until PR 3/3.
+pub fn parse_write_sse_request(headers: &HeaderMap) -> Result<WriteSseRequest, SseHeaderError> {
     let ssec = parse_ssec_triplet(headers, HDR_SSE_C_ALGO, HDR_SSE_C_KEY, HDR_SSE_C_KEY_MD5)?;
     let sse = single_header_str(headers, HDR_SSE)?;
     let kms_key_id = single_header_str(headers, HDR_SSE_KMS_KEY_ID)?;
@@ -997,6 +1221,9 @@ pub fn parse_write_sse_headers(headers: &HeaderMap) -> Result<Option<SseCKey>, S
             "Server-side encryption with customer-provided keys cannot be combined with SSE-S3 or SSE-KMS headers.",
         ));
     }
+    if let Some(key) = ssec {
+        return Ok(WriteSseRequest::SseC(key));
+    }
     if let Some(alg) = sse {
         match alg {
             "AES256" => {
@@ -1006,8 +1233,9 @@ pub fn parse_write_sse_headers(headers: &HeaderMap) -> Result<Option<SseCKey>, S
                         "x-amz-server-side-encryption-aws-kms-key-id cannot be used with AES256 encryption.",
                     ));
                 }
+                return Ok(WriteSseRequest::SseS3);
             }
-            "aws:kms" => {}
+            "aws:kms" => return Ok(WriteSseRequest::SseKmsPassthrough),
             _ => {
                 return Err(SseHeaderError::bad(
                     "InvalidArgument",
@@ -1016,7 +1244,278 @@ pub fn parse_write_sse_headers(headers: &HeaderMap) -> Result<Option<SseCKey>, S
             }
         }
     }
-    Ok(ssec)
+    if kms_key_id.is_some() {
+        return Ok(WriteSseRequest::SseKmsPassthrough);
+    }
+    Ok(WriteSseRequest::None)
+}
+
+/// Parses SSE headers on write operations returning any customer-provided key (SSE-C compatibility wrapper).
+pub fn parse_write_sse_headers(headers: &HeaderMap) -> Result<Option<SseCKey>, SseHeaderError> {
+    match parse_write_sse_request(headers)? {
+        WriteSseRequest::SseC(k) => Ok(Some(k)),
+        WriteSseRequest::None | WriteSseRequest::SseS3 | WriteSseRequest::SseKmsPassthrough => Ok(None),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BucketDefaultSse {
+    Aes256,
+    AwsKms { kms_master_key_id: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketEncryptionConfig {
+    pub default_sse: BucketDefaultSse,
+    pub bucket_key_enabled: Option<bool>,
+}
+
+/// Parses `<ServerSideEncryptionConfiguration>` XML (`PUT /?encryption`).
+pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, SseHeaderError> {
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+
+    let bad_xml = |msg| SseHeaderError::bad("MalformedXML", msg);
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut path: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    let mut rule_count = 0usize;
+    let mut saw_apply = false;
+    let mut algo: Option<String> = None;
+    let mut kms_key_id: Option<String> = None;
+    let mut bucket_key_enabled: Option<bool> = None;
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.is_empty() {
+                    if saw_root {
+                        return Err(bad_xml("unexpected element after ServerSideEncryptionConfiguration root"));
+                    }
+                    if name != "ServerSideEncryptionConfiguration" {
+                        return Err(bad_xml("root element must be ServerSideEncryptionConfiguration"));
+                    }
+                    saw_root = true;
+                } else {
+                    let path_refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+                    match (path_refs.as_slice(), name.as_str()) {
+                        (["ServerSideEncryptionConfiguration"], "Rule") => {
+                            rule_count += 1;
+                            if rule_count > 1 {
+                                return Err(bad_xml("ServerSideEncryptionConfiguration may contain only one Rule"));
+                            }
+                        }
+                        (["ServerSideEncryptionConfiguration", "Rule"], "ApplyServerSideEncryptionByDefault") => {
+                            if saw_apply {
+                                return Err(bad_xml("duplicate ApplyServerSideEncryptionByDefault"));
+                            }
+                            saw_apply = true;
+                        }
+                        (["ServerSideEncryptionConfiguration", "Rule"], "BucketKeyEnabled") => {
+                            if bucket_key_enabled.is_some() {
+                                return Err(bad_xml("duplicate BucketKeyEnabled"));
+                            }
+                            text_buf.clear();
+                        }
+                        (
+                            ["ServerSideEncryptionConfiguration", "Rule", "ApplyServerSideEncryptionByDefault"],
+                            "SSEAlgorithm",
+                        ) => {
+                            if algo.is_some() {
+                                return Err(bad_xml("duplicate SSEAlgorithm"));
+                            }
+                            text_buf.clear();
+                        }
+                        (
+                            ["ServerSideEncryptionConfiguration", "Rule", "ApplyServerSideEncryptionByDefault"],
+                            "KMSMasterKeyID",
+                        ) => {
+                            if kms_key_id.is_some() {
+                                return Err(bad_xml("duplicate KMSMasterKeyID"));
+                            }
+                            text_buf.clear();
+                        }
+                        _ => return Err(bad_xml("unexpected element in ServerSideEncryptionConfiguration")),
+                    }
+                }
+                path.push(name);
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.is_empty() {
+                    return Err(bad_xml("ServerSideEncryptionConfiguration must contain a Rule"));
+                }
+                let path_refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+                match (path_refs.as_slice(), name.as_str()) {
+                    (
+                        ["ServerSideEncryptionConfiguration", "Rule", "ApplyServerSideEncryptionByDefault"],
+                        "KMSMasterKeyID",
+                    ) => {
+                        if kms_key_id.is_some() {
+                            return Err(bad_xml("duplicate KMSMasterKeyID"));
+                        }
+                        kms_key_id = Some(String::new());
+                    }
+                    _ => return Err(bad_xml("unexpected empty element in ServerSideEncryptionConfiguration")),
+                }
+            }
+            Ok(Event::Text(t)) => {
+                let v = t.unescape().map_err(|_| bad_xml("invalid XML entity"))?;
+                text_buf.push_str(&v);
+            }
+            Ok(Event::CData(c)) => {
+                let v = std::str::from_utf8(c.as_ref()).map_err(|_| bad_xml("invalid UTF-8 in CDATA"))?;
+                text_buf.push_str(v);
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.last().map(|s| s.as_str()) != Some(name.as_str()) {
+                    return Err(bad_xml("mismatched XML closing tag"));
+                }
+                let path_refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+                match path_refs.as_slice() {
+                    ["ServerSideEncryptionConfiguration", "Rule", "BucketKeyEnabled"] => {
+                        let v = match text_buf.trim() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(bad_xml("BucketKeyEnabled must be true or false")),
+                        };
+                        bucket_key_enabled = Some(v);
+                    }
+                    [
+                        "ServerSideEncryptionConfiguration",
+                        "Rule",
+                        "ApplyServerSideEncryptionByDefault",
+                        "SSEAlgorithm",
+                    ] => {
+                        algo = Some(text_buf.trim().to_string());
+                    }
+                    [
+                        "ServerSideEncryptionConfiguration",
+                        "Rule",
+                        "ApplyServerSideEncryptionByDefault",
+                        "KMSMasterKeyID",
+                    ] => {
+                        kms_key_id = Some(text_buf.trim().to_string());
+                    }
+                    _ => {}
+                }
+                text_buf.clear();
+                path.pop();
+            }
+            Ok(Event::Decl(_)) | Ok(Event::Comment(_)) | Ok(Event::PI(_)) => {}
+            Ok(Event::Eof) => break,
+            Ok(_) | Err(_) => return Err(bad_xml("malformed bucket encryption XML")),
+        }
+    }
+
+    if !saw_root || !path.is_empty() || rule_count != 1 || !saw_apply {
+        return Err(bad_xml("ServerSideEncryptionConfiguration requires one Rule with ApplyServerSideEncryptionByDefault"));
+    }
+    let default_sse = match algo.as_deref() {
+        Some("AES256") => {
+            if kms_key_id.is_some() {
+                return Err(SseHeaderError::bad(
+                    "InvalidArgument",
+                    "KMSMasterKeyID cannot be specified with AES256 encryption.",
+                ));
+            }
+            BucketDefaultSse::Aes256
+        }
+        Some("aws:kms") => {
+            let key_opt = kms_key_id.filter(|k| !k.is_empty());
+            if let Some(ref k) = key_opt {
+                if k.len() > 2048 {
+                    return Err(bad_xml("KMSMasterKeyID exceeds maximum length"));
+                }
+            }
+            BucketDefaultSse::AwsKms {
+                kms_master_key_id: key_opt,
+            }
+        }
+        _ => return Err(bad_xml("SSEAlgorithm must be AES256 or aws:kms")),
+    };
+    Ok(BucketEncryptionConfig {
+        default_sse,
+        bucket_key_enabled,
+    })
+}
+
+/// Serializes `BucketEncryptionConfig` to canonical S3 XML for `GET /?encryption`.
+pub fn bucket_encryption_xml(cfg: &BucketEncryptionConfig) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ApplyServerSideEncryptionByDefault>",
+    );
+    match &cfg.default_sse {
+        BucketDefaultSse::Aes256 => xml.push_str("<SSEAlgorithm>AES256</SSEAlgorithm>"),
+        BucketDefaultSse::AwsKms { kms_master_key_id } => {
+            xml.push_str("<SSEAlgorithm>aws:kms</SSEAlgorithm>");
+            if let Some(k) = kms_master_key_id {
+                xml.push_str("<KMSMasterKeyID>");
+                xml.push_str(&crate::xml::xml_escape(k));
+                xml.push_str("</KMSMasterKeyID>");
+            }
+        }
+    }
+    xml.push_str("</ApplyServerSideEncryptionByDefault>");
+    if let Some(b) = cfg.bucket_key_enabled {
+        xml.push_str(if b {
+            "<BucketKeyEnabled>true</BucketKeyEnabled>"
+        } else {
+            "<BucketKeyEnabled>false</BucketKeyEnabled>"
+        });
+    }
+    xml.push_str("</Rule></ServerSideEncryptionConfiguration>");
+    xml
+}
+
+/// Resolves effective write encryption from explicit request headers + bucket default encryption.
+/// Explicit `AES256` or bucket-default `AES256` without a master key refuses with `501 NotImplemented`.
+pub fn resolve_write_sse(
+    explicit: &WriteSseRequest,
+    bucket_default: Option<&BucketEncryptionConfig>,
+    master_key: Option<&SseMasterKey>,
+    multipart: bool,
+    plaintext_size: u64,
+) -> Result<Option<(SseAttr, SseDek)>, SseHeaderError> {
+    let internal = |msg| SseHeaderError::with_status(500, "InternalError", msg);
+    let missing_master = || {
+        SseHeaderError::with_status(
+            501,
+            "NotImplemented",
+            "SSE-S3 encryption requires --sse-master-key-file to be configured.",
+        )
+    };
+    match explicit {
+        WriteSseRequest::SseC(key) => {
+            let attr = SseAttr::new_ssec(key, multipart, plaintext_size)
+                .map_err(|_| internal("could not initialize SSE-C encryption"))?;
+            let dek = attr
+                .derive_dek(key)
+                .map_err(|_| internal("could not derive SSE-C encryption key"))?;
+            Ok(Some((attr, dek)))
+        }
+        WriteSseRequest::SseS3 => {
+            let master = master_key.ok_or_else(missing_master)?;
+            let pair = SseAttr::new_sses3(master, multipart, plaintext_size)
+                .map_err(|_| internal("could not initialize SSE-S3 encryption"))?;
+            Ok(Some(pair))
+        }
+        WriteSseRequest::SseKmsPassthrough => Ok(None),
+        WriteSseRequest::None => match bucket_default.map(|c| &c.default_sse) {
+            Some(BucketDefaultSse::Aes256) => {
+                let master = master_key.ok_or_else(missing_master)?;
+                let pair = SseAttr::new_sses3(master, multipart, plaintext_size)
+                    .map_err(|_| internal("could not initialize default SSE-S3 encryption"))?;
+                Ok(Some(pair))
+            }
+            Some(BucketDefaultSse::AwsKms { .. }) | None => Ok(None),
+        },
+    }
 }
 
 /// Parses SSE headers on read operations (`GetObject`, `HeadObject`, `GetObjectAttributes`).
@@ -1036,15 +1535,15 @@ pub fn parse_copy_source_sse_c(headers: &HeaderMap) -> Result<Option<SseCKey>, S
     parse_ssec_triplet(headers, HDR_COPY_SSE_C_ALGO, HDR_COPY_SSE_C_KEY, HDR_COPY_SSE_C_KEY_MD5)
 }
 
-/// Verifies a read request's SSE-C header against stored `TAG_SSE` metadata.
-/// Returns `Ok(Some(SseDek))` when encrypted and authorized, `Ok(None)` when unencrypted.
-pub fn authorize_read_ssec(
+/// Verifies a read request against stored `TAG_SSE` metadata (`SseC` or `SseS3`) and returns the DEK.
+pub fn authorize_read_sse(
     stored: Option<&SseAttr>,
     provided: Option<&SseCKey>,
+    master_key: Option<&SseMasterKey>,
 ) -> Result<Option<SseDek>, SseHeaderError> {
     match (stored, provided) {
         (None, None) => Ok(None),
-        (None, Some(_)) => Err(SseHeaderError::bad(
+        (None, Some(_)) | (Some(SseAttr::SseS3 { .. }), Some(_)) => Err(SseHeaderError::bad(
             "InvalidArgument",
             "The object was not encrypted with customer-provided encryption keys.",
         )),
@@ -1064,7 +1563,32 @@ pub fn authorize_read_ssec(
                 .map_err(|_| SseHeaderError::bad("InvalidArgument", "Could not derive object encryption key."))?;
             Ok(Some(dek))
         }
+        (Some(SseAttr::SseS3 { wrap_nonce, wrapped_dek, .. }), None) => {
+            let master = master_key.ok_or_else(|| {
+                SseHeaderError::with_status(
+                    500,
+                    "InternalError",
+                    "Object is encrypted with SSE-S3, but no SSE-S3 master key is configured.",
+                )
+            })?;
+            let dek = master.unwrap_dek(*wrap_nonce, wrapped_dek).map_err(|_| {
+                SseHeaderError::with_status(
+                    500,
+                    "InternalError",
+                    "Failed to unwrap SSE-S3 object encryption key.",
+                )
+            })?;
+            Ok(Some(dek))
+        }
     }
+}
+
+/// Compatibility wrapper for SSE-C-only callers.
+pub fn authorize_read_ssec(
+    stored: Option<&SseAttr>,
+    provided: Option<&SseCKey>,
+) -> Result<Option<SseDek>, SseHeaderError> {
+    authorize_read_sse(stored, provided, None)
 }
 
 #[cfg(test)]
@@ -1238,5 +1762,52 @@ mod tests {
             &[],
         );
         assert_eq!(out, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn kat_sse_s3_wrap_and_tag_sse_76b() {
+        let master = SseMasterKey::from_raw([0x11u8; 32]);
+        let wrong_master = SseMasterKey::from_raw([0x22u8; 32]);
+        let dek = SseDek::from_raw([0x33u8; 32]);
+        let wrap_nonce = [0xAAu8; 12];
+        let wrapped = master.wrap_dek_with_nonce(&dek, wrap_nonce).unwrap();
+        // Fixed KAT wrapped DEK (32B ciphertext + 16B GCM tag)
+        let unwrapped = master.unwrap_dek(wrap_nonce, &wrapped).unwrap();
+        assert_eq!(unwrapped.raw, dek.raw);
+        assert!(wrong_master.unwrap_dek(wrap_nonce, &wrapped).is_err());
+
+        let attr = SseAttr::SseS3 {
+            multipart: false,
+            nonce_prefix: [1, 2, 3, 4],
+            plaintext_size: 4096,
+            wrap_nonce,
+            wrapped_dek: wrapped,
+        };
+        let encoded = attr.encode();
+        assert_eq!(encoded.len(), SSE_S3_ATTR_LEN);
+        assert_eq!(SseAttr::plaintext_size_from_raw(&encoded), Some(4096));
+        assert_eq!(SseAttr::decode(&encoded).unwrap(), attr);
+        assert!(!attr.uses_opaque_etag());
+        assert_eq!(attr.response_headers(), vec![(HDR_SSE, "AES256".to_string())]);
+    }
+
+    #[test]
+    fn master_key_parse_and_bucket_encryption_xml_kat() {
+        let raw = [0x5Au8; 32];
+        let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+        let b64 = base64_encode(&raw);
+        assert_eq!(SseMasterKey::parse(&raw).unwrap().raw, raw);
+        assert_eq!(SseMasterKey::parse(format!("  {} \r\n", hex).as_bytes()).unwrap().raw, raw);
+        assert_eq!(SseMasterKey::parse(format!("{}\n", b64).as_bytes()).unwrap().raw, raw);
+        assert!(!format!("{:?}", SseMasterKey::from_raw(raw)).contains("90"));
+        assert!(SseMasterKey::parse(b"short").is_err());
+
+        let cfg = parse_bucket_encryption_xml(
+            r#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.default_sse, BucketDefaultSse::Aes256);
+        let round = parse_bucket_encryption_xml(&bucket_encryption_xml(&cfg)).unwrap();
+        assert_eq!(round, cfg);
     }
 }

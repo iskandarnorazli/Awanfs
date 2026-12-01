@@ -337,7 +337,7 @@ fn object_headers(
     for (name, value) in po::object_header_fields(form) {
         let n = hyper::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| refusal_response(BAD_FIELD_VALUE, path))?;
         let v = hyper::header::HeaderValue::from_str(&value).map_err(|_| refusal_response(BAD_FIELD_VALUE, path))?;
-        h.insert(n, v);
+        h.append(n, v);
     }
     if let Some(acl) = form.get("acl") {
         if forward_private_acl || acl.trim() != "private" {

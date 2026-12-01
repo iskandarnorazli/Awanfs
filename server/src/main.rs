@@ -64,6 +64,7 @@ Options:
                                    after upgrading from a build before #412, and after disk trouble
       --allow-small-parts          Allow multipart non-final parts under 5 MiB (off by default; for benchmarks)
       --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
+      --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (or AWANFS_SSE_MASTER_KEY_FILE)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
@@ -131,6 +132,10 @@ async fn serve(
     let mut region = std::env::var("AWANFS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
     let mut allow_small_parts = false;
     let mut allow_ssec_over_http = std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1");
+    let mut sse_master_key_file: Option<PathBuf> = std::env::var("AWANFS_SSE_MASTER_KEY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut per_bucket_metrics = std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1");
     let mut verify_payloads_at_boot = std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1");
     let mut default_ownership_raw = std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
@@ -225,6 +230,12 @@ async fn serve(
             allow_small_parts = true;
         } else if arg == "--allow-ssec-over-http" {
             allow_ssec_over_http = true;
+        } else if arg == "--sse-master-key-file" {
+            let Some(p) = args.next() else {
+                eprintln!("--sse-master-key-file requires a file path");
+                std::process::exit(2);
+            };
+            sse_master_key_file = Some(PathBuf::from(p));
         } else if arg == "--per-bucket-metrics" {
             per_bucket_metrics = true;
         } else if arg == "--worker-threads" {
@@ -328,6 +339,16 @@ async fn serve(
         }
     };
     let addr: SocketAddr = format!("{}:{}", listen, port).parse()?;
+    let sse_master_key = match sse_master_key_file {
+        Some(ref path) => match s3_server::sse::SseMasterKey::from_file(path) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     s3_server::volume::set_verify_payloads_at_boot(verify_payloads_at_boot);
     let mut state = match data_dir {
         Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
@@ -339,6 +360,7 @@ async fn serve(
         },
         None => S3ServiceState::new(),
     };
+    state.sse_master_key = sse_master_key;
     let default_bucket_ownership = match s3_server::acl::parse_ownership_str(&default_ownership_raw) {
         Some(o) => o,
         None => {
@@ -480,6 +502,9 @@ async fn serve(
     s3_server::profile::set_active(profile);
     if allow_ssec_over_http {
         println!("SSE-C over plain HTTP: allowed");
+    }
+    if state.sse_master_key.is_some() {
+        println!("SSE-S3 master key: loaded");
     }
     let handle = s3_server::reactor::start_s3_reactor_with_config(
         addr,

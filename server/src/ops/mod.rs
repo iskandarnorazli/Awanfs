@@ -1,6 +1,7 @@
 pub mod acl;
 pub mod bucket;
 pub mod cors;
+pub mod encryption;
 pub mod lifecycle;
 pub mod lock;
 pub mod multipart;
@@ -93,6 +94,9 @@ pub enum Operation {
     GetPublicAccessBlock,
     PutPublicAccessBlock,
     DeletePublicAccessBlock,
+    GetBucketEncryption,
+    PutBucketEncryption,
+    DeleteBucketEncryption,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,6 +590,30 @@ pub const OPS: &[OpSpec] = &[
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
+    OpSpec {
+        op: Operation::GetBucketEncryption,
+        name: "GetBucketEncryption",
+        iam_action: Some("s3:GetEncryptionConfiguration"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::PutBucketEncryption,
+        name: "PutBucketEncryption",
+        iam_action: Some("s3:PutEncryptionConfiguration"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::DeleteBucketEncryption,
+        name: "DeleteBucketEncryption",
+        iam_action: Some("s3:PutEncryptionConfiguration"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
 ];
 
 pub fn spec(op: Operation) -> &'static OpSpec {
@@ -619,10 +647,10 @@ const BUILT_SUBRESOURCES: &[&str] = &[
     "policyStatus",
     "ownershipControls",
     "publicAccessBlock",
+    "encryption",
 ];
 
 const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
-    "encryption",
     "website",
     "notification",
     "replication",
@@ -715,6 +743,9 @@ pub fn classify(
             (&Method::GET, ["publicAccessBlock"]) => Ok(Operation::GetPublicAccessBlock),
             (&Method::PUT, ["publicAccessBlock"]) => Ok(Operation::PutPublicAccessBlock),
             (&Method::DELETE, ["publicAccessBlock"]) => Ok(Operation::DeletePublicAccessBlock),
+            (&Method::GET, ["encryption"]) => Ok(Operation::GetBucketEncryption),
+            (&Method::PUT, ["encryption"]) => Ok(Operation::PutBucketEncryption),
+            (&Method::DELETE, ["encryption"]) => Ok(Operation::DeleteBucketEncryption),
             (&Method::OPTIONS, []) => Ok(Operation::CorsPreflight),
             (&Method::GET, ["location"]) => Ok(Operation::GetBucketLocation),
             (&Method::GET, ["uploads"]) => Ok(Operation::ListMultipartUploads),
@@ -1498,6 +1529,23 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         hdr("x-amz-acl").or(form_acl)
     };
 
+    let form_field = |k: &str| c.form.as_deref().and_then(|f| f.fields.get(k));
+    let pctx_sse = if c.op == Operation::PostObject {
+        form_field("x-amz-server-side-encryption")
+    } else {
+        hdr("x-amz-server-side-encryption")
+    };
+    let pctx_sse_kms = if c.op == Operation::PostObject {
+        form_field("x-amz-server-side-encryption-aws-kms-key-id")
+    } else {
+        hdr("x-amz-server-side-encryption-aws-kms-key-id")
+    };
+    let pctx_sse_c_alg = if c.op == Operation::PostObject {
+        form_field("x-amz-server-side-encryption-customer-algorithm")
+    } else {
+        hdr("x-amz-server-side-encryption-customer-algorithm")
+    };
+
     let pctx = crate::policy::PolicyRequestContext {
         acl: pctx_acl,
         grant_read: &grant_read,
@@ -1505,9 +1553,9 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         grant_read_acp: &grant_read_acp,
         grant_write_acp: &grant_write_acp,
         grant_full_control: &grant_full_control,
-        sse: hdr("x-amz-server-side-encryption"),
-        sse_kms_key_id: hdr("x-amz-server-side-encryption-aws-kms-key-id"),
-        sse_c_alg: hdr("x-amz-server-side-encryption-customer-algorithm"),
+        sse: pctx_sse,
+        sse_kms_key_id: pctx_sse_kms,
+        sse_c_alg: pctx_sse_c_alg,
         copy_source: copy_src_norm.as_deref(),
         metadata_directive: hdr("x-amz-metadata-directive"),
         tagging_directive: hdr("x-amz-tagging-directive"),
@@ -2196,6 +2244,9 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::GetPublicAccessBlock => policy::get_public_access_block(state, b_id.unwrap(), bucket).await,
         Operation::PutPublicAccessBlock => policy::put_public_access_block(state, b_id.unwrap(), bucket, &path, c.body).await,
         Operation::DeletePublicAccessBlock => policy::delete_public_access_block(state, b_id.unwrap(), bucket).await,
+        Operation::GetBucketEncryption => encryption::get_bucket_encryption(state, b_id.unwrap(), bucket).await,
+        Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, b_id.unwrap(), bucket, &path, c.body).await,
+        Operation::DeleteBucketEncryption => encryption::delete_bucket_encryption(state, b_id.unwrap(), bucket).await,
     }
 }
 
@@ -2264,6 +2315,9 @@ mod tests {
             (Operation::GetPublicAccessBlock, Method::GET, Some("bkt"), None, "publicAccessBlock", None),
             (Operation::PutPublicAccessBlock, Method::PUT, Some("bkt"), None, "publicAccessBlock", None),
             (Operation::DeletePublicAccessBlock, Method::DELETE, Some("bkt"), None, "publicAccessBlock", None),
+            (Operation::GetBucketEncryption, Method::GET, Some("bkt"), None, "encryption", None),
+            (Operation::PutBucketEncryption, Method::PUT, Some("bkt"), None, "encryption", None),
+            (Operation::DeleteBucketEncryption, Method::DELETE, Some("bkt"), None, "encryption", None),
         ]
     }
 

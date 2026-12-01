@@ -270,10 +270,19 @@ server_tests = [
   "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request",
   "server/tests/sse_c_proptest.rs::decrypt_encrypt_roundtrip_and_arbitrary_ranges",
   "server/tests/sse_c_proptest.rs::bit_flip_truncation_and_chunk_swap_always_fail",
+  "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
+  "server/tests/sse_s3_test.rs::bucket_encryption_put_get_delete_validation_and_restart",
+  "server/tests/sse_s3_test.rs::sse_s3_explicit_and_default_single_part_roundtrip_etag_and_ranges",
+  "server/tests/sse_s3_test.rs::sse_s3_plaintext_never_on_disk_or_logs_and_wrong_master_key_refused",
+  "server/tests/sse_s3_test.rs::sse_s3_multipart_explicit_default_and_fsm_refusals",
+  "server/tests/sse_s3_test.rs::sse_s3_copy_and_upload_part_copy_matrix_including_streamed_and_self_copy",
+  "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request",
+  "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
 ]
 
 [feature.ported]
 "test_s3::test_encryption_sse_c_post_object_authenticated_request" = "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request"
+"test_s3::test_sse_s3_default_post_object_authenticated_request" = "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request"
 
 [[feature]]
 id = "lifecycle"
@@ -2549,4 +2558,16 @@ test = [
   "server/tests/sse_c_test.rs::ssec_over_plain_http_is_refused_by_default",
   "server/tests/sse_c_test.rs::ssec_over_plain_http_works_when_explicitly_allowed",
   "server/tests/sse_c_test.rs::ssec_over_tls_works_without_plain_http_switch",
+]
+
+[[setting]]
+id = "sse-master-key-file"
+flags = ["--sse-master-key-file"]
+env = ["AWANFS_SSE_MASTER_KEY_FILE"]
+default = "none"
+feature = "encryption"
+what = "path to a 256-bit local master key (64 hex chars or 32-byte raw/base64) for SSE-S3 DEK wrapping; without it SSE-S3 returns 501 NotImplemented"
+test = [
+  "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
+  "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
 ]

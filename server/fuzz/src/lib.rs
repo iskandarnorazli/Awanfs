@@ -461,6 +461,9 @@ fn canonical_operation_cases() -> &'static [(
         (Operation::GetPublicAccessBlock, Method::GET, Some("bkt"), None, "publicAccessBlock", None),
         (Operation::PutPublicAccessBlock, Method::PUT, Some("bkt"), None, "publicAccessBlock", None),
         (Operation::DeletePublicAccessBlock, Method::DELETE, Some("bkt"), None, "publicAccessBlock", None),
+        (Operation::GetBucketEncryption, Method::GET, Some("bkt"), None, "encryption", None),
+        (Operation::PutBucketEncryption, Method::PUT, Some("bkt"), None, "encryption", None),
+        (Operation::DeleteBucketEncryption, Method::DELETE, Some("bkt"), None, "encryption", None),
     ]
 }
 
@@ -1168,15 +1171,22 @@ pub fn check_precondition_headers(data: &[u8]) {
 /// - Valid SSE-C headers always decode a 32-byte key and canonical MD5; valid `SseAttr` encodes to 80 bytes and round-trips.
 pub fn check_sse_headers(data: &[u8]) {
     use s3_server::sse::{
-        authorize_read_ssec, parse_copy_source_sse_c, parse_read_sse_headers, parse_write_sse_headers, SseAttr,
-        HDR_COPY_SSE_C_ALGO, HDR_COPY_SSE_C_KEY, HDR_COPY_SSE_C_KEY_MD5, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
-        HDR_SSE_C_KEY_MD5, HDR_SSE_KMS_KEY_ID,
+        authorize_read_sse, authorize_read_ssec, bucket_encryption_xml, parse_bucket_encryption_xml,
+        parse_copy_source_sse_c, parse_read_sse_headers, parse_write_sse_headers,
+        parse_write_sse_request, SseAttr, SseMasterKey, HDR_COPY_SSE_C_ALGO,
+        HDR_COPY_SSE_C_KEY, HDR_COPY_SSE_C_KEY_MD5, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
+        HDR_SSE_C_KEY_MD5, HDR_SSE_KMS_KEY_ID, SSE_S3_ATTR_LEN,
     };
 
     let _ = SseAttr::decode(data);
     let _ = SseAttr::plaintext_size_from_raw(data);
 
     let text = String::from_utf8_lossy(data);
+    let _ = SseMasterKey::parse(data);
+    if let Ok(cfg) = parse_bucket_encryption_xml(&text) {
+        let round = bucket_encryption_xml(&cfg);
+        assert_eq!(parse_bucket_encryption_xml(&round).unwrap(), cfg);
+    }
     let mut parts = text.split('\n');
     let alg = parts.next().unwrap_or("");
     let key = parts.next().unwrap_or("");
@@ -1215,6 +1225,7 @@ pub fn check_sse_headers(data: &[u8]) {
     }
 
     let w = parse_write_sse_headers(&headers);
+    let wr = parse_write_sse_request(&headers);
     let r = parse_read_sse_headers(&headers);
     let cp = parse_copy_source_sse_c(&headers);
 
@@ -1227,7 +1238,15 @@ pub fn check_sse_headers(data: &[u8]) {
         assert!(authorize_read_ssec(Some(&attr), Some(ssec_key)).is_ok());
         assert!(authorize_read_ssec(Some(&attr), None).is_err());
     }
-    let _ = (r, cp);
+    let mk = SseMasterKey::from_raw([0x33u8; 32]);
+    let (s3_attr, _) = SseAttr::new_sses3(&mk, false, data.len() as u64).expect("SseAttr::new_sses3");
+    let s3_enc = s3_attr.encode();
+    assert_eq!(s3_enc.len(), SSE_S3_ATTR_LEN);
+    assert_eq!(SseAttr::decode(&s3_enc).unwrap(), s3_attr);
+    assert_eq!(SseAttr::plaintext_size_from_raw(&s3_enc), Some(data.len() as u64));
+    assert!(authorize_read_sse(Some(&s3_attr), None, Some(&mk)).is_ok());
+    assert!(authorize_read_sse(Some(&s3_attr), None, None).is_err());
+    let _ = (wr, r, cp);
 }
 
 /// Oracle for `sse_payload` (#121):
