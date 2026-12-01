@@ -409,3 +409,82 @@ pub fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()>
         file_clone.read_exact(buf)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn aligned_buffer_sizes_alignment_reads_writes_and_drop() {
+        let sizes = [0usize, 1, SECTOR_SIZE, SECTOR_SIZE + 1, 1024 * 1024];
+        for (idx, &size) in sizes.iter().enumerate() {
+            let mut buf = AlignedBuffer::new(size);
+            let expected_len = if size == 0 {
+                SECTOR_SIZE
+            } else {
+                size.div_ceil(SECTOR_SIZE) * SECTOR_SIZE
+            };
+            assert_eq!(buf.len(), expected_len);
+            assert!(!buf.is_empty());
+            assert_eq!((buf.as_ptr() as usize) % SECTOR_SIZE, 0);
+            assert_eq!(buf.as_ptr(), (&*buf).as_ptr());
+            assert_eq!(buf.as_mut_ptr(), (&mut *buf).as_mut_ptr());
+
+            let len = buf.len();
+            if len <= 8192 {
+                assert!(buf.iter().all(|&b| b == 0));
+            } else {
+                for off in (0..len).step_by(SECTOR_SIZE) {
+                    assert_eq!(buf[off], 0);
+                }
+                assert_eq!(buf[len / 2], 0);
+                assert_eq!(buf[len - 1], 0);
+            }
+
+            let tag = (idx as u8).wrapping_add(0x41);
+            buf[0] = tag;
+            buf[len / 2] = tag ^ 0x55;
+            buf[len - 1] = tag ^ 0xAA;
+
+            let ro: &[u8] = &buf;
+            assert_eq!(ro[0], tag);
+            assert_eq!(ro[len / 2], tag ^ 0x55);
+            assert_eq!(ro[len - 1], tag ^ 0xAA);
+            assert_eq!(unsafe { *buf.as_ptr().add(len - 1) }, tag ^ 0xAA);
+        }
+
+        let payload = b"awanfs-aligned-buffer-slice";
+        let from = AlignedBuffer::from_slice(payload);
+        assert_eq!(from.len(), SECTOR_SIZE);
+        assert_eq!((from.as_ptr() as usize) % SECTOR_SIZE, 0);
+        assert_eq!(&from[..payload.len()], payload);
+        assert!(from[payload.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn aligned_buffer_send_and_sync_across_threads() {
+        let payload = b"cross-thread-aligned-payload";
+        let buf = AlignedBuffer::from_slice(payload);
+        let moved = std::thread::spawn(move || {
+            let mut inner = buf;
+            inner[SECTOR_SIZE - 1] = 0x5A;
+            inner
+        })
+        .join()
+        .expect("sender thread panicked");
+
+        let shared = Arc::new(moved);
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let s = Arc::clone(&shared);
+            readers.push(std::thread::spawn(move || {
+                assert_eq!(&s[..payload.len()], payload);
+                assert_eq!(s[SECTOR_SIZE - 1], 0x5A);
+            }));
+        }
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+    }
+}
