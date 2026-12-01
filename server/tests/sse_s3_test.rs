@@ -498,9 +498,35 @@ async fn sse_s3_multipart_explicit_default_and_fsm_refusals() {
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
         etag1, etag2
     );
-    // UploadPart & Complete with x-amz-server-side-encryption: AES256 -> 400 InvalidArgument (#121 review).
+    // Repeating matching x-amz-server-side-encryption: AES256 on an SSE-S3 part succeeds (minio-go),
+    // while mismatched mode (aws:kms) or AES256 on an unencrypted upload fails closed with 400.
+    let repeat_r1 = c
+        .put(format!("{}/mpu-s3/obj?partNumber=1&uploadId={}", base, uid))
+        .header(HDR_SSE, "AES256")
+        .body(p1.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeat_r1.status(), StatusCode::OK);
+    assert_eq!(repeat_r1.headers().get(HDR_SSE).unwrap().to_str().unwrap(), "AES256");
+
     assert_eq!(
         c.put(format!("{}/mpu-s3/obj?partNumber=1&uploadId={}", base, uid))
+            .header(HDR_SSE, "aws:kms")
+            .body(vec![0u8; 64])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    assert_eq!(c.put(format!("{}/mpu-plain", base)).send().await.unwrap().status(), StatusCode::OK);
+    let plain_init = c.post(format!("{}/mpu-plain/plain?uploads", base)).send().await.unwrap();
+    assert_eq!(plain_init.status(), StatusCode::OK);
+    let plain_uid = extract_tag(&plain_init.text().await.unwrap(), "UploadId").unwrap();
+    assert_eq!(
+        c.put(format!("{}/mpu-plain/plain?partNumber=1&uploadId={}", base, plain_uid))
             .header(HDR_SSE, "AES256")
             .body(vec![0u8; 64])
             .send()
@@ -509,6 +535,7 @@ async fn sse_s3_multipart_explicit_default_and_fsm_refusals() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(c.delete(format!("{}/mpu-plain/plain?uploadId={}", base, plain_uid)).send().await.unwrap().status(), StatusCode::NO_CONTENT);
     // Complete with mismatched SSE-C headers -> 400 FSM refusal.
     assert_eq!(
         with_ssec(c.post(format!("{}/mpu-s3/obj?uploadId={}", base, uid)), KEY_C_B64, MD5_C_B64)

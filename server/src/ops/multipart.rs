@@ -297,14 +297,14 @@ pub async fn upload_part(
 
     let is_chunked = crate::auth::is_aws_chunked(headers);
     let signed_headers = headers.clone();
-    let req_sse = match crate::sse::parse_part_or_complete_sse_headers(&signed_headers) {
+    let req_sse = match crate::sse::parse_write_sse_request(&signed_headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
     let upload_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::UploadPart,
-        req_sse.as_ref(),
+        &req_sse,
         state.sse_master_key.as_deref(),
     ) {
         Ok(s) => s,
@@ -841,7 +841,7 @@ pub async fn complete_multipart_upload(
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let upload_id = &query_map["uploadId"];
-    let req_sse = match crate::sse::parse_part_or_complete_sse_headers(headers) {
+    let req_sse = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -940,7 +940,7 @@ pub async fn complete_multipart_upload(
     let complete_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::Complete,
-        req_sse.as_ref(),
+        &req_sse,
         state.sse_master_key.as_deref(),
     ) {
         Ok(s) => s,
@@ -1299,7 +1299,7 @@ pub async fn upload_part_copy(
             .body(full_body(Bytes::from(xml)))
             .unwrap());
     }
-    let dst_sse_key = match crate::sse::parse_part_or_complete_sse_headers(headers) {
+    let dst_sse_req = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1310,7 +1310,7 @@ pub async fn upload_part_copy(
     let dst_upload_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::UploadPart,
-        dst_sse_key.as_ref(),
+        &dst_sse_req,
         state.sse_master_key.as_deref(),
     ) {
         Ok(s) => s,

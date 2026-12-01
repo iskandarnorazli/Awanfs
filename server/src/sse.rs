@@ -1518,34 +1518,16 @@ pub fn resolve_write_sse(
     }
 }
 
-fn parse_non_write_sse_headers(
-    headers: &HeaderMap,
-    disallowed_msg: &'static str,
-) -> Result<Option<SseCKey>, SseHeaderError> {
-    if headers.contains_key(HDR_SSE) || headers.contains_key(HDR_SSE_KMS_KEY_ID) {
-        return Err(SseHeaderError::bad("InvalidArgument", disallowed_msg));
-    }
-    parse_ssec_triplet(headers, HDR_SSE_C_ALGO, HDR_SSE_C_KEY, HDR_SSE_C_KEY_MD5)
-}
-
 /// Parses SSE headers on read operations (`GetObject`, `HeadObject`, `GetObjectAttributes`).
 /// Refuses non-SSE-C `x-amz-server-side-encryption*` headers with 400 `InvalidArgument`.
 pub fn parse_read_sse_headers(headers: &HeaderMap) -> Result<Option<SseCKey>, SseHeaderError> {
-    parse_non_write_sse_headers(
-        headers,
-        "Server-side encryption headers are not valid on read requests.",
-    )
-}
-
-/// Parses SSE headers on multipart follow-up operations (`UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`).
-/// Refuses non-SSE-C `x-amz-server-side-encryption*` headers with 400 `InvalidArgument`.
-pub fn parse_part_or_complete_sse_headers(
-    headers: &HeaderMap,
-) -> Result<Option<SseCKey>, SseHeaderError> {
-    parse_non_write_sse_headers(
-        headers,
-        "Server-side encryption headers are not valid on this multipart operation.",
-    )
+    if headers.contains_key(HDR_SSE) || headers.contains_key(HDR_SSE_KMS_KEY_ID) {
+        return Err(SseHeaderError::bad(
+            "InvalidArgument",
+            "Server-side encryption headers are not valid on read requests.",
+        ));
+    }
+    parse_ssec_triplet(headers, HDR_SSE_C_ALGO, HDR_SSE_C_KEY, HDR_SSE_C_KEY_MD5)
 }
 
 /// Parses copy-source SSE-C headers on `CopyObject` and `UploadPartCopy`.
