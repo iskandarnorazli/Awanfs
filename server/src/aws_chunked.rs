@@ -11,8 +11,20 @@ pub fn set_fault_tamper_chunk_signature(tamper: bool) {
     FAULT_TAMPER_CHUNK_SIGNATURE.store(tamper, Ordering::SeqCst);
 }
 
-/// Longest chunk header line accepted (`<hex size>;chunk-signature=<64 hex>` is 82 bytes).
+/// Longest chunk or trailer header line accepted (`<hex size>;chunk-signature=<64 hex>` is 82 bytes).
 const MAX_HEADER_LINE: usize = 4096;
+/// Maximum number of trailer header lines after the zero-size chunk.
+const MAX_TRAILER_HEADERS: usize = 64;
+
+/// Verification event emitted by [`ChunkedDecoder`]: either a completed chunk's digest + optional
+/// `chunk-signature`, or the parsed trailing headers block after the zero-size chunk.
+pub enum ChunkCheck<'a> {
+    Chunk {
+        sha256: &'a str,
+        signature: Option<&'a str>,
+    },
+    Trailers(&'a [(String, String)]),
+}
 
 enum State {
     /// Collecting a chunk header line up to its CRLF.
@@ -21,27 +33,51 @@ enum State {
     Data(usize),
     /// After a chunk's data: its CRLF, of which `usize` bytes were seen.
     DataEnd(usize),
-    /// The zero-size chunk was read; trailers (if any) are ignored.
+    /// Collecting trailer header lines after the zero-size chunk until the terminating CRLF.
+    Trailers,
+    /// After the blank CRLF following a minio-go bare-LF trailer line: expects either a
+    /// final `\r\n` (unsigned) or `x-amz-trailer-signature:<sig>\r\n` (signed).
+    TrailerPostBlank,
+    /// Final `\r\n` after `x-amz-trailer-signature:<sig>\r\n` in minio-go framing.
+    TrailerEnd(usize),
+    /// The zero-size chunk and trailer terminator were read.
     Done,
 }
 
-/// An incremental `aws-chunked` decoder (#36): bytes go in as they arrive, decoded bytes come
-/// out through a callback, and nothing is held but the current header line. For every chunk,
-/// the final zero-size one included, `check(hex sha256 of its data, its chunk-signature)` is
-/// called when the chunk ends; `false` stops with `SignatureDoesNotMatch`.
-pub struct ChunkedDecoder<C: FnMut(&str, Option<&str>) -> bool> {
+fn valid_trailer_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b > 0x20 && b < 0x7f && b != b':')
+}
+
+fn valid_trailer_value(val: &str) -> bool {
+    val.bytes().all(|b| (b >= 0x20 || b == b'\t') && b != 0x7f)
+}
+
+/// An incremental `aws-chunked` decoder (#36, #550): bytes go in as they arrive, decoded bytes come
+/// out through a callback, and nothing is held but the current header line and parsed trailers.
+pub struct ChunkedDecoder<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> {
     state: State,
     line: Vec<u8>,
     signature: Option<String>,
     hasher: sha2::Sha256,
+    trailers: Vec<(String, String)>,
+    trailer_last_bare_lf: bool,
     check: C,
     decoded: u64,
 }
 
-impl<C: FnMut(&str, Option<&str>) -> bool> ChunkedDecoder<C> {
-    pub fn new(check: C) -> Self {
+impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
+    pub fn with_check(check: C) -> Self {
         use sha2::Digest;
-        ChunkedDecoder { state: State::Header, line: Vec::new(), signature: None, hasher: sha2::Sha256::new(), check, decoded: 0 }
+        ChunkedDecoder {
+            state: State::Header,
+            line: Vec::new(),
+            signature: None,
+            hasher: sha2::Sha256::new(),
+            trailers: Vec::new(),
+            trailer_last_bare_lf: false,
+            check,
+            decoded: 0,
+        }
     }
 
     /// Decoded bytes produced so far.
@@ -49,15 +85,32 @@ impl<C: FnMut(&str, Option<&str>) -> bool> ChunkedDecoder<C> {
         self.decoded
     }
 
+    fn push_trailer_line(&mut self, line: &[u8], required_name: Option<&str>) -> Result<(), &'static str> {
+        let line_str = std::str::from_utf8(line).map_err(|_| "InvalidRequest")?;
+        let (raw_name, raw_val) = line_str.split_once(':').ok_or("InvalidRequest")?;
+        if !valid_trailer_name(raw_name) || !valid_trailer_value(raw_val) {
+            return Err("InvalidRequest");
+        }
+        if let Some(req) = required_name {
+            if !raw_name.eq_ignore_ascii_case(req) {
+                return Err("InvalidRequest");
+            }
+        }
+        if self.trailers.len() >= MAX_TRAILER_HEADERS {
+            return Err("InvalidRequest");
+        }
+        self.trailers.push((raw_name.to_ascii_lowercase(), raw_val.trim().to_string()));
+        Ok(())
+    }
+
     fn end_chunk(&mut self) -> Result<(), &'static str> {
         use sha2::Digest;
         let digest = std::mem::replace(&mut self.hasher, sha2::Sha256::new()).finalize();
         let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
-        if (self.check)(&hex, self.signature.as_deref()) {
-            Ok(())
-        } else {
-            Err("SignatureDoesNotMatch")
-        }
+        (self.check)(ChunkCheck::Chunk {
+            sha256: &hex,
+            signature: self.signature.as_deref(),
+        })
     }
 
     /// Feeds the next bytes of the body; decoded data goes to `out`.
@@ -65,7 +118,7 @@ impl<C: FnMut(&str, Option<&str>) -> bool> ChunkedDecoder<C> {
         use sha2::Digest;
         while !input.is_empty() {
             match self.state {
-                State::Done => return Ok(()),
+                State::Done => return Err(PushError::Decode("InvalidRequest")),
                 State::Header => {
                     let take = match input.iter().position(|&b| b == b'\n') {
                         Some(i) => i + 1,
@@ -93,7 +146,7 @@ impl<C: FnMut(&str, Option<&str>) -> bool> ChunkedDecoder<C> {
                     self.line.clear();
                     if n == 0 {
                         self.end_chunk().map_err(PushError::Decode)?;
-                        self.state = State::Done;
+                        self.state = State::Trailers;
                     } else {
                         self.state = State::Data(n);
                     }
@@ -117,12 +170,85 @@ impl<C: FnMut(&str, Option<&str>) -> bool> ChunkedDecoder<C> {
                     input = &input[1..];
                     self.state = if seen == 0 { State::DataEnd(1) } else { State::Header };
                 }
+                State::Trailers => {
+                    let take = match input.iter().position(|&b| b == b'\n') {
+                        Some(i) => i + 1,
+                        None => input.len(),
+                    };
+                    self.line.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.line.len() > MAX_HEADER_LINE {
+                        return Err(PushError::Decode("InvalidRequest"));
+                    }
+                    if self.line.last() != Some(&b'\n') {
+                        continue;
+                    }
+                    let had_cr = self.line.len() >= 2 && self.line[self.line.len() - 2] == b'\r';
+                    let content_end = self.line.len() - if had_cr { 2 } else { 1 };
+                    if content_end == 0 {
+                        if !had_cr {
+                            return Err(PushError::Decode("InvalidRequest"));
+                        }
+                        self.line.clear();
+                        if self.trailer_last_bare_lf {
+                            self.state = State::TrailerPostBlank;
+                        } else {
+                            (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
+                            self.state = State::Done;
+                        }
+                        continue;
+                    }
+                    let line_bytes = std::mem::take(&mut self.line);
+                    self.push_trailer_line(&line_bytes[..content_end], None).map_err(PushError::Decode)?;
+                    self.trailer_last_bare_lf = !had_cr;
+                }
+                State::TrailerPostBlank => {
+                    let take = match input.iter().position(|&b| b == b'\n') {
+                        Some(i) => i + 1,
+                        None => input.len(),
+                    };
+                    self.line.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.line.len() > MAX_HEADER_LINE {
+                        return Err(PushError::Decode("InvalidRequest"));
+                    }
+                    if self.line.last() != Some(&b'\n') {
+                        continue;
+                    }
+                    if self.line.len() < 2 || self.line[self.line.len() - 2] != b'\r' {
+                        return Err(PushError::Decode("InvalidRequest"));
+                    }
+                    if self.line.len() == 2 {
+                        self.line.clear();
+                        (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
+                        self.state = State::Done;
+                        continue;
+                    }
+                    let content_end = self.line.len() - 2;
+                    let line_bytes = std::mem::take(&mut self.line);
+                    self.push_trailer_line(&line_bytes[..content_end], Some("x-amz-trailer-signature"))
+                        .map_err(PushError::Decode)?;
+                    self.state = State::TrailerEnd(0);
+                }
+                State::TrailerEnd(seen) => {
+                    let want = if seen == 0 { b'\r' } else { b'\n' };
+                    if input[0] != want {
+                        return Err(PushError::Decode("InvalidRequest"));
+                    }
+                    input = &input[1..];
+                    if seen == 0 {
+                        self.state = State::TrailerEnd(1);
+                    } else {
+                        (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
+                        self.state = State::Done;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// The body ended: it must have reached the zero-size chunk.
+    /// The body ended: it must have reached the end of the trailing block.
     pub fn finish(&self) -> Result<(), &'static str> {
         match self.state {
             State::Done => Ok(()),
@@ -140,22 +266,38 @@ pub enum PushError<E> {
 }
 
 /// Decodes a whole `aws-chunked` body: `<hex size>[;chunk-signature=<sig>]\r\n<data>\r\n` ...
-/// ending with a zero-size chunk (trailers after it are ignored). Framing must be exact: a
-/// bad chunk header, missing CRLF, or a body that ends before the zero-size chunk is an error.
-/// Signatures are not checked here; see `decode_aws_chunked_checked`.
+/// ending with a zero-size chunk and trailer block. Framing must be exact: a bad chunk header,
+/// malformed trailer, missing CRLF, or a body that ends early is an error.
+/// Signatures are not checked here; see [`decode_aws_chunked_checked`] and [`decode_aws_chunked_with_check`].
 pub fn decode_aws_chunked(framed_data: &[u8]) -> Result<Bytes, &'static str> {
     decode_aws_chunked_checked(framed_data, |_, _| true)
 }
 
 /// Like `decode_aws_chunked`, and calls `check(hex sha256 of the chunk data, its
-/// chunk-signature)` for every chunk, the final zero-size one included, in order. A `false`
-/// stops decoding with `SignatureDoesNotMatch`. Same decoder as the streaming path.
-pub fn decode_aws_chunked_checked(framed_data: &[u8], check: impl FnMut(&str, Option<&str>) -> bool) -> Result<Bytes, &'static str> {
+/// chunk-signature)` for every chunk, the final zero-size one included, in order.
+pub fn decode_aws_chunked_checked(framed_data: &[u8], mut check: impl FnMut(&str, Option<&str>) -> bool) -> Result<Bytes, &'static str> {
+    decode_aws_chunked_with_check(framed_data, |ev| match ev {
+        ChunkCheck::Chunk { sha256, signature } => {
+            if check(sha256, signature) {
+                Ok(())
+            } else {
+                Err("SignatureDoesNotMatch")
+            }
+        }
+        ChunkCheck::Trailers(_) => Ok(()),
+    })
+}
+
+/// Decodes a whole `aws-chunked` body, feeding each chunk and the trailing headers block to `check`.
+pub fn decode_aws_chunked_with_check(
+    framed_data: &[u8],
+    check: impl FnMut(ChunkCheck<'_>) -> Result<(), &'static str>,
+) -> Result<Bytes, &'static str> {
     if FAULT_TAMPER_CHUNK_SIGNATURE.load(Ordering::Relaxed) {
         return Err("SignatureDoesNotMatch");
     }
     let mut decoded = Vec::with_capacity(framed_data.len());
-    let mut dec = ChunkedDecoder::new(check);
+    let mut dec = ChunkedDecoder::with_check(check);
     dec.push(framed_data, &mut |d: &[u8]| -> Result<(), ()> {
         decoded.extend_from_slice(d);
         Ok(())

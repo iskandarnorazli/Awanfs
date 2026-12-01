@@ -2,9 +2,9 @@
 //! presigned URL, checked against the configured access key (owner decision 2A, #35).
 //!
 //! Signed `aws-chunked` bodies (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]`): the seed
-//! signature over the headers is checked by `authenticate`, and every chunk's signature, chained
-//! from it, by `ChunkVerifier` (owner decision 14). The trailer signature of the `-TRAILER` form
-//! is not checked; AwanFS does not use the trailing checksum it protects.
+//! signature over the headers is checked by `authenticate`, every chunk's signature chained
+//! from it by `ChunkVerifier`, and for `-TRAILER` bodies `x-amz-trailer-signature` is chained
+//! from the zero-size chunk's signature (owner decision 14, #550).
 
 use crate::iam::{Iam, Principal};
 use crate::sigv4::{compute_sigv4_signature, parse_iso8601_epoch, SigV4KeyCache};
@@ -358,7 +358,7 @@ pub fn payload_hash_ok(headers: &HeaderMap, body: &[u8]) -> bool {
 /// Hex SHA-256 of the empty string, part of every chunk's string to sign.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// Checks the chain of chunk signatures of one signed `aws-chunked` body.
+/// Checks the chain of chunk and trailer signatures of one signed `aws-chunked` body.
 pub struct ChunkVerifier {
     secret: String,
     date8: String,
@@ -366,6 +366,7 @@ pub struct ChunkVerifier {
     service: String,
     amz_date: String,
     previous: String,
+    expect_trailer: bool,
 }
 
 impl ChunkVerifier {
@@ -378,9 +379,11 @@ impl ChunkVerifier {
     /// `for_request`, looking the signer's secret up among the config users too.
     pub fn for_request_with(cfg: &AuthConfig, iam: Option<&Iam>, headers: &HeaderMap) -> Option<Self> {
         let content = headers.get("x-amz-content-sha256")?.to_str().ok()?;
-        if !content.starts_with("STREAMING-AWS4-HMAC-SHA256-PAYLOAD") {
-            return None;
-        }
+        let expect_trailer = match content {
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => false,
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => true,
+            _ => return None,
+        };
         let auth = headers.get("authorization")?.to_str().ok()?.strip_prefix("AWS4-HMAC-SHA256")?.trim();
         let mut cred = None;
         let mut sig = None;
@@ -401,7 +404,27 @@ impl ChunkVerifier {
             service: service.to_string(),
             amz_date: crate::sigv4::sigv4_request_time(headers)?.0,
             previous: sig?.to_ascii_lowercase(),
+            expect_trailer,
         })
+    }
+
+    /// Whether this stream requires a signed `x-amz-trailer-signature` (`-TRAILER` mode).
+    pub fn expects_trailer(&self) -> bool {
+        self.expect_trailer
+    }
+
+    /// Checks one [`crate::aws_chunked::ChunkCheck`] event in stream order.
+    pub fn check_event(&mut self, cache: &SigV4KeyCache, ev: crate::aws_chunked::ChunkCheck<'_>) -> Result<(), &'static str> {
+        match ev {
+            crate::aws_chunked::ChunkCheck::Chunk { sha256, signature } => {
+                if self.check_digest(cache, sha256, signature) {
+                    Ok(())
+                } else {
+                    Err("SignatureDoesNotMatch")
+                }
+            }
+            crate::aws_chunked::ChunkCheck::Trailers(trailers) => self.check_trailer(cache, trailers),
+        }
     }
 
     /// Checks the next chunk: its signature must be the HMAC of
@@ -429,6 +452,56 @@ impl ChunkVerifier {
             true
         } else {
             false
+        }
+    }
+
+    /// Checks the trailing headers block of a `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` stream
+    /// against `x-amz-trailer-signature`, chained from the final zero-size chunk's signature.
+    pub fn check_trailer(&mut self, cache: &SigV4KeyCache, trailers: &[(String, String)]) -> Result<(), &'static str> {
+        if !self.expect_trailer {
+            return Ok(());
+        }
+        let mut trailer_sig: Option<&str> = None;
+        let mut canonical_pairs: Vec<(String, String)> = Vec::with_capacity(trailers.len());
+        for (name, val) in trailers {
+            let lower = name.to_ascii_lowercase();
+            let trimmed = val.trim();
+            if lower == "x-amz-trailer-signature" {
+                if trailer_sig.is_some() {
+                    return Err("InvalidRequest");
+                }
+                trailer_sig = Some(trimmed);
+            } else {
+                canonical_pairs.push((lower, trimmed.to_string()));
+            }
+        }
+        let sig = trailer_sig.ok_or("InvalidRequest")?;
+        if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("InvalidRequest");
+        }
+        canonical_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut canonical = String::new();
+        for (k, v) in canonical_pairs {
+            canonical.push_str(&k);
+            canonical.push(':');
+            canonical.push_str(&v);
+            canonical.push('\n');
+        }
+        let sts = format!(
+            "AWS4-HMAC-SHA256-TRAILER\n{}\n{}/{}/{}/aws4_request\n{}\n{}",
+            self.amz_date,
+            self.date8,
+            self.region,
+            self.service,
+            self.previous,
+            sha256_hex(canonical.as_bytes()),
+        );
+        let expected = compute_sigv4_signature(cache, &self.secret, &self.date8, &self.region, &self.service, &sts);
+        if constant_time_eq(&expected, &sig.to_ascii_lowercase()) {
+            self.previous = expected;
+            Ok(())
+        } else {
+            Err("SignatureDoesNotMatch")
         }
     }
 }

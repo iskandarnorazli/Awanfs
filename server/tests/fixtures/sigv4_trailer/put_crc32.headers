@@ -1,0 +1,7 @@
+host:127.0.0.1:9000
+x-amz-date:20261201T000000Z
+x-amz-content-sha256:STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER
+content-encoding:aws-chunked
+x-amz-decoded-content-length:20
+x-amz-trailer:x-amz-checksum-crc32
+authorization:AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261201/us-east-1/s3/aws4_request, SignedHeaders=content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer, Signature=3a6a11fa1c157527fdf9160b60f9b46edbf5afa1ad76b3ea8b2922ac1f14d9f5
