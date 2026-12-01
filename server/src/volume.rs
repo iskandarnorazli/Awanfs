@@ -1006,58 +1006,72 @@ impl<Fs: VolFs> Future for DurableWait<'_, Fs> {
     type Output = GroupWaitResult;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut inner = self.vm.sync_state.lock();
-        if self.active && inner.elected_waiter == Some(self.id) {
-            inner.elected_waiter = None;
-        }
-        let (next, action) = group_commit_step(inner.state, SyncEvent::Request { seq: self.seq });
-        inner.state = next;
-        match action {
-            SyncAction::Durable => {
-                if self.active {
-                    inner.async_waiters.retain(|w| w.id != self.id);
-                    self.active = false;
-                }
-                Poll::Ready(GroupWaitResult::Durable)
+        let mut to_wake = None;
+        let out = {
+            let mut inner = self.vm.sync_state.lock();
+            let was_elected = self.active && inner.elected_waiter == Some(self.id);
+            if was_elected {
+                inner.elected_waiter = None;
             }
-            SyncAction::Failed => {
-                if self.active {
-                    inner.async_waiters.retain(|w| w.id != self.id);
-                    self.active = false;
-                }
-                Poll::Ready(GroupWaitResult::Failed)
-            }
-            SyncAction::StartSync => {
-                if self.active {
-                    inner.async_waiters.retain(|w| w.id != self.id);
-                    self.active = false;
-                }
-                Poll::Ready(GroupWaitResult::StartSync)
-            }
-            SyncAction::Wait => {
-                if self.id == 0 {
-                    inner.next_waiter_id += 1;
-                    self.id = inner.next_waiter_id;
-                }
-                let id = self.id;
-                self.active = true;
-                if let Some(entry) = inner.async_waiters.iter_mut().find(|w| w.id == id) {
-                    if !entry.waker.will_wake(cx.waker()) {
-                        entry.waker.clone_from(cx.waker());
+            let (next, action) = group_commit_step(inner.state, SyncEvent::Request { seq: self.seq });
+            inner.state = next;
+            match action {
+                SyncAction::Durable => {
+                    if self.active {
+                        inner.async_waiters.retain(|w| w.id != self.id);
+                        self.active = false;
                     }
-                } else {
-                    inner.async_waiters.push(AsyncWaiter {
-                        seq: self.seq,
-                        id,
-                        waker: cx.waker().clone(),
-                    });
+                    if was_elected && !inner.state.syncing && !inner.state.poisoned {
+                        if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
+                            inner.elected_waiter = Some(next_waiter.id);
+                            to_wake = Some(next_waiter.waker);
+                        }
+                    }
+                    Poll::Ready(GroupWaitResult::Durable)
                 }
-                Poll::Pending
+                SyncAction::Failed => {
+                    if self.active {
+                        inner.async_waiters.retain(|w| w.id != self.id);
+                        self.active = false;
+                    }
+                    Poll::Ready(GroupWaitResult::Failed)
+                }
+                SyncAction::StartSync => {
+                    if self.active {
+                        inner.async_waiters.retain(|w| w.id != self.id);
+                        self.active = false;
+                    }
+                    Poll::Ready(GroupWaitResult::StartSync)
+                }
+                SyncAction::Wait => {
+                    if self.id == 0 {
+                        inner.next_waiter_id += 1;
+                        self.id = inner.next_waiter_id;
+                    }
+                    let id = self.id;
+                    self.active = true;
+                    if let Some(entry) = inner.async_waiters.iter_mut().find(|w| w.id == id) {
+                        if !entry.waker.will_wake(cx.waker()) {
+                            entry.waker.clone_from(cx.waker());
+                        }
+                    } else {
+                        inner.async_waiters.push(AsyncWaiter {
+                            seq: self.seq,
+                            id,
+                            waker: cx.waker().clone(),
+                        });
+                    }
+                    Poll::Pending
+                }
+                SyncAction::WakeWaiters | SyncAction::Poison | SyncAction::None => {
+                    unreachable!("Request gives {:?}", action)
+                }
             }
-            SyncAction::WakeWaiters | SyncAction::Poison | SyncAction::None => {
-                unreachable!("Request gives {:?}", action)
-            }
+        };
+        if let Some(waker) = to_wake {
+            waker.wake();
         }
+        out
     }
 }
 
@@ -1479,11 +1493,11 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                             i += 1;
                         }
                     }
-                    if inner.elected_waiter.is_none() {
-                        if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
-                            inner.elected_waiter = Some(next_waiter.id);
-                            to_wake.push(next_waiter.waker);
-                        }
+                    if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
+                        inner.elected_waiter = Some(next_waiter.id);
+                        to_wake.push(next_waiter.waker);
+                    } else {
+                        inner.elected_waiter = None;
                     }
                 }
             }

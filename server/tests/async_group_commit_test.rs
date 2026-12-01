@@ -213,6 +213,66 @@ async fn dropped_elected_waiter_hands_off_without_deadlocking_remaining_waiters(
 }
 
 #[tokio::test]
+async fn elected_waiter_covered_by_sneaking_sync_still_wakes_newer_waiters() {
+    let dir = Path::new("sim/async_group_sneak_sync");
+    let (fs, vm) = sim_group_volume(dir);
+    let data = fs.file(&dir.join("volume_0001.dat")).unwrap();
+
+    let seq1 = vm.write_needle(1, "s1", b"one", 1, 0, 0).unwrap().seq;
+    let (entered1_tx, entered1_rx) = mpsc::sync_channel(1);
+    let (release1_tx, release1_rx) = mpsc::sync_channel(1);
+    data.after_next_sync(Box::new(move || {
+        entered1_tx.send(()).unwrap();
+        release1_rx.recv().unwrap();
+    }));
+
+    let vm1 = Arc::clone(&vm);
+    let h1 = tokio::spawn(async move { vm1.make_durable_async(seq1).await });
+    tokio::task::spawn_blocking(move || entered1_rx.recv().unwrap()).await.unwrap();
+
+    // W1 (seq = 2) parks while Sync #1 runs.
+    let seq2 = vm.write_needle(1, "w1", b"w1", 1, 0, 0).unwrap().seq;
+    let wake1 = CountWake::new();
+    let mut fut1 = Box::pin(vm.make_durable_async(seq2));
+    assert!(matches!(poll_once(&mut fut1, &wake1), Poll::Pending));
+
+    // Sync #1 finishes and elects W1 (wake1 == 1), but W1 has not polled yet.
+    release1_tx.send(()).unwrap();
+    h1.await.unwrap().unwrap();
+    assert_eq!(wake1.count(), 1);
+
+    // W2 (seq = 3) arrives first and starts Sync #2 (`target = 3`, covering W1).
+    let seq3 = vm.write_needle(1, "w2", b"w2", 1, 0, 0).unwrap().seq;
+    let (entered2_tx, entered2_rx) = mpsc::sync_channel(1);
+    let (release2_tx, release2_rx) = mpsc::sync_channel(1);
+    data.after_next_sync(Box::new(move || {
+        entered2_tx.send(()).unwrap();
+        release2_rx.recv().unwrap();
+    }));
+    let vm2 = Arc::clone(&vm);
+    let h2 = tokio::spawn(async move { vm2.make_durable_async(seq3).await });
+    tokio::task::spawn_blocking(move || entered2_rx.recv().unwrap()).await.unwrap();
+
+    // W3 (seq = 4) parks while Sync #2 is in flight.
+    let seq4 = vm.write_needle(1, "w3", b"w3", 1, 0, 0).unwrap().seq;
+    let wake3 = CountWake::new();
+    let fut3 = Box::pin(vm.make_durable_async(seq4));
+    let mut fut3 = fut3;
+    assert!(matches!(poll_once(&mut fut3, &wake3), Poll::Pending));
+
+    // Sync #2 finishes: even though W1 hasn't polled yet, W3 must be woken!
+    release2_tx.send(()).unwrap();
+    h2.await.unwrap().unwrap();
+    assert_eq!(wake3.count(), 1, "newer uncovered waiter must be woken after sneaking sync covers stale elected waiter");
+    assert!(matches!(poll_once(&mut fut1, &wake1), Poll::Ready(Ok(()))));
+
+    tokio::time::timeout(Duration::from_secs(5), fut3)
+        .await
+        .expect("W3 must not be stranded after W1 turns out Durable")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn poisoned_volume_wakes_all_async_waiters_with_error() {
     let dir = Path::new("sim/async_group_poison");
     let (fs, vm) = sim_group_volume(dir);
