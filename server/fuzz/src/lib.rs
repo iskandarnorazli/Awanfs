@@ -1300,6 +1300,1595 @@ pub fn check_sse_payload(data: &[u8]) {
     assert_eq!(decrypt_full(&dek, Some([1, 2, 3, 4]), 0, sample.len() as u64, &ct).unwrap(), sample);
 }
 
+/// Oracle for `acl_xml`.
+pub fn check_acl_xml(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(acp) = s3_server::acl::parse_acl_xml_structural(&text) {
+        let xml = s3_server::acl::render_acl_xml(&acp);
+        let again = s3_server::acl::parse_acl_xml_structural(&xml).expect("canonical ACL XML reparses");
+        assert_eq!(again.owner, acp.owner);
+        let mut a = acp.grants.clone();
+        let mut b = again.grants.clone();
+        a.sort_by_key(|g| format!("{:?}", g));
+        b.sort_by_key(|g| format!("{:?}", g));
+        assert_eq!(a, b, "same grants");
+        assert_eq!(s3_server::acl::render_acl_xml(&again), xml, "render is a fixed point");
+    }
+    if let Ok(own) = s3_server::acl::parse_ownership_xml(&text) {
+        let xml = s3_server::acl::render_ownership_xml(own);
+        assert_eq!(s3_server::acl::parse_ownership_xml(&xml), Ok(own));
+    }
+    if let Ok(pab) = s3_server::acl::parse_pab_xml(&text) {
+        let xml = s3_server::acl::render_pab_xml(pab);
+        assert_eq!(s3_server::acl::parse_pab_xml(&xml), Ok(pab));
+    }
+}
+
+/// Oracle for `attrs_block` (#150, #203).
+pub fn check_attrs_block(data: &[u8]) {
+    use s3_server::attrs::{decode_attr_update, encode_attr_update, Attrs};
+    if let Ok(a) = Attrs::decode(data) {
+        let again = a.encode().expect("a decoded block fits");
+        assert_eq!(&again[..], data, "decode then encode is the identity");
+        assert_eq!(Attrs::decode(&again).unwrap(), a);
+    }
+    if let Ok((vid, upd)) = decode_attr_update(data) {
+        let again = encode_attr_update(vid, &upd).expect("a decoded update fits");
+        assert_eq!(&again[..], data, "update decode then encode is the identity");
+        assert_eq!(decode_attr_update(&again).unwrap(), (vid, upd));
+    }
+    let mut built = Attrs::new();
+    for (i, piece) in data.chunks(7).enumerate().take(64) {
+        built.set(i as u16 * 3, piece);
+    }
+    if let Ok(block) = built.encode() {
+        assert_eq!(Attrs::decode(&block).unwrap(), built);
+    }
+    let vid = if data.len() >= 8 {
+        u64::from_le_bytes(data[..8].try_into().unwrap())
+    } else {
+        0
+    };
+    if let Ok(payload) = encode_attr_update(vid, &built) {
+        assert_eq!(decode_attr_update(&payload).unwrap(), (vid, built));
+    }
+}
+
+/// Oracle for `attrs_values` (#221).
+pub fn check_attrs_values(data: &[u8]) {
+    use s3_server::attrs::{decode_tags, encode_tags, Attrs, TAG_CHECKSUM, TAG_PART_SIZES, TAG_USER_META};
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    match selector % 4 {
+        0 => {
+            if let Ok(tags) = decode_tags(rest) {
+                let reencoded = encode_tags(&tags);
+                assert_eq!(decode_tags(&reencoded).unwrap(), tags);
+            }
+        }
+        1 => {
+            let mut a = Attrs::new();
+            a.set(TAG_PART_SIZES, rest);
+            if let Some(sizes) = a.part_sizes() {
+                let mut b = Attrs::new();
+                b.set_part_sizes(&sizes);
+                assert_eq!(b.part_sizes(), Some(sizes));
+            }
+        }
+        2 => {
+            let mut a = Attrs::new();
+            a.set(TAG_USER_META, rest);
+            let meta = a.user_meta();
+            let mut b = Attrs::new();
+            b.set_user_meta(meta.iter().copied());
+            assert_eq!(b.user_meta(), meta);
+        }
+        3 => {
+            let mut a = Attrs::new();
+            a.set(TAG_CHECKSUM, rest);
+            if let Some((alg, cksum_type, val)) = a.checksum() {
+                let mut b = Attrs::new();
+                b.set_checksum(alg, cksum_type, val);
+                assert_eq!(b.checksum(), Some((alg, cksum_type, val)));
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Oracle for `authz` (#533).
+pub fn check_authz(data: &[u8]) {
+    use s3_server::authz::{
+        authorize, AclGrant, AclGrants, AuthzContext, BucketOwnership, BucketPolicyDecision,
+        BucketTarget, Decision, Grantee, ObjectTarget, PolicyMatch, PublicAccessBlock, Reason,
+    };
+    use s3_server::iam::{Principal, ROOT_ACCOUNT};
+    use s3_server::ops::{spec, AclPermission, Operation, TargetKind, OPS};
+    use std::marker::PhantomData;
+
+    struct Cursor<'a>(&'a [u8]);
+    impl<'a> Cursor<'a> {
+        fn next_u8(&mut self) -> u8 {
+            if let Some((&b, rest)) = self.0.split_first() {
+                self.0 = rest;
+                b
+            } else {
+                0
+            }
+        }
+        fn next_bool(&mut self) -> bool {
+            (self.next_u8() & 1) == 1
+        }
+    }
+
+    fn decode_principal(c: &mut Cursor<'_>) -> Principal {
+        match c.next_u8() % 5 {
+            0 => Principal::Root,
+            1 => Principal::Anonymous,
+            2 => Principal::User {
+                account: "acct-a".to_string(),
+                name: "alice".to_string(),
+                id: "id-a".to_string(),
+            },
+            3 => Principal::User {
+                account: "acct-b".to_string(),
+                name: "bob".to_string(),
+                id: "id-b".to_string(),
+            },
+            _ => Principal::User {
+                account: ROOT_ACCOUNT.to_string(),
+                name: "sub".to_string(),
+                id: "id-root-sub".to_string(),
+            },
+        }
+    }
+
+    fn decode_account(b: u8) -> &'static str {
+        match b % 3 {
+            0 => "acct-a",
+            1 => "acct-b",
+            _ => "",
+        }
+    }
+
+    fn decode_acl(c: &mut Cursor<'_>) -> AclGrants {
+        let n = (c.next_u8() % 6) as usize;
+        let mut grants = Vec::with_capacity(n);
+        for _ in 0..n {
+            let grantee = match c.next_u8() % 6 {
+                0 => Grantee::CanonicalUser("id-a".to_string()),
+                1 => Grantee::CanonicalUser("id-b".to_string()),
+                2 => Grantee::CanonicalUser("id-root-sub".to_string()),
+                3 => Grantee::CanonicalUser(ROOT_ACCOUNT.to_string()),
+                4 => Grantee::AuthenticatedUsers,
+                _ => Grantee::AllUsers,
+            };
+            let permission = match c.next_u8() % 5 {
+                0 => AclPermission::Read,
+                1 => AclPermission::Write,
+                2 => AclPermission::ReadAcp,
+                3 => AclPermission::WriteAcp,
+                _ => AclPermission::FullControl,
+            };
+            grants.push(AclGrant { grantee, permission });
+        }
+        AclGrants { grants }
+    }
+
+    fn strip_public_acls(acl: &AclGrants) -> AclGrants {
+        AclGrants {
+            grants: acl
+                .grants
+                .iter()
+                .filter(|g| matches!(g.grantee, Grantee::CanonicalUser(_)))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn acl_grants_principal(acl: &AclGrants, principal: &Principal) -> bool {
+        let pid = principal.canonical_id();
+        acl.grants.iter().any(|g| match &g.grantee {
+            Grantee::CanonicalUser(id) => pid.is_some_and(|p| p == id),
+            Grantee::AuthenticatedUsers => !matches!(principal, Principal::Anonymous),
+            Grantee::AllUsers => true,
+        })
+    }
+
+    fn norm_owner(s: &str) -> &str {
+        if s.is_empty() { ROOT_ACCOUNT } else { s }
+    }
+
+    fn op_forbids_acl(op: Operation) -> bool {
+        matches!(
+            op,
+            Operation::PutBucketVersioning
+                | Operation::PutBucketLifecycle
+                | Operation::DeleteBucketLifecycle
+                | Operation::PutBucketCors
+                | Operation::DeleteBucketCors
+                | Operation::PutBucketTagging
+                | Operation::DeleteBucketTagging
+                | Operation::PutObjectLockConfiguration
+                | Operation::GetBucketPolicy
+                | Operation::PutBucketPolicy
+                | Operation::DeleteBucketPolicy
+                | Operation::GetBucketPolicyStatus
+                | Operation::GetBucketOwnershipControls
+                | Operation::PutBucketOwnershipControls
+                | Operation::DeleteBucketOwnershipControls
+                | Operation::GetPublicAccessBlock
+                | Operation::PutPublicAccessBlock
+                | Operation::DeletePublicAccessBlock
+        )
+    }
+
+    let mut c = Cursor(data);
+    let principal = decode_principal(&mut c);
+    let op = OPS[(c.next_u8() as usize) % OPS.len()].op;
+    let has_bucket = c.next_bool();
+    let has_object = c.next_bool();
+
+    let b_owner = decode_account(c.next_u8());
+    let ownership = match c.next_u8() % 3 {
+        0 => BucketOwnership::BucketOwnerEnforced,
+        1 => BucketOwnership::BucketOwnerPreferred,
+        _ => BucketOwnership::ObjectWriter,
+    };
+    let pab = PublicAccessBlock {
+        block_public_acls: c.next_bool(),
+        ignore_public_acls: c.next_bool(),
+        block_public_policy: c.next_bool(),
+        restrict_public_buckets: c.next_bool(),
+    };
+    let b_pol = BucketPolicyDecision {
+        explicit_deny: c.next_bool(),
+        allow: c.next_bool(),
+        is_public: c.next_bool(),
+        conditions_hold: c.next_bool(),
+    };
+    let b_acl = decode_acl(&mut c);
+    let b_target = BucketTarget {
+        name: "fuzz-bkt",
+        owner_account: b_owner,
+        ownership,
+        public_access_block: pab,
+        policy: b_pol,
+        acl: &b_acl,
+    };
+
+    let o_owner = decode_account(c.next_u8());
+    let o_acl = decode_acl(&mut c);
+    let o_target = ObjectTarget {
+        key: "obj",
+        owner_account: o_owner,
+        acl: &o_acl,
+    };
+
+    let identity_policy = match c.next_u8() % 3 {
+        0 => PolicyMatch::NoOpinion,
+        1 => PolicyMatch::Allow,
+        _ => PolicyMatch::ExplicitDeny,
+    };
+    let ctx = AuthzContext {
+        identity_policy,
+        _marker: PhantomData,
+    };
+
+    let b_opt = has_bucket.then_some(&b_target);
+    let o_opt = has_object.then_some(&o_target);
+
+    let dec = authorize(&principal, op, b_opt, o_opt, &ctx);
+
+    let root_policy_recovery = matches!(principal, Principal::Root)
+        && b_opt.is_some()
+        && matches!(
+            op,
+            Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
+        );
+    let id_deny =
+        matches!(principal, Principal::User { .. }) && identity_policy == PolicyMatch::ExplicitDeny;
+    let bkt_deny = b_opt.is_some_and(|b| b.policy.explicit_deny) && !root_policy_recovery;
+    if id_deny || bkt_deny {
+        assert!(!dec.is_allowed(), "invariant 1 (explicit deny wins) failed: {:?}", dec);
+    }
+
+    if let (Principal::User { account: caller_acct, .. }, Some(b)) = (&principal, b_opt) {
+        let sp = spec(op);
+        let b_norm = norm_owner(b.owner_account);
+        let caller_owns_bkt = caller_acct == b_norm;
+        let obj_owned_by_caller = sp.target == TargetKind::Object
+            && b.ownership != BucketOwnership::BucketOwnerEnforced
+            && o_opt.is_some_and(|o| !o.owner_account.is_empty() && o.owner_account == caller_acct);
+        let eff_acl = match sp.target {
+            TargetKind::Object => o_opt.map(|o| o.acl).unwrap_or(b.acl),
+            _ => b.acl,
+        };
+        let bkt_pol_allows = b.policy.allow && b.policy.conditions_hold;
+        if sp.target != TargetKind::Service
+            && !caller_owns_bkt
+            && !obj_owned_by_caller
+            && !bkt_pol_allows
+            && !acl_grants_principal(eff_acl, &principal)
+        {
+            assert!(!dec.is_allowed(), "invariant 2 (cross-account isolation) failed: {:?}", dec);
+        }
+    }
+
+    if matches!(principal, Principal::Anonymous) && dec.is_allowed() {
+        assert!(
+            matches!(dec, Decision::Allow(Reason::BucketPolicy | Reason::Acl)),
+            "invariant 3 (anonymous allow reason) failed: {:?}",
+            dec
+        );
+    }
+
+    if spec(op).acl_permission.is_none()
+        || op_forbids_acl(op)
+        || b_opt.is_some_and(|b| b.ownership == BucketOwnership::BucketOwnerEnforced)
+    {
+        assert_ne!(dec.reason(), Reason::Acl, "invariant 4 (no ACL allowed) failed: {:?}", dec);
+    }
+
+    if let Some(b) = b_opt {
+        if b.public_access_block.ignore_public_acls && dec == Decision::Allow(Reason::Acl) {
+            let b_acl_priv = strip_public_acls(b.acl);
+            let o_acl_priv = o_opt.map(|o| strip_public_acls(o.acl));
+            let b_priv = BucketTarget { acl: &b_acl_priv, ..b.clone() };
+            let o_priv = o_opt.zip(o_acl_priv.as_ref()).map(|(o, a)| ObjectTarget { acl: a, ..o.clone() });
+            let dec_priv = authorize(&principal, op, Some(&b_priv), o_priv.as_ref(), &ctx);
+            assert_eq!(dec_priv, Decision::Allow(Reason::Acl), "invariant 5a (ignore_public_acls) failed");
+        }
+        let caller_owns_bkt = principal.account().is_some_and(|ca| ca == norm_owner(b.owner_account));
+        if b.public_access_block.restrict_public_buckets && b.policy.is_public && !caller_owns_bkt {
+            assert_ne!(dec, Decision::Allow(Reason::BucketPolicy), "invariant 5b (restrict_public_buckets) failed");
+        }
+    }
+
+    if !dec.is_allowed() {
+        let dec_id_deny = authorize(
+            &principal,
+            op,
+            b_opt,
+            o_opt,
+            &AuthzContext { identity_policy: PolicyMatch::ExplicitDeny, _marker: PhantomData },
+        );
+        assert!(!dec_id_deny.is_allowed(), "invariant 6a (monotone identity deny) failed: {:?}", dec_id_deny);
+        if let Some(b) = b_opt {
+            let mut b_deny = b.clone();
+            b_deny.policy.explicit_deny = true;
+            let dec_bkt_deny = authorize(&principal, op, Some(&b_deny), o_opt, &ctx);
+            assert!(!dec_bkt_deny.is_allowed(), "invariant 6b (monotone bucket deny) failed: {:?}", dec_bkt_deny);
+        }
+    }
+}
+
+/// Oracle for `aws_chunked`.
+pub fn check_aws_chunked(data: &[u8]) {
+    use s3_server::{AuthConfig, ChunkVerifier, SigV4KeyCache};
+    if let Ok(out) = s3_server::decode_aws_chunked(data) {
+        assert!(out.len() <= data.len());
+    }
+    let cfg = AuthConfig {
+        credentials: Some(("AKIAIOSFODNN7EXAMPLE".into(), "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into())),
+        allow_anonymous: false,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-content-sha256", HeaderValue::from_static("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"));
+    headers.insert("x-amz-date", HeaderValue::from_static("20261201T000000Z"));
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261201/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=3a6a11fa1c157527fdf9160b60f9b46edbf5afa1ad76b3ea8b2922ac1f14d9f5",
+        ),
+    );
+    if let Some(mut verifier) = ChunkVerifier::for_request(&cfg, &headers) {
+        let cache = SigV4KeyCache::new();
+        if let Ok(out) = s3_server::decode_aws_chunked_with_check(data, |ev| verifier.check_event(&cache, ev)) {
+            assert!(out.len() <= data.len());
+        }
+    }
+}
+
+/// Oracle for `bucket_policy`.
+pub fn check_bucket_policy(data: &[u8]) {
+    use s3_server::iam::Principal;
+    use s3_server::policy::{parse_bucket_policy_for_bucket, PolicyRequestContext};
+    let text = String::from_utf8_lossy(data);
+    if let Ok(pol) = parse_bucket_policy_for_bucket(&text, Some("fuzz-bkt")) {
+        let ctx = PolicyRequestContext::default();
+        let _ = pol.evaluate(
+            &Principal::Anonymous,
+            &["s3:GetObject"],
+            "arn:aws:s3:::fuzz-bkt/obj",
+            &ctx,
+        );
+    }
+}
+
+/// Oracle for `cors_xml`.
+pub fn check_cors_xml(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(rules) = s3_server::cors::parse_cors_xml(&text) {
+        let xml = s3_server::cors::cors_xml(&rules);
+        let again = s3_server::cors::parse_cors_xml(&xml).expect("our own output parses");
+        assert_eq!(rules, again);
+    }
+}
+
+/// Oracle for `form_upload` (#193).
+pub fn check_form_upload(data: &[u8]) {
+    use s3_server::form_upload::{extract_boundary, FormLimits, FormParser};
+    let ct = String::from_utf8_lossy(data);
+    let _ = extract_boundary(&ct);
+
+    let Some((&first, rest)) = data.split_first() else {
+        return;
+    };
+    let chunk_size = (first as usize % 64) + 1;
+    let boundary = "fuzzboundary";
+    let limits = FormLimits::default();
+    let bound = limits
+        .max_field_bytes
+        .max(limits.max_header_bytes)
+        .max(boundary.len() + 4)
+        + boundary.len()
+        + 4;
+
+    let mut parser = FormParser::new(boundary, limits);
+    for chunk in rest.chunks(chunk_size) {
+        if parser.push(chunk).is_err() {
+            assert!(parser.buffered_bytes() <= bound);
+            return;
+        }
+        assert!(parser.buffered_bytes() <= bound);
+    }
+    let _ = parser.finish();
+    assert!(parser.buffered_bytes() <= bound);
+}
+
+fn format_iso8601_epoch_check(epoch: u64) -> Option<String> {
+    let days = (epoch / 86_400) as i64;
+    let rem = epoch % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    if !(1970..=9999).contains(&y) {
+        return None;
+    }
+    Some(format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem / 60) % 60,
+        rem % 60
+    ))
+}
+
+/// Oracle for `iso8601`.
+pub fn check_iso8601(data: &[u8]) {
+    use s3_server::{format_iso8601_basic, parse_iso8601_epoch, sigv4_time_from_http_date};
+    let s = String::from_utf8_lossy(data);
+    if let Some(epoch) = parse_iso8601_epoch(&s) {
+        let formatted = format_iso8601_epoch_check(epoch).expect("accepted epoch must be in 1970..=9999");
+        assert_eq!(formatted, s, "canonical round-trip mismatch");
+        assert_eq!(parse_iso8601_epoch(&formatted), Some(epoch));
+    }
+    if let Some((iso, epoch)) = sigv4_time_from_http_date(&s) {
+        assert_eq!(parse_iso8601_epoch(&iso), Some(epoch), "Date header {:?} gave {}", s, iso);
+        assert_eq!(format_iso8601_basic(epoch).as_deref(), Some(iso.as_str()));
+    }
+    if data.len() >= 8 {
+        let epoch = u64::from_le_bytes(data[..8].try_into().unwrap()) % 253_402_300_800;
+        let formatted = format_iso8601_epoch_check(epoch).unwrap();
+        assert_eq!(parse_iso8601_epoch(&formatted), Some(epoch));
+        assert_eq!(format_iso8601_basic(epoch), Some(formatted));
+    }
+}
+
+/// Oracle for `lifecycle_config_xml`.
+pub fn check_lifecycle_config_xml(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(cfg) = s3_server::lifecycle_config::parse_lifecycle_config_xml(&text) {
+        let xml = s3_server::lifecycle_config::lifecycle_config_xml(&cfg);
+        let again = s3_server::lifecycle_config::parse_lifecycle_config_xml(&xml)
+            .expect("our own output parses");
+        assert_eq!(cfg, again);
+    }
+}
+
+/// Oracle for `lifecycle_xml`.
+pub fn check_lifecycle_xml(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(rules) = s3_server::parse_lifecycle_xml(&text) {
+        let xml = s3_server::lifecycle_config_xml(&rules);
+        let again = s3_server::parse_lifecycle_xml(&xml).expect("our own output parses");
+        assert_eq!(format!("{:?}", rules), format!("{:?}", again));
+    }
+}
+
+/// Oracle for `object_lock_xml`.
+pub fn check_object_lock_xml(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(cfg) = s3_server::object_lock::parse_lock_configuration(&text) {
+        let xml = s3_server::object_lock::lock_configuration_xml(&cfg);
+        let again = s3_server::object_lock::parse_lock_configuration(&xml)
+            .expect("serialized lock configuration parses");
+        assert_eq!(cfg, again);
+    }
+    if let Ok(ret) = s3_server::object_lock::parse_retention(&text) {
+        let xml = s3_server::object_lock::retention_xml(&ret);
+        let again = s3_server::object_lock::parse_retention(&xml)
+            .expect("serialized retention parses");
+        assert_eq!(ret, again);
+    }
+    if let Ok(hold) = s3_server::object_lock::parse_legal_hold(&text) {
+        let xml = s3_server::object_lock::legal_hold_xml(hold);
+        let again = s3_server::object_lock::parse_legal_hold(&xml)
+            .expect("serialized legal hold parses");
+        assert_eq!(hold, again);
+    }
+}
+
+/// Oracle for `parse_size`.
+pub fn check_parse_size(data: &[u8]) {
+    use s3_server::memory::parse_size;
+    let s = String::from_utf8_lossy(data);
+    if let Some(bytes) = parse_size(&s) {
+        assert_eq!(parse_size(&bytes.to_string()), Some(bytes));
+        assert_eq!(parse_size(&format!("{}B", bytes)), Some(bytes));
+    }
+    if data.len() >= 8 {
+        let n = u64::from_le_bytes(data[..8].try_into().unwrap());
+        assert_eq!(parse_size(&n.to_string()), Some(n));
+        for (suffix, shift) in [
+            ("K", 10u32),
+            ("KiB", 10),
+            ("M", 20),
+            ("MiB", 20),
+            ("G", 30),
+            ("GiB", 30),
+            ("T", 40),
+            ("TiB", 40),
+        ] {
+            if let Some(expected) = n.checked_mul(1u64 << shift) {
+                assert_eq!(parse_size(&format!("{}{}", n, suffix)), Some(expected));
+            }
+        }
+    }
+}
+
+/// Oracle for `post_policy` (#119).
+pub fn check_post_policy(data: &[u8]) {
+    use s3_server::post_object::{
+        check_policy, check_size, object_key, parse_expiration, parse_policy, read_signature, success, tagging_header,
+        Condition, FormFields,
+    };
+    let text = String::from_utf8_lossy(data);
+    let _ = parse_expiration(&text);
+    let _ = tagging_header(&text);
+    let _ = parse_policy(&text);
+    let b64 = s3_server::bucket_config::base64_encode(data);
+    if let Ok(p) = parse_policy(&b64) {
+        for c in &p.conditions {
+            if let Condition::ContentLengthRange { min, max } = c {
+                assert!(min <= max);
+            }
+        }
+        let fields = FormFields {
+            fields: text
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let key = object_key(&fields, Some("f.txt")).unwrap_or_default();
+        let _ = check_policy(&p, &fields, "bucket", &key, 1_800_000_000);
+        let _ = check_size(Some(&p), data.len() as u64);
+        let _ = read_signature(&fields);
+        let _ = success(&fields, "bucket", &key, "\"etag\"");
+    }
+}
+
+/// Oracle for `range` (#155).
+pub fn check_range(data: &[u8]) {
+    if data.len() < 9 {
+        return;
+    }
+    let raw_size = u64::from_le_bytes(data[..8].try_into().unwrap());
+    let size = if data[8] & 1 == 0 {
+        raw_size % (1 << 40)
+    } else {
+        s3_server::VERIFY_WHILE_SENDING_MIN + 1 + (raw_size % (1 << 34))
+    };
+    let header = String::from_utf8_lossy(&data[9..]);
+    if let Ok(Some(r)) = s3_server::parse_range_header(&header, size) {
+        assert!(r.start <= r.end && r.end < size, "{:?} for size {}", r, size);
+        let len = r.end - r.start + 1;
+        assert!(len >= 1 && r.start + len <= size);
+    }
+}
+
+/// Oracle for `request_xml` (#194, #195).
+pub fn check_request_xml(data: &[u8]) {
+    use s3_server::request_xml::{
+        parse_complete_multipart, parse_delete_objects, parse_versioning, DeleteRequest,
+    };
+    fn serialize_delete_objects(req: &DeleteRequest) -> String {
+        let mut out = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n",
+        );
+        if req.quiet {
+            out.push_str("  <Quiet>true</Quiet>\n");
+        }
+        for obj in &req.objects {
+            out.push_str("  <Object>\n");
+            out.push_str(&format!("    <Key>{}</Key>\n", s3_server::xml_escape_exact(&obj.key)));
+            if let Some(vid) = &obj.version_id {
+                out.push_str(&format!("    <VersionId>{}</VersionId>\n", s3_server::xml_escape_exact(vid)));
+            }
+            if let Some(etag) = &obj.etag {
+                out.push_str(&format!("    <ETag>{}</ETag>\n", s3_server::xml_escape_exact(etag)));
+            }
+            if let Some(lmt) = obj.last_modified_secs {
+                out.push_str(&format!(
+                    "    <LastModifiedTime>{}</LastModifiedTime>\n",
+                    s3_server::precondition::format_http_date(lmt)
+                ));
+            }
+            if let Some(sz) = obj.size {
+                out.push_str(&format!("    <Size>{sz}</Size>\n"));
+            }
+            out.push_str("  </Object>\n");
+        }
+        out.push_str("</Delete>");
+        out
+    }
+
+    let text = String::from_utf8_lossy(data);
+    if let Ok(req) = parse_delete_objects(&text) {
+        let xml = serialize_delete_objects(&req);
+        let again = parse_delete_objects(&xml).expect("our own DeleteObjects output parses");
+        assert_eq!(req, again);
+    }
+    let _ = parse_versioning(&text);
+    let _ = parse_complete_multipart(&text);
+}
+
+/// Oracle for `s3_target`.
+pub fn check_s3_target(data: &[u8]) {
+    fn is_valid_s3_bucket(b: &str) -> bool {
+        let bytes = b.as_bytes();
+        if bytes.len() < 3 || bytes.len() > 63 {
+            return false;
+        }
+        let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+        if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+            return false;
+        }
+        bytes.iter().all(|&c| is_alnum(c) || c == b'-')
+    }
+
+    fn percent_encode_key(key: &str) -> String {
+        let mut out = String::with_capacity(key.len());
+        for &b in key.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
+    let text = String::from_utf8_lossy(data);
+    let mut parts = text.splitn(2, '\n');
+    let uri = parts.next().unwrap_or("");
+    let host = parts.next();
+
+    match parse_s3_target(uri, host) {
+        ParsedTarget::Service => {}
+        ParsedTarget::Bucket { bucket } => {
+            assert!(!bucket.is_empty(), "empty bucket for {:?} {:?}", uri, host);
+            assert!(!bucket.contains('/'), "slash in bucket {:?} for {:?} {:?}", bucket, uri, host);
+        }
+        ParsedTarget::Object { bucket, .. } => {
+            assert!(!bucket.is_empty(), "empty bucket for {:?} {:?}", uri, host);
+            assert!(!bucket.contains('/'), "slash in bucket {:?} for {:?} {:?}", bucket, uri, host);
+        }
+    }
+
+    if data.len() < 4 {
+        return;
+    }
+    let blen = 3 + (data[0] as usize % 61);
+    if data.len() <= 1 + blen {
+        return;
+    }
+    let mut bucket = String::with_capacity(blen);
+    for (i, &b) in data[1..1 + blen].iter().enumerate() {
+        let alphabet: &[u8] = if i == 0 || i + 1 == blen {
+            b"abcdefghijklmnopqrstuvwxyz0123456789"
+        } else {
+            b"abcdefghijklmnopqrstuvwxyz0123456789-"
+        };
+        bucket.push(alphabet[b as usize % alphabet.len()] as char);
+    }
+    assert!(is_valid_s3_bucket(&bucket));
+
+    let key = String::from_utf8_lossy(&data[1 + blen..]).into_owned();
+    let encoded_key = percent_encode_key(&key);
+
+    assert_eq!(
+        parse_s3_target(&format!("/{}", bucket), None),
+        ParsedTarget::Bucket { bucket: bucket.clone() }
+    );
+    assert_eq!(
+        parse_s3_target(&format!("/{}/{}", bucket, encoded_key), None),
+        ParsedTarget::Object { bucket: bucket.clone(), key: key.clone() }
+    );
+
+    let vhost = format!("{}.s3.amazonaws.com", bucket);
+    assert_eq!(
+        parse_s3_target("/", Some(&vhost)),
+        ParsedTarget::Bucket { bucket: bucket.clone() }
+    );
+    let vhost_key = key.trim_start_matches('/');
+    if !vhost_key.is_empty() {
+        assert_eq!(
+            parse_s3_target(&format!("/{}", encoded_key), Some(&vhost)),
+            ParsedTarget::Object { bucket, key: vhost_key.to_string() }
+        );
+    }
+}
+
+/// Oracle for `sigv4`.
+pub fn check_sigv4(data: &[u8]) {
+    use s3_server::{authenticate, AuthConfig, SigV4KeyCache};
+    let text = String::from_utf8_lossy(data);
+    let mut parts = text.splitn(4, '\n');
+    let auth = parts.next().unwrap_or("");
+    let date = parts.next().unwrap_or("");
+    let query = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    let mut h = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(auth) {
+        h.insert("authorization", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(date) {
+        h.insert("x-amz-date", v);
+    }
+    h.insert("host", HeaderValue::from_static("localhost"));
+    let cfg = AuthConfig {
+        credentials: Some(("AKIAFUZZ".into(), "fuzz-secret".into())),
+        allow_anonymous: false,
+    };
+    let r = authenticate(&cfg, &SigV4KeyCache::new(), "GET", path, query, &h, 1_794_441_600);
+    if auth.contains("Signature=") || query.contains("X-Amz-Signature") {
+        assert!(r.is_err(), "accepted a made-up signature: {:?} {:?}", auth, query);
+    }
+}
+
+/// Oracle for `tagging_xml`.
+pub fn check_tagging_xml(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    for scope in [s3_server::tagging::Scope::Object, s3_server::tagging::Scope::Bucket] {
+        if let Ok(set) = s3_server::tagging::parse_tagging_xml(&text, scope) {
+            let xml = s3_server::tagging::tagging_xml(&set);
+            let again = s3_server::tagging::parse_tagging_xml(&xml, scope)
+                .expect("our own output parses");
+            assert_eq!(set, again);
+        }
+    }
+    let _ = s3_server::tagging::parse_tagging_header(&text);
+}
+
+/// Oracle for `traceparent`.
+pub fn check_traceparent(data: &[u8]) {
+    use s3_server::trace::parse_traceparent;
+    fn is_lower_hex(b: &[u8]) -> bool {
+        b.iter().all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    fn is_valid_w3c_traceparent(v: &str) -> bool {
+        let b = v.trim().as_bytes();
+        if b.len() != 55 || b[2] != b'-' || b[35] != b'-' || b[52] != b'-' {
+            return false;
+        }
+        let version = &b[0..2];
+        let trace_id = &b[3..35];
+        let parent_id = &b[36..52];
+        let flags = &b[53..55];
+        is_lower_hex(version)
+            && version != b"ff"
+            && is_lower_hex(trace_id)
+            && trace_id.iter().any(|&c| c != b'0')
+            && is_lower_hex(parent_id)
+            && parent_id.iter().any(|&c| c != b'0')
+            && is_lower_hex(flags)
+    }
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    let s = String::from_utf8_lossy(data);
+    let res = parse_traceparent(&s);
+    assert_eq!(
+        res.is_some(),
+        is_valid_w3c_traceparent(&s),
+        "W3C traceparent grammar mismatch on {:?}",
+        s
+    );
+    if let Some((t, p)) = res {
+        let canonical = format!("00-{}-{}-01", hex(&t), hex(&p));
+        assert_eq!(parse_traceparent(&canonical), Some((t, p)));
+    }
+}
+
+/// Oracle for `version_id`.
+pub fn check_version_id(data: &[u8]) {
+    use s3_server::versions::{id_string, parse_id, Version};
+    let s = String::from_utf8_lossy(data);
+    if let Some(id) = parse_id(&s) {
+        let formatted = id_string(id);
+        assert_eq!(parse_id(&formatted), Some(id));
+        assert!(formatted.eq_ignore_ascii_case(&s), "{} vs {:?}", formatted, s);
+    }
+
+    if data.len() >= 8 {
+        let id = u64::from_le_bytes(data[..8].try_into().unwrap());
+        let v = Version {
+            ts: id,
+            modified: id,
+            null: id == 0,
+            marker: false,
+            vol_offset: 0,
+            size: 0,
+            etag_hi: 0,
+            etag_lo: 0,
+            part_count: 0,
+            flags: 0,
+        };
+        let formatted = v.id_string();
+        assert_eq!(formatted, id_string(id));
+        assert_eq!(parse_id(&formatted), Some(id));
+    }
+}
+
+/// Deterministic 80% structure-guided / 20% raw-unguided fuzz routing and synthesizers (#588).
+pub mod guided {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FuzzMode {
+        Guided,
+        Unguided,
+    }
+
+    /// Routes 80% of selector bytes (`tag % 5 != 0`) to structure-aware synthesis and
+    /// 20% (`tag % 5 == 0`) to raw unguided bytes.
+    pub const fn fuzz_mode_for_tag(tag: u8) -> FuzzMode {
+        if tag % 5 == 0 {
+            FuzzMode::Unguided
+        } else {
+            FuzzMode::Guided
+        }
+    }
+
+    /// Splits a libFuzzer byte slice into its routing mode and remaining payload bytes.
+    pub fn route_fuzz_input(data: &[u8]) -> (FuzzMode, &[u8]) {
+        let Some((&tag, rest)) = data.split_first() else {
+            return (FuzzMode::Unguided, data);
+        };
+        (fuzz_mode_for_tag(tag), rest)
+    }
+
+    /// Runs `oracle` on either a structure-synthesized payload (80%) or raw bytes (20%).
+    pub fn run_routed(data: &[u8], synth: fn(&[u8]) -> Vec<u8>, oracle: fn(&[u8])) {
+        match route_fuzz_input(data) {
+            (FuzzMode::Guided, rest) => {
+                let structured = synth(rest);
+                oracle(&structured);
+            }
+            (FuzzMode::Unguided, rest) => oracle(rest),
+        }
+    }
+
+    struct ByteGen<'a> {
+        data: &'a [u8],
+        pos: usize,
+        state: u64,
+    }
+
+    impl<'a> ByteGen<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                pos: 0,
+                state: 0x9E37_79B9_7F4A_7C15 ^ (data.len() as u64),
+            }
+        }
+
+        fn u8(&mut self) -> u8 {
+            if self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                self.pos += 1;
+                self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(u64::from(b) | 1);
+                b
+            } else {
+                self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (self.state >> 32) as u8
+            }
+        }
+
+        fn u16(&mut self) -> u16 {
+            u16::from_le_bytes([self.u8(), self.u8()])
+        }
+
+        fn u64(&mut self) -> u64 {
+            let mut b = [0u8; 8];
+            for s in &mut b {
+                *s = self.u8();
+            }
+            u64::from_le_bytes(b)
+        }
+
+        fn bool(&mut self) -> bool {
+            (self.u8() & 1) != 0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.u16() as usize) % n
+            }
+        }
+
+        fn pick<'t, T: Copy>(&mut self, items: &'t [T]) -> T {
+            items[self.below(items.len())]
+        }
+
+        fn ascii_ident(&mut self, min_len: usize, max_len: usize) -> String {
+            const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
+            let len = min_len + self.below((max_len - min_len).max(1));
+            let mut out = String::with_capacity(len);
+            for i in 0..len {
+                let b = self.u8();
+                let pool = if i == 0 || i + 1 == len { &ALPH[..36] } else { ALPH };
+                out.push(pool[b as usize % pool.len()] as char);
+            }
+            out
+        }
+
+        fn hex_bytes(&mut self, n: usize) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut s = String::with_capacity(n * 2);
+            for _ in 0..n {
+                let b = self.u8();
+                s.push(HEX[(b >> 4) as usize] as char);
+                s.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            s
+        }
+
+        fn raw_vec(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.u8()).collect()
+        }
+    }
+
+    fn maybe_mutate(seed: &[u8], out: &mut Vec<u8>, g: &mut ByteGen<'_>) {
+        // 1-in-8 near-valid perturbation when byte 0 indicates mutation testing (never on normal 0..7 seeds).
+        if !out.is_empty() && seed.first().copied().unwrap_or(0) % 8 == 7 {
+            let idx = g.below(out.len());
+            out[idx] ^= g.u8().max(1);
+        }
+    }
+
+    pub fn synth_acl_xml(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let s = match g.u8() % 3 {
+            0 => {
+                let owner = g.ascii_ident(3, 12);
+                let grantee = if g.bool() {
+                    format!(
+                        "<Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"CanonicalUser\"><ID>{}</ID></Grantee>",
+                        owner
+                    )
+                } else {
+                    let uri = if g.bool() {
+                        "http://acs.amazonaws.com/groups/global/AllUsers"
+                    } else {
+                        "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
+                    };
+                    format!(
+                        "<Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Group\"><URI>{}</URI></Grantee>",
+                        uri
+                    )
+                };
+                let perm = g.pick(&["FULL_CONTROL", "READ", "WRITE", "READ_ACP", "WRITE_ACP"]);
+                format!(
+                    "<AccessControlPolicy><Owner><ID>{}</ID></Owner><AccessControlList><Grant>{}<Permission>{}</Permission></Grant></AccessControlList></AccessControlPolicy>",
+                    owner, grantee, perm
+                )
+            }
+            1 => {
+                let own = g.pick(&["BucketOwnerEnforced", "BucketOwnerPreferred", "ObjectWriter"]);
+                format!("<OwnershipControls><Rule><ObjectOwnership>{}</ObjectOwnership></Rule></OwnershipControls>", own)
+            }
+            _ => format!(
+                "<PublicAccessBlockConfiguration><BlockPublicAcls>{}</BlockPublicAcls><IgnorePublicAcls>{}</IgnorePublicAcls><BlockPublicPolicy>{}</BlockPublicPolicy><RestrictPublicBuckets>{}</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
+                g.bool(), g.bool(), g.bool(), g.bool()
+            ),
+        };
+        let mut out = s.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_attrs_block(seed: &[u8]) -> Vec<u8> {
+        use s3_server::attrs::{encode_attr_update, Attrs};
+        let mut g = ByteGen::new(seed);
+        let mut a = Attrs::new();
+        let count = 1 + g.below(5);
+        for i in 0..count {
+            let vlen = 1 + g.below(12);
+            let val = g.raw_vec(vlen);
+            a.set(((i as u16) + 1) * 2, &val);
+        }
+        let mut out = if g.bool() {
+            let vid = g.u64();
+            encode_attr_update(vid, &a).unwrap_or_else(|_| a.encode().unwrap())
+        } else {
+            a.encode().unwrap_or_default()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_attrs_values(seed: &[u8]) -> Vec<u8> {
+        use s3_server::attrs::{encode_tags, Attrs, TAG_CHECKSUM, TAG_PART_SIZES, TAG_USER_META};
+        let mut g = ByteGen::new(seed);
+        let sel = g.u8() % 4;
+        let mut out = vec![sel];
+        match sel {
+            0 => {
+                use s3_server::tagging::{Tag, TagSet};
+                let mut pairs = Vec::new();
+                for _ in 0..(1 + g.below(3)) {
+                    pairs.push((g.ascii_ident(2, 8), g.ascii_ident(2, 8)));
+                }
+                pairs.sort();
+                pairs.dedup_by(|a, b| a.0 == b.0);
+                let tags = pairs.into_iter().map(|(k, v)| Tag::new(k, v)).collect();
+                out.extend_from_slice(&encode_tags(&TagSet::new(tags)));
+            }
+            1 => {
+                let mut a = Attrs::new();
+                let sizes: Vec<u64> = (0..(1 + g.below(4))).map(|_| 4096 + (g.u16() as u64)).collect();
+                a.set_part_sizes(&sizes);
+                out.extend_from_slice(a.get(TAG_PART_SIZES).unwrap_or(&[]));
+            }
+            2 => {
+                let mut a = Attrs::new();
+                let pairs = [(g.ascii_ident(2, 6), g.ascii_ident(2, 6))];
+                a.set_user_meta(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                out.extend_from_slice(a.get(TAG_USER_META).unwrap_or(&[]));
+            }
+            _ => {
+                let mut a = Attrs::new();
+                let digest = g.raw_vec(8);
+                let val_b64 = base64_encode(&digest);
+                a.set_checksum(ChecksumAlgorithm::Crc64Nvme, "FULL_OBJECT", &val_b64);
+                out.extend_from_slice(a.get(TAG_CHECKSUM).unwrap_or(&[]));
+            }
+        }
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_authz(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = g.raw_vec(40);
+        // Ensure realistic ACL grant lengths in byte[11] and byte[12+...].
+        if out.len() >= 12 {
+            out[2] = 1; // has_bucket
+            out[3] = u8::from(g.bool());
+        }
+        out
+    }
+
+    pub fn synth_aws_chunked(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = Vec::new();
+        let n_chunks = 1 + g.below(3);
+        for _ in 0..n_chunks {
+            let clen = 1 + g.below(24);
+            let chunk = g.raw_vec(clen);
+            out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            out.extend_from_slice(&chunk);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_bucket_policy(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let effect = if g.bool() { "Allow" } else { "Deny" };
+        let action = g.pick(&["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"]);
+        let res = if action == "s3:ListBucket" {
+            "arn:aws:s3:::fuzz-bkt"
+        } else {
+            "arn:aws:s3:::fuzz-bkt/*"
+        };
+        let principal = if g.bool() {
+            "\"*\"".to_string()
+        } else {
+            "{\"AWS\":\"arn:aws:iam::acct-a:root\"}".to_string()
+        };
+        let json = format!(
+            "{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"{}\",\"Principal\":{},\"Action\":\"{}\",\"Resource\":\"{}\"}}]}}",
+            effect, principal, action, res
+        );
+        let mut out = json.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_checksum_headers(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let use_sha = g.bool();
+        let raw = g.raw_vec(if use_sha { 32 } else { 8 });
+        let b64 = base64_encode(&raw);
+        let mut out = if g.bool() {
+            let c1 = base64_encode(&g.raw_vec(8));
+            let c2 = base64_encode(&g.raw_vec(32));
+            let alg = if use_sha { "SHA256" } else { "CRC64NVME" };
+            format!("{}\n{}\n{}", c1, c2, alg).into_bytes()
+        } else {
+            b64.into_bytes()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_classify(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let method = g.pick(&["GET", "PUT", "POST", "DELETE", "HEAD"]);
+        let bkt = if g.bool() { g.ascii_ident(3, 10) } else { String::new() };
+        let key = if !bkt.is_empty() && g.bool() {
+            format!("dir/{}", g.ascii_ident(2, 8))
+        } else {
+            String::new()
+        };
+        let flags = g.pick(&["", "C", "F"]);
+        let query = g.pick(&[
+            "", "uploads", "list-type=2", "acl", "policy", "lifecycle", "cors", "tagging",
+            "versioning", "versions", "object-lock", "delete", "attributes", "encryption",
+        ]);
+        let mut out = format!("REQ:{}\n{}\n{}\n{}\n{}", method, bkt, key, flags, query).into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_copy_source(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = if g.bool() {
+            let bkt = g.ascii_ident(3, 10);
+            let key = g.ascii_ident(2, 10);
+            if g.bool() {
+                format!("/{}/{}?versionId={}", bkt, key, g.ascii_ident(3, 8)).into_bytes()
+            } else {
+                format!("/{}/{}", bkt, key).into_bytes()
+            }
+        } else {
+            let a = (g.u16() as u64) % 1024;
+            let b = a + ((g.u16() as u64) % 1024);
+            format!("bytes={}-{}", a, b).into_bytes()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_cors_xml(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let m = g.pick(&["GET", "PUT", "POST", "DELETE", "HEAD"]);
+        let origin = format!("https://{}.example.com", g.ascii_ident(2, 8));
+        let xml = format!(
+            "<CORSConfiguration><CORSRule><AllowedOrigin>{}</AllowedOrigin><AllowedMethod>{}</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>",
+            origin, m
+        );
+        let mut out = xml.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_form_upload(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let chunk_sel = (g.u8() % 32) + 8;
+        let field_val = g.ascii_ident(3, 10);
+        let body_bytes = g.ascii_ident(4, 16);
+        let mut out = vec![chunk_sel];
+        out.extend_from_slice(
+            format!(
+                "--fuzzboundary\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{}\r\n--fuzzboundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: application/octet-stream\r\n\r\n{}\r\n--fuzzboundary--\r\n",
+                field_val, body_bytes
+            )
+            .as_bytes(),
+        );
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_iso8601(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let epoch = (g.u64() % 2_000_000_000) + 1_000_000_000;
+        let mut out = if g.bool() {
+            s3_server::format_iso8601_basic(epoch)
+                .unwrap_or_else(|| "20261201T000000Z".to_string())
+                .into_bytes()
+        } else {
+            format_http_date(epoch).into_bytes()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_lifecycle_config_xml(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let days = 1 + (g.u16() as u32 % 365);
+        let status = if g.bool() { "Enabled" } else { "Disabled" };
+        let xml = format!(
+            "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>{}</ID><Filter><Prefix>{}/</Prefix></Filter><Status>{}</Status><Expiration><Days>{}</Days></Expiration></Rule></LifecycleConfiguration>",
+            g.ascii_ident(2, 8),
+            g.ascii_ident(2, 6),
+            status,
+            days
+        );
+        let mut out = xml.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_lifecycle_xml(seed: &[u8]) -> Vec<u8> {
+        synth_lifecycle_config_xml(seed)
+    }
+
+    pub fn synth_list_buckets_query(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mb = 1 + (g.u16() % 1000);
+        let mut out = format!(
+            "max-buckets={}&prefix={}&continuation-token={}",
+            mb,
+            g.ascii_ident(1, 6),
+            g.hex_bytes(4)
+        )
+        .into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_list_objects_query(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mk = 1 + (g.u16() % 1000);
+        let mut out = format!(
+            "list-type=2&prefix={}/&delimiter=/&max-keys={}&encoding-type=url&fetch-owner={}",
+            g.ascii_ident(1, 6),
+            mk,
+            g.bool()
+        )
+        .into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_meta_segment(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = if g.bool() {
+            let mut segs = Vec::new();
+            let n = g.below(4);
+            let mut seq = 1u64;
+            for i in 0..n {
+                segs.push(Live {
+                    seq,
+                    level: (i as u8) % (MAX_LEVEL + 1),
+                });
+                seq += 1 + (g.u8() as u64 % 5);
+            }
+            Manifest {
+                generation: 1 + (g.u8() as u64),
+                replay_from: ReplayFrom {
+                    volume_id: 1,
+                    offset: 4096,
+                },
+                next_seq: seq,
+                segments: segs,
+            }
+            .encode()
+            .unwrap_or_default()
+        } else {
+            let entries = vec![SegEntry {
+                key: sort_key(1, g.ascii_ident(2, 8).as_bytes()),
+                entry: Entry::Row(ObjectMeta {
+                    key_hash: g.u64(),
+                    bucket_flags: 1 << 32,
+                    vol_offset: 4096,
+                    size: 128,
+                    etag_hi: 1,
+                    etag_lo: 2,
+                    created_at: 10,
+                    key_slice: 0,
+                }),
+            }];
+            let seg = encode_segment(1 + (g.u8() as u64), 100, &entries).unwrap();
+            seg[BLOCK..2 * BLOCK].to_vec()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_object_attributes_header(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let a = g.pick(&["ETag", "Checksum", "ObjectParts", "StorageClass", "ObjectSize"]);
+        let b = g.pick(&["ETag", "Checksum", "ObjectParts", "StorageClass", "ObjectSize"]);
+        let max_parts = 1 + (g.u16() % 1000);
+        let mut out = format!(
+            "{},{}\nx-amz-max-parts: {}\nx-amz-part-number-marker: {}",
+            a,
+            b,
+            max_parts,
+            g.u8() % 20
+        )
+        .into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_object_lock_xml(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mode = if g.bool() { "GOVERNANCE" } else { "COMPLIANCE" };
+        let s = match g.u8() % 3 {
+            0 => format!(
+                "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>{}</Mode><Days>{}</Days></DefaultRetention></Rule></ObjectLockConfiguration>",
+                mode,
+                1 + (g.u8() % 30)
+            ),
+            1 => format!(
+                "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>{}</Mode><RetainUntilDate>2035-01-01T00:00:00Z</RetainUntilDate></Retention>",
+                mode
+            ),
+            _ => format!(
+                "<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{}</Status></LegalHold>",
+                if g.bool() { "ON" } else { "OFF" }
+            ),
+        };
+        let mut out = s.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_parse_size(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let n = 1 + (g.u16() as u64 % 512);
+        let suf = g.pick(&["B", "K", "KiB", "M", "MiB", "G", "GiB", "T", "TiB"]);
+        let mut out = format!("{}{}", n, suf).into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_post_policy(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let json = format!(
+            "{{\"expiration\":\"2099-01-01T00:00:00Z\",\"conditions\":[{{\"bucket\":\"fuzz-bkt\"}},[\"starts-with\",\"$key\",\"{}/\"],[\"content-length-range\",1,1048576]]}}",
+            g.ascii_ident(2, 8)
+        );
+        let mut out = json.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_precondition_headers(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = if g.bool() {
+            let ts = (g.u64() % 2_000_000_000) + 1_000_000_000;
+            format_http_date(ts).into_bytes()
+        } else {
+            format!("\"{}\", \"{}\"", g.hex_bytes(4), g.hex_bytes(4)).into_bytes()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_range(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let size = (64 * 1024) + (g.u64() % (16 * 1024 * 1024));
+        let sel = g.u8();
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.push(sel);
+        let actual_size = if sel & 1 == 0 {
+            size % (1 << 40)
+        } else {
+            s3_server::VERIFY_WHILE_SENDING_MIN + 1 + (size % (1 << 34))
+        };
+        let start = g.u64() % actual_size;
+        let end = (start + (g.u16() as u64 % 4096)).min(actual_size - 1);
+        out.extend_from_slice(format!("bytes={}-{}", start, end).as_bytes());
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_raw_s3_key(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let bkt = g.ascii_ident(3, 10);
+        let key = format!("{}/{}/file%201", g.ascii_ident(2, 6), g.ascii_ident(2, 6));
+        let mut out = format!("/{}/{}", bkt, key).into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_request_xml(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let key = g.ascii_ident(2, 8);
+        let xml = match g.u8() % 3 {
+            0 => format!(
+                "<Delete><Quiet>{}</Quiet><Object><Key>{}</Key></Object></Delete>",
+                g.bool(),
+                key
+            ),
+            1 => format!(
+                "<VersioningConfiguration><Status>{}</Status></VersioningConfiguration>",
+                if g.bool() { "Enabled" } else { "Suspended" }
+            ),
+            _ => format!(
+                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"{}\"</ETag></Part></CompleteMultipartUpload>",
+                g.hex_bytes(8)
+            ),
+        };
+        let mut out = xml.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_s3_target(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let bkt = g.ascii_ident(3, 12);
+        let key = g.ascii_ident(2, 10);
+        let mut out = format!("/{}/{}\n{}.s3.amazonaws.com", bkt, key, bkt).into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_sigv4(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let sig = g.hex_bytes(32);
+        let path = format!("/{}/{}", g.ascii_ident(3, 8), g.ascii_ident(2, 8));
+        let mut out = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIAFUZZ/20261201/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={}\n20261201T000000Z\nlist-type=2\n{}",
+            sig, path
+        )
+        .into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_sse_headers(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let raw_key = g.raw_vec(32);
+        let b64_key = base64_encode(&raw_key);
+        let md5_b64 = base64_encode(&s3_server::compute_md5(&raw_key).3);
+        let kms_ctx = format!("{{\"env\":\"{}\"}}", g.ascii_ident(2, 6));
+        let mut out = format!(
+            "AES256\n{}\n{}\nAES256\ntestkey-1\n{}",
+            b64_key, md5_b64, kms_ctx
+        )
+        .into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_sse_payload(seed: &[u8]) -> Vec<u8> {
+        use s3_server::sse::{encrypt_full, SseDek};
+        let mut g = ByteGen::new(seed);
+        let dek = SseDek::from_raw([0x42u8; 32]);
+        let pt_len = 1 + g.below(128);
+        let pt = g.raw_vec(pt_len);
+        let (mut ct, _) = encrypt_full(&dek, [1, 2, 3, 4], 0, &pt).unwrap();
+        maybe_mutate(seed, &mut ct, &mut g);
+        ct
+    }
+
+    pub fn synth_tagging_xml(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let xml = format!(
+            "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag><Key>{}</Key><Value>{}</Value></Tag></TagSet></Tagging>",
+            g.ascii_ident(2, 8),
+            g.ascii_ident(2, 8)
+        );
+        let mut out = xml.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_traceparent(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut trace_id = g.hex_bytes(16);
+        if trace_id.bytes().all(|b| b == b'0') {
+            trace_id.replace_range(0..2, "1a");
+        }
+        let mut span_id = g.hex_bytes(8);
+        if span_id.bytes().all(|b| b == b'0') {
+            span_id.replace_range(0..2, "2b");
+        }
+        let mut out = format!("00-{}-{}-01", trace_id, span_id).into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_version_id(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = if g.bool() {
+            b"null".to_vec()
+        } else {
+            let id = g.u64().max(1);
+            s3_server::versions::id_string(id).into_bytes()
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+}
+
+macro_rules! routed_fuzz_entry {
+    ($fuzz_fn:ident, $synth_fn:ident, $check_fn:ident) => {
+        pub fn $fuzz_fn(data: &[u8]) {
+            guided::run_routed(data, guided::$synth_fn, $check_fn);
+        }
+    };
+}
+
+routed_fuzz_entry!(fuzz_acl_xml, synth_acl_xml, check_acl_xml);
+routed_fuzz_entry!(fuzz_attrs_block, synth_attrs_block, check_attrs_block);
+routed_fuzz_entry!(fuzz_attrs_values, synth_attrs_values, check_attrs_values);
+routed_fuzz_entry!(fuzz_authz, synth_authz, check_authz);
+routed_fuzz_entry!(fuzz_aws_chunked, synth_aws_chunked, check_aws_chunked);
+routed_fuzz_entry!(fuzz_bucket_policy, synth_bucket_policy, check_bucket_policy);
+routed_fuzz_entry!(fuzz_checksum_headers, synth_checksum_headers, check_checksum_headers);
+routed_fuzz_entry!(fuzz_classify, synth_classify, check_classify);
+routed_fuzz_entry!(fuzz_copy_source, synth_copy_source, check_copy_source);
+routed_fuzz_entry!(fuzz_cors_xml, synth_cors_xml, check_cors_xml);
+routed_fuzz_entry!(fuzz_form_upload, synth_form_upload, check_form_upload);
+routed_fuzz_entry!(fuzz_iso8601, synth_iso8601, check_iso8601);
+routed_fuzz_entry!(fuzz_lifecycle_config_xml, synth_lifecycle_config_xml, check_lifecycle_config_xml);
+routed_fuzz_entry!(fuzz_lifecycle_xml, synth_lifecycle_xml, check_lifecycle_xml);
+routed_fuzz_entry!(fuzz_list_buckets_query, synth_list_buckets_query, check_list_buckets_query);
+routed_fuzz_entry!(fuzz_list_objects_query, synth_list_objects_query, check_list_objects_query);
+routed_fuzz_entry!(fuzz_meta_segment, synth_meta_segment, check_meta_segment);
+routed_fuzz_entry!(fuzz_object_attributes_header, synth_object_attributes_header, check_object_attributes_header);
+routed_fuzz_entry!(fuzz_object_lock_xml, synth_object_lock_xml, check_object_lock_xml);
+routed_fuzz_entry!(fuzz_parse_size, synth_parse_size, check_parse_size);
+routed_fuzz_entry!(fuzz_post_policy, synth_post_policy, check_post_policy);
+routed_fuzz_entry!(fuzz_precondition_headers, synth_precondition_headers, check_precondition_headers);
+routed_fuzz_entry!(fuzz_range, synth_range, check_range);
+routed_fuzz_entry!(fuzz_raw_s3_key, synth_raw_s3_key, check_raw_s3_key);
+routed_fuzz_entry!(fuzz_request_xml, synth_request_xml, check_request_xml);
+routed_fuzz_entry!(fuzz_s3_target, synth_s3_target, check_s3_target);
+routed_fuzz_entry!(fuzz_sigv4, synth_sigv4, check_sigv4);
+routed_fuzz_entry!(fuzz_sse_headers, synth_sse_headers, check_sse_headers);
+routed_fuzz_entry!(fuzz_sse_payload, synth_sse_payload, check_sse_payload);
+routed_fuzz_entry!(fuzz_tagging_xml, synth_tagging_xml, check_tagging_xml);
+routed_fuzz_entry!(fuzz_traceparent, synth_traceparent, check_traceparent);
+routed_fuzz_entry!(fuzz_version_id, synth_version_id, check_version_id);
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1626,6 +3215,342 @@ mod tests {
         for entry in std::fs::read_dir(p_dir).expect("read sse_payload corpus") {
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             super::check_sse_payload(&bytes);
+        }
+    }
+
+    #[test]
+    fn fuzz_mode_selector_is_80_guided_20_unguided() {
+        use super::guided::{fuzz_mode_for_tag, route_fuzz_input, run_routed, FuzzMode};
+
+        let mut guided_cnt = 0usize;
+        let mut unguided_cnt = 0usize;
+        for b in 0..250u8 {
+            match fuzz_mode_for_tag(b) {
+                FuzzMode::Guided => guided_cnt += 1,
+                FuzzMode::Unguided => unguided_cnt += 1,
+            }
+        }
+        assert_eq!(guided_cnt, 200);
+        assert_eq!(unguided_cnt, 50);
+
+        let raw_payload = b"arbitrary-raw-fuzz-bytes";
+        let mut tagged_unguided = vec![0u8];
+        tagged_unguided.extend_from_slice(raw_payload);
+        assert_eq!(
+            route_fuzz_input(&tagged_unguided),
+            (FuzzMode::Unguided, raw_payload.as_slice())
+        );
+
+        let mut tagged_guided = vec![1u8];
+        tagged_guided.extend_from_slice(raw_payload);
+        assert_eq!(
+            route_fuzz_input(&tagged_guided),
+            (FuzzMode::Guided, raw_payload.as_slice())
+        );
+
+        static SAW_RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn dummy_synth(_: &[u8]) -> Vec<u8> {
+            b"SYNTH".to_vec()
+        }
+        fn dummy_check(d: &[u8]) {
+            if d == b"arbitrary-raw-fuzz-bytes" {
+                SAW_RAW.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        run_routed(&tagged_unguided, dummy_synth, dummy_check);
+        assert!(SAW_RAW.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn all_32_structured_synthesizers_reach_valid_parses_and_pass_routed_oracles() {
+        use super::guided;
+        use s3_server::attrs::{decode_attr_update, decode_tags, Attrs};
+        use s3_server::manifest::Manifest;
+        use s3_server::segment::parse_block;
+        use s3_server::sse::{parse_awe1_header, parse_write_sse_headers};
+
+        let seeds: &[&[u8]] = &[
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            &[1, 10, 20, 30, 40, 50, 60, 70],
+            &[2, 11, 22, 33, 44, 55, 66, 77],
+            &[3, 12, 24, 36, 48, 60, 72, 84],
+            &[4, 15, 25, 35, 45, 55, 65, 75],
+            &[5, 19, 29, 39, 49, 59, 69, 79],
+            &[6, 21, 31, 41, 51, 61, 71, 81],
+        ];
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_acl_xml(s)).into_owned();
+            s3_server::acl::parse_acl_xml_structural(&txt).is_ok()
+                || s3_server::acl::parse_ownership_xml(&txt).is_ok()
+                || s3_server::acl::parse_pab_xml(&txt).is_ok()
+        }), "acl_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_attrs_block(s);
+            Attrs::decode(&b).is_ok() || decode_attr_update(&b).is_ok()
+        }), "attrs_block synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_attrs_values(&[0, s[1], s[2], s[3]]);
+            decode_tags(&b[1..]).is_ok()
+        }), "attrs_values synth must hit Ok");
+
+        assert!(guided::synth_authz(&seeds[0]).len() >= 12, "authz synth non-empty");
+
+        assert!(seeds.iter().any(|s| {
+            s3_server::decode_aws_chunked(&guided::synth_aws_chunked(s)).is_ok()
+        }), "aws_chunked synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_bucket_policy(s)).into_owned();
+            s3_server::policy::parse_bucket_policy_for_bucket(&txt, Some("fuzz-bkt")).is_ok()
+        }), "bucket_policy synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_checksum_headers(s);
+            let txt = String::from_utf8_lossy(&b);
+            s3_server::checksum::base64_decode(txt.lines().next().unwrap_or("")).is_some()
+        }), "checksum_headers synth must hit Some");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_classify(s);
+            let txt = String::from_utf8_lossy(&b);
+            txt.starts_with("REQ:")
+        }), "classify synth must produce structured request");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_copy_source(s)).into_owned();
+            s3_server::ops::parse_copy_source(&txt).is_some()
+                || s3_server::ops::multipart::parse_copy_source_range(&txt).is_ok()
+        }), "copy_source synth must hit Ok/Some");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_cors_xml(s)).into_owned();
+            s3_server::cors::parse_cors_xml(&txt).is_ok()
+        }), "cors_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_form_upload(s);
+            let mut p = s3_server::form_upload::FormParser::new("fuzzboundary", Default::default());
+            p.push(&b[1..]).is_ok() && p.finish().is_ok()
+        }), "form_upload synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_iso8601(s)).into_owned();
+            s3_server::parse_iso8601_epoch(&txt).is_some()
+                || s3_server::sigv4_time_from_http_date(&txt).is_some()
+        }), "iso8601 synth must hit Some");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_lifecycle_config_xml(s)).into_owned();
+            s3_server::lifecycle_config::parse_lifecycle_config_xml(&txt).is_ok()
+        }), "lifecycle_config_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_lifecycle_xml(s)).into_owned();
+            s3_server::parse_lifecycle_xml(&txt).is_ok()
+        }), "lifecycle_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_list_buckets_query(s);
+            String::from_utf8_lossy(&b).contains("max-buckets=")
+        }), "list_buckets_query synth must produce valid query");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_list_objects_query(s);
+            let txt = String::from_utf8_lossy(&b);
+            let mut m = std::collections::HashMap::new();
+            for pair in txt.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    m.insert(k.to_string(), v.to_string());
+                }
+            }
+            s3_server::ops::bucket::parse_list_objects_query(&m, true).is_ok()
+        }), "list_objects_query synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_meta_segment(s);
+            Manifest::decode(&b).is_some() || parse_block(&b, 0).is_ok()
+        }), "meta_segment synth must hit Ok/Some");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_object_attributes_header(s);
+            let txt = String::from_utf8_lossy(&b);
+            let mut h = hyper::header::HeaderMap::new();
+            if let Some(first) = txt.lines().next() {
+                if let Ok(hv) = hyper::header::HeaderValue::from_str(first) {
+                    h.insert("x-amz-object-attributes", hv);
+                }
+            }
+            s3_server::ops::object::parse_object_attributes_headers(&h).is_ok()
+        }), "object_attributes_header synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_object_lock_xml(s)).into_owned();
+            s3_server::object_lock::parse_lock_configuration(&txt).is_ok()
+                || s3_server::object_lock::parse_retention(&txt).is_ok()
+                || s3_server::object_lock::parse_legal_hold(&txt).is_ok()
+        }), "object_lock_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_parse_size(s)).into_owned();
+            s3_server::memory::parse_size(&txt).is_some()
+        }), "parse_size synth must hit Some");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_post_policy(s);
+            let b64 = s3_server::bucket_config::base64_encode(&b);
+            s3_server::post_object::parse_policy(&b64).is_ok()
+        }), "post_policy synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_precondition_headers(s)).into_owned();
+            s3_server::precondition::parse_http_date(&txt).is_some() || txt.contains('"')
+        }), "precondition_headers synth must produce valid date or quoted ETag");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_range(s);
+            let sz = u64::from_le_bytes(b[..8].try_into().unwrap());
+            let actual = if b[8] & 1 == 0 {
+                sz % (1 << 40)
+            } else {
+                s3_server::VERIFY_WHILE_SENDING_MIN + 1 + (sz % (1 << 34))
+            };
+            let hdr = String::from_utf8_lossy(&b[9..]);
+            matches!(s3_server::parse_range_header(&hdr, actual), Ok(Some(_)))
+        }), "range synth must hit Ok(Some(_))");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_raw_s3_key(s)).into_owned();
+            s3_server::raw_s3_key(&txt, None).is_some()
+        }), "raw_s3_key synth must hit Some");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_request_xml(s)).into_owned();
+            s3_server::request_xml::parse_delete_objects(&txt).is_ok()
+                || s3_server::request_xml::parse_versioning(&txt).is_ok()
+                || s3_server::request_xml::parse_complete_multipart(&txt).is_ok()
+        }), "request_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_s3_target(s);
+            let txt = String::from_utf8_lossy(&b);
+            let mut p = txt.splitn(2, '\n');
+            matches!(
+                s3_server::parse_s3_target(p.next().unwrap_or(""), p.next()),
+                s3_server::ParsedTarget::Object { .. }
+            )
+        }), "s3_target synth must hit Object");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_sigv4(s)).into_owned();
+            txt.contains("AWS4-HMAC-SHA256 ") && txt.contains("Signature=")
+        }), "sigv4 synth must generate SigV4 skeleton");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_sse_headers(s);
+            let txt = String::from_utf8_lossy(&b);
+            let mut p = txt.split('\n');
+            let mut h = hyper::header::HeaderMap::new();
+            if let Some(a) = p.next() {
+                h.insert(s3_server::sse::HDR_SSE_C_ALGO, a.parse().unwrap());
+            }
+            if let Some(k) = p.next() {
+                h.insert(s3_server::sse::HDR_SSE_C_KEY, k.parse().unwrap());
+            }
+            if let Some(m) = p.next().filter(|s| !s.is_empty()) {
+                h.insert(s3_server::sse::HDR_SSE_C_KEY_MD5, m.parse().unwrap());
+            }
+            matches!(parse_write_sse_headers(&h), Ok(Some(_)))
+        }), "sse_headers synth must hit Ok(Some(_))");
+
+        assert!(seeds.iter().any(|s| {
+            parse_awe1_header(&guided::synth_sse_payload(s)).is_ok()
+        }), "sse_payload synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_tagging_xml(s)).into_owned();
+            s3_server::tagging::parse_tagging_xml(&txt, s3_server::tagging::Scope::Object).is_ok()
+        }), "tagging_xml synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_traceparent(s)).into_owned();
+            s3_server::trace::parse_traceparent(&txt).is_some()
+        }), "traceparent synth must hit Some");
+
+        assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_version_id(s)).into_owned();
+            s3_server::versions::parse_id(&txt).is_some()
+        }), "version_id synth must hit Some");
+
+        let all_fuzzers: &[fn(&[u8])] = &[
+            super::fuzz_acl_xml,
+            super::fuzz_attrs_block,
+            super::fuzz_attrs_values,
+            super::fuzz_authz,
+            super::fuzz_aws_chunked,
+            super::fuzz_bucket_policy,
+            super::fuzz_checksum_headers,
+            super::fuzz_classify,
+            super::fuzz_copy_source,
+            super::fuzz_cors_xml,
+            super::fuzz_form_upload,
+            super::fuzz_iso8601,
+            super::fuzz_lifecycle_config_xml,
+            super::fuzz_lifecycle_xml,
+            super::fuzz_list_buckets_query,
+            super::fuzz_list_objects_query,
+            super::fuzz_meta_segment,
+            super::fuzz_object_attributes_header,
+            super::fuzz_object_lock_xml,
+            super::fuzz_parse_size,
+            super::fuzz_post_policy,
+            super::fuzz_precondition_headers,
+            super::fuzz_range,
+            super::fuzz_raw_s3_key,
+            super::fuzz_request_xml,
+            super::fuzz_s3_target,
+            super::fuzz_sigv4,
+            super::fuzz_sse_headers,
+            super::fuzz_sse_payload,
+            super::fuzz_tagging_xml,
+            super::fuzz_traceparent,
+            super::fuzz_version_id,
+        ];
+        assert_eq!(all_fuzzers.len(), 32);
+
+        for f in all_fuzzers {
+            for tag in [0u8, 1, 2, 3, 4, 5, 8] {
+                let mut input = vec![tag];
+                input.extend_from_slice(&[9, 17, 25, 33, 41, 49, 57, 65]);
+                f(&input);
+            }
+            f(&[]);
+        }
+    }
+
+    #[test]
+    fn sim_joint_storage_corpus_seeds_and_routed_80_20_pass() {
+        let j_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/sim_joint_storage");
+        let mut entries: Vec<_> = std::fs::read_dir(j_dir)
+            .expect("read sim_joint_storage corpus dir")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.is_file())
+            .collect();
+        entries.sort();
+        assert!(
+            entries.len() >= 5,
+            "expected at least 5 sim_joint_storage corpus seeds, got {}",
+            entries.len()
+        );
+        for path in entries {
+            let bytes = std::fs::read(&path).expect("read joint corpus seed");
+            let r1 = s3_server::sim_joint::run_joint_fuzz_input_routed(&bytes, None)
+                .unwrap_or_else(|e| panic!("seed {} failed: {}", path.display(), e));
+            let r2 = s3_server::sim_joint::run_joint_fuzz_input_routed(&bytes, None)
+                .unwrap_or_else(|e| panic!("seed {} repeat failed: {}", path.display(), e));
+            assert_eq!(r1, r2, "non-deterministic joint seed {}", path.display());
         }
     }
 }
