@@ -70,7 +70,7 @@ fn finish_put(
     let mut b = with_sse_headers(
         Response::builder()
             .status(StatusCode::OK)
-            .header(ETAG, format!("\"{}\"", etag_hex))
+            .header(ETAG, quoted_etag_hex_header(etag_hex))
             .header(CONTENT_LENGTH, "0"),
         sse,
     );
@@ -99,7 +99,7 @@ fn put_ok_response(
     let mut b = with_sse_headers(
         Response::builder()
             .status(StatusCode::OK)
-            .header(ETAG, format!("\"{}\"", etag_hex))
+            .header(ETAG, quoted_etag_hex_header(etag_hex))
             .header(CONTENT_LENGTH, "0"),
         sse,
     );
@@ -737,13 +737,79 @@ pub(crate) fn last_modified_secs_from_ns(ns: u64) -> u64 {
     }
 }
 
-pub(crate) fn format_object_etag(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> String {
-    let hex = md5_to_etag_hex(etag_hi, etag_lo);
+fn format_object_etag_buf(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> ([u8; 40], usize) {
+    let hex = crate::s3_api::md5_to_etag_hex_buf(etag_hi, etag_lo);
+    let mut buf = [0u8; 40];
+    buf[0] = b'"';
+    buf[1..33].copy_from_slice(&hex);
+    let mut pos = 33;
     if is_multipart {
-        format!("\"{}-{}\"", hex, part_count)
-    } else {
-        format!("\"{}\"", hex)
+        buf[pos] = b'-';
+        pos += 1;
+        let mut n = part_count;
+        let mut digits = [0u8; 5];
+        let mut dlen = 0;
+        loop {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            dlen += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for i in (0..dlen).rev() {
+            buf[pos] = digits[i];
+            pos += 1;
+        }
     }
+    buf[pos] = b'"';
+    pos += 1;
+    (buf, pos)
+}
+
+fn etag_header_value(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> hyper::header::HeaderValue {
+    let (buf, len) = format_object_etag_buf(etag_hi, etag_lo, is_multipart, part_count);
+    hyper::header::HeaderValue::from_bytes(&buf[..len]).expect("etag is valid HeaderValue")
+}
+
+fn quoted_etag_hex_header(etag_hex: &str) -> hyper::header::HeaderValue {
+    let b = etag_hex.as_bytes();
+    if b.len() <= 64 {
+        let mut buf = [0u8; 66];
+        buf[0] = b'"';
+        buf[1..1 + b.len()].copy_from_slice(b);
+        buf[1 + b.len()] = b'"';
+        if let Ok(v) = hyper::header::HeaderValue::from_bytes(&buf[..2 + b.len()]) {
+            return v;
+        }
+    }
+    hyper::header::HeaderValue::try_from(format!("\"{}\"", etag_hex)).expect("etag header")
+}
+
+fn u64_header_value(mut v: u64) -> hyper::header::HeaderValue {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    hyper::header::HeaderValue::from_bytes(&buf[pos..]).expect("digits are valid HeaderValue")
+}
+
+fn http_date_ms_header_value(ms: u64) -> hyper::header::HeaderValue {
+    match crate::clock::format_http_date_ms_buf(ms) {
+        Some(buf) => hyper::header::HeaderValue::from_bytes(&buf).expect("HTTP date is valid HeaderValue"),
+        None => hyper::header::HeaderValue::from_static(""),
+    }
+}
+
+pub(crate) fn format_object_etag(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> String {
+    let (buf, len) = format_object_etag_buf(etag_hi, etag_lo, is_multipart, part_count);
+    std::str::from_utf8(&buf[..len]).expect("etag is ASCII").to_string()
 }
 
 pub(crate) fn live_object_facts(state: &S3ServiceState, b_id: u32, key: &str) -> Option<ObjectFacts> {
@@ -2652,12 +2718,10 @@ pub async fn get_or_head_object(
     let is_compressed = unpack_flags(meta.bucket_flags) & crate::meta_index::FLAG_COMPRESSED != 0;
     let cksum_mode = checksum_mode_enabled(headers);
 
-    let etag_val = format_object_etag(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags));
-    let lm_secs = last_modified_secs_from_ms(meta.created_at);
-    let facts = ObjectFacts {
-        etag: etag_val.clone(),
-        last_modified_secs: lm_secs,
-    };
+    let has_precondition = headers.contains_key("if-match")
+        || headers.contains_key("if-unmodified-since")
+        || headers.contains_key("if-none-match")
+        || headers.contains_key("if-modified-since");
     let stored_sse = match view.attrs.sse() {
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
@@ -2710,10 +2774,17 @@ pub async fn get_or_head_object(
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
     };
 
-    match precondition(headers, Some(&facts), false) {
-        PreconditionOutcome::Proceed => {}
-        outcome => return Ok(precondition_failure_response(outcome, Some(&facts), key, is_head)),
+    if has_precondition {
+        let facts = ObjectFacts {
+            etag: format_object_etag(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags)),
+            last_modified_secs: last_modified_secs_from_ms(meta.created_at),
+        };
+        match precondition(headers, Some(&facts), false) {
+            PreconditionOutcome::Proceed => {}
+            outcome => return Ok(precondition_failure_response(outcome, Some(&facts), key, is_head)),
+        }
     }
+    let etag_val = etag_header_value(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags));
     let exp_hdr = crate::lifecycle::expiration_header_for_attrs(
         &state,
         b_id,
@@ -2762,9 +2833,9 @@ pub async fn get_or_head_object(
                 .header(CONTENT_TYPE, view.content_type())
                 .header(ETAG, etag_val)
                 .header(ACCEPT_RANGES, "bytes")
-                .header("x-amz-mp-parts-count", parts_count.to_string())
-                .header(CONTENT_LENGTH, ext.part_size.to_string())
-                .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)),
+                .header("x-amz-mp-parts-count", u64_header_value(parts_count as u64))
+                .header(CONTENT_LENGTH, u64_header_value(ext.part_size))
+                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
             &view.attrs,
             ext.checksum.as_ref(),
         ), exp_hdr.as_deref()), stored_sse.as_ref())
@@ -2810,8 +2881,8 @@ pub async fn get_or_head_object(
                         .header(ETAG, etag_val)
                         .header(ACCEPT_RANGES, "bytes")
                         .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
-                        .header(CONTENT_LENGTH, len.to_string())
-                        .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
+                        .header(CONTENT_LENGTH, u64_header_value(len))
+                        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
                         .body(body)
                         .unwrap());
                 }
@@ -2837,8 +2908,8 @@ pub async fn get_or_head_object(
                         .header(ETAG, etag_val)
                         .header(ACCEPT_RANGES, "bytes")
                         .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
-                        .header(CONTENT_LENGTH, len.to_string())
-                        .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref())
+                        .header(CONTENT_LENGTH, u64_header_value(len))
+                        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
                         .body(body.boxed())
                         .unwrap());
                 }
@@ -2895,8 +2966,8 @@ pub async fn get_or_head_object(
                                 .header(ETAG, etag_val)
                                 .header(ACCEPT_RANGES, "bytes")
                                 .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
-                                .header(CONTENT_LENGTH, (range.end - range.start + 1).to_string())
-                                .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref())
+                                .header(CONTENT_LENGTH, u64_header_value(range.end - range.start + 1))
+                                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
                                 .body(ChunksBody(chunks).boxed())
                                 .unwrap());
                         }
@@ -2912,7 +2983,7 @@ pub async fn get_or_head_object(
                     let loaded = if meta.size > VERIFY_WHILE_SENDING_MIN {
                         state.load_payload_unverified(b_id, meta.vol_offset, meta.size as usize).map(|(b, _)| b)
                     } else {
-                        state.load_payload_for(b_id, &format!("{}/{}", bucket, key), meta.vol_offset, meta.size as usize)
+                        state.load_payload_for_bucket_key(b_id, bucket, key, meta.vol_offset, meta.size as usize)
                     };
                     let full = match loaded {
                         Ok(b) => b,
@@ -2935,8 +3006,8 @@ pub async fn get_or_head_object(
                     .header(ETAG, etag_val)
                     .header(ACCEPT_RANGES, "bytes")
                     .header(CONTENT_RANGE, content_range)
-                    .header(CONTENT_LENGTH, (range.end - range.start + 1).to_string())
-                    .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref())
+                    .header(CONTENT_LENGTH, u64_header_value(range.end - range.start + 1))
+                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
                     .body(body)
                     .unwrap());
             }
@@ -2984,8 +3055,8 @@ pub async fn get_or_head_object(
             .with_object_metadata(&view, &overrides)
             .header(ETAG, etag_val)
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, meta.size.to_string())
-            .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
+            .header(CONTENT_LENGTH, u64_header_value(meta.size))
+            .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
             .body(body)
             .unwrap());
     }
@@ -3006,8 +3077,8 @@ pub async fn get_or_head_object(
                 .with_object_metadata(&view, &overrides)
                 .header(ETAG, etag_val)
                 .header(ACCEPT_RANGES, "bytes")
-                .header(CONTENT_LENGTH, meta.size.to_string())
-                .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+                .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
                 .body(body.boxed())
                 .unwrap());
         }
@@ -3028,8 +3099,8 @@ pub async fn get_or_head_object(
             .with_object_metadata(&view, &overrides)
             .header(ETAG, etag_val)
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, meta.size.to_string())
-            .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+            .header(CONTENT_LENGTH, u64_header_value(meta.size))
+            .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
             .body(ChunksBody(chunks).boxed())
             .unwrap());
     }
@@ -3052,27 +3123,36 @@ pub async fn get_or_head_object(
             .with_object_metadata(&view, &overrides)
             .header(ETAG, etag_val)
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, meta.size.to_string())
-            .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+            .header(CONTENT_LENGTH, u64_header_value(meta.size))
+            .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
             .body(body.boxed())
             .unwrap());
     }
 
     let payload = if is_head {
         Bytes::new()
+    } else if !is_compressed {
+        if let Some(cached) = state.try_cached_payload(b_id, meta.vol_offset, meta.size as usize) {
+            cached
+        } else {
+            let single_flight_key = format!("{}/{}/{}", bucket, key, meta.vol_offset);
+            let state_for_read = Arc::clone(&state);
+            state
+                .single_flight
+                .execute_or_join(&single_flight_key, || async move {
+                    state_for_read
+                        .load_payload_for_bucket_key(b_id, bucket, key, meta.vol_offset, meta.size as usize)
+                        .unwrap_or_default()
+                })
+                .await
+        }
     } else {
         let single_flight_key = format!("{}/{}/{}", bucket, key, meta.vol_offset);
         let state_for_read = Arc::clone(&state);
         state
             .single_flight
             .execute_or_join(&single_flight_key, || async move {
-                if is_compressed {
-                    state_for_read.load_compressed(b_id, meta.vol_offset, meta.size).unwrap_or_default()
-                } else {
-                    state_for_read
-                        .load_payload_for(b_id, &format!("{}/{}", bucket, key), meta.vol_offset, meta.size as usize)
-                        .unwrap_or_default()
-                }
+                state_for_read.load_compressed(b_id, meta.vol_offset, meta.size).unwrap_or_default()
             })
             .await
     };
@@ -3086,8 +3166,8 @@ pub async fn get_or_head_object(
         .with_object_metadata(&view, &overrides)
         .header(ETAG, etag_val)
         .header(ACCEPT_RANGES, "bytes")
-        .header(CONTENT_LENGTH, meta.size.to_string())
-        .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+        .header(CONTENT_LENGTH, u64_header_value(meta.size))
+        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
         .body(body)
         .unwrap())
 }
