@@ -1273,13 +1273,23 @@ impl SimStorageHarness {
     }
 }
 
-/// Runs a `StorageOp` sequence deterministically against `VolumeManager<SimFs>` and `SimModel`.
-pub fn run_ops(
+/// Summary of a deterministic `VolumeManager<SimFs>` simulation run.
+#[derive(Clone, Debug)]
+pub struct RunSummary {
+    pub trace_hash: u64,
+    pub trace: Vec<u8>,
+    pub state_bucket: u64,
+    pub fault_mask: u64,
+}
+
+/// Runs a `StorageOp` sequence deterministically against `VolumeManager<SimFs>` and `SimModel`,
+/// returning its trace hash, trace bytes, and a compact state bucket for guided corpus scoring.
+pub fn run_ops_with_summary(
     seed: u64,
     max_span: u64,
     ops: &[StorageOp],
     global_tracker: Option<&FaultTracker>,
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<RunSummary, String> {
     let trace_on = std::env::var("AWAN_SIM_TRACE").ok().as_deref() == Some("1");
     let mut harness = SimStorageHarness::new(seed, max_span)?;
     for (idx, op) in ops.iter().enumerate() {
@@ -1290,11 +1300,53 @@ pub fn run_ops(
             return Err(format!("step {} ({:?}): {}", idx, op, err));
         }
     }
+    let tracker = harness.tracker();
     if let Some(gt) = global_tracker {
-        gt.merge(&harness.tracker());
+        gt.merge(&tracker);
     }
-    let hash = xxh3_64(&harness.trace);
-    Ok((hash, harness.trace))
+    let trace_hash = xxh3_64(&harness.trace);
+    let vol_b = (harness.volumes.len().min(3)) as u64;
+    let live_b = match harness.live.len() {
+        0 => 0u64,
+        1..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    };
+    let inflight_b = (harness.in_flight.len().min(3)) as u64;
+    let mut flags = 0u64;
+    if tracker.count(crate::sim::FaultPoint::VolumeRollover) > 0 {
+        flags |= 1 << 0;
+    }
+    if tracker.count(crate::sim::FaultPoint::StreamRelocated) > 0 {
+        flags |= 1 << 1;
+    }
+    if tracker.count(crate::sim::FaultPoint::StreamAbandonedGap) > 0 {
+        flags |= 1 << 2;
+    }
+    if tracker.count(crate::sim::FaultPoint::CompactionMovedLive) > 0 {
+        flags |= 1 << 3;
+    }
+    if tracker.count(crate::sim::FaultPoint::MultipartManifestRecovered) > 0 {
+        flags |= 1 << 4;
+    }
+    let state_bucket = vol_b | (live_b << 2) | (inflight_b << 4) | (flags << 6);
+    Ok(RunSummary {
+        trace_hash,
+        trace: harness.trace,
+        state_bucket,
+        fault_mask: tracker.mask(),
+    })
+}
+
+/// Runs a `StorageOp` sequence deterministically against `VolumeManager<SimFs>` and `SimModel`.
+pub fn run_ops(
+    seed: u64,
+    max_span: u64,
+    ops: &[StorageOp],
+    global_tracker: Option<&FaultTracker>,
+) -> Result<(u64, Vec<u8>), String> {
+    let summary = run_ops_with_summary(seed, max_span, ops, global_tracker)?;
+    Ok((summary.trace_hash, summary.trace))
 }
 
 #[cfg(test)]

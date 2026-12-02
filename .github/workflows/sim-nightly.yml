@@ -9,6 +9,10 @@ on:
         description: "Number of simulation seeds to run"
         required: false
         default: "20000"
+      joint_seeds:
+        description: "Number of joint simulation seeds to run"
+        required: false
+        default: "4000"
 
 permissions:
   contents: read
@@ -31,3 +35,7 @@ jobs:
         env:
           AWAN_SIM_SEEDS: ${{ inputs.seeds || '20000' }}
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test sim_storage_test -- --nocapture
+      - name: Run seeded joint simulation (${{ inputs.joint_seeds || '4000' }} seeds)
+        env:
+          AWAN_SIM_JOINT_SEEDS: ${{ inputs.joint_seeds || '4000' }}
+        run: cargo test --locked --release --manifest-path server/Cargo.toml --test sim_joint_storage_test -- --nocapture
