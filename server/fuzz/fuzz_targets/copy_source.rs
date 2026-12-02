@@ -2,5 +2,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    awanfs_fuzz::check_copy_source(data);
+    awanfs_fuzz::fuzz_copy_source(data);
 });

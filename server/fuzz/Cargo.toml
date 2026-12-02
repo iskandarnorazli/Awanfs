@@ -185,6 +185,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "sim_joint_storage"
+path = "fuzz_targets/sim_joint_storage.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "bucket_policy"
 path = "fuzz_targets/bucket_policy.rs"
 test = false

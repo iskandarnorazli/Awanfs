@@ -1742,7 +1742,7 @@ name = "Crash durability, restart recovery, and volume persistence"
 status = "done"
 gaps = { ceph = "not needed: the suites never restart the server; restart is checked by the TLA+ model, its Rust replays and the restart tests" }
 issue = "#29"
-fuzz = ["sim_storage"]
+fuzz = ["sim_storage", "sim_joint_storage"]
 operations = ["Server restart recovery", "Durability modes (group, strict, fast)"]
 server_tests = [
   "server/tests/durability_test.rs::group_mode_covers_a_batch_of_writes_with_one_sync_of_volume_and_journal",
@@ -1878,9 +1878,9 @@ server_tests = [
 id = "compaction"
 name = "Volume compaction, auto-compaction, and I/O throttling"
 status = "done"
-gaps = { fuzz = "#407" }
 issue = "#14"
 user_visible = false
+fuzz = ["sim_storage", "sim_joint_storage"]
 server_tests = [
   "server/tests/compactor_test.rs::test_online_compaction_reclaims_dead_space",
   "server/tests/compaction_safety_test.rs::compacting_the_oldest_of_several_volumes_keeps_every_object_and_every_delete",
@@ -2046,7 +2046,7 @@ server_tests = [
   "server/tests/index_full_test.rs::versioned_err_capacity_rejects_without_mutating_versions_or_uploads",
   "server/tests/index_full_test.rs::versioned_complete_retry_and_midstream_delete_at_capacity_leave_no_object",
 ]
-fuzz = ["meta_segment"]
+fuzz = ["meta_segment", "sim_joint_storage"]
 
 [[feature]]
 id = "volume-format"
