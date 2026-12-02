@@ -135,3 +135,86 @@ fn lru_pop_and_payload_cache_eviction_are_panic_safe() {
     cache.remove(1, 20);
     assert_eq!(cache.current_bytes(), 8);
 }
+
+#[test]
+fn cargo_lock_quick_xml_patched_for_rustsec_2026_0194_and_0195() {
+    assert_crate_at_least("quick-xml", (0, 41, 0), "RUSTSEC-2026-0194 / RUSTSEC-2026-0195");
+}
+
+#[test]
+fn xml_entities_and_general_refs_round_trip_across_all_parsers() {
+    // 1. request_xml::parse_delete_objects (entities, char refs, spaces around refs, bad entity rejected)
+    let del_xml = "<Delete><Object><Key>foo &amp; &lt;tag&gt; &quot;q&quot; &apos;s&apos; &#10; &#x26; bar</Key></Object></Delete>";
+    let del = s3_server::request_xml::parse_delete_objects(del_xml).expect("valid XML entities");
+    assert_eq!(del.objects[0].key, "foo & <tag> \"q\" 's' \n & bar");
+    assert!(s3_server::request_xml::parse_delete_objects("<Delete><Object><Key>a &bogus; b</Key></Object></Delete>").is_err());
+
+    // 2. acl::parse_acl_xml_structural (entities + spaces + invalid entity rejected)
+    let acl_xml = r#"<AccessControlPolicy><Owner><ID>owner-1</ID><DisplayName>Alice &amp; Bob &#x21;</DisplayName></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>user-1</ID></Grantee><Permission>READ</Permission></Grant></AccessControlList></AccessControlPolicy>"#;
+    let acl = s3_server::acl::parse_acl_xml_structural(acl_xml).expect("valid ACL entities");
+    assert_eq!(acl.owner.display_name, "Alice & Bob !");
+    assert_eq!(acl.grants.len(), 1);
+    assert!(s3_server::acl::parse_acl_xml_structural("<AccessControlPolicy><Owner><ID>x</ID><DisplayName>a &unknown; b</DisplayName></Owner></AccessControlPolicy>").is_err());
+
+    // 3. cors::parse_cors_xml (entities + spaces + invalid entity rejected)
+    let cors_xml = "<CORSConfiguration><CORSRule><ID>rule &amp; 1 &#x32;</ID><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
+    let rules = s3_server::cors::parse_cors_xml(cors_xml).expect("valid CORS entities");
+    assert_eq!(rules[0].id.as_deref(), Some("rule & 1 2"));
+    assert!(s3_server::cors::parse_cors_xml("<CORSConfiguration><CORSRule><ID>&bad;</ID><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>").is_err());
+
+    // 4. tagging::parse_tagging_xml (entities + spaces + invalid entity rejected)
+    let tag_xml = "<Tagging><TagSet><Tag><Key>a &amp; b</Key><Value>1 &lt; 2 &amp; 3 &gt; 0 &#x26;</Value></Tag></TagSet></Tagging>";
+    let tags = s3_server::tagging::parse_tagging_xml(tag_xml, s3_server::tagging::Scope::Object).expect("valid tag entities");
+    assert_eq!(tags.tags[0].key, "a & b");
+    assert_eq!(tags.tags[0].value, "1 < 2 & 3 > 0 &");
+    assert!(s3_server::tagging::parse_tagging_xml("<Tagging><TagSet><Tag><Key>k</Key><Value>&nope;</Value></Tag></TagSet></Tagging>", s3_server::tagging::Scope::Object).is_err());
+
+    // 5. lifecycle & lifecycle_config
+    let lc_xml = "<LifecycleConfiguration><Rule><ID>id &amp; 1</ID><Filter><Prefix>logs &amp; tmp &#x2f;</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>";
+    let lc = s3_server::lifecycle::parse_lifecycle_xml(lc_xml).expect("valid lifecycle entities");
+    assert_eq!(lc[0].id, "id & 1");
+    assert_eq!(lc[0].prefix, "logs & tmp /");
+    let lcc = s3_server::lifecycle_config::parse_lifecycle_config_xml(lc_xml).expect("valid lifecycle_config entities");
+    assert_eq!(lcc.rules[0].id, "id & 1");
+    assert!(s3_server::lifecycle_config::parse_lifecycle_config_xml("<LifecycleConfiguration><Rule><ID>&nope;</ID><Filter><Prefix>p</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>").is_err());
+
+    // 6. object_lock
+    let lh_xml = "<LegalHold><Status>&#x4F;&#78;</Status></LegalHold>";
+    assert_eq!(s3_server::object_lock::parse_legal_hold(lh_xml).expect("char refs ON"), true);
+    assert!(s3_server::object_lock::parse_legal_hold("<LegalHold><Status>&nope;</Status></LegalHold>").is_err());
+
+    // 7. sse
+    let sse_xml = "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AE&#x53;256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
+    let sse = s3_server::sse::parse_bucket_encryption_xml(sse_xml).expect("valid SSE entities");
+    assert_eq!(sse.default_sse, s3_server::sse::BucketDefaultSse::Aes256);
+    assert!(s3_server::sse::parse_bucket_encryption_xml("<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>&nope;</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>").is_err());
+}
+
+#[test]
+fn xml_many_attributes_start_tag_has_no_quadratic_blowup() {
+    use std::fmt::Write;
+    use std::time::{Duration, Instant};
+
+    let mut xml = String::from("<Delete");
+    for i in 0..5000 {
+        let _ = write!(xml, " attr{i}=\"v\"");
+    }
+    xml.push_str("><Object><Key>k</Key></Object></Delete>");
+
+    let t0 = Instant::now();
+    let parsed = s3_server::request_xml::parse_delete_objects(&xml).expect("5000 attrs parse ok");
+    assert_eq!(parsed.objects.len(), 1);
+
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    if let Ok(quick_xml::events::Event::Start(e)) = reader.read_event() {
+        let attrs: Vec<_> = e.attributes().collect::<Result<Vec<_>, _>>().expect("5000 unique attrs");
+        assert_eq!(attrs.len(), 5000);
+    } else {
+        panic!("expected start element");
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "5000-attribute XML tag took {:?}",
+        t0.elapsed()
+    );
+}

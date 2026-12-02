@@ -270,14 +270,15 @@ fn read_xml_fields(
     mut on_open: impl FnMut(&[&str]) -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut path: Vec<String> = Vec::new();
     let mut saw_root = false;
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
+                text_buf.clear();
                 if path.is_empty() {
                     if saw_root || name != root {
                         return Err(MALFORMED_XML);
@@ -289,7 +290,7 @@ fn read_xml_fields(
                 on_open(&refs)?;
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if saw_root || name != root {
                         return Err(MALFORMED_XML);
@@ -303,16 +304,21 @@ fn read_xml_fields(
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                let v = t.unescape().map_err(|_| MALFORMED_XML)?;
-                let refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
-                on_field(&refs, &v)?;
+                text_buf.push_str(&t.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| MALFORMED_XML)?;
             }
             Ok(Event::CData(c)) => {
-                let v = String::from_utf8_lossy(&c.into_inner()).into_owned();
-                let refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
-                on_field(&refs, &v)?;
+                text_buf.push_str(&c.into_inner());
             }
             Ok(Event::End(_)) => {
+                let trimmed = text_buf.trim();
+                if !trimmed.is_empty() {
+                    let refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+                    on_field(&refs, trimmed)?;
+                }
+                text_buf.clear();
                 path.pop();
             }
             Ok(Event::Eof) => break,

@@ -93,7 +93,7 @@ pub fn parse_tagging_xml(xml: &str, scope: Scope) -> Result<TagSet, Refusal> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 path.push(name);
                 let p: Vec<&str> = path.iter().map(String::as_str).collect();
                 match p.as_slice() {
@@ -113,7 +113,7 @@ pub fn parse_tagging_xml(xml: &str, scope: Scope) -> Result<TagSet, Refusal> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 path.push(name);
                 let p: Vec<&str> = path.iter().map(String::as_str).collect();
                 match p.as_slice() {
@@ -130,7 +130,22 @@ pub fn parse_tagging_xml(xml: &str, scope: Scope) -> Result<TagSet, Refusal> {
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                let v = t.unescape().map_err(|_| MALFORMED_XML)?;
+                let v = t.as_ref();
+                let p: Vec<&str> = path.iter().map(String::as_str).collect();
+                match p.as_slice() {
+                    ["Tagging", "TagSet", "Tag", "Key"] => {
+                        key.get_or_insert_with(String::new).push_str(&v);
+                    }
+                    ["Tagging", "TagSet", "Tag", "Value"] => {
+                        value.get_or_insert_with(String::new).push_str(&v);
+                    }
+                    _ if v.trim().is_empty() => {}
+                    _ => return Err(MALFORMED_XML),
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let mut v = String::new();
+                crate::request_xml::append_xml_general_ref(&mut v, &e).map_err(|()| MALFORMED_XML)?;
                 let p: Vec<&str> = path.iter().map(String::as_str).collect();
                 match p.as_slice() {
                     ["Tagging", "TagSet", "Tag", "Key"] => {
@@ -144,7 +159,7 @@ pub fn parse_tagging_xml(xml: &str, scope: Scope) -> Result<TagSet, Refusal> {
                 }
             }
             Ok(Event::CData(c)) => {
-                let v = String::from_utf8_lossy(&c.into_inner()).into_owned();
+                let v = c.into_inner();
                 let p: Vec<&str> = path.iter().map(String::as_str).collect();
                 match p.as_slice() {
                     ["Tagging", "TagSet", "Tag", "Key"] => {
