@@ -101,40 +101,50 @@ fn parse_create_bucket_location(body: &[u8]) -> Result<Option<String>, &'static 
         return Ok(None);
     }
     let mut reader = quick_xml::Reader::from_str(text);
-    reader.config_mut().trim_text(true);
     let mut root_seen = false;
     let mut in_location = false;
+    let mut text_buf = String::new();
     let mut location: Option<String> = None;
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => {
                 let name = e.local_name();
                 if !root_seen {
-                    if name.as_ref() != b"CreateBucketConfiguration" {
+                    if name.as_ref() != "CreateBucketConfiguration" {
                         return Err("MalformedXML");
                     }
                     root_seen = true;
-                } else if name.as_ref() == b"LocationConstraint" {
+                } else if name.as_ref() == "LocationConstraint" {
                     in_location = true;
+                    text_buf.clear();
                 }
             }
             Ok(quick_xml::events::Event::Empty(e)) => {
                 let name = e.local_name();
-                if !root_seen && name.as_ref() != b"CreateBucketConfiguration" {
+                if !root_seen && name.as_ref() != "CreateBucketConfiguration" {
                     return Err("MalformedXML");
                 }
-                if name.as_ref() == b"CreateBucketConfiguration" {
+                if name.as_ref() == "CreateBucketConfiguration" {
                     root_seen = true;
                 }
             }
-            Ok(quick_xml::events::Event::Text(e)) => {
-                if in_location {
-                    let t = e.unescape().map_err(|_| "MalformedXML")?.into_owned();
-                    location = Some(t);
-                }
+            Ok(quick_xml::events::Event::Text(e)) if in_location => {
+                text_buf.push_str(&e.as_ref());
+            }
+            Ok(quick_xml::events::Event::GeneralRef(e)) if in_location => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| "MalformedXML")?;
+            }
+            Ok(quick_xml::events::Event::GeneralRef(e)) => {
+                let mut tmp = String::new();
+                crate::request_xml::append_xml_general_ref(&mut tmp, &e).map_err(|()| "MalformedXML")?;
             }
             Ok(quick_xml::events::Event::End(e)) => {
-                if e.local_name().as_ref() == b"LocationConstraint" {
+                if e.local_name().as_ref() == "LocationConstraint" {
+                    let trimmed = text_buf.trim();
+                    if !trimmed.is_empty() {
+                        location = Some(trimmed.to_string());
+                    }
+                    text_buf.clear();
                     in_location = false;
                 }
             }

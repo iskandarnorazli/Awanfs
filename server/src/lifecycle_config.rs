@@ -116,17 +116,18 @@ pub struct NoncurrentVersionTransition {
 
 pub fn parse_lifecycle_config_xml(xml: &str) -> Result<LifecycleConfig, Refusal> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
     let mut saw_root = false;
     let mut rules_drafts: Vec<RuleDraft> = Vec::new();
     let mut current_rule: Option<RuleDraft> = None;
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
+                text_buf.clear();
                 if path.is_empty() {
                     if name != "LifecycleConfiguration" {
                         return Err(malformed("root element must be LifecycleConfiguration"));
@@ -143,7 +144,7 @@ pub fn parse_lifecycle_config_xml(xml: &str) -> Result<LifecycleConfig, Refusal>
                 path.push(name);
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if name == "LifecycleConfiguration" {
                         return Err(malformed("LifecycleConfiguration must contain at least one Rule"));
@@ -158,20 +159,22 @@ pub fn parse_lifecycle_config_xml(xml: &str) -> Result<LifecycleConfig, Refusal>
                 }
             }
             Ok(Event::Text(t)) => {
-                let v = t
-                    .unescape()
-                    .map_err(|_| malformed("invalid XML character reference"))?;
-                if let Some(rule) = current_rule.as_mut() {
-                    rule.on_text(&path, &v)?;
-                }
+                text_buf.push_str(&t.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e)
+                    .map_err(|()| malformed("invalid XML character reference"))?;
             }
             Ok(Event::CData(c)) => {
-                let v = String::from_utf8_lossy(&c.into_inner()).into_owned();
-                if let Some(rule) = current_rule.as_mut() {
-                    rule.on_text(&path, &v)?;
-                }
+                text_buf.push_str(&c.into_inner());
             }
             Ok(Event::End(_)) => {
+                let raw = std::mem::take(&mut text_buf);
+                if !raw.is_empty() {
+                    if let Some(rule) = current_rule.as_mut() {
+                        rule.on_text(&path, &raw)?;
+                    }
+                }
                 if let Some(rule) = current_rule.as_mut() {
                     rule.on_end(&path)?;
                 }
@@ -499,7 +502,7 @@ impl RuleDraft {
     }
 
     fn finish(self, id: String) -> Result<LifecycleRule, Refusal> {
-        let status = match self.status.as_deref() {
+        let status = match self.status.as_deref().map(str::trim) {
             Some("Enabled") => RuleStatus::Enabled,
             Some("Disabled") => RuleStatus::Disabled,
             _ => return Err(malformed("Status must be Enabled or Disabled")),

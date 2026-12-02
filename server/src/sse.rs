@@ -1693,7 +1693,6 @@ pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, 
 
     let bad_xml = |msg| SseHeaderError::bad("MalformedXML", msg);
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
     let mut saw_root = false;
@@ -1707,7 +1706,7 @@ pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if saw_root {
                         return Err(bad_xml("unexpected element after ServerSideEncryptionConfiguration root"));
@@ -1761,7 +1760,7 @@ pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, 
                 path.push(name);
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     return Err(bad_xml("ServerSideEncryptionConfiguration must contain a Rule"));
                 }
@@ -1780,15 +1779,17 @@ pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, 
                 }
             }
             Ok(Event::Text(t)) => {
-                let v = t.unescape().map_err(|_| bad_xml("invalid XML entity"))?;
-                text_buf.push_str(&v);
+                text_buf.push_str(&t.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e)
+                    .map_err(|()| bad_xml("invalid XML entity"))?;
             }
             Ok(Event::CData(c)) => {
-                let v = std::str::from_utf8(c.as_ref()).map_err(|_| bad_xml("invalid UTF-8 in CDATA"))?;
-                text_buf.push_str(v);
+                text_buf.push_str(&c.into_inner());
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.last().map(|s| s.as_str()) != Some(name.as_str()) {
                     return Err(bad_xml("mismatched XML closing tag"));
                 }

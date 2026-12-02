@@ -317,13 +317,13 @@ fn parse_acl_xml_mode(xml: &str, iam: Option<&Iam>, strict_users: bool) -> Resul
         why: "The XML you provided was not well-formed or did not validate against our published schema.",
     };
     let mut reader = Reader::from_str(xml.trim());
-    reader.config_mut().trim_text(true);
 
     let mut seen_root = false;
     let mut in_owner = false;
     let mut in_grant = false;
     let mut in_grantee = false;
     let mut tag_stack: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
 
     let mut owner_id: Option<String> = None;
     let mut owner_name: Option<String> = None;
@@ -338,7 +338,8 @@ fn parse_acl_xml_mode(xml: &str, iam: Option<&Iam>, strict_users: bool) -> Resul
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
+                text_buf.clear();
                 if !seen_root {
                     if name != "AccessControlPolicy" {
                         return Err(bad());
@@ -356,34 +357,49 @@ fn parse_acl_xml_mode(xml: &str, iam: Option<&Iam>, strict_users: bool) -> Resul
                 } else if name == "Grantee" && in_grant {
                     in_grantee = true;
                     for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == b"type" {
-                            cur_xsi_type = String::from_utf8(attr.value.into_owned()).ok();
+                        if attr.key.local_name().as_ref() == "type" {
+                            cur_xsi_type = Some(
+                                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .map_err(|_| bad())?
+                                    .into_owned(),
+                            );
                         }
                     }
                 }
                 tag_stack.push(name);
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if !seen_root && name != "AccessControlPolicy" {
                     return Err(bad());
                 }
                 seen_root = true;
             }
             Ok(Event::Text(e)) => {
-                let t = e.unescape().map_err(|_| bad())?.into_owned();
-                match tag_stack.last().map(String::as_str) {
-                    Some("ID") if in_owner => owner_id = Some(t),
-                    Some("DisplayName") if in_owner => owner_name = Some(t),
-                    Some("ID") if in_grantee => cur_id = Some(t),
-                    Some("EmailAddress") if in_grantee => cur_email = Some(t),
-                    Some("URI") if in_grantee => cur_uri = Some(t),
-                    Some("Permission") if in_grant && !in_grantee => cur_perm = Some(parse_permission(&t)?),
-                    _ => {}
-                }
+                text_buf.push_str(&e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| bad())?;
+            }
+            Ok(Event::CData(e)) => {
+                text_buf.push_str(&e.into_inner());
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let t = text_buf.trim();
+                if !t.is_empty() {
+                    match tag_stack.last().map(String::as_str) {
+                        Some("ID") if in_owner => owner_id = Some(t.to_string()),
+                        Some("DisplayName") if in_owner => owner_name = Some(t.to_string()),
+                        Some("ID") if in_grantee => cur_id = Some(t.to_string()),
+                        Some("EmailAddress") if in_grantee => cur_email = Some(t.to_string()),
+                        Some("URI") if in_grantee => cur_uri = Some(t.to_string()),
+                        Some("Permission") if in_grant && !in_grantee => cur_perm = Some(parse_permission(t)?),
+                        _ => {}
+                    }
+                }
+                text_buf.clear();
+                let local = e.local_name();
+                let name = local.as_ref();
                 if name == "Owner" {
                     in_owner = false;
                 } else if name == "Grantee" {
@@ -552,14 +568,16 @@ pub fn parse_ownership_xml(xml: &str) -> Result<BucketOwnership, Refusal> {
         why: "The XML you provided was not well-formed or did not validate against our published schema.",
     };
     let mut reader = Reader::from_str(xml.trim());
-    reader.config_mut().trim_text(true);
     let mut seen_root = false;
     let mut in_val = false;
+    let mut text_buf = String::new();
     let mut found: Option<BucketOwnership> = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name();
+                let name = local.as_ref();
+                text_buf.clear();
                 if !seen_root {
                     if name != "OwnershipControls" {
                         return Err(bad());
@@ -570,11 +588,22 @@ pub fn parse_ownership_xml(xml: &str) -> Result<BucketOwnership, Refusal> {
                 }
             }
             Ok(Event::Text(e)) if in_val => {
-                let t = e.unescape().map_err(|_| bad())?;
-                found = Some(parse_ownership_str(&t).ok_or_else(bad)?);
+                text_buf.push_str(&e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if in_val => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| bad())?;
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let mut tmp = String::new();
+                crate::request_xml::append_xml_general_ref(&mut tmp, &e).map_err(|()| bad())?;
             }
             Ok(Event::End(e)) => {
-                if e.local_name().as_ref() == b"ObjectOwnership" {
+                if e.local_name().as_ref() == "ObjectOwnership" {
+                    let t = text_buf.trim();
+                    if !t.is_empty() {
+                        found = Some(parse_ownership_str(t).ok_or_else(bad)?);
+                    }
+                    text_buf.clear();
                     in_val = false;
                 }
             }
@@ -603,9 +632,9 @@ pub fn parse_pab_xml(xml: &str) -> Result<PublicAccessBlock, Refusal> {
         why: "The XML you provided was not well-formed or did not validate against our published schema.",
     };
     let mut reader = Reader::from_str(xml.trim());
-    reader.config_mut().trim_text(true);
     let mut seen_root = false;
     let mut cur_tag = String::new();
+    let mut text_buf = String::new();
     let mut pab = PublicAccessBlock::default();
     let parse_bool = |s: &str| -> Result<bool, Refusal> {
         if s.eq_ignore_ascii_case("true") {
@@ -619,7 +648,8 @@ pub fn parse_pab_xml(xml: &str) -> Result<PublicAccessBlock, Refusal> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
+                text_buf.clear();
                 if !seen_root {
                     if name != "PublicAccessBlockConfiguration" {
                         return Err(bad());
@@ -630,23 +660,33 @@ pub fn parse_pab_xml(xml: &str) -> Result<PublicAccessBlock, Refusal> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name();
+                let name = local.as_ref();
                 if !seen_root && name != "PublicAccessBlockConfiguration" {
                     return Err(bad());
                 }
                 seen_root = true;
             }
             Ok(Event::Text(e)) => {
-                let t = e.unescape().map_err(|_| bad())?;
-                match cur_tag.as_str() {
-                    "BlockPublicAcls" => pab.block_public_acls = parse_bool(&t)?,
-                    "IgnorePublicAcls" => pab.ignore_public_acls = parse_bool(&t)?,
-                    "BlockPublicPolicy" => pab.block_public_policy = parse_bool(&t)?,
-                    "RestrictPublicBuckets" => pab.restrict_public_buckets = parse_bool(&t)?,
-                    _ => {}
-                }
+                text_buf.push_str(&e.as_ref());
             }
-            Ok(Event::End(_)) => cur_tag.clear(),
+            Ok(Event::GeneralRef(e)) => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| bad())?;
+            }
+            Ok(Event::End(_)) => {
+                let t = text_buf.trim();
+                if !t.is_empty() {
+                    match cur_tag.as_str() {
+                        "BlockPublicAcls" => pab.block_public_acls = parse_bool(t)?,
+                        "IgnorePublicAcls" => pab.ignore_public_acls = parse_bool(t)?,
+                        "BlockPublicPolicy" => pab.block_public_policy = parse_bool(t)?,
+                        "RestrictPublicBuckets" => pab.restrict_public_buckets = parse_bool(t)?,
+                        _ => {}
+                    }
+                }
+                text_buf.clear();
+                cur_tag.clear();
+            }
             Ok(Event::Eof) => break,
             Err(_) => return Err(bad()),
             _ => {}

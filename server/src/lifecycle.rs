@@ -112,10 +112,10 @@ pub fn parse_lifecycle_xml(xml_str: &str) -> Result<Vec<LifecycleRule>, &'static
     }
 
     let mut reader = Reader::from_str(xml_str);
-    reader.config_mut().trim_text(true);
     let mut path: Vec<String> = Vec::new();
     let mut rules = Vec::new();
     let mut draft: Option<Draft> = None;
+    let mut text_buf = String::new();
 
     fn field<'a>(d: &'a mut Draft, path: &[String]) -> Option<&'a mut Option<String>> {
         let rule_at = path.iter().rposition(|p| p == "Rule")?;
@@ -133,7 +133,8 @@ pub fn parse_lifecycle_xml(xml_str: &str) -> Result<Vec<LifecycleRule>, &'static
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
+                text_buf.clear();
                 if name == "Rule" {
                     draft = Some(Draft::default());
                 }
@@ -145,7 +146,7 @@ pub fn parse_lifecycle_xml(xml_str: &str) -> Result<Vec<LifecycleRule>, &'static
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 path.push(name);
                 if let Some(d) = draft.as_mut() {
                     if let Some(f) = field(d, &path) {
@@ -155,27 +156,28 @@ pub fn parse_lifecycle_xml(xml_str: &str) -> Result<Vec<LifecycleRule>, &'static
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                let v = t.unescape().map_err(|_| "MalformedXML")?;
-                if let Some(d) = draft.as_mut() {
-                    if let Some(f) = field(d, &path) {
-                        f.get_or_insert_with(String::new).push_str(&v);
-                    }
-                }
+                text_buf.push_str(&t.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| "MalformedXML")?;
             }
             Ok(Event::CData(c)) => {
-                let v = String::from_utf8_lossy(&c.into_inner()).into_owned();
-                if let Some(d) = draft.as_mut() {
-                    if let Some(f) = field(d, &path) {
-                        f.get_or_insert_with(String::new).push_str(&v);
-                    }
-                }
+                text_buf.push_str(&c.into_inner());
             }
             Ok(Event::End(_)) => {
+                let raw = std::mem::take(&mut text_buf);
+                if !raw.is_empty() {
+                    if let Some(d) = draft.as_mut() {
+                        if let Some(f) = field(d, &path) {
+                            f.get_or_insert_with(String::new).push_str(&raw);
+                        }
+                    }
+                }
                 if path.last().map(|s| s.as_str()) == Some("Rule") {
                     if let Some(d) = draft.take() {
                         rules.push(LifecycleRule {
                             id: d.id.unwrap_or_else(|| format!("rule-{}", rules.len() + 1)),
-                            status: d.status.map_or(true, |s| s == "Enabled"),
+                            status: d.status.map_or(true, |s| s.trim() == "Enabled"),
                             prefix: d.prefix.unwrap_or_default(),
                             expiration_days: d.expiration_days.and_then(|v| v.trim().parse().ok()),
                             abort_multipart_days: d.abort_days.and_then(|v| v.trim().parse().ok()),

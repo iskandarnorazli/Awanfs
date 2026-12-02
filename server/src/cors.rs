@@ -107,7 +107,6 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
     use quick_xml::reader::Reader;
 
     let mut reader = Reader::from_str(xml_str);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
     let mut saw_root = false;
@@ -117,7 +116,7 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if name != "CORSConfiguration" {
                         return Err(malformed_xml("root element must be CORSConfiguration"));
@@ -133,7 +132,7 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
                 path.push(name);
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if name != "CORSConfiguration" {
                         return Err(malformed_xml("root element must be CORSConfiguration"));
@@ -148,23 +147,31 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
                 }
             }
             Ok(Event::Text(t)) => {
-                let v = t
-                    .unescape()
-                    .map_err(|_| malformed_xml("invalid XML entity"))?;
                 if path.len() == 3 && path[1] == "CORSRule" {
                     if let Some(d) = draft.as_mut() {
                         if let Some(buf) = d.active_text.as_mut() {
-                            buf.push_str(&v);
+                            buf.push_str(&t.as_ref());
+                        }
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let mut tmp = String::new();
+                crate::request_xml::append_xml_general_ref(&mut tmp, &e)
+                    .map_err(|()| malformed_xml("invalid XML entity"))?;
+                if path.len() == 3 && path[1] == "CORSRule" {
+                    if let Some(d) = draft.as_mut() {
+                        if let Some(buf) = d.active_text.as_mut() {
+                            buf.push_str(&tmp);
                         }
                     }
                 }
             }
             Ok(Event::CData(c)) => {
-                let v = String::from_utf8_lossy(&c.into_inner()).into_owned();
                 if path.len() == 3 && path[1] == "CORSRule" {
                     if let Some(d) = draft.as_mut() {
                         if let Some(buf) = d.active_text.as_mut() {
-                            buf.push_str(&v);
+                            buf.push_str(&c.into_inner());
                         }
                     }
                 }
@@ -241,7 +248,7 @@ fn validate_rule(d: Draft) -> Result<CorsRule, Refusal> {
     }
     let mut allowed_methods = Vec::with_capacity(raw_methods.len());
     for m in &raw_methods {
-        let parsed = CorsMethod::parse(m)
+        let parsed = CorsMethod::parse(m.trim())
             .ok_or_else(|| invalid_request("unsupported HTTP method in AllowedMethod"))?;
         allowed_methods.push(parsed);
     }
