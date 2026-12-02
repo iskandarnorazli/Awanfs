@@ -12,9 +12,13 @@ use s3_server::ffi_bridge::{AWAN_FLAG_ACTIVE, AWAN_FLAG_TOMBSTONE};
 use s3_server::manifest::{read_manifest, segment_path, slot_path, Manifest, MetaStore, ReplayFrom};
 use s3_server::meta_compaction::Policy;
 use s3_server::meta_index::ObjectMeta;
-use s3_server::segment::{sort_key, Entry, SegEntry};
+use s3_server::segment::{sort_key, Entry, SegEntry, SegmentError};
 use s3_server::sim::{CrashMode, FaultPoint, FaultTracker, SimFault, SimFs, SimOp, SimRng};
-use s3_server::sim_gen::{generate_joint, shrink_joint, JointFileKind, JointOp, JOINT_KEY_SPACE};
+use s3_server::sim_gen::{
+    generate_joint, generate_joint_regime, generate_joint_unguided, joint_unguided_span,
+    mutate_joint_ops, shrink_joint, sim_mode_for_index, GuidedCorpus, JointFileKind, JointOp,
+    JointRegime, SimMode, JOINT_KEY_SPACE,
+};
 use s3_server::sim_model::{Outcome, SimModel, Survives};
 use s3_server::vfile::{VolFile, VolFs};
 use s3_server::volume::{global_offset, split_offset, NeedleLocation, ScannedNeedle, VolumeError, VolumeManager};
@@ -756,11 +760,14 @@ impl JointHarness {
 
     fn exec_verify_lookup(&mut self, key: u8) -> Result<(), String> {
         let sk = sort_key_for(key);
-        let meta_entry = self
-            .meta
-            .segments()
-            .get(&sk)
-            .map_err(|e| format!("live meta get {:?}: {:?}", key, e))?;
+        let meta_entry = match self.meta.segments().get(&sk) {
+            Ok(entry) => entry,
+            Err(SegmentError::Io(_)) => {
+                self.push_u8(23);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("live meta get {:?}: {:?}", key, e)),
+        };
         let combined = match self.memtable.get(&sk) {
             Some(Entry::Row(m)) => Some(*m),
             Some(Entry::Tombstone) => None,
@@ -1012,81 +1019,293 @@ impl JointHarness {
     }
 }
 
-fn run_joint_ops(
+struct JointRunSummary {
+    trace_hash: u64,
+    trace: Vec<u8>,
+    state_bucket: u64,
+    fault_mask: u64,
+}
+
+fn run_joint_ops_with_summary(
     seed: u64,
     max_span: u64,
     ops: &[JointOp],
     global_tracker: Option<&FaultTracker>,
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<JointRunSummary, String> {
     let mut harness = JointHarness::new(seed, max_span)?;
     for (idx, op) in ops.iter().enumerate() {
         if let Err(err) = harness.step(op) {
             return Err(format!("step {} ({:?}): {}", idx, op, err));
         }
     }
+    let tracker = harness.tracker();
     if let Some(gt) = global_tracker {
-        gt.merge(&harness.tracker());
+        gt.merge(&tracker);
     }
-    let hash = xxh3_64(&harness.trace);
-    Ok((hash, harness.trace))
+    let trace_hash = xxh3_64(&harness.trace);
+    let vol_b = harness.volumes.len().min(3) as u64;
+    let live_b = match harness.live.len() {
+        0 => 0u64,
+        1..=8 => 1,
+        9..=24 => 2,
+        _ => 3,
+    };
+    let gen_b = match harness.meta.manifest().generation {
+        0 => 0u64,
+        1..=2 => 1,
+        3..=6 => 2,
+        _ => 3,
+    };
+    let levels = harness.meta.segments().levels();
+    let l0_b = levels.first().map(|l| l.len()).unwrap_or(0).min(3) as u64;
+    let deeper_b = levels
+        .iter()
+        .skip(1)
+        .map(|l| l.len())
+        .sum::<usize>()
+        .min(3) as u64;
+    let mut flags = 0u64;
+    for (bit, fp) in [
+        FaultPoint::VolumeRollover,
+        FaultPoint::MetaFlushCommitted,
+        FaultPoint::MetaManifestSlotSwitch,
+        FaultPoint::MetaCompactL0ToL1,
+        FaultPoint::MetaCompactDeeperLevel,
+        FaultPoint::MetaManifestTornFallback,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if tracker.count(fp) > 0 {
+            flags |= 1u64 << bit;
+        }
+    }
+    let state_bucket =
+        vol_b | (live_b << 2) | (gen_b << 4) | (l0_b << 6) | (deeper_b << 8) | (flags << 10);
+    Ok(JointRunSummary {
+        trace_hash,
+        trace: harness.trace,
+        state_bucket,
+        fault_mask: tracker.mask(),
+    })
+}
+
+fn run_joint_ops(
+    seed: u64,
+    max_span: u64,
+    ops: &[JointOp],
+    global_tracker: Option<&FaultTracker>,
+) -> Result<(u64, Vec<u8>), String> {
+    let summary = run_joint_ops_with_summary(seed, max_span, ops, global_tracker)?;
+    Ok((summary.trace_hash, summary.trace))
+}
+
+struct JointCampaignResult {
+    trace_hashes: Vec<u64>,
+    guided_runs: u64,
+    unguided_runs: u64,
+    novel_features: usize,
+    corpus_len: usize,
+    coverage: FaultTracker,
+}
+
+struct JointFailure {
+    seed: u64,
+    max_span: u64,
+    ops: Vec<JointOp>,
+    err: String,
+}
+
+fn next_guided_joint_case(
+    seed: u64,
+    guided_step: usize,
+    ops_per_seed: usize,
+    corpus: &GuidedCorpus<JointOp>,
+    rng: &mut SimRng,
+) -> (u64, Vec<JointOp>) {
+    let warmup_limit = JointRegime::ALL.len() * 2;
+    if corpus.is_empty() || guided_step < warmup_limit || rng.below(6) == 0 {
+        let regime = JointRegime::ALL[guided_step % JointRegime::ALL.len()];
+        let span = joint_max_span(seed ^ (guided_step as u64));
+        return (span, generate_joint_regime(seed, ops_per_seed, regime));
+    }
+    let parent = corpus.select_parent(rng).expect("non-empty corpus");
+    let mate = (rng.below(2) == 0)
+        .then(|| corpus.select_parent(rng).map(|m| m.ops.as_slice()))
+        .flatten();
+    let target_fp = if rng.below(4) != 0 {
+        corpus.rarest_missing_or_low_fp(FaultPoint::JOINT_ALL, rng)
+    } else {
+        None
+    };
+    let max_span = if rng.below(4) == 0 {
+        joint_max_span(seed)
+    } else {
+        parent.max_span
+    };
+    let ops = mutate_joint_ops(&parent.ops, mate, rng, ops_per_seed, target_fp);
+    (max_span, ops)
+}
+
+fn run_joint_campaign(
+    seeds: u64,
+    ops_per_seed: usize,
+    workers: usize,
+    pure_unguided: bool,
+) -> Result<JointCampaignResult, JointFailure> {
+    let coverage = FaultTracker::new();
+    let worker_count = workers.clamp(1, seeds.max(1) as usize);
+    let min_fail = AtomicU64::new(u64::MAX);
+    let failure: Mutex<Option<JointFailure>> = Mutex::new(None);
+    let chunk = seeds.div_ceil(worker_count as u64);
+
+    let per_worker: Vec<(u64, Vec<u64>, u64, u64, GuidedCorpus<JointOp>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for w in 0..worker_count {
+                let start = (w as u64) * chunk;
+                let end = (start + chunk).min(seeds);
+                let cov_ref = &coverage;
+                let min_fail_ref = &min_fail;
+                let failure_ref = &failure;
+                handles.push(scope.spawn(move || {
+                    let local_cov = FaultTracker::new();
+                    let mut corpus: GuidedCorpus<JointOp> = GuidedCorpus::new(128);
+                    let mut rng = SimRng::new(
+                        0x5872_6666_7777_8888u64 ^ (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    );
+                    let mut hashes = Vec::with_capacity((end - start) as usize);
+                    let mut guided_runs = 0u64;
+                    let mut unguided_runs = 0u64;
+                    let mut guided_step = 0usize;
+
+                    for seed in start..end {
+                        if seed >= min_fail_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mode = if pure_unguided {
+                            SimMode::Unguided
+                        } else {
+                            sim_mode_for_index(seed)
+                        };
+                        let (max_span, ops) = match mode {
+                            SimMode::Unguided => {
+                                unguided_runs += 1;
+                                (
+                                    joint_unguided_span(seed),
+                                    generate_joint_unguided(seed, ops_per_seed),
+                                )
+                            }
+                            SimMode::Guided => {
+                                let res = next_guided_joint_case(
+                                    seed,
+                                    guided_step,
+                                    ops_per_seed,
+                                    &corpus,
+                                    &mut rng,
+                                );
+                                guided_step += 1;
+                                guided_runs += 1;
+                                res
+                            }
+                        };
+                        match run_joint_ops_with_summary(seed, max_span, &ops, Some(&local_cov)) {
+                            Ok(summary) => {
+                                hashes.push(summary.trace_hash);
+                                corpus.record(
+                                    ops,
+                                    max_span,
+                                    summary.fault_mask,
+                                    summary.state_bucket,
+                                );
+                            }
+                            Err(err) => {
+                                min_fail_ref.fetch_min(seed, Ordering::AcqRel);
+                                let mut guard = failure_ref.lock().unwrap();
+                                if guard.as_ref().is_none_or(|best| seed < best.seed) {
+                                    *guard = Some(JointFailure {
+                                        seed,
+                                        max_span,
+                                        ops,
+                                        err,
+                                    });
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    cov_ref.merge(&local_cov);
+                    (start, hashes, guided_runs, unguided_runs, corpus)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    if let Some(fail) = failure.into_inner().unwrap() {
+        return Err(fail);
+    }
+
+    let mut ordered = per_worker;
+    ordered.sort_by_key(|(start, _, _, _, _)| *start);
+    let mut trace_hashes = Vec::with_capacity(seeds as usize);
+    let mut guided_runs = 0u64;
+    let mut unguided_runs = 0u64;
+    let mut merged_corpus = GuidedCorpus::new(128);
+    for (_, hashes, g, u, corpus) in ordered {
+        trace_hashes.extend(hashes);
+        guided_runs += g;
+        unguided_runs += u;
+        merged_corpus.merge_from(corpus);
+    }
+
+    Ok(JointCampaignResult {
+        trace_hashes,
+        guided_runs,
+        unguided_runs,
+        novel_features: merged_corpus.novel_feature_count(),
+        corpus_len: merged_corpus.len(),
+        coverage,
+    })
 }
 
 #[test]
 fn seeded_joint_simulation_matches_model_and_covers_both_layers() {
     let seeds = seed_budget();
-    let coverage = FaultTracker::new();
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(1)
         .min(seeds.max(1) as usize);
-    let next_seed = AtomicU64::new(0);
-    let min_fail = AtomicU64::new(u64::MAX);
-    let failure: Mutex<Option<(u64, String)>> = Mutex::new(None);
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let local_cov = FaultTracker::new();
-                loop {
-                    let seed = next_seed.fetch_add(1, Ordering::Relaxed);
-                    if seed >= seeds || seed >= min_fail.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let max_span = joint_max_span(seed);
-                    let ops = generate_joint(seed, OPS_PER_SEED);
-                    if let Err(err) = run_joint_ops(seed, max_span, &ops, Some(&local_cov)) {
-                        min_fail.fetch_min(seed, Ordering::AcqRel);
-                        let mut guard = failure.lock().unwrap();
-                        if guard.as_ref().is_none_or(|(best, _)| seed < *best) {
-                            *guard = Some((seed, err));
-                        }
-                        break;
-                    }
-                }
-                coverage.merge(&local_cov);
+    let result = match run_joint_campaign(seeds, OPS_PER_SEED, workers, false) {
+        Ok(res) => res,
+        Err(fail) => {
+            let shrunk = shrink_joint(&fail.ops, |cand| {
+                run_joint_ops(fail.seed, fail.max_span, cand, None).is_err()
             });
+            let shrunk_err = run_joint_ops(fail.seed, fail.max_span, &shrunk, None).unwrap_err();
+            panic!(
+                "joint simulation failed on seed {} (AWAN_SIM_JOINT_SEEDS={}, span={}):\n  full error: {}\n  shrunk ({} ops): {:?}\n  shrunk error: {}",
+                fail.seed,
+                seeds,
+                fail.max_span,
+                fail.err,
+                shrunk.len(),
+                shrunk,
+                shrunk_err
+            );
         }
-    });
+    };
 
-    if let Some((seed, err)) = failure.into_inner().unwrap() {
-        let max_span = joint_max_span(seed);
-        let ops = generate_joint(seed, OPS_PER_SEED);
-        let shrunk = shrink_joint(&ops, |cand| run_joint_ops(seed, max_span, cand, None).is_err());
-        let shrunk_err = run_joint_ops(seed, max_span, &shrunk, None).unwrap_err();
-        panic!(
-            "joint simulation failed on seed {} (AWAN_SIM_JOINT_SEEDS={}):\n  full error: {}\n  shrunk ({} ops): {:?}\n  shrunk error: {}",
-            seed,
-            seeds,
-            err,
-            shrunk.len(),
-            shrunk,
-            shrunk_err
-        );
-    }
+    let expected_unguided = (0..seeds)
+        .filter(|&i| sim_mode_for_index(i) == SimMode::Unguided)
+        .count() as u64;
+    let expected_guided = seeds - expected_unguided;
+    assert_eq!(result.guided_runs, expected_guided);
+    assert_eq!(result.unguided_runs, expected_unguided);
 
     if seeds >= 200 {
-        let missing = coverage.missing(FaultPoint::JOINT_ALL);
-        let snap = coverage.snapshot();
+        let missing = result.coverage.missing(FaultPoint::JOINT_ALL);
+        let snap = result.coverage.snapshot();
         if !missing.is_empty() {
             let names: Vec<&str> = missing.iter().map(|f| f.name()).collect();
             panic!(
@@ -1102,8 +1321,11 @@ fn seeded_joint_simulation_matches_model_and_covers_both_layers() {
             .map(|fp| format!("{}={}", fp.name(), snap.get(fp).copied().unwrap_or(0)))
             .collect();
         println!(
-            "sim_joint_storage_test: {} seeds passed across {} worker(s); {}/{} fault points covered: {}",
+            "sim_joint_storage_test: {} seeds passed (guided={}, unguided={}, novel_features={}) across {} worker(s); {}/{} fault points covered: {}",
             seeds,
+            result.guided_runs,
+            result.unguided_runs,
+            result.novel_features,
             workers,
             FaultPoint::JOINT_ALL.len(),
             FaultPoint::JOINT_ALL.len(),
@@ -1463,5 +1685,54 @@ fn io_amplification_bounds_hold_for_writes_recovery_and_compaction() {
         meta_amp,
         compact_written,
         live_meta_bytes,
+    );
+}
+
+#[test]
+fn joint_guided_80_20_determinism_and_novelty_beats_pure_unguided() {
+    let budget = 80u64;
+    let first = run_joint_campaign(budget, OPS_PER_SEED, 2, false)
+        .unwrap_or_else(|e| panic!("first 80/20 joint run failed on seed {}: {}", e.seed, e.err));
+    let second = run_joint_campaign(budget, OPS_PER_SEED, 2, false)
+        .unwrap_or_else(|e| panic!("second 80/20 joint run failed on seed {}: {}", e.seed, e.err));
+
+    assert_eq!(first.guided_runs, 64);
+    assert_eq!(first.unguided_runs, 16);
+    assert_eq!(first.trace_hashes, second.trace_hashes);
+    assert_eq!(first.novel_features, second.novel_features);
+    assert_eq!(first.corpus_len, second.corpus_len);
+    assert!(first.corpus_len > 0);
+    assert_eq!(first.coverage.snapshot(), second.coverage.snapshot());
+
+    let unguided = run_joint_campaign(budget, OPS_PER_SEED, 2, true)
+        .unwrap_or_else(|e| panic!("pure unguided joint run failed on seed {}: {}", e.seed, e.err));
+    let guided_fp_count =
+        FaultPoint::JOINT_ALL.len() - first.coverage.missing(FaultPoint::JOINT_ALL).len();
+    let unguided_fp_count =
+        FaultPoint::JOINT_ALL.len() - unguided.coverage.missing(FaultPoint::JOINT_ALL).len();
+
+    println!(
+        "sim_joint_storage_test novelty ({} seeds): 80/20 guided_novel={} corpus_len={} fps={}/{} vs pure_unguided_novel={} fps={}/{}",
+        budget,
+        first.novel_features,
+        first.corpus_len,
+        guided_fp_count,
+        FaultPoint::JOINT_ALL.len(),
+        unguided.novel_features,
+        unguided_fp_count,
+        FaultPoint::JOINT_ALL.len(),
+    );
+
+    assert!(
+        first.novel_features > unguided.novel_features,
+        "80/20 guided joint DST must find more novel (fault, state) features than pure unguided: guided={}, unguided={}",
+        first.novel_features,
+        unguided.novel_features
+    );
+    assert!(
+        guided_fp_count >= unguided_fp_count,
+        "80/20 guided joint DST must cover at least as many fault points as pure unguided: guided={}, unguided={}",
+        guided_fp_count,
+        unguided_fp_count
     );
 }

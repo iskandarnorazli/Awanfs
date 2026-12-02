@@ -7,16 +7,19 @@
 //! faults on data and journal files, `DropUnsynced` and `SeededPrefix` crashes (with torn 4 KiB
 //! blocks), and recovery restarts checked against `SimModel`.
 
-use s3_server::sim::{CrashMode, FaultPoint, FaultTracker, SimFault, SimOp};
+use s3_server::sim::{CrashMode, FaultPoint, FaultTracker, SimFault, SimOp, SimRng};
 use s3_server::sim_gen::{
-    generate_storage, shrink_storage, storage_max_span, SimFileKind, SimOperation, StorageOp,
+    generate_storage, generate_storage_regime, generate_storage_unguided, mutate_storage_ops,
+    shrink_storage, sim_mode_for_index, storage_max_span, unguided_span, GuidedCorpus,
+    SimFileKind, SimMode, SimOperation, StorageOp, StorageRegime,
 };
-use s3_server::sim_harness::run_ops;
+use s3_server::sim_harness::{run_ops, run_ops_with_summary};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const OPS_PER_SEED: usize = 64;
 const DEFAULT_CI_SEEDS: u64 = 2_000;
+const GUIDED_CORPUS_CAP: usize = 128;
 
 fn seed_budget() -> u64 {
     std::env::var("AWAN_SIM_SEEDS")
@@ -26,10 +29,177 @@ fn seed_budget() -> u64 {
         .unwrap_or(DEFAULT_CI_SEEDS)
 }
 
+struct StorageCampaignResult {
+    trace_hashes: Vec<u64>,
+    guided_runs: u64,
+    unguided_runs: u64,
+    novel_features: usize,
+    corpus_len: usize,
+    coverage: FaultTracker,
+}
+
+struct StorageFailure {
+    seed: u64,
+    max_span: u64,
+    ops: Vec<StorageOp>,
+    err: String,
+}
+
+fn next_guided_storage_case(
+    seed: u64,
+    guided_step: usize,
+    ops_per_seed: usize,
+    corpus: &GuidedCorpus<StorageOp>,
+    rng: &mut SimRng,
+) -> (u64, Vec<StorageOp>) {
+    let warmup_limit = StorageRegime::ALL.len() * 2;
+    if corpus.is_empty() || guided_step < warmup_limit || rng.below(6) == 0 {
+        let regime = StorageRegime::ALL[guided_step % StorageRegime::ALL.len()];
+        let span = storage_max_span(seed ^ (guided_step as u64));
+        return (span, generate_storage_regime(seed, ops_per_seed, regime));
+    }
+    let parent = corpus.select_parent(rng).expect("non-empty corpus");
+    let mate = (rng.below(2) == 0)
+        .then(|| corpus.select_parent(rng).map(|m| m.ops.as_slice()))
+        .flatten();
+    let target_fp = if rng.below(4) != 0 {
+        corpus.rarest_missing_or_low_fp(FaultPoint::ALL, rng)
+    } else {
+        None
+    };
+    let max_span = if rng.below(4) == 0 {
+        storage_max_span(seed)
+    } else {
+        parent.max_span
+    };
+    let ops = mutate_storage_ops(&parent.ops, mate, rng, ops_per_seed, target_fp);
+    (max_span, ops)
+}
+
+fn run_storage_campaign(
+    seeds: u64,
+    ops_per_seed: usize,
+    workers: usize,
+    pure_unguided: bool,
+) -> Result<StorageCampaignResult, StorageFailure> {
+    let coverage = FaultTracker::new();
+    let worker_count = workers.clamp(1, seeds.max(1) as usize);
+    let min_fail = AtomicU64::new(u64::MAX);
+    let failure: Mutex<Option<StorageFailure>> = Mutex::new(None);
+    let chunk = seeds.div_ceil(worker_count as u64);
+
+    let per_worker: Vec<(u64, Vec<u64>, u64, u64, GuidedCorpus<StorageOp>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for w in 0..worker_count {
+                let start = (w as u64) * chunk;
+                let end = (start + chunk).min(seeds);
+                let cov_ref = &coverage;
+                let min_fail_ref = &min_fail;
+                let failure_ref = &failure;
+                handles.push(scope.spawn(move || {
+                    let local_cov = FaultTracker::new();
+                    let mut corpus: GuidedCorpus<StorageOp> = GuidedCorpus::new(GUIDED_CORPUS_CAP);
+                    let mut rng = SimRng::new(
+                        0x5871_2222_3333_4444u64 ^ (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    );
+                    let mut hashes = Vec::with_capacity((end - start) as usize);
+                    let mut guided_runs = 0u64;
+                    let mut unguided_runs = 0u64;
+                    let mut guided_step = 0usize;
+
+                    for seed in start..end {
+                        if seed >= min_fail_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mode = if pure_unguided {
+                            SimMode::Unguided
+                        } else {
+                            sim_mode_for_index(seed)
+                        };
+                        let (max_span, ops) = match mode {
+                            SimMode::Unguided => {
+                                unguided_runs += 1;
+                                (
+                                    unguided_span(seed),
+                                    generate_storage_unguided(seed, ops_per_seed),
+                                )
+                            }
+                            SimMode::Guided => {
+                                let res = next_guided_storage_case(
+                                    seed,
+                                    guided_step,
+                                    ops_per_seed,
+                                    &corpus,
+                                    &mut rng,
+                                );
+                                guided_step += 1;
+                                guided_runs += 1;
+                                res
+                            }
+                        };
+                        match run_ops_with_summary(seed, max_span, &ops, Some(&local_cov)) {
+                            Ok(summary) => {
+                                hashes.push(summary.trace_hash);
+                                corpus.record(
+                                    ops,
+                                    max_span,
+                                    summary.fault_mask,
+                                    summary.state_bucket,
+                                );
+                            }
+                            Err(err) => {
+                                min_fail_ref.fetch_min(seed, Ordering::AcqRel);
+                                let mut guard = failure_ref.lock().unwrap();
+                                if guard.as_ref().is_none_or(|best| seed < best.seed) {
+                                    *guard = Some(StorageFailure {
+                                        seed,
+                                        max_span,
+                                        ops,
+                                        err,
+                                    });
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    cov_ref.merge(&local_cov);
+                    (start, hashes, guided_runs, unguided_runs, corpus)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    if let Some(fail) = failure.into_inner().unwrap() {
+        return Err(fail);
+    }
+
+    let mut ordered = per_worker;
+    ordered.sort_by_key(|(start, _, _, _, _)| *start);
+    let mut trace_hashes = Vec::with_capacity(seeds as usize);
+    let mut guided_runs = 0u64;
+    let mut unguided_runs = 0u64;
+    let mut merged_corpus = GuidedCorpus::new(GUIDED_CORPUS_CAP);
+    for (_, hashes, g, u, corpus) in ordered {
+        trace_hashes.extend(hashes);
+        guided_runs += g;
+        unguided_runs += u;
+        merged_corpus.merge_from(corpus);
+    }
+
+    Ok(StorageCampaignResult {
+        trace_hashes,
+        guided_runs,
+        unguided_runs,
+        novel_features: merged_corpus.novel_feature_count(),
+        corpus_len: merged_corpus.len(),
+        coverage,
+    })
+}
+
 #[test]
 fn seeded_storage_simulation_matches_model_and_covers_all_fault_points() {
     let seeds = seed_budget();
-    let coverage = FaultTracker::new();
     let trace_on = std::env::var("AWAN_SIM_TRACE").ok().as_deref() == Some("1");
     let workers = if trace_on {
         1
@@ -39,53 +209,37 @@ fn seeded_storage_simulation_matches_model_and_covers_all_fault_points() {
             .unwrap_or(1)
             .min(seeds.max(1) as usize)
     };
-    let next_seed = AtomicU64::new(0);
-    let min_fail = AtomicU64::new(u64::MAX);
-    let failure: Mutex<Option<(u64, String)>> = Mutex::new(None);
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let local_cov = FaultTracker::new();
-                loop {
-                    let seed = next_seed.fetch_add(1, Ordering::Relaxed);
-                    if seed >= seeds || seed >= min_fail.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let max_span = storage_max_span(seed);
-                    let ops = generate_storage(seed, OPS_PER_SEED);
-                    if let Err(err) = run_ops(seed, max_span, &ops, Some(&local_cov)) {
-                        min_fail.fetch_min(seed, Ordering::AcqRel);
-                        let mut guard = failure.lock().unwrap();
-                        if guard.as_ref().is_none_or(|(best, _)| seed < *best) {
-                            *guard = Some((seed, err));
-                        }
-                        break;
-                    }
-                }
-                coverage.merge(&local_cov);
+    let result = match run_storage_campaign(seeds, OPS_PER_SEED, workers, false) {
+        Ok(res) => res,
+        Err(fail) => {
+            let shrunk = shrink_storage(&fail.ops, |cand| {
+                run_ops(fail.seed, fail.max_span, cand, None).is_err()
             });
+            let shrunk_err = run_ops(fail.seed, fail.max_span, &shrunk, None).unwrap_err();
+            panic!(
+                "simulation failed on seed {} (AWAN_SIM_SEEDS={}, span={}):\n  full error: {}\n  shrunk ({} ops): {:?}\n  shrunk error: {}",
+                fail.seed,
+                seeds,
+                fail.max_span,
+                fail.err,
+                shrunk.len(),
+                shrunk,
+                shrunk_err
+            );
         }
-    });
+    };
 
-    if let Some((seed, err)) = failure.into_inner().unwrap() {
-        let max_span = storage_max_span(seed);
-        let ops = generate_storage(seed, OPS_PER_SEED);
-        let shrunk = shrink_storage(&ops, |cand| run_ops(seed, max_span, cand, None).is_err());
-        let shrunk_err = run_ops(seed, max_span, &shrunk, None).unwrap_err();
-        panic!(
-            "simulation failed on seed {} (AWAN_SIM_SEEDS={}):\n  full error: {}\n  shrunk ({} ops): {:?}\n  shrunk error: {}",
-            seed,
-            seeds,
-            err,
-            shrunk.len(),
-            shrunk,
-            shrunk_err
-        );
-    }
+    let expected_unguided = (0..seeds)
+        .filter(|&i| sim_mode_for_index(i) == SimMode::Unguided)
+        .count() as u64;
+    let expected_guided = seeds - expected_unguided;
+    assert_eq!(result.guided_runs, expected_guided);
+    assert_eq!(result.unguided_runs, expected_unguided);
+
     if seeds >= 500 {
-        let missing = coverage.missing(FaultPoint::ALL);
-        let snap = coverage.snapshot();
+        let missing = result.coverage.missing(FaultPoint::ALL);
+        let snap = result.coverage.snapshot();
         if !missing.is_empty() {
             let names: Vec<&str> = missing.iter().map(|f| f.name()).collect();
             panic!(
@@ -101,8 +255,11 @@ fn seeded_storage_simulation_matches_model_and_covers_all_fault_points() {
             .map(|fp| format!("{}={}", fp.name(), snap.get(fp).copied().unwrap_or(0)))
             .collect();
         println!(
-            "sim_storage_test: {} seeds passed across {} worker(s); {}/{} fault points covered: {}",
+            "sim_storage_test: {} seeds passed (guided={}, unguided={}, novel_features={}) across {} worker(s); {}/{} fault points covered: {}",
             seeds,
+            result.guided_runs,
+            result.unguided_runs,
+            result.novel_features,
             workers,
             FaultPoint::ALL.len(),
             FaultPoint::ALL.len(),
@@ -182,4 +339,52 @@ fn scenario_gap_then_late_fail_journal_retry_and_compaction_with_inflight_stream
     assert!(tracker.count(FaultPoint::JournalRetryFlushed) >= 1);
     assert!(tracker.count(FaultPoint::CompactionBusyInFlight) >= 1);
     assert!(tracker.count(FaultPoint::CompactionMovedLive) >= 1);
+}
+
+#[test]
+fn guided_80_20_determinism_and_novelty_beats_pure_unguided() {
+    let budget = 150u64;
+    let first = run_storage_campaign(budget, OPS_PER_SEED, 2, false)
+        .unwrap_or_else(|e| panic!("first 80/20 run failed on seed {}: {}", e.seed, e.err));
+    let second = run_storage_campaign(budget, OPS_PER_SEED, 2, false)
+        .unwrap_or_else(|e| panic!("second 80/20 run failed on seed {}: {}", e.seed, e.err));
+
+    assert_eq!(first.guided_runs, 120);
+    assert_eq!(first.unguided_runs, 30);
+    assert_eq!(first.trace_hashes, second.trace_hashes);
+    assert_eq!(first.novel_features, second.novel_features);
+    assert_eq!(first.corpus_len, second.corpus_len);
+    assert!(first.corpus_len > 0);
+    assert_eq!(first.coverage.snapshot(), second.coverage.snapshot());
+
+    let unguided = run_storage_campaign(budget, OPS_PER_SEED, 2, true)
+        .unwrap_or_else(|e| panic!("pure unguided run failed on seed {}: {}", e.seed, e.err));
+    let guided_fp_count = FaultPoint::ALL.len() - first.coverage.missing(FaultPoint::ALL).len();
+    let unguided_fp_count =
+        FaultPoint::ALL.len() - unguided.coverage.missing(FaultPoint::ALL).len();
+
+    println!(
+        "sim_storage_test novelty ({} seeds): 80/20 guided_novel={} corpus_len={} fps={}/{} vs pure_unguided_novel={} fps={}/{}",
+        budget,
+        first.novel_features,
+        first.corpus_len,
+        guided_fp_count,
+        FaultPoint::ALL.len(),
+        unguided.novel_features,
+        unguided_fp_count,
+        FaultPoint::ALL.len(),
+    );
+
+    assert!(
+        first.novel_features > unguided.novel_features,
+        "80/20 guided DST must find more novel (fault, state) features than pure unguided: guided={}, unguided={}",
+        first.novel_features,
+        unguided.novel_features
+    );
+    assert!(
+        guided_fp_count >= unguided_fp_count,
+        "80/20 guided DST must cover at least as many fault points as pure unguided: guided={}, unguided={}",
+        guided_fp_count,
+        unguided_fp_count
+    );
 }

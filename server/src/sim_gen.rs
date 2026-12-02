@@ -3,7 +3,9 @@
 //! Pure deterministic Rust with no I/O: turns a `u64` seed into a sequence of [`SimOperation`]
 //! values using [`crate::sim::SimRng`], and shrinks any failing sequence to a 1-minimal witness.
 
-use crate::sim::{CrashMode, SimFault, SimOp, SimRng};
+use std::collections::BTreeSet;
+
+use crate::sim::{CrashMode, FaultPoint, SimFault, SimOp, SimRng};
 
 /// Maximum number of distinct keys (`0..KEY_SPACE`) generated in a run so operations revisit keys.
 const KEY_SPACE: u64 = 8;
@@ -655,6 +657,1059 @@ pub fn shrink_joint(ops: &[JointOp], still_fails: impl FnMut(&[JointOp]) -> bool
     shrink_slice(ops, still_fails)
 }
 
+/// Simulation generation mode for 80% guided / 20% unguided scheduling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimMode {
+    Guided,
+    Unguided,
+}
+
+/// Deterministic 80% guided / 20% unguided routing (`idx % 5 == 0` -> Unguided, else Guided).
+pub const fn sim_mode_for_index(idx: u64) -> SimMode {
+    if idx % 5 == 0 {
+        SimMode::Unguided
+    } else {
+        SimMode::Guided
+    }
+}
+
+/// Randomized span for the 20% unguided storage simulation without fixed seed modulo cadence.
+pub fn unguided_span(seed: u64) -> u64 {
+    let mut rng = SimRng::new(seed ^ 0xA5A5_1111_2222_3333);
+    const SPANS: [u64; 8] = [
+        48 * 1024,
+        64 * 1024,
+        96 * 1024,
+        128 * 1024,
+        256 * 1024,
+        512 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+    ];
+    SPANS[rng.below(SPANS.len() as u64) as usize]
+}
+
+/// Randomized span for the 20% unguided joint simulation.
+pub fn joint_unguided_span(seed: u64) -> u64 {
+    let mut rng = SimRng::new(seed ^ 0xC3C3_9999_4444_7777);
+    const SPANS: [u64; 7] = [
+        48 * 1024,
+        64 * 1024,
+        96 * 1024,
+        128 * 1024,
+        256 * 1024,
+        512 * 1024,
+        2 * 1024 * 1024,
+    ];
+    SPANS[rng.below(SPANS.len() as u64) as usize]
+}
+
+fn random_storage_op_uniform(rng: &mut SimRng, key_subset: u64, next_stream_id: &mut u32) -> StorageOp {
+    match rng.below(10) {
+        0..=1 => StorageOp::Basic(SimOperation::Put {
+            key: rng.below(key_subset) as u8,
+            len: random_put_len(rng),
+            fill: rng.next_u64(),
+        }),
+        2 => StorageOp::Basic(SimOperation::Delete {
+            key: rng.below(key_subset) as u8,
+        }),
+        3 => StorageOp::Copy {
+            src_key: rng.below(key_subset) as u8,
+            dst_key: rng.below(key_subset) as u8,
+        },
+        4 => {
+            let id = *next_stream_id;
+            *next_stream_id = next_stream_id.wrapping_add(1).max(1);
+            let len = if rng.below(6) == 0 {
+                (1 << 20) + ((rng.below(16) + 1) * 4096) as u32
+            } else {
+                random_put_len(rng)
+            };
+            StorageOp::StreamStart {
+                stream_id: id,
+                key: rng.below(key_subset) as u8,
+                len,
+                fill: rng.next_u64(),
+            }
+        }
+        5 => {
+            let id = if *next_stream_id > 1 && rng.below(2) == 0 {
+                (rng.below((*next_stream_id - 1) as u64) + 1) as u32
+            } else {
+                rng.below(16) as u32 + 1
+            };
+            if rng.below(2) == 0 {
+                StorageOp::StreamFinish { stream_id: id }
+            } else {
+                StorageOp::StreamAbort { stream_id: id }
+            }
+        }
+        6 => {
+            let part_count = (rng.below(4) + 1) as usize;
+            let mut parts = Vec::with_capacity(part_count);
+            for _ in 0..part_count {
+                parts.push(((rng.below(8192) + 1) as u32, rng.next_u64()));
+            }
+            StorageOp::MultipartPut {
+                key: rng.below(key_subset) as u8,
+                parts,
+                fill: rng.next_u64(),
+            }
+        }
+        7 => StorageOp::Compact {
+            seal_if_single: rng.below(2) == 0,
+        },
+        8 => match rng.below(3) {
+            0 => StorageOp::Basic(SimOperation::Sync),
+            1 => StorageOp::VerifyRead {
+                key: rng.below(key_subset) as u8,
+            },
+            _ => StorageOp::Basic(SimOperation::Crash {
+                mode: random_crash_mode(rng),
+            }),
+        },
+        _ => match random_fault(rng) {
+            SimOperation::Fault {
+                file: SimFileKind::Journal,
+                op: SimOp::Read,
+                fault,
+            } if rng.below(2) == 0 => StorageOp::ProbeJournalReadFault { fault },
+            other => StorageOp::Basic(other),
+        },
+    }
+}
+
+/// Pure unguided storage generator: uniform operator sampling, randomized per-seed key subset,
+/// no stream-key overwrite bias and no forced crash cadence.
+pub fn generate_storage_unguided(seed: u64, len: usize) -> Vec<StorageOp> {
+    let mut rng = SimRng::new(seed ^ 0xD1CE_CAFE_BEEF_1234);
+    let key_subset = rng.below(12) + 4;
+    let mut ops = Vec::with_capacity(len);
+    let mut next_stream_id = (rng.below(32) as u32) + 1;
+    for _ in 0..len {
+        ops.push(random_storage_op_uniform(&mut rng, key_subset, &mut next_stream_id));
+    }
+    ops
+}
+
+fn random_joint_op_uniform(rng: &mut SimRng, key_subset: u64) -> JointOp {
+    match rng.below(10) {
+        0 => JointOp::Put {
+            key: rng.below(key_subset) as u8,
+            len: joint_put_len(rng),
+            fill: rng.next_u64(),
+        },
+        1 => JointOp::Delete {
+            key: rng.below(key_subset) as u8,
+        },
+        2 => JointOp::Sync,
+        3 => JointOp::FlushMeta,
+        4 => JointOp::CompactMeta {
+            all: rng.below(2) == 0,
+        },
+        5 => JointOp::CompactVolume {
+            seal_if_single: rng.below(2) == 0,
+        },
+        6 => JointOp::VerifyLookup {
+            key: rng.below(key_subset) as u8,
+        },
+        7 => random_joint_fault(rng),
+        8 => {
+            let file = match rng.below(4) {
+                0 => JointFileKind::Data,
+                1 => JointFileKind::Journal,
+                2 => JointFileKind::Segment,
+                _ => JointFileKind::Manifest,
+            };
+            let fault = if rng.below(2) == 0 {
+                SimFault::Eio
+            } else {
+                SimFault::NoSpace
+            };
+            JointOp::ProbeReadFault { file, fault }
+        }
+        _ => JointOp::Crash {
+            mode: random_crash_mode(rng),
+        },
+    }
+}
+
+/// Pure unguided joint generator: uniform operator sampling, randomized key subset, and no
+/// forced crash cadence.
+pub fn generate_joint_unguided(seed: u64, len: usize) -> Vec<JointOp> {
+    let mut rng = SimRng::new(seed ^ 0x7711_5533_99AA_F00D);
+    let key_subset = rng.below((JOINT_KEY_SPACE as u64).saturating_sub(4).max(1)) + 4;
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        ops.push(random_joint_op_uniform(&mut rng, key_subset));
+    }
+    ops
+}
+
+/// Swarm testing regimes for the guided `sim_storage` slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageRegime {
+    Balanced,
+    RolloverStorm,
+    StreamRelocation,
+    CrashStorm,
+    CompactionPressure,
+    FaultBurst,
+}
+
+impl StorageRegime {
+    pub const ALL: &'static [StorageRegime] = &[
+        StorageRegime::Balanced,
+        StorageRegime::RolloverStorm,
+        StorageRegime::StreamRelocation,
+        StorageRegime::CrashStorm,
+        StorageRegime::CompactionPressure,
+        StorageRegime::FaultBurst,
+    ];
+}
+
+/// Generates a deterministic storage workload shaped by a specific swarm regime.
+pub fn generate_storage_regime(seed: u64, len: usize, regime: StorageRegime) -> Vec<StorageOp> {
+    if matches!(regime, StorageRegime::Balanced) {
+        return generate_storage(seed, len);
+    }
+    let mut rng = SimRng::new(seed ^ 0x9E37_79B9_7F4A_7C15 ^ (regime as u64).wrapping_mul(0xBF58_476D));
+    let mut ops = Vec::with_capacity(len);
+    let mut open_streams: Vec<(u32, u8)> = Vec::new();
+    let mut next_stream_id = 1u32;
+
+    for idx in 0..len {
+        if idx + 1 == len {
+            ops.push(StorageOp::Basic(SimOperation::Crash {
+                mode: random_crash_mode(&mut rng),
+            }));
+            break;
+        }
+        let op = match regime {
+            StorageRegime::Balanced => unreachable!(),
+            StorageRegime::RolloverStorm => match rng.below(10) {
+                0..=4 => StorageOp::Basic(SimOperation::Put {
+                    key: rng.below(KEY_SPACE) as u8,
+                    len: ((rng.below(8) + 4) * 4096) as u32,
+                    fill: rng.next_u64(),
+                }),
+                5 => {
+                    let key = rng.below(KEY_SPACE) as u8;
+                    let id = next_stream_id;
+                    next_stream_id = next_stream_id.wrapping_add(1);
+                    open_streams.push((id, key));
+                    StorageOp::StreamStart {
+                        stream_id: id,
+                        key,
+                        len: storage_stream_len(seed, &mut rng),
+                        fill: rng.next_u64(),
+                    }
+                }
+                6 => StorageOp::Basic(SimOperation::Sync),
+                7 => StorageOp::Compact {
+                    seal_if_single: rng.below(2) == 0,
+                },
+                8 => StorageOp::Basic(random_fault(&mut rng)),
+                _ => {
+                    open_streams.clear();
+                    StorageOp::Basic(SimOperation::Crash {
+                        mode: random_crash_mode(&mut rng),
+                    })
+                }
+            },
+            StorageRegime::StreamRelocation => match rng.below(10) {
+                0..=2 => {
+                    let key = rng.below(4) as u8;
+                    let id = next_stream_id;
+                    next_stream_id = next_stream_id.wrapping_add(1);
+                    open_streams.push((id, key));
+                    StorageOp::StreamStart {
+                        stream_id: id,
+                        key,
+                        len: storage_stream_len(seed, &mut rng),
+                        fill: rng.next_u64(),
+                    }
+                }
+                3..=5 => {
+                    let key = if !open_streams.is_empty() && rng.below(4) != 0 {
+                        open_streams[rng.below(open_streams.len() as u64) as usize].1
+                    } else {
+                        rng.below(4) as u8
+                    };
+                    if rng.below(3) == 0 {
+                        StorageOp::Basic(SimOperation::Delete { key })
+                    } else {
+                        StorageOp::Basic(SimOperation::Put {
+                            key,
+                            len: random_put_len(&mut rng),
+                            fill: rng.next_u64(),
+                        })
+                    }
+                }
+                6 => {
+                    if let Some((id, _)) = (!open_streams.is_empty()).then(|| {
+                        let i = rng.below(open_streams.len() as u64) as usize;
+                        open_streams.remove(i)
+                    }) {
+                        if rng.below(3) == 0 {
+                            StorageOp::StreamAbort { stream_id: id }
+                        } else {
+                            StorageOp::StreamFinish { stream_id: id }
+                        }
+                    } else {
+                        StorageOp::VerifyRead {
+                            key: rng.below(4) as u8,
+                        }
+                    }
+                }
+                7..=8 => StorageOp::Basic(random_fault(&mut rng)),
+                _ => {
+                    open_streams.clear();
+                    StorageOp::Basic(SimOperation::Crash {
+                        mode: random_crash_mode(&mut rng),
+                    })
+                }
+            },
+            StorageRegime::CrashStorm => match rng.below(10) {
+                0..=2 => StorageOp::Basic(SimOperation::Put {
+                    key: rng.below(KEY_SPACE) as u8,
+                    len: random_put_len(&mut rng),
+                    fill: rng.next_u64(),
+                }),
+                3 => StorageOp::MultipartPut {
+                    key: rng.below(KEY_SPACE) as u8,
+                    parts: vec![(4096, rng.next_u64()), (2048, rng.next_u64())],
+                    fill: rng.next_u64(),
+                },
+                4 => StorageOp::Basic(SimOperation::Sync),
+                5 => StorageOp::Basic(random_fault(&mut rng)),
+                6 => StorageOp::ProbeJournalReadFault {
+                    fault: if rng.below(2) == 0 {
+                        SimFault::Eio
+                    } else {
+                        SimFault::NoSpace
+                    },
+                },
+                _ => StorageOp::Basic(SimOperation::Crash {
+                    mode: random_crash_mode(&mut rng),
+                }),
+            },
+            StorageRegime::CompactionPressure => match rng.below(10) {
+                0..=2 => StorageOp::Basic(SimOperation::Put {
+                    key: rng.below(KEY_SPACE) as u8,
+                    len: random_put_len(&mut rng),
+                    fill: rng.next_u64(),
+                }),
+                3 => StorageOp::Basic(SimOperation::Delete {
+                    key: rng.below(KEY_SPACE) as u8,
+                }),
+                4..=5 => StorageOp::Compact {
+                    seal_if_single: rng.below(2) == 0,
+                },
+                6 => StorageOp::MultipartPut {
+                    key: rng.below(KEY_SPACE) as u8,
+                    parts: vec![(4096, rng.next_u64()), (2048, rng.next_u64())],
+                    fill: rng.next_u64(),
+                },
+                7 => StorageOp::Basic(random_fault(&mut rng)),
+                8 => StorageOp::Basic(SimOperation::Sync),
+                _ => StorageOp::Basic(SimOperation::Crash {
+                    mode: random_crash_mode(&mut rng),
+                }),
+            },
+            StorageRegime::FaultBurst => match rng.below(10) {
+                0..=3 => match random_fault(&mut rng) {
+                    SimOperation::Fault {
+                        file: SimFileKind::Journal,
+                        op: SimOp::Read,
+                        fault,
+                    } => StorageOp::ProbeJournalReadFault { fault },
+                    other => StorageOp::Basic(other),
+                },
+                4..=5 => StorageOp::Basic(SimOperation::Put {
+                    key: rng.below(KEY_SPACE) as u8,
+                    len: random_put_len(&mut rng),
+                    fill: rng.next_u64(),
+                }),
+                6 => StorageOp::Basic(SimOperation::Sync),
+                7 => StorageOp::VerifyRead {
+                    key: rng.below(KEY_SPACE) as u8,
+                },
+                8 => StorageOp::Compact {
+                    seal_if_single: rng.below(2) == 0,
+                },
+                _ => StorageOp::Basic(SimOperation::Crash {
+                    mode: random_crash_mode(&mut rng),
+                }),
+            },
+        };
+        ops.push(op);
+    }
+    ops
+}
+
+/// Swarm testing regimes for the guided `sim_joint_storage` slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JointRegime {
+    Balanced,
+    TornManifestFaults,
+    MetaCompactionDepth,
+    RolloverAndCompaction,
+    JointFaultStorm,
+}
+
+impl JointRegime {
+    pub const ALL: &'static [JointRegime] = &[
+        JointRegime::Balanced,
+        JointRegime::TornManifestFaults,
+        JointRegime::MetaCompactionDepth,
+        JointRegime::RolloverAndCompaction,
+        JointRegime::JointFaultStorm,
+    ];
+}
+
+/// Generates a deterministic joint workload shaped by a specific swarm regime.
+pub fn generate_joint_regime(seed: u64, len: usize, regime: JointRegime) -> Vec<JointOp> {
+    if matches!(regime, JointRegime::Balanced) {
+        return generate_joint(seed, len);
+    }
+    let mut rng = SimRng::new(seed ^ 0x5151_2323_8787_ABCD ^ (regime as u64).wrapping_mul(0x94D0_49BB));
+    let mut ops = Vec::with_capacity(len);
+    for idx in 0..len {
+        if idx + 1 == len {
+            ops.push(JointOp::Crash {
+                mode: random_crash_mode(&mut rng),
+            });
+            break;
+        }
+        let op = match regime {
+            JointRegime::Balanced => unreachable!(),
+            JointRegime::TornManifestFaults => match rng.below(10) {
+                0..=1 => JointOp::Put {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                    len: joint_put_len(&mut rng),
+                    fill: rng.next_u64(),
+                },
+                2..=4 => JointOp::FlushMeta,
+                5..=6 => JointOp::Fault {
+                    file: if rng.below(2) == 0 {
+                        JointFileKind::Manifest
+                    } else {
+                        JointFileKind::Segment
+                    },
+                    op: match rng.below(3) {
+                        0 => SimOp::Write,
+                        1 => SimOp::Sync,
+                        _ => SimOp::SetLen,
+                    },
+                    fault: if rng.below(2) == 0 {
+                        SimFault::Eio
+                    } else {
+                        SimFault::NoSpace
+                    },
+                },
+                7 => JointOp::ProbeReadFault {
+                    file: if rng.below(2) == 0 {
+                        JointFileKind::Manifest
+                    } else {
+                        JointFileKind::Segment
+                    },
+                    fault: if rng.below(2) == 0 {
+                        SimFault::Eio
+                    } else {
+                        SimFault::NoSpace
+                    },
+                },
+                8 => JointOp::VerifyLookup {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                },
+                _ => JointOp::Crash {
+                    mode: CrashMode::SeededPrefix,
+                },
+            },
+            JointRegime::MetaCompactionDepth => match rng.below(10) {
+                0..=3 => JointOp::Put {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                    len: joint_put_len(&mut rng),
+                    fill: rng.next_u64(),
+                },
+                4 => JointOp::Delete {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                },
+                5..=6 => JointOp::FlushMeta,
+                7..=8 => JointOp::CompactMeta {
+                    all: rng.below(3) == 0,
+                },
+                _ => JointOp::Sync,
+            },
+            JointRegime::RolloverAndCompaction => match rng.below(10) {
+                0..=3 => JointOp::Put {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                    len: ((rng.below(4) + 2) * 4096) as u32,
+                    fill: rng.next_u64(),
+                },
+                4..=5 => JointOp::CompactVolume {
+                    seal_if_single: rng.below(2) == 0,
+                },
+                6 => JointOp::FlushMeta,
+                7 => JointOp::Sync,
+                8 => JointOp::VerifyLookup {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                },
+                _ => JointOp::Crash {
+                    mode: random_crash_mode(&mut rng),
+                },
+            },
+            JointRegime::JointFaultStorm => match rng.below(10) {
+                0..=3 => random_joint_fault(&mut rng),
+                4..=5 => JointOp::ProbeReadFault {
+                    file: match rng.below(4) {
+                        0 => JointFileKind::Data,
+                        1 => JointFileKind::Journal,
+                        2 => JointFileKind::Segment,
+                        _ => JointFileKind::Manifest,
+                    },
+                    fault: if rng.below(2) == 0 {
+                        SimFault::Eio
+                    } else {
+                        SimFault::NoSpace
+                    },
+                },
+                6 => JointOp::Put {
+                    key: rng.below(JOINT_KEY_SPACE as u64) as u8,
+                    len: joint_put_len(&mut rng),
+                    fill: rng.next_u64(),
+                },
+                7 => JointOp::FlushMeta,
+                8 => JointOp::CompactMeta { all: false },
+                _ => JointOp::Crash {
+                    mode: random_crash_mode(&mut rng),
+                },
+            },
+        };
+        ops.push(op);
+    }
+    ops
+}
+
+/// One retained corpus entry for deterministic feedback-guided simulation.
+#[derive(Clone, Debug)]
+pub struct CorpusEntry<Op> {
+    pub ops: Vec<Op>,
+    pub max_span: u64,
+    pub fault_mask: u64,
+    pub state_bucket: u64,
+    pub novelty_weight: u64,
+}
+
+/// Deterministic bounded corpus scored by `(fault_bit, state_bucket)` novelty and fault rarity.
+#[derive(Clone, Debug)]
+pub struct GuidedCorpus<Op> {
+    max_entries: usize,
+    entries: Vec<CorpusEntry<Op>>,
+    seen_features: BTreeSet<(u8, u64)>,
+    fp_hits: [u64; 64],
+}
+
+impl<Op: Clone> GuidedCorpus<Op> {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: Vec::new(),
+            seen_features: BTreeSet::new(),
+            fp_hits: [0; 64],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn novel_feature_count(&self) -> usize {
+        self.seen_features.len()
+    }
+
+    pub fn entries(&self) -> &[CorpusEntry<Op>] {
+        &self.entries
+    }
+
+    /// Records a run outcome; returns how many new `(fault_bit, state_bucket)` features were discovered.
+    pub fn record(&mut self, ops: Vec<Op>, max_span: u64, fault_mask: u64, state_bucket: u64) -> usize {
+        let mut novel = 0usize;
+        if fault_mask == 0 {
+            if self.seen_features.insert((255, state_bucket)) {
+                novel += 1;
+            }
+        } else {
+            for bit in 0..64u8 {
+                if (fault_mask & (1u64 << bit)) != 0 {
+                    self.fp_hits[bit as usize] = self.fp_hits[bit as usize].saturating_add(1);
+                    if self.seen_features.insert((bit, state_bucket)) {
+                        novel += 1;
+                    }
+                }
+            }
+        }
+
+        if novel > 0 {
+            self.entries.push(CorpusEntry {
+                ops,
+                max_span,
+                fault_mask,
+                state_bucket,
+                novelty_weight: novel as u64,
+            });
+            while self.entries.len() > self.max_entries {
+                if let Some((drop_idx, _)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .take(self.entries.len() - 1)
+                    .min_by_key(|(_, e)| self.entry_score(e))
+                {
+                    self.entries.remove(drop_idx);
+                } else {
+                    break;
+                }
+            }
+        }
+        novel
+    }
+
+    fn entry_score(&self, entry: &CorpusEntry<Op>) -> u64 {
+        let mut score = entry.novelty_weight.saturating_mul(10);
+        if entry.fault_mask == 0 {
+            return score.saturating_add(1);
+        }
+        for bit in 0..64 {
+            if (entry.fault_mask & (1u64 << bit)) != 0 {
+                let hits = self.fp_hits[bit].max(1);
+                score = score.saturating_add(1_000_000 / hits);
+            }
+        }
+        score
+    }
+
+    /// Selects a parent weighted toward entries exercising rare fault points.
+    pub fn select_parent(&self, rng: &mut SimRng) -> Option<&CorpusEntry<Op>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut scores = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            let s = self.entry_score(e).max(1);
+            scores.push(s);
+            total = total.saturating_add(s);
+        }
+        let mut target = rng.below(total.max(1));
+        for (idx, s) in scores.into_iter().enumerate() {
+            if target < s {
+                return Some(&self.entries[idx]);
+            }
+            target -= s;
+        }
+        self.entries.last()
+    }
+
+    /// Returns an uncovered fault point first, or one of the least-hit points in `required`.
+    pub fn rarest_missing_or_low_fp(&self, required: &[FaultPoint], rng: &mut SimRng) -> Option<FaultPoint> {
+        if required.is_empty() {
+            return None;
+        }
+        let missing: Vec<FaultPoint> = required
+            .iter()
+            .copied()
+            .filter(|fp| self.fp_hits[fp.bit_index()] == 0)
+            .collect();
+        if !missing.is_empty() {
+            return Some(missing[rng.below(missing.len() as u64) as usize]);
+        }
+        let min_hits = required
+            .iter()
+            .map(|fp| self.fp_hits[fp.bit_index()])
+            .min()
+            .unwrap_or(0);
+        let low: Vec<FaultPoint> = required
+            .iter()
+            .copied()
+            .filter(|fp| self.fp_hits[fp.bit_index()] == min_hits)
+            .collect();
+        Some(low[rng.below(low.len() as u64) as usize])
+    }
+
+    /// Merges state and entries from another worker corpus deterministically, preserving the cap.
+    pub fn merge_from(&mut self, other: GuidedCorpus<Op>) {
+        self.seen_features.extend(other.seen_features);
+        for bit in 0..64 {
+            self.fp_hits[bit] = self.fp_hits[bit].saturating_add(other.fp_hits[bit]);
+        }
+        for e in other.entries {
+            self.entries.push(e);
+        }
+        if self.entries.len() > self.max_entries {
+            let drained = std::mem::take(&mut self.entries);
+            let mut scored: Vec<(u64, usize, CorpusEntry<Op>)> = drained
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| (self.entry_score(&e), i, e))
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            scored.truncate(self.max_entries);
+            self.entries = scored.into_iter().map(|(_, _, e)| e).collect();
+        }
+    }
+}
+
+fn target_storage_snippet(fp: FaultPoint, rng: &mut SimRng) -> Vec<StorageOp> {
+    let key = rng.below(KEY_SPACE) as u8;
+    let id = (rng.below(10_000) + 100) as u32;
+    match fp {
+        FaultPoint::DataWriteEio => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Write, fault: SimFault::Eio }),
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+        ],
+        FaultPoint::DataWriteNoSpace => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Write, fault: SimFault::NoSpace }),
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+        ],
+        FaultPoint::DataReadEio => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Read, fault: SimFault::Eio }),
+            StorageOp::VerifyRead { key },
+        ],
+        FaultPoint::DataReadNoSpace => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Read, fault: SimFault::NoSpace }),
+            StorageOp::VerifyRead { key },
+        ],
+        FaultPoint::DataSetLenEio => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::SetLen, fault: SimFault::Eio }),
+            StorageOp::Compact { seal_if_single: true },
+        ],
+        FaultPoint::DataSetLenNoSpace => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::SetLen, fault: SimFault::NoSpace }),
+            StorageOp::Compact { seal_if_single: true },
+        ],
+        FaultPoint::DataSyncEio => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Sync, fault: SimFault::Eio }),
+            StorageOp::Basic(SimOperation::Sync),
+        ],
+        FaultPoint::DataSyncNoSpace => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Sync, fault: SimFault::NoSpace }),
+            StorageOp::Basic(SimOperation::Sync),
+        ],
+        FaultPoint::JournalWriteEio => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::Write, fault: SimFault::Eio }),
+            StorageOp::Basic(SimOperation::Put { key, len: 1024, fill: rng.next_u64() }),
+        ],
+        FaultPoint::JournalWriteNoSpace => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::Write, fault: SimFault::NoSpace }),
+            StorageOp::Basic(SimOperation::Put { key, len: 1024, fill: rng.next_u64() }),
+        ],
+        FaultPoint::JournalReadEio => vec![
+            StorageOp::ProbeJournalReadFault { fault: SimFault::Eio },
+        ],
+        FaultPoint::JournalReadNoSpace => vec![
+            StorageOp::ProbeJournalReadFault { fault: SimFault::NoSpace },
+        ],
+        FaultPoint::JournalSetLenEio => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::SetLen, fault: SimFault::Eio }),
+            StorageOp::Compact { seal_if_single: true },
+        ],
+        FaultPoint::JournalSetLenNoSpace => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::SetLen, fault: SimFault::NoSpace }),
+            StorageOp::Compact { seal_if_single: true },
+        ],
+        FaultPoint::JournalSyncEio => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 1024, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::Sync, fault: SimFault::Eio }),
+            StorageOp::Basic(SimOperation::Sync),
+        ],
+        FaultPoint::JournalSyncNoSpace => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 1024, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::Sync, fault: SimFault::NoSpace }),
+            StorageOp::Basic(SimOperation::Sync),
+        ],
+        FaultPoint::CrashDropUnsynced | FaultPoint::CrashBeforeSync => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Crash { mode: CrashMode::DropUnsynced }),
+        ],
+        FaultPoint::CrashSeededPrefix | FaultPoint::CrashTornWrite | FaultPoint::CrashTorn4kBlock => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 8192, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Crash { mode: CrashMode::SeededPrefix }),
+        ],
+        FaultPoint::CrashAfterSync | FaultPoint::JournalRetryFlushed => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Sync),
+            StorageOp::Basic(SimOperation::Crash { mode: CrashMode::DropUnsynced }),
+        ],
+        FaultPoint::LateFailJournalAfterRecord => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Journal, op: SimOp::Write, fault: SimFault::Eio }),
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Sync),
+        ],
+        FaultPoint::LateFailSyncAfterRecord => vec![
+            StorageOp::Basic(SimOperation::Fault { file: SimFileKind::Data, op: SimOp::Sync, fault: SimFault::Eio }),
+            StorageOp::Basic(SimOperation::Put { key, len: 4096, fill: rng.next_u64() }),
+        ],
+        FaultPoint::StreamRelocated | FaultPoint::StreamLateFailNoRelocate => vec![
+            StorageOp::StreamStart { stream_id: id, key, len: 8192, fill: rng.next_u64() },
+            StorageOp::Basic(SimOperation::Put { key, len: 2048, fill: rng.next_u64() }),
+            StorageOp::StreamFinish { stream_id: id },
+        ],
+        FaultPoint::StreamAbandonedGap => vec![
+            StorageOp::StreamStart { stream_id: id, key, len: 4096, fill: rng.next_u64() },
+            StorageOp::StreamAbort { stream_id: id },
+        ],
+        FaultPoint::CompactionMovedLive => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 16384, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Delete { key: (key + 1) % (KEY_SPACE as u8) }),
+            StorageOp::Compact { seal_if_single: true },
+        ],
+        FaultPoint::CompactionBusyInFlight => vec![
+            StorageOp::StreamStart { stream_id: id, key, len: 8192, fill: rng.next_u64() },
+            StorageOp::Compact { seal_if_single: true },
+            StorageOp::StreamFinish { stream_id: id },
+        ],
+        FaultPoint::MultipartManifestRecovered => vec![
+            StorageOp::MultipartPut { key, parts: vec![(4096, rng.next_u64()), (4096, rng.next_u64())], fill: rng.next_u64() },
+            StorageOp::Basic(SimOperation::Crash { mode: CrashMode::DropUnsynced }),
+        ],
+        FaultPoint::VolumeRollover => vec![
+            StorageOp::Basic(SimOperation::Put { key, len: 49152, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Put { key: (key + 1) % (KEY_SPACE as u8), len: 49152, fill: rng.next_u64() }),
+            StorageOp::Basic(SimOperation::Put { key: (key + 2) % (KEY_SPACE as u8), len: 49152, fill: rng.next_u64() }),
+        ],
+        _ => vec![StorageOp::Basic(random_fault(rng))],
+    }
+}
+
+fn target_joint_snippet(fp: FaultPoint, rng: &mut SimRng) -> Vec<JointOp> {
+    let key = rng.below(JOINT_KEY_SPACE as u64) as u8;
+    let fill = rng.next_u64();
+    let fault_op = |file: JointFileKind, op: SimOp, fault: SimFault| -> Vec<JointOp> {
+        vec![
+            JointOp::Put { key, len: 4096, fill },
+            JointOp::Fault { file, op, fault },
+            JointOp::FlushMeta,
+            JointOp::CompactMeta { all: true },
+        ]
+    };
+    match fp {
+        FaultPoint::DataWriteEio => vec![
+            JointOp::Fault { file: JointFileKind::Data, op: SimOp::Write, fault: SimFault::Eio },
+            JointOp::Put { key, len: 4096, fill: rng.next_u64() },
+        ],
+        FaultPoint::DataWriteNoSpace => vec![
+            JointOp::Fault { file: JointFileKind::Data, op: SimOp::Write, fault: SimFault::NoSpace },
+            JointOp::Put { key, len: 4096, fill: rng.next_u64() },
+        ],
+        FaultPoint::DataReadEio => vec![
+            JointOp::Put { key, len: 4096, fill: rng.next_u64() },
+            JointOp::ProbeReadFault { file: JointFileKind::Data, fault: SimFault::Eio },
+        ],
+        FaultPoint::DataReadNoSpace => vec![
+            JointOp::Put { key, len: 4096, fill: rng.next_u64() },
+            JointOp::ProbeReadFault { file: JointFileKind::Data, fault: SimFault::NoSpace },
+        ],
+        FaultPoint::DataSetLenEio => fault_op(JointFileKind::Data, SimOp::SetLen, SimFault::Eio),
+        FaultPoint::DataSetLenNoSpace => fault_op(JointFileKind::Data, SimOp::SetLen, SimFault::NoSpace),
+        FaultPoint::DataSyncEio => fault_op(JointFileKind::Data, SimOp::Sync, SimFault::Eio),
+        FaultPoint::DataSyncNoSpace => fault_op(JointFileKind::Data, SimOp::Sync, SimFault::NoSpace),
+        FaultPoint::JournalWriteEio => vec![
+            JointOp::Fault { file: JointFileKind::Journal, op: SimOp::Write, fault: SimFault::Eio },
+            JointOp::Put { key, len: 2048, fill: rng.next_u64() },
+        ],
+        FaultPoint::JournalWriteNoSpace => vec![
+            JointOp::Fault { file: JointFileKind::Journal, op: SimOp::Write, fault: SimFault::NoSpace },
+            JointOp::Put { key, len: 2048, fill: rng.next_u64() },
+        ],
+        FaultPoint::JournalReadEio => vec![JointOp::ProbeReadFault { file: JointFileKind::Journal, fault: SimFault::Eio }],
+        FaultPoint::JournalReadNoSpace => vec![JointOp::ProbeReadFault { file: JointFileKind::Journal, fault: SimFault::NoSpace }],
+        FaultPoint::JournalSetLenEio => fault_op(JointFileKind::Journal, SimOp::SetLen, SimFault::Eio),
+        FaultPoint::JournalSetLenNoSpace => fault_op(JointFileKind::Journal, SimOp::SetLen, SimFault::NoSpace),
+        FaultPoint::JournalSyncEio => fault_op(JointFileKind::Journal, SimOp::Sync, SimFault::Eio),
+        FaultPoint::JournalSyncNoSpace => fault_op(JointFileKind::Journal, SimOp::Sync, SimFault::NoSpace),
+        FaultPoint::SegmentWriteEio => fault_op(JointFileKind::Segment, SimOp::Write, SimFault::Eio),
+        FaultPoint::SegmentWriteNoSpace => fault_op(JointFileKind::Segment, SimOp::Write, SimFault::NoSpace),
+        FaultPoint::SegmentReadEio => vec![JointOp::ProbeReadFault { file: JointFileKind::Segment, fault: SimFault::Eio }],
+        FaultPoint::SegmentReadNoSpace => vec![JointOp::ProbeReadFault { file: JointFileKind::Segment, fault: SimFault::NoSpace }],
+        FaultPoint::SegmentSetLenEio => fault_op(JointFileKind::Segment, SimOp::SetLen, SimFault::Eio),
+        FaultPoint::SegmentSetLenNoSpace => fault_op(JointFileKind::Segment, SimOp::SetLen, SimFault::NoSpace),
+        FaultPoint::SegmentSyncEio => fault_op(JointFileKind::Segment, SimOp::Sync, SimFault::Eio),
+        FaultPoint::SegmentSyncNoSpace => fault_op(JointFileKind::Segment, SimOp::Sync, SimFault::NoSpace),
+        FaultPoint::ManifestWriteEio => fault_op(JointFileKind::Manifest, SimOp::Write, SimFault::Eio),
+        FaultPoint::ManifestWriteNoSpace => fault_op(JointFileKind::Manifest, SimOp::Write, SimFault::NoSpace),
+        FaultPoint::ManifestReadEio => vec![JointOp::ProbeReadFault { file: JointFileKind::Manifest, fault: SimFault::Eio }],
+        FaultPoint::ManifestReadNoSpace => vec![JointOp::ProbeReadFault { file: JointFileKind::Manifest, fault: SimFault::NoSpace }],
+        FaultPoint::ManifestSetLenEio => fault_op(JointFileKind::Manifest, SimOp::SetLen, SimFault::Eio),
+        FaultPoint::ManifestSetLenNoSpace => fault_op(JointFileKind::Manifest, SimOp::SetLen, SimFault::NoSpace),
+        FaultPoint::ManifestSyncEio => fault_op(JointFileKind::Manifest, SimOp::Sync, SimFault::Eio),
+        FaultPoint::ManifestSyncNoSpace => fault_op(JointFileKind::Manifest, SimOp::Sync, SimFault::NoSpace),
+        FaultPoint::MetaFlushCommitted | FaultPoint::MetaManifestSlotSwitch => vec![
+            JointOp::Put { key, len: 2048, fill: rng.next_u64() },
+            JointOp::FlushMeta,
+            JointOp::Put { key: (key + 1) % JOINT_KEY_SPACE, len: 2048, fill: rng.next_u64() },
+            JointOp::FlushMeta,
+        ],
+        FaultPoint::MetaCompactL0ToL1 | FaultPoint::MetaCompactDeeperLevel => vec![
+            JointOp::Put { key, len: 1024, fill: rng.next_u64() },
+            JointOp::FlushMeta,
+            JointOp::Put { key: (key + 1) % JOINT_KEY_SPACE, len: 1024, fill: rng.next_u64() },
+            JointOp::FlushMeta,
+            JointOp::CompactMeta { all: true },
+        ],
+        FaultPoint::MetaManifestTornFallback => vec![
+            JointOp::Put { key, len: 4096, fill: rng.next_u64() },
+            JointOp::FlushMeta,
+            JointOp::Crash { mode: CrashMode::SeededPrefix },
+        ],
+        FaultPoint::VolumeRollover | FaultPoint::CompactionMovedLive => vec![
+            JointOp::Put { key, len: 12288, fill: rng.next_u64() },
+            JointOp::Put { key: (key + 1) % JOINT_KEY_SPACE, len: 12288, fill: rng.next_u64() },
+            JointOp::CompactVolume { seal_if_single: true },
+        ],
+        FaultPoint::CrashAfterSync | FaultPoint::JournalRetryFlushed => vec![
+            JointOp::Put { key, len: 2048, fill: rng.next_u64() },
+            JointOp::Sync,
+            JointOp::Crash { mode: CrashMode::DropUnsynced },
+        ],
+        _ => vec![
+            JointOp::Put { key, len: 4096, fill: rng.next_u64() },
+            JointOp::Crash { mode: random_crash_mode(rng) },
+        ],
+    }
+}
+
+fn mutate_slice_ops<Op: Clone>(
+    parent: &[Op],
+    mate: Option<&[Op]>,
+    rng: &mut SimRng,
+    target_len: usize,
+    snippet: Vec<Op>,
+    mut gen_op: impl FnMut(&mut SimRng) -> Op,
+) -> Vec<Op> {
+    if target_len == 0 {
+        return Vec::new();
+    }
+    let mut ops = if parent.is_empty() {
+        let mut v = Vec::with_capacity(target_len);
+        for _ in 0..target_len {
+            v.push(gen_op(rng));
+        }
+        v
+    } else {
+        parent.to_vec()
+    };
+
+    // Crossover splice from mate if provided (~40%).
+    if let Some(m) = mate {
+        if !m.is_empty() && !ops.is_empty() && rng.below(5) < 2 {
+            let cut_dst = rng.below(ops.len() as u64) as usize;
+            let src_start = rng.below(m.len() as u64) as usize;
+            let max_span = (m.len() - src_start).min(ops.len() - cut_dst).min(8).max(1);
+            let span = (rng.below(max_span as u64) as usize + 1).min(m.len() - src_start).min(ops.len() - cut_dst);
+            for i in 0..span {
+                ops[cut_dst + i] = m[src_start + i].clone();
+            }
+        }
+    }
+
+    // Point/havoc edits (3..=7 edits or swaps) to combine state regimes with faults.
+    let num_edits = (rng.below(5) + 3) as usize;
+    for _ in 0..num_edits {
+        if ops.is_empty() {
+            break;
+        }
+        let pos = rng.below(ops.len() as u64) as usize;
+        if rng.below(4) == 0 && ops.len() > 1 {
+            let other = rng.below(ops.len() as u64) as usize;
+            ops.swap(pos, other);
+        } else {
+            ops[pos] = gen_op(rng);
+        }
+    }
+
+    // Splice rare fault-targeting snippet when requested.
+    if !snippet.is_empty() && !ops.is_empty() {
+        let pos = rng.below(ops.len().saturating_sub(snippet.len()).max(1) as u64) as usize;
+        for (offset, sop) in snippet.into_iter().enumerate() {
+            if pos + offset < ops.len() {
+                ops[pos + offset] = sop;
+            }
+        }
+    }
+
+    if ops.len() > target_len {
+        let start = rng.below((ops.len() - target_len + 1) as u64) as usize;
+        ops = ops[start..start + target_len].to_vec();
+    }
+    while ops.len() < target_len {
+        ops.push(gen_op(rng));
+    }
+    ops
+}
+
+/// Deterministically mutates a storage op sequence, optionally splicing a mate and/or a targeted
+/// fault micro-sequence, preserving `target_len`.
+pub fn mutate_storage_ops(
+    parent: &[StorageOp],
+    mate: Option<&[StorageOp]>,
+    rng: &mut SimRng,
+    target_len: usize,
+    target_fp: Option<FaultPoint>,
+) -> Vec<StorageOp> {
+    let snippet = target_fp
+        .map(|fp| target_storage_snippet(fp, rng))
+        .unwrap_or_default();
+    let mut next_stream_id = (rng.below(50_000) as u32) + 1;
+    let mut ops = mutate_slice_ops(parent, mate, rng, target_len, snippet, |r| {
+        random_storage_op_uniform(r, KEY_SPACE, &mut next_stream_id)
+    });
+    if target_fp.is_some() && !ops.is_empty() {
+        for _ in 0..2 {
+            let extra_fp = FaultPoint::ALL[rng.below(FaultPoint::ALL.len() as u64) as usize];
+            let extra_snip = target_storage_snippet(extra_fp, rng);
+            let pos = rng.below(ops.len().saturating_sub(extra_snip.len()).max(1) as u64) as usize;
+            for (offset, sop) in extra_snip.into_iter().enumerate() {
+                if pos + offset < ops.len() {
+                    ops[pos + offset] = sop;
+                }
+            }
+        }
+    }
+    ops
+}
+
+/// Deterministically mutates a joint op sequence, optionally splicing a mate and/or a targeted
+/// fault micro-sequence, preserving `target_len`.
+pub fn mutate_joint_ops(
+    parent: &[JointOp],
+    mate: Option<&[JointOp]>,
+    rng: &mut SimRng,
+    target_len: usize,
+    target_fp: Option<FaultPoint>,
+) -> Vec<JointOp> {
+    let mut snippet = target_fp
+        .map(|fp| target_joint_snippet(fp, rng))
+        .unwrap_or_default();
+    if target_fp.is_some() && rng.below(3) != 0 {
+        let extra = FaultPoint::JOINT_ALL[rng.below(FaultPoint::JOINT_ALL.len() as u64) as usize];
+        snippet.extend(target_joint_snippet(extra, rng));
+    }
+    mutate_slice_ops(parent, mate, rng, target_len, snippet, |r| {
+        random_joint_op_uniform(r, JOINT_KEY_SPACE as u64)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +2020,90 @@ mod tests {
                 && seq.iter().any(|op| matches!(op, JointOp::Crash { .. }))
         });
         assert_eq!(shrunk.len(), 2);
+    }
+
+    #[test]
+    fn sim_mode_ratio_is_80_guided_20_unguided() {
+        let total = 1_000u64;
+        let guided = (0..total).filter(|&i| sim_mode_for_index(i) == SimMode::Guided).count();
+        let unguided = (0..total).filter(|&i| sim_mode_for_index(i) == SimMode::Unguided).count();
+        assert_eq!(guided, 800);
+        assert_eq!(unguided, 200);
+    }
+
+    #[test]
+    fn unguided_and_regime_generators_are_deterministic_and_diverse() {
+        for seed in 0..20u64 {
+            assert_eq!(generate_storage_unguided(seed, 48), generate_storage_unguided(seed, 48));
+            assert_eq!(generate_joint_unguided(seed, 48), generate_joint_unguided(seed, 48));
+            assert_eq!(unguided_span(seed), unguided_span(seed));
+            assert_eq!(joint_unguided_span(seed), joint_unguided_span(seed));
+        }
+        for &r in StorageRegime::ALL {
+            let s1 = generate_storage_regime(17, 48, r);
+            let s2 = generate_storage_regime(17, 48, r);
+            assert_eq!(s1, s2);
+            assert_eq!(s1.len(), 48);
+        }
+        for &r in JointRegime::ALL {
+            let j1 = generate_joint_regime(19, 48, r);
+            let j2 = generate_joint_regime(19, 48, r);
+            assert_eq!(j1, j2);
+            assert_eq!(j1.len(), 48);
+        }
+    }
+
+    #[test]
+    fn guided_corpus_and_mutators_are_deterministic_and_favor_rare_points() {
+        use crate::sim::FaultPoint;
+
+        let mut corpus: GuidedCorpus<StorageOp> = GuidedCorpus::new(4);
+        assert!(corpus.is_empty());
+
+        let common_fp = FaultPoint::DataWriteEio;
+        let rare_fp = FaultPoint::VolumeRollover;
+        let common_mask = 1u64 << common_fp.bit_index();
+        let rare_mask = 1u64 << rare_fp.bit_index();
+
+        // Admit first entry with common_fp, then repeat same feature (must not admit).
+        let base_ops = generate_storage_regime(1, 24, StorageRegime::Balanced);
+        assert_eq!(corpus.record(base_ops.clone(), 128 * 1024, common_mask, 1), 1);
+        assert_eq!(corpus.len(), 1);
+        assert_eq!(corpus.record(base_ops.clone(), 128 * 1024, common_mask, 1), 0);
+        assert_eq!(corpus.len(), 1);
+
+        // Repeat common_fp in different state bucket so its hit count grows.
+        assert_eq!(corpus.record(base_ops.clone(), 128 * 1024, common_mask, 2), 1);
+        assert_eq!(corpus.record(base_ops.clone(), 128 * 1024, common_mask, 3), 1);
+
+        // Admit rare_fp once; select_parent must favor rare_fp parent, and rarest_missing_or_low_fp finds missing first.
+        let rare_ops = generate_storage_regime(2, 24, StorageRegime::RolloverStorm);
+        assert_eq!(corpus.record(rare_ops.clone(), 32 * 1024, rare_mask, 9), 1);
+        assert_eq!(corpus.len(), 4);
+        assert_eq!(corpus.novel_feature_count(), 4);
+
+        let missing = corpus.rarest_missing_or_low_fp(&[common_fp, rare_fp, FaultPoint::StreamRelocated], &mut SimRng::new(5));
+        assert_eq!(missing, Some(FaultPoint::StreamRelocated));
+
+        // Capped at max_entries = 4: new novel entry keeps corpus bounded.
+        assert_eq!(corpus.record(base_ops.clone(), 128 * 1024, rare_mask, 10), 1);
+        assert_eq!(corpus.len(), 4);
+
+        // Mutators stay deterministic and respect target_len.
+        let mut r1 = SimRng::new(99);
+        let mut r2 = SimRng::new(99);
+        let m1 = mutate_storage_ops(&base_ops, Some(&rare_ops), &mut r1, 24, Some(FaultPoint::VolumeRollover));
+        let m2 = mutate_storage_ops(&base_ops, Some(&rare_ops), &mut r2, 24, Some(FaultPoint::VolumeRollover));
+        assert_eq!(m1, m2);
+        assert_eq!(m1.len(), 24);
+
+        let j_a = generate_joint_regime(3, 24, JointRegime::Balanced);
+        let j_b = generate_joint_regime(4, 24, JointRegime::TornManifestFaults);
+        let mut jr1 = SimRng::new(77);
+        let mut jr2 = SimRng::new(77);
+        let jm1 = mutate_joint_ops(&j_a, Some(&j_b), &mut jr1, 24, Some(FaultPoint::MetaManifestTornFallback));
+        let jm2 = mutate_joint_ops(&j_a, Some(&j_b), &mut jr2, 24, Some(FaultPoint::MetaManifestTornFallback));
+        assert_eq!(jm1, jm2);
+        assert_eq!(jm1.len(), 24);
     }
 }

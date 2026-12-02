@@ -284,6 +284,65 @@ impl FaultPoint {
             (FileKind::Segment, _, _) => None,
         }
     }
+
+    /// Stable bit index (`0..53`) for compact `u64` novelty masks in `GuidedCorpus`.
+    pub const fn bit_index(self) -> usize {
+        match self {
+            FaultPoint::DataWriteEio => 0,
+            FaultPoint::DataWriteNoSpace => 1,
+            FaultPoint::DataReadEio => 2,
+            FaultPoint::DataReadNoSpace => 3,
+            FaultPoint::DataSetLenEio => 4,
+            FaultPoint::DataSetLenNoSpace => 5,
+            FaultPoint::DataSyncEio => 6,
+            FaultPoint::DataSyncNoSpace => 7,
+            FaultPoint::JournalWriteEio => 8,
+            FaultPoint::JournalWriteNoSpace => 9,
+            FaultPoint::JournalReadEio => 10,
+            FaultPoint::JournalReadNoSpace => 11,
+            FaultPoint::JournalSetLenEio => 12,
+            FaultPoint::JournalSetLenNoSpace => 13,
+            FaultPoint::JournalSyncEio => 14,
+            FaultPoint::JournalSyncNoSpace => 15,
+            FaultPoint::CrashDropUnsynced => 16,
+            FaultPoint::CrashSeededPrefix => 17,
+            FaultPoint::CrashTornWrite => 18,
+            FaultPoint::CrashTorn4kBlock => 19,
+            FaultPoint::CrashBeforeSync => 20,
+            FaultPoint::CrashAfterSync => 21,
+            FaultPoint::LateFailJournalAfterRecord => 22,
+            FaultPoint::LateFailSyncAfterRecord => 23,
+            FaultPoint::StreamRelocated => 24,
+            FaultPoint::StreamLateFailNoRelocate => 25,
+            FaultPoint::StreamAbandonedGap => 26,
+            FaultPoint::CompactionMovedLive => 27,
+            FaultPoint::CompactionBusyInFlight => 28,
+            FaultPoint::MultipartManifestRecovered => 29,
+            FaultPoint::VolumeRollover => 30,
+            FaultPoint::JournalRetryFlushed => 31,
+            FaultPoint::SegmentWriteEio => 32,
+            FaultPoint::SegmentWriteNoSpace => 33,
+            FaultPoint::SegmentReadEio => 34,
+            FaultPoint::SegmentReadNoSpace => 35,
+            FaultPoint::SegmentSetLenEio => 36,
+            FaultPoint::SegmentSetLenNoSpace => 37,
+            FaultPoint::SegmentSyncEio => 38,
+            FaultPoint::SegmentSyncNoSpace => 39,
+            FaultPoint::ManifestWriteEio => 40,
+            FaultPoint::ManifestWriteNoSpace => 41,
+            FaultPoint::ManifestReadEio => 42,
+            FaultPoint::ManifestReadNoSpace => 43,
+            FaultPoint::ManifestSetLenEio => 44,
+            FaultPoint::ManifestSetLenNoSpace => 45,
+            FaultPoint::ManifestSyncEio => 46,
+            FaultPoint::ManifestSyncNoSpace => 47,
+            FaultPoint::MetaFlushCommitted => 48,
+            FaultPoint::MetaManifestSlotSwitch => 49,
+            FaultPoint::MetaCompactL0ToL1 => 50,
+            FaultPoint::MetaCompactDeeperLevel => 51,
+            FaultPoint::MetaManifestTornFallback => 52,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,6 +431,17 @@ impl FaultTracker {
     pub fn missing(&self, required: &[FaultPoint]) -> Vec<FaultPoint> {
         let counts = self.counts.lock();
         required.iter().copied().filter(|fp| counts.get(fp).copied().unwrap_or(0) == 0).collect()
+    }
+
+    pub fn mask(&self) -> u64 {
+        let counts = self.counts.lock();
+        let mut mask = 0u64;
+        for (&fp, &count) in counts.iter() {
+            if count > 0 {
+                mask |= 1u64 << fp.bit_index();
+            }
+        }
+        mask
     }
 }
 
@@ -925,6 +995,7 @@ impl VolFs for SimFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     const S: usize = 4096;
 
@@ -1092,5 +1163,25 @@ mod tests {
         assert_eq!(fs.total_bytes_written(|p| p.extension().is_some_and(|e| e == "seg")), 64);
         assert_eq!(fs.total_bytes_read(|p| p.extension().is_some_and(|e| e == "seg")), 32);
         assert_eq!(fs.total_calls(SimOp::Write, |_| true), 2);
+    }
+
+    #[test]
+    fn fault_point_bit_index_unique_and_tracker_mask() {
+        let mut seen = BTreeSet::new();
+        for &fp in FaultPoint::ALL.iter().chain(FaultPoint::JOINT_ALL.iter()) {
+            let idx = fp.bit_index();
+            assert!(idx < 64, "bit index {} out of u64 range for {:?}", idx, fp);
+            seen.insert(idx);
+        }
+        assert_eq!(seen.len(), 53, "all 53 FaultPoint variants must have unique bit indices");
+
+        let tracker = FaultTracker::new();
+        assert_eq!(tracker.mask(), 0);
+        tracker.record(FaultPoint::DataWriteEio);
+        tracker.record(FaultPoint::MetaManifestTornFallback);
+        let m = tracker.mask();
+        assert_eq!(m.count_ones(), 2);
+        assert_ne!(m & (1u64 << FaultPoint::DataWriteEio.bit_index()), 0);
+        assert_ne!(m & (1u64 << FaultPoint::MetaManifestTornFallback.bit_index()), 0);
     }
 }
