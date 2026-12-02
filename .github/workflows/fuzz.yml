@@ -37,6 +37,7 @@ on:
       - "server/src/sim.rs"
       - "server/src/sim_gen.rs"
       - "server/src/sim_harness.rs"
+      - "server/src/sim_joint.rs"
       - "server/src/sim_model.rs"
       - "server/src/trace.rs"
       - "server/src/versions.rs"
@@ -59,19 +60,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ range, aws_chunked, sigv4, lifecycle_xml, attrs_block, attrs_values, form_upload, post_policy, cors_xml, object_lock_xml, request_xml, lifecycle_config_xml, tagging_xml, s3_target, iso8601, traceparent, version_id, parse_size, checksum_headers, list_buckets_query, raw_s3_key, classify, list_objects_query, object_attributes_header, meta_segment, copy_source, precondition_headers, sim_storage, sse_headers, sse_payload, bucket_policy, acl_xml ]
+        target: [ range, aws_chunked, sigv4, lifecycle_xml, attrs_block, attrs_values, form_upload, post_policy, cors_xml, object_lock_xml, request_xml, lifecycle_config_xml, tagging_xml, s3_target, iso8601, traceparent, version_id, parse_size, checksum_headers, list_buckets_query, raw_s3_key, classify, list_objects_query, object_attributes_header, meta_segment, copy_source, precondition_headers, sim_storage, sim_joint_storage, sse_headers, sse_payload, bucket_policy, acl_xml, authz ]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server/fuzz
+      - name: Restore nightly fuzz corpus cache
+        if: github.event_name == 'schedule'
+        uses: actions/cache@v4
+        with:
+          path: server/fuzz/nightly_corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Run
         run: |
           secs=60; [ "${{ github.event_name }}" = "schedule" ] && secs=600
-          cd server && cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- -max_total_time=$secs -max_len=4096
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            mkdir -p "server/fuzz/nightly_corpus/${{ matrix.target }}"
+            cd server && cargo fuzz run ${{ matrix.target }} fuzz/nightly_corpus/${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- -max_total_time=$secs -max_len=4096
+          else
+            cd server && cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- -max_total_time=$secs -max_len=4096
+          fi
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

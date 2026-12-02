@@ -209,10 +209,11 @@ impl MultipartManager {
         let upload_dir = self.staging_dir.join(&upload_id);
         let _ = std::fs::create_dir_all(&upload_dir);
 
-        let fsm_enc = if sse.is_some() {
-            crate::fsm::UploadEncryption::SseC
-        } else {
-            crate::fsm::UploadEncryption::None
+        let fsm_enc = match &sse {
+            Some(crate::sse::SseAttr::SseC { .. }) => crate::fsm::UploadEncryption::SseC,
+            Some(crate::sse::SseAttr::SseS3 { .. }) => crate::fsm::UploadEncryption::SseS3,
+            Some(crate::sse::SseAttr::SseKms { .. }) => crate::fsm::UploadEncryption::SseKms,
+            None => crate::fsm::UploadEncryption::None,
         };
         let upload = MultipartUpload {
             upload_id: upload_id.clone(),
@@ -255,12 +256,14 @@ impl MultipartManager {
             .map(|u| (u.initiator_account.clone(), u.owner_account.clone()))
     }
 
-    /// Checks multipart upload SSE-C parameters via `fsm::upload_step` (#121).
+    /// Checks multipart upload SSE parameters via `fsm::upload_step` (#121).
     pub fn check_upload_sse(
         &self,
         upload_id: &str,
         op: UploadSseOp,
-        provided: Option<&crate::sse::SseCKey>,
+        provided: &crate::sse::WriteSseRequest,
+        master_key: Option<&crate::sse::SseMasterKey>,
+        kms_store: Option<&crate::sse::SseKmsStore>,
     ) -> Result<Option<(crate::sse::SseAttr, crate::sse::SseDek)>, crate::fsm::Refusal> {
         let st = self
             .upload_states
@@ -270,30 +273,94 @@ impl MultipartManager {
             .ok_or(crate::fsm::NO_SUCH_UPLOAD)?;
         let sse_attr = self.uploads.read().get(upload_id).and_then(|u| u.sse.clone());
         let part_sse = match (&sse_attr, provided) {
-            (Some(attr), Some(k)) => {
+            (Some(attr @ crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::SseC(k)) => {
                 if attr.verify_ssec_key(k) {
                     crate::fsm::PartSseC::Matched
                 } else {
                     crate::fsm::PartSseC::Mismatched
                 }
             }
-            (Some(_), None) => crate::fsm::PartSseC::Absent,
-            (None, Some(_)) => crate::fsm::PartSseC::Mismatched,
-            (None, None) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::None) => {
+                crate::fsm::PartSseC::Absent
+            }
+            (Some(crate::sse::SseAttr::SseC { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (
+                Some(crate::sse::SseAttr::SseS3 { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseS3,
+            ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseS3 { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (
+                Some(crate::sse::SseAttr::SseKms { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseKms { .. },
+            ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseKms { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (None, crate::sse::WriteSseRequest::None) => crate::fsm::PartSseC::Absent,
+            (None, _) => crate::fsm::PartSseC::Mismatched,
         };
         let event = match op {
             UploadSseOp::UploadPart => crate::fsm::UploadEvent::UploadPart { sse_c: part_sse },
             UploadSseOp::Complete => crate::fsm::UploadEvent::Complete { sse_c: part_sse },
         };
         let _next = crate::fsm::upload_step(st, event)?;
-        match (sse_attr, provided) {
-            (Some(attr), Some(k)) => {
+        match (&sse_attr, provided) {
+            (Some(attr @ crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::SseC(k)) => {
                 let dek = attr
                     .derive_dek(k)
                     .map_err(|_| crate::fsm::SSE_C_MISMATCH)?;
-                Ok(Some((attr, dek)))
+                Ok(Some((attr.clone(), dek)))
             }
-            _ => Ok(None),
+            (Some(crate::sse::SseAttr::SseC { .. }), _) => Err(crate::fsm::SSE_C_REQUIRED),
+            (
+                Some(
+                    attr @ crate::sse::SseAttr::SseS3 {
+                        wrap_nonce,
+                        wrapped_dek,
+                        ..
+                    },
+                ),
+                _,
+            ) => {
+                let mk = master_key.ok_or(crate::fsm::Refusal {
+                    status: 500,
+                    code: "InternalError",
+                    why: "SSE-S3 master key is not loaded for encrypted multipart upload",
+                })?;
+                let dek = mk.unwrap_dek(*wrap_nonce, wrapped_dek).map_err(|_| {
+                    crate::fsm::Refusal {
+                        status: 500,
+                        code: "InternalError",
+                        why: "SSE-S3 DEK unwrap failed (master key mismatch or corrupt metadata)",
+                    }
+                })?;
+                Ok(Some((attr.clone(), dek)))
+            }
+            (
+                Some(
+                    attr @ crate::sse::SseAttr::SseKms {
+                        wrap_nonce,
+                        wrapped_dek,
+                        key_id,
+                        context_json,
+                        ..
+                    },
+                ),
+                _,
+            ) => {
+                let store = kms_store.ok_or(crate::fsm::Refusal {
+                    status: 500,
+                    code: "InternalError",
+                    why: "SSE-KMS keys file is not loaded for encrypted multipart upload",
+                })?;
+                let dek = store
+                    .unwrap_dek(key_id, *wrap_nonce, wrapped_dek, context_json)
+                    .map_err(|_| crate::fsm::Refusal {
+                        status: 500,
+                        code: "InternalError",
+                        why: "SSE-KMS DEK unwrap failed (key missing, mismatch, or corrupt metadata)",
+                    })?;
+                Ok(Some((attr.clone(), dek)))
+            }
+            (None, _) => Ok(None),
         }
     }
 

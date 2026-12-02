@@ -179,10 +179,13 @@ fn acl_grants_permission(
 /// Single authorization decision function (CONFORMANCE_DESIGN.md 5.2).
 ///
 /// Evaluation order:
-/// 1. Explicit `Deny` in the bucket policy or caller's identity policy -> Deny.
+/// 1. Explicit `Deny` in the bucket policy or caller's identity policy -> Deny (except
+///    `Principal::Root` on `GetBucketPolicy`/`PutBucketPolicy`/`DeleteBucketPolicy` for lockout
+///    recovery, #544).
 /// 2. Public access block (`IgnorePublicAcls`, `RestrictPublicBuckets`).
 /// 3. Caller's account owns the resource and its identity policy allows (root: always) -> Allow.
-/// 4. Bucket policy allows for this principal and conditions hold -> Allow.
+/// 4. Bucket policy allows for this principal and conditions hold (for another account's user,
+///    its identity policy must also allow) -> Allow.
 /// 5. ACL on the resource grants the operation's permission (unless `BucketOwnerEnforced`) -> Allow.
 /// 6. Otherwise -> Deny (`AccessDenied`).
 pub fn authorize(
@@ -193,6 +196,23 @@ pub fn authorize(
     context: &AuthzContext<'_>,
 ) -> Decision {
     let op_spec = spec(op);
+    // Lockout recovery, as in AWS (#544, owner decision Option A): a bucket policy explicit deny
+    // cannot lock Principal::Root out of reading, replacing, or deleting that policy.
+    let recovering = matches!(principal, Principal::Root)
+        && matches!(
+            op,
+            Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
+        );
+    let unlocked;
+    let bucket = match bucket {
+        Some(b) if recovering && b.policy.explicit_deny => {
+            let mut t = b.clone();
+            t.policy.explicit_deny = false;
+            unlocked = t;
+            Some(&unlocked)
+        }
+        other => other,
+    };
     authorize_for(
         principal,
         op_spec.target,
@@ -294,9 +314,16 @@ fn authorize_for(
     }
 
     // Step 4: Bucket policy allows the action for this principal and its conditions hold.
+    // For a user of another account, its identity policy must also allow (#541).
+    let cross_account_id_ok = match principal {
+        Principal::User { .. } if !caller_owns_bucket => {
+            context.identity_policy == PolicyMatch::Allow
+        }
+        _ => true,
+    };
     if let Some(b) = bucket {
         let public_blocked = b.policy.is_public && pab.restrict_public_buckets && !caller_owns_bucket;
-        if b.policy.allow && b.policy.conditions_hold && !public_blocked {
+        if b.policy.allow && b.policy.conditions_hold && !public_blocked && cross_account_id_ok {
             return Decision::Allow(Reason::BucketPolicy);
         }
     }

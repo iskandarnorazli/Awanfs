@@ -357,5 +357,12 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(lines[-1], verdict_line)
 
 
+class BisectWarpFlags568Tests(unittest.TestCase):
+    def test_parser_accepts_driver_and_warp_bin(self):
+        a = br.build_parser().parse_args(["--commits", "HEAD", "--driver", "warp", "--warp-bin", "/tmp/warp"])
+        self.assertEqual(a.driver, "warp")
+        self.assertEqual(a.warp_bin, "/tmp/warp")
+
+
 if __name__ == "__main__":
     unittest.main()

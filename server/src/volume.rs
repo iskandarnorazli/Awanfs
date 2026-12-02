@@ -2,14 +2,17 @@
 //! 32 GiB WORM Needle Volume Slab Storage Engine and Crash Recovery Journal (#470)
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use crate::clock::{Clock, SystemClock};
 use bytes::Bytes;
 use memmap2::Mmap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use xxhash_rust::xxh3::xxh3_64;
 
 pub use crate::direct_io::SECTOR_SIZE;
@@ -458,12 +461,13 @@ impl Durability {
     }
 }
 
-#[derive(Default)]
-struct SyncState {
-    /// Every write with a sequence number up to this one is on stable storage.
-    synced: u64,
-    /// A writer is running the shared sync.
-    syncing: bool,
+use crate::fsm::{group_commit_step, SyncAction, SyncEvent, SyncState};
+
+/// Why `sync_files_once` failed: `fsync` when a sync of the volume or the journal failed
+/// (which poisons the volume, #542), not when a pending journal record could not be written.
+struct SyncFailure {
+    error: VolumeError,
+    fsync: bool,
 }
 
 /// A needle found by `scan_needles`.
@@ -916,8 +920,9 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     write_pool: Mutex<WritePool>,
     /// Needle buffers allocated, not taken from `write_pool` (#454).
     needle_buffer_allocs: AtomicU64,
-    /// Set by compaction before it lists the needles: no new reservation lands here after it.
-    sealed: std::sync::atomic::AtomicBool,
+    /// `fsm::VolumePhase` as its code: active, full, sealed, compacting or removed (#539).
+    /// Changed only through `volume_event`; read without a lock by every write.
+    phase: std::sync::atomic::AtomicU8,
     /// Reservations made in this process that may never get a header: a streamed needle from
     /// `begin_needle` until `finish` indexes it, and a `write_needle_at` that failed after it
     /// reserved. `scan_needles` steps over them; `indexed` covers only what the journal held
@@ -934,8 +939,165 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     durability: std::sync::atomic::AtomicU8,
     /// Sequence number of the last write whose needle and journal record are written.
     written_seq: AtomicU64,
-    sync_state: std::sync::Mutex<SyncState>,
-    sync_done: std::sync::Condvar,
+    sync_state: Mutex<SyncInner>,
+    sync_done: Condvar,
+}
+
+struct AsyncWaiter {
+    seq: u64,
+    id: u64,
+    waker: Waker,
+}
+
+#[derive(Default)]
+struct SyncInner {
+    state: SyncState,
+    blocking_waiters: usize,
+    next_waiter_id: u64,
+    async_waiters: Vec<AsyncWaiter>,
+    elected_waiter: Option<u64>,
+}
+
+fn pop_next_waiter(waiters: &mut Vec<AsyncWaiter>) -> Option<AsyncWaiter> {
+    let idx = waiters
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, w)| (w.seq, w.id))
+        .map(|(i, _)| i)?;
+    Some(waiters.swap_remove(idx))
+}
+
+struct SyncerGuard<'a, Fs: VolFs>(&'a VolumeManager<Fs>);
+
+impl<Fs: VolFs> Drop for SyncerGuard<'_, Fs> {
+    fn drop(&mut self) {
+        self.0.sync_event(SyncEvent::SyncerFinished);
+    }
+}
+
+struct OwnedSyncerGuard<Fs: VolFs>(Arc<VolumeManager<Fs>>);
+
+impl<Fs: VolFs> Drop for OwnedSyncerGuard<Fs> {
+    fn drop(&mut self) {
+        self.0.sync_event(SyncEvent::SyncerFinished);
+    }
+}
+
+enum GroupWaitResult {
+    Durable,
+    Failed,
+    StartSync,
+}
+
+struct DurableWait<'a, Fs: VolFs> {
+    vm: &'a VolumeManager<Fs>,
+    seq: u64,
+    id: u64,
+    active: bool,
+}
+
+impl<'a, Fs: VolFs> DurableWait<'a, Fs> {
+    fn new(vm: &'a VolumeManager<Fs>, seq: u64) -> Self {
+        Self { vm, seq, id: 0, active: false }
+    }
+}
+
+impl<Fs: VolFs> Future for DurableWait<'_, Fs> {
+    type Output = GroupWaitResult;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut to_wake = None;
+        let out = {
+            let mut inner = self.vm.sync_state.lock();
+            let was_elected = self.active && inner.elected_waiter == Some(self.id);
+            if was_elected {
+                inner.elected_waiter = None;
+            }
+            let (next, action) = group_commit_step(inner.state, SyncEvent::Request { seq: self.seq });
+            inner.state = next;
+            match action {
+                SyncAction::Durable => {
+                    if self.active {
+                        inner.async_waiters.retain(|w| w.id != self.id);
+                        self.active = false;
+                    }
+                    if was_elected && !inner.state.syncing && !inner.state.poisoned {
+                        if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
+                            inner.elected_waiter = Some(next_waiter.id);
+                            to_wake = Some(next_waiter.waker);
+                        }
+                    }
+                    Poll::Ready(GroupWaitResult::Durable)
+                }
+                SyncAction::Failed => {
+                    if self.active {
+                        inner.async_waiters.retain(|w| w.id != self.id);
+                        self.active = false;
+                    }
+                    Poll::Ready(GroupWaitResult::Failed)
+                }
+                SyncAction::StartSync => {
+                    if self.active {
+                        inner.async_waiters.retain(|w| w.id != self.id);
+                        self.active = false;
+                    }
+                    Poll::Ready(GroupWaitResult::StartSync)
+                }
+                SyncAction::Wait => {
+                    if self.id == 0 {
+                        inner.next_waiter_id += 1;
+                        self.id = inner.next_waiter_id;
+                    }
+                    let id = self.id;
+                    self.active = true;
+                    if let Some(entry) = inner.async_waiters.iter_mut().find(|w| w.id == id) {
+                        if !entry.waker.will_wake(cx.waker()) {
+                            entry.waker.clone_from(cx.waker());
+                        }
+                    } else {
+                        inner.async_waiters.push(AsyncWaiter {
+                            seq: self.seq,
+                            id,
+                            waker: cx.waker().clone(),
+                        });
+                    }
+                    Poll::Pending
+                }
+                SyncAction::WakeWaiters | SyncAction::Poison | SyncAction::None => {
+                    unreachable!("Request gives {:?}", action)
+                }
+            }
+        };
+        if let Some(waker) = to_wake {
+            waker.wake();
+        }
+        out
+    }
+}
+
+impl<Fs: VolFs> Drop for DurableWait<'_, Fs> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut to_wake = None;
+        {
+            let mut inner = self.vm.sync_state.lock();
+            inner.async_waiters.retain(|w| w.id != self.id);
+            if inner.elected_waiter == Some(self.id) {
+                inner.elected_waiter = None;
+                if !inner.state.syncing && !inner.state.poisoned {
+                    if let Some(next) = pop_next_waiter(&mut inner.async_waiters) {
+                        inner.elected_waiter = Some(next.id);
+                        to_wake = Some(next.waker);
+                    }
+                }
+            }
+        }
+        if let Some(waker) = to_wake {
+            waker.wake();
+        }
+    }
 }
 
 impl VolumeManager<DiskFs> {
@@ -1118,8 +1280,8 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             journal_end: Mutex::new(journal_len),
             durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             written_seq: AtomicU64::new(0),
-            sync_state: std::sync::Mutex::new(SyncState::default()),
-            sync_done: std::sync::Condvar::new(),
+            sync_state: Mutex::new(SyncInner::default()),
+            sync_done: Condvar::new(),
             current_offset: AtomicU64::new(scan_offset),
             mmap: RwLock::new(initial_mmap),
             remap_count: AtomicU64::new(0),
@@ -1139,7 +1301,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             writers_in_flight: std::sync::atomic::AtomicUsize::new(0),
             write_pool: Mutex::new(WritePool::default()),
             needle_buffer_allocs: AtomicU64::new(0),
-            sealed: std::sync::atomic::AtomicBool::new(false),
+            phase: std::sync::atomic::AtomicU8::new(crate::fsm::VolumePhase::Active.code()),
             gaps: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             open_gaps,
             max_indexed_at_open: max_indexed,
@@ -1255,22 +1417,108 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Syncs the volume, then the journal (two counted syncs), and marks every write that had
     /// finished before the sync started as durable.
     fn sync_files(&self) -> Result<(), VolumeError> {
+        let poisoned = self.sync_state.lock().state.poisoned;
+        match self.sync_files_once(!poisoned) {
+            // The bytes are synced, but none of them is reported durable any more (#542).
+            Ok(_) if poisoned => Err(Self::poisoned_error()),
+            Ok(target) => {
+                self.sync_event(SyncEvent::Synced { target });
+                Ok(())
+            }
+            Err(SyncFailure { error, fsync }) => {
+                // Only a failed sync poisons: a journal write that fails stays pending and is
+                // written by the next sync (#184).
+                if fsync {
+                    self.sync_event(SyncEvent::SyncFailed);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Compaction's sync of the volume it copies from: as `sync_now`, but a poisoned volume
+    /// is still synced as far as it goes and its live needles copied out (#542).
+    pub fn sync_for_copy(&self) -> Result<(), VolumeError> {
+        if !self.sync_state.lock().state.poisoned {
+            return self.sync_files();
+        }
+        self.sync_files_once(false).map(|_| ()).map_err(|f| f.error)
+    }
+
+    /// One sync of the volume and the journal; returns the last write it covers. With
+    /// `flush_journal` false the pending journal records stay unwritten: after a failed sync
+    /// a record on disk could name a needle that is not (#412, #542), and recovery finds those
+    /// needles by their header CRC instead.
+    fn sync_files_once(&self, flush_journal: bool) -> Result<u64, SyncFailure> {
+        let fsync = |error: VolumeError| SyncFailure { error, fsync: true };
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure")));
+            return Err(fsync(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure"))));
         }
         // A write's seq is taken after its record is queued, so every write up to `target` has
         // its record numbered below `limit`, and its bytes were written before this sync.
         let target = self.written_seq.load(Ordering::SeqCst);
         let limit = self.journal_pushed.load(Ordering::SeqCst);
-        self.file.sync_data()?;
+        self.file.sync_data().map_err(|e| fsync(e.into()))?;
         self.work.disk_sync();
         // Records only after the volume sync: a record on disk names a needle on disk (#412).
-        self.flush_pending_journal(limit)?;
-        self.journal.sync_data()?;
+        if flush_journal {
+            self.flush_pending_journal(limit).map_err(|error| SyncFailure { error, fsync: false })?;
+        }
+        self.journal.sync_data().map_err(|e| fsync(e.into()))?;
         self.work.disk_sync();
-        let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.synced = st.synced.max(target);
-        Ok(())
+        Ok(target)
+    }
+
+    /// Applies `event` to the shared sync state (`fsm::group_commit_step`) and carries out
+    /// its action.
+    fn sync_event(&self, event: SyncEvent) -> SyncAction {
+        let mut to_wake: Vec<Waker> = Vec::new();
+        let mut wake_blocking = false;
+        let action = {
+            let mut inner = self.sync_state.lock();
+            let (next, action) = group_commit_step(inner.state, event);
+            inner.state = next;
+            if action == SyncAction::WakeWaiters {
+                wake_blocking = inner.blocking_waiters > 0;
+                if inner.state.poisoned {
+                    inner.elected_waiter = None;
+                    to_wake.extend(inner.async_waiters.drain(..).map(|w| w.waker));
+                } else {
+                    let synced = inner.state.synced;
+                    let mut i = 0;
+                    while i < inner.async_waiters.len() {
+                        if inner.async_waiters[i].seq <= synced {
+                            to_wake.push(inner.async_waiters.swap_remove(i).waker);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
+                        inner.elected_waiter = Some(next_waiter.id);
+                        to_wake.push(next_waiter.waker);
+                    } else {
+                        inner.elected_waiter = None;
+                    }
+                }
+            }
+            action
+        };
+        if wake_blocking {
+            self.sync_done.notify_all();
+        }
+        for waker in to_wake {
+            waker.wake();
+        }
+        if action == SyncAction::Poison {
+            // No new write lands here; the next write rolls the service to a new volume.
+            let poisoned = self.volume_event(crate::fsm::VolumeEvent::Poison);
+            debug_assert!(poisoned.is_ok(), "{:?}", poisoned);
+        }
+        action
+    }
+
+    fn poisoned_error() -> VolumeError {
+        VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "an earlier sync of this volume failed; its later writes are never reported durable (#542)"))
     }
 
     /// Appends one record to the `.idx` journal. A record that cannot be written stays pending
@@ -1322,37 +1570,87 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Returns once the write numbered `seq` is as durable as the mode promises: on disk for
     /// `Group` and `Strict`, immediately for `Fast`. Blocking; call it off the async executor.
     pub fn make_durable(&self, seq: u64) -> Result<(), VolumeError> {
-        match self.durability() {
-            Durability::Fast => Ok(()),
-            Durability::Strict => self.sync_files(),
-            Durability::Group => {
-                let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if st.synced >= seq {
-                        return Ok(());
-                    }
-                    if !st.syncing {
-                        break;
-                    }
-                    st = self.sync_done.wait(st).unwrap_or_else(|e| e.into_inner());
+        match crate::fsm::durability_route(self.durability()) {
+            crate::fsm::DurabilityRoute::Done => Ok(()),
+            crate::fsm::DurabilityRoute::SyncNow => {
+                // A write durable before a failure stays durable, even when this sync fails or
+                // the volume is poisoned (#542).
+                let synced = self.sync_files();
+                match (self.sync_event(SyncEvent::Check { seq }), synced) {
+                    (SyncAction::Durable, _) => Ok(()),
+                    (_, Err(e)) => Err(e),
+                    (_, Ok(())) => Err(Self::poisoned_error()),
                 }
-                st.syncing = true;
-                drop(st);
-                let r = self.sync_files();
-                let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
-                st.syncing = false;
-                drop(st);
-                self.sync_done.notify_all();
-                r
             }
+            crate::fsm::DurabilityRoute::Shared => {
+                let mut inner = self.sync_state.lock();
+                loop {
+                    let (next, action) = group_commit_step(inner.state, SyncEvent::Request { seq });
+                    inner.state = next;
+                    match action {
+                        SyncAction::Durable => return Ok(()),
+                        SyncAction::Failed => return Err(Self::poisoned_error()),
+                        SyncAction::Wait => {
+                            inner.blocking_waiters += 1;
+                            self.sync_done.wait(&mut inner);
+                            inner.blocking_waiters -= 1;
+                        }
+                        SyncAction::StartSync => break,
+                        SyncAction::WakeWaiters | SyncAction::Poison | SyncAction::None => {
+                            unreachable!("Request gives {:?}", action)
+                        }
+                    }
+                }
+                drop(inner);
+                let _guard = SyncerGuard(self);
+                self.sync_files()
+            }
+        }
+    }
+
+    /// Asynchronously waits until the write numbered `seq` is as durable as the mode promises.
+    /// Only an elected `syncer` runs `sync_files` on the blocking pool; waiting `Group` writers
+    /// suspend on targeted Tokio wakers instead of consuming blocking-pool threads (#557).
+    pub async fn make_durable_async(self: &Arc<Self>, seq: u64) -> Result<(), VolumeError> {
+        match crate::fsm::durability_route(self.durability()) {
+            crate::fsm::DurabilityRoute::Done => Ok(()),
+            crate::fsm::DurabilityRoute::SyncNow => {
+                let blocking = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    let synced = blocking.sync_files();
+                    match (blocking.sync_event(SyncEvent::Check { seq }), synced) {
+                        (SyncAction::Durable, _) => Ok(()),
+                        (_, Err(e)) => Err(e),
+                        (_, Ok(())) => Err(Self::poisoned_error()),
+                    }
+                })
+                .await
+                .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?
+            }
+            crate::fsm::DurabilityRoute::Shared => match DurableWait::new(self, seq).await {
+                GroupWaitResult::Durable => Ok(()),
+                GroupWaitResult::Failed => Err(Self::poisoned_error()),
+                GroupWaitResult::StartSync => {
+                    let guard = OwnedSyncerGuard(Arc::clone(self));
+                    tokio::task::spawn_blocking(move || {
+                        let r = guard.0.sync_files();
+                        drop(guard);
+                        r
+                    })
+                    .await
+                    .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?
+                }
+            },
         }
     }
 
     /// Syncs when a write is not yet durable. Returns whether it synced. The `Fast` mode's
     /// background flusher calls this; it is harmless in the other modes.
     pub fn flush_if_dirty(&self) -> Result<bool, VolumeError> {
-        let synced = self.sync_state.lock().unwrap_or_else(|e| e.into_inner()).synced;
-        if self.written_seq.load(Ordering::SeqCst) <= synced {
+        let st = self.sync_state.lock().state;
+        // A poisoned volume's later writes are never marked durable, so syncing it again
+        // every second would change nothing (#542).
+        if st.poisoned || self.written_seq.load(Ordering::SeqCst) <= st.synced {
             return Ok(false);
         }
         self.sync_files()?;
@@ -1807,7 +2105,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     fn enter_write(&self, len: u64) -> Result<InFlight<'_>, VolumeError> {
         self.writers_in_flight.fetch_add(1, Ordering::SeqCst);
         let guard = InFlight(&self.writers_in_flight);
-        if self.sealed.load(Ordering::SeqCst) {
+        if self.volume_event(crate::fsm::VolumeEvent::Reserve).is_err() {
             return Err(VolumeError::VolumeFull { offset: self.current_offset.load(Ordering::SeqCst), len });
         }
         Ok(guard)
@@ -1816,8 +2114,37 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// No reservation lands in this volume after this returns (#167). Compaction seals the
     /// volume it is about to list; writers still holding it are sent to the active volume.
     pub fn seal(&self) {
-        self.sealed.store(true, Ordering::SeqCst);
-        self.retire_write_buffers();
+        let sealed = self.volume_event(crate::fsm::VolumeEvent::Seal);
+        debug_assert!(sealed.is_ok(), "seal refused: {:?}", sealed);
+    }
+
+    /// Where this volume is in its life (#539).
+    pub fn phase(&self) -> crate::fsm::VolumePhase {
+        crate::fsm::VolumePhase::from_code(self.phase.load(Ordering::SeqCst))
+    }
+
+    /// Applies `event` to this volume's phase (`fsm::volume_step`) and carries out its action.
+    /// The phase is stored only when it changes, so a write's `Reserve` is a load, not a store.
+    /// `in_flight` is read after the phase, both SeqCst: a write counts itself before it reads
+    /// the phase, and compaction seals before it reads the count, so either the write sees the
+    /// seal or compaction sees the write.
+    pub fn volume_event(&self, event: crate::fsm::VolumeEvent) -> Result<crate::fsm::VolumeAction, crate::fsm::Refusal> {
+        use crate::fsm::{volume_step, VolumeAction, VolumePhase, VolumeState};
+        let mut current = self.phase.load(Ordering::SeqCst);
+        loop {
+            let state = VolumeState { phase: VolumePhase::from_code(current), in_flight: self.writers_in_flight.load(Ordering::SeqCst) };
+            let (next, action) = volume_step(state, event)?;
+            if next.code() != current {
+                if let Err(actual) = self.phase.compare_exchange(current, next.code(), Ordering::SeqCst, Ordering::SeqCst) {
+                    current = actual;
+                    continue;
+                }
+            }
+            if action == VolumeAction::RetireBuffers {
+                self.retire_write_buffers();
+            }
+            return Ok(action);
+        }
     }
 
     /// Drops all pooled needle buffers and prevents buffers returned later (from in-flight

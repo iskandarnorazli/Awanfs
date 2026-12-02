@@ -2,5 +2,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    awanfs_fuzz::check_precondition_headers(data);
+    awanfs_fuzz::fuzz_precondition_headers(data);
 });

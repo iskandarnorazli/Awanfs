@@ -203,16 +203,21 @@ pub async fn create_multipart_upload(
     } else {
         None
     };
-    let write_sse_key = match crate::sse::parse_write_sse_headers(headers) {
+    let write_sse_req = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
-    let sse_attr = match write_sse_key {
-        Some(ref k) => match crate::sse::SseAttr::new_ssec(k, true, 0) {
-            Ok(a) => Some(a),
-            Err(e) => return Ok(internal_error_response(key, &format!("could not initialize SSE-C: {}", e))),
-        },
-        None => None,
+    let bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
+    let sse_attr = match crate::sse::resolve_write_sse(
+        &write_sse_req,
+        bkt_cfg.as_deref().and_then(|c| c.encryption()),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+        true,
+        0,
+    ) {
+        Ok(p) => p.map(|(a, _)| a),
+        Err(e) => return Ok(sse_error_response(e, key, false)),
     };
     let mut attrs = match super::object::request_attrs_map(headers, key, None) {
         Ok(a) => a,
@@ -293,14 +298,16 @@ pub async fn upload_part(
 
     let is_chunked = crate::auth::is_aws_chunked(headers);
     let signed_headers = headers.clone();
-    let req_sse = match crate::sse::parse_write_sse_headers(&signed_headers) {
+    let req_sse = match crate::sse::parse_write_sse_request(&signed_headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
     let upload_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::UploadPart,
-        req_sse.as_ref(),
+        &req_sse,
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(s) => s,
         Err(r) => return Ok(upload_sse_refusal(r, key, "req-up-part")),
@@ -405,14 +412,17 @@ pub async fn upload_part(
             .map(|h| h.to_ascii_lowercase());
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
         let mut md5 = Some(Md5::new());
-        let mut sse_etag = upload_sse.as_ref().map(|(_, d)| crate::sse::SsecPartEtag::new(d, part_num));
+        let mut sse_etag = upload_sse
+            .as_ref()
+            .filter(|(a, _)| a.uses_opaque_etag())
+            .map(|(_, d)| crate::sse::SsecPartEtag::new(d, part_num));
         let mut cksum_hasher = req_checksum.as_ref().map(|(alg, _)| crate::checksum::Checksum::new(*alg));
         let mut body = body;
         let cache = &state.sigv4_cache;
         let mut decoder = is_chunked.then(|| {
             let mut verifier = chunk_verifier.take();
-            crate::aws_chunked::ChunkedDecoder::new(move |sha: &str, sig: Option<&str>| {
-                verifier.as_mut().map_or(true, |v| v.check_digest(cache, sha, sig))
+            crate::aws_chunked::ChunkedDecoder::with_check(move |ev: crate::aws_chunked::ChunkCheck<'_>| {
+                verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
             })
         });
         let idle_timeout = state.body_idle_timeout();
@@ -710,8 +720,8 @@ pub async fn upload_part(
     let decoded_bytes = if is_chunked {
         let mut verifier = chunk_verifier.take();
         let cache = &state.sigv4_cache;
-        match crate::aws_chunked::decode_aws_chunked_checked(&raw_bytes, |sha, sig| {
-            verifier.as_mut().map_or(true, |v| v.check_digest(cache, sha, sig))
+        match crate::aws_chunked::decode_aws_chunked_with_check(&raw_bytes, |ev| {
+            verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
         }) {
             Ok(b) => b,
             Err(e) => {
@@ -744,19 +754,24 @@ pub async fn upload_part(
     } else {
         None
     };
-    let (hi, lo, hex, raw_md5, write_bytes) = if let Some((_, ref dek)) = upload_sse {
+    let (hi, lo, hex, raw_md5, write_bytes) = if let Some((ref attr, ref dek)) = upload_sse {
         let part_prefix = match crate::sse::random_bytes::<4>() {
             Ok(p) => p,
-            Err(e) => return Ok(internal_error_response(key, &format!("SSE-C init failed: {}", e))),
+            Err(e) => return Ok(internal_error_response(key, &format!("SSE init failed: {}", e))),
         };
         let (ct, _) = match crate::sse::encrypt_full(dek, part_prefix, part_num, &decoded_bytes) {
             Ok(r) => r,
-            Err(e) => return Ok(internal_error_response(key, &format!("SSE-C encrypt failed: {}", e))),
+            Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
         };
-        let raw_md5 = crate::sse::ssec_part_etag(dek, part_num, &decoded_bytes);
-        let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
-        let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
-        let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
+        let (hi, lo, hex, raw_md5) = if attr.uses_opaque_etag() {
+            let raw_md5 = crate::sse::ssec_part_etag(dek, part_num, &decoded_bytes);
+            let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
+            let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
+            let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
+            (hi, lo, hex, raw_md5)
+        } else {
+            compute_md5(&decoded_bytes)
+        };
         (hi, lo, hex, raw_md5, Bytes::from(ct))
     } else {
         let (hi, lo, hex, raw_md5) = compute_md5(&decoded_bytes);
@@ -828,7 +843,7 @@ pub async fn complete_multipart_upload(
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let upload_id = &query_map["uploadId"];
-    let req_sse = match crate::sse::parse_write_sse_headers(headers) {
+    let req_sse = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -927,7 +942,9 @@ pub async fn complete_multipart_upload(
     let complete_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::Complete,
-        req_sse.as_ref(),
+        &req_sse,
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(s) => s,
         Err(r) => return Ok(upload_sse_refusal(r, key, "req-cmp-part")),
@@ -1285,7 +1302,7 @@ pub async fn upload_part_copy(
             .body(full_body(Bytes::from(xml)))
             .unwrap());
     }
-    let dst_sse_key = match crate::sse::parse_write_sse_headers(headers) {
+    let dst_sse_req = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1296,7 +1313,9 @@ pub async fn upload_part_copy(
     let dst_upload_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::UploadPart,
-        dst_sse_key.as_ref(),
+        &dst_sse_req,
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
     ) {
         Ok(s) => s,
         Err(r) => return Ok(upload_sse_refusal(r, key, "req-upc")),
@@ -1413,7 +1432,12 @@ pub async fn upload_part_copy(
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
-    let src_dek = match crate::sse::authorize_read_ssec(src_sse.as_ref(), src_sse_key.as_ref()) {
+    let src_dek = match crate::sse::authorize_read_sse(
+        src_sse.as_ref(),
+        src_sse_key.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1472,19 +1496,24 @@ pub async fn upload_part_copy(
     };
     let part_slice: &[u8] = &part_bytes[..];
 
-    let (hi, lo, hex, raw_md5, write_slice) = if let Some((_, ref ddek)) = dst_upload_sse {
+    let (hi, lo, hex, raw_md5, write_slice) = if let Some((ref dattr, ref ddek)) = dst_upload_sse {
         let part_prefix = match crate::sse::random_bytes::<4>() {
             Ok(p) => p,
-            Err(e) => return Ok(internal_error_response(key, &format!("SSE-C init failed: {}", e))),
+            Err(e) => return Ok(internal_error_response(key, &format!("SSE init failed: {}", e))),
         };
         let (ct, _) = match crate::sse::encrypt_full(ddek, part_prefix, part_num, part_slice) {
             Ok(r) => r,
-            Err(e) => return Ok(internal_error_response(key, &format!("SSE-C encrypt failed: {}", e))),
+            Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
         };
-        let raw_md5 = crate::sse::ssec_part_etag(ddek, part_num, part_slice);
-        let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
-        let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
-        let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
+        let (hi, lo, hex, raw_md5) = if dattr.uses_opaque_etag() {
+            let raw_md5 = crate::sse::ssec_part_etag(ddek, part_num, part_slice);
+            let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
+            let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
+            let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
+            (hi, lo, hex, raw_md5)
+        } else {
+            compute_md5(part_slice)
+        };
         (hi, lo, hex, raw_md5, Bytes::from(ct))
     } else {
         let (hi, lo, hex, raw_md5) = compute_md5(part_slice);

@@ -185,6 +185,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "sim_joint_storage"
+path = "fuzz_targets/sim_joint_storage.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "bucket_policy"
 path = "fuzz_targets/bucket_policy.rs"
 test = false
@@ -205,5 +211,11 @@ doc = false
 [[bin]]
 name = "sse_payload"
 path = "fuzz_targets/sse_payload.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "authz"
+path = "fuzz_targets/authz.rs"
 test = false
 doc = false

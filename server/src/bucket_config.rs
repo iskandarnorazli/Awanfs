@@ -373,6 +373,25 @@ impl ValidatorRegistry {
                 ))
             }),
         );
+        reg.register(
+            ConfigKind::Encryption,
+            Arc::new(|bytes: &[u8]| {
+                let xml_str = std::str::from_utf8(bytes).map_err(|_| ConfigError::Rejected {
+                    status: 400,
+                    code: "MalformedXML",
+                    message: "Encryption configuration is not valid UTF-8".to_string(),
+                })?;
+                let cfg = crate::sse::parse_bucket_encryption_xml(xml_str).map_err(|e| ConfigError::Rejected {
+                    status: e.status,
+                    code: e.code,
+                    message: e.message.to_string(),
+                })?;
+                Ok(ParsedConfig::with_parsed(
+                    Bytes::copy_from_slice(bytes),
+                    Arc::new(cfg),
+                ))
+            }),
+        );
         reg
     }
 
@@ -498,6 +517,12 @@ impl BucketConfig {
             .and_then(|p| p.parsed.as_ref())
             .and_then(|a| a.downcast_ref::<crate::object_lock::LockConfiguration>())
             .copied()
+    }
+
+    pub fn encryption(&self) -> Option<&crate::sse::BucketEncryptionConfig> {
+        self.get(ConfigKind::Encryption)
+            .and_then(|p| p.parsed.as_ref())
+            .and_then(|a| a.downcast_ref::<crate::sse::BucketEncryptionConfig>())
     }
 }
 
@@ -1188,4 +1213,100 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
         return Ok(Vec::new());
     }
     crate::checksum::base64_decode(input).ok_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn sample_map(epoch: u32) -> BucketConfigMap {
+        let mut map = HashMap::new();
+        map.insert(
+            epoch,
+            Arc::new(BucketConfig::new(
+                epoch,
+                format!("bkt-{}", epoch),
+                Some(epoch as u64),
+                "root".to_string(),
+                String::new(),
+            )),
+        );
+        map
+    }
+
+    fn assert_map_whole(map: &BucketConfigMap) -> u32 {
+        assert_eq!(map.len(), 1);
+        let (&id, cfg) = map.iter().next().expect("non-empty bucket map");
+        assert_eq!(cfg.id, id);
+        assert_eq!(cfg.name, format!("bkt-{}", id));
+        assert_eq!(cfg.created_ns, Some(id as u64));
+        assert_eq!(cfg.owner, "root");
+        id
+    }
+
+    #[test]
+    fn swapped_snapshot_concurrent_load_and_swap_returns_live_whole_configs() {
+        let snap = Arc::new(SwappedSnapshot::new(sample_map(0)));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let s = Arc::clone(&snap);
+            let d = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut observed = 0usize;
+                let mut last_id = 0u32;
+                while !d.load(Ordering::Acquire) || observed < 16 {
+                    let guard = s.load();
+                    let id = assert_map_whole(&guard);
+                    assert!(id >= last_id, "reader observed stale snapshot {} < {}", id, last_id);
+                    last_id = id;
+                    observed += 1;
+                    if observed % 4 == 0 {
+                        std::thread::yield_now();
+                    }
+                    if d.load(Ordering::Acquire) && observed >= 16 {
+                        break;
+                    }
+                }
+                observed
+            }));
+        }
+
+        let iterations = 250u32;
+        for epoch in 1..=iterations {
+            snap.swap(sample_map(epoch));
+            if epoch % 3 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+
+        for r in readers {
+            let count = r.join().expect("reader thread panicked");
+            assert!(count >= 16);
+        }
+
+        let final_guard = snap.load();
+        assert_eq!(assert_map_whole(&final_guard), iterations);
+        assert_eq!(snap.readers[0].load(Ordering::Acquire), 0);
+        assert_eq!(snap.readers[1].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn swapped_snapshot_drop_while_reader_holds_loaded_arc() {
+        let reader_ref;
+        let latest_ref;
+        {
+            let snap = SwappedSnapshot::new(sample_map(1));
+            reader_ref = snap.load();
+            snap.swap(sample_map(2));
+            latest_ref = snap.load();
+            snap.swap(sample_map(3));
+            // Drop `snap` while `reader_ref` and `latest_ref` remain live.
+        }
+        assert_eq!(assert_map_whole(&reader_ref), 1);
+        assert_eq!(assert_map_whole(&latest_ref), 2);
+    }
 }

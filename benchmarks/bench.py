@@ -102,12 +102,33 @@ def report_path(now=None) -> str:
     return os.path.join(ROOT, "measurements", f"bench_{stamp}_{host}.md")
 
 
-def awanfs_only(server: str, runs: int, duration: float, out: str, cmd: str) -> int:
+def awanfs_only(
+    server: str,
+    runs: int,
+    duration: float,
+    out: str,
+    cmd: str,
+    driver: str = "auto",
+    warp_bin: "str | None" = None,
+) -> int:
+    resolved_driver = ratio_check.rwb.resolve_driver(driver, warp_bin=warp_bin)
     results = {name: [] for name in ratio_check.WORKLOADS}
     peaks = []
     for r in range(runs):
         print(f"run {r + 1}/{runs}: awanfs", flush=True)
-        mib_by_workload, peak = ratio_check.measure(lambda: ratio_check.start_awanfs(server), duration)
+        if resolved_driver == "warp":
+            ak = ratio_check.rwb.DEFAULT_WARP_ACCESS_KEY
+            sk = ratio_check.rwb.DEFAULT_WARP_SECRET_KEY
+            mib_by_workload, peak = ratio_check.measure(
+                lambda: ratio_check.start_awanfs(server, auth=(ak, sk)),
+                duration,
+                driver="warp",
+                warp_bin=warp_bin,
+                access_key=ak,
+                secret_key=sk,
+            )
+        else:
+            mib_by_workload, peak = ratio_check.measure(lambda: ratio_check.start_awanfs(server), duration)
         for name, mib in mib_by_workload.items():
             results[name].append(mib)
         if peak > 0:
@@ -135,6 +156,8 @@ def main(argv=None) -> int:
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--duration", type=float, default=3.0)
     ap.add_argument("--awanfs-only", action="store_true", help="skip MinIO; report AwanFS MiB/s only")
+    ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto")
+    ap.add_argument("--warp-bin", default=None)
     ap.add_argument("--output", help="report path (default measurements/bench_<date>_<host>.md)")
     a = ap.parse_args(argv)
     cmd = "python benchmarks/bench.py " + " ".join(argv if argv is not None else sys.argv[1:])
@@ -143,10 +166,18 @@ def main(argv=None) -> int:
 
     server = build_server()
     if a.awanfs_only:
-        return awanfs_only(server, a.runs, a.duration, out, cmd.strip())
+        warp_bin = ratio_check.rwb.find_warp_binary(a.warp_bin)
+        return awanfs_only(server, a.runs, a.duration, out, cmd.strip(), driver=a.driver, warp_bin=warp_bin)
     minio, mc = ensure_minio()
-    code = ratio_check.main(["--server-bin", server, "--minio-bin", minio, "--mc-bin", mc,
-                             "--runs", str(a.runs), "--duration", str(a.duration), "--report", out])
+    rc_args = [
+        "--server-bin", server, "--minio-bin", minio, "--mc-bin", mc,
+        "--runs", str(a.runs), "--duration", str(a.duration),
+        "--driver", a.driver,
+    ]
+    if a.warp_bin:
+        rc_args.extend(["--warp-bin", a.warp_bin])
+    rc_args.extend(["--report", out])
+    code = ratio_check.main(rc_args)
     if os.path.exists(out):
         with open(out, encoding="utf-8") as fh:
             body = fh.read()

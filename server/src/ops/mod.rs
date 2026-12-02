@@ -1,6 +1,7 @@
 pub mod acl;
 pub mod bucket;
 pub mod cors;
+pub mod encryption;
 pub mod lifecycle;
 pub mod lock;
 pub mod multipart;
@@ -93,6 +94,9 @@ pub enum Operation {
     GetPublicAccessBlock,
     PutPublicAccessBlock,
     DeletePublicAccessBlock,
+    GetBucketEncryption,
+    PutBucketEncryption,
+    DeleteBucketEncryption,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +145,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::DeleteBucket,
         name: "DeleteBucket",
         iam_action: Some("s3:DeleteBucket"),
-        acl_permission: Some(AclPermission::FullControl),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -172,7 +176,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::ListObjectVersions,
         name: "ListObjectVersions",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:ListBucketVersions"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -180,7 +184,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketLocation,
         name: "ListObjects",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketLocation"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -188,7 +192,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketVersioning,
         name: "GetBucketVersioning",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketVersioning"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -196,7 +200,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketVersioning,
         name: "PutBucketVersioning",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketVersioning"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -228,7 +232,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketCors,
         name: "GetBucketCors",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketCORS"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -236,7 +240,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketCors,
         name: "PutBucketCors",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketCORS"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -244,7 +248,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::DeleteBucketCors,
         name: "DeleteBucketCors",
-        iam_action: Some("s3:DeleteBucket"),
+        iam_action: Some("s3:PutBucketCORS"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -252,7 +256,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetBucketTagging,
         name: "GetBucketTagging",
-        iam_action: Some("s3:ListBucket"),
+        iam_action: Some("s3:GetBucketTagging"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -260,7 +264,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketTagging,
         name: "PutBucketTagging",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketTagging"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -268,7 +272,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::DeleteBucketTagging,
         name: "DeleteBucketTagging",
-        iam_action: Some("s3:DeleteBucket"),
+        iam_action: Some("s3:PutBucketTagging"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -333,7 +337,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::GetObjectAttributes,
         name: "GetObjectAttributes",
-        iam_action: Some("s3:GetObject"),
+        iam_action: Some("s3:GetObjectAttributes"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Object,
         requires_existing_bucket: true,
@@ -586,6 +590,30 @@ pub const OPS: &[OpSpec] = &[
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
+    OpSpec {
+        op: Operation::GetBucketEncryption,
+        name: "GetBucketEncryption",
+        iam_action: Some("s3:GetEncryptionConfiguration"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::PutBucketEncryption,
+        name: "PutBucketEncryption",
+        iam_action: Some("s3:PutEncryptionConfiguration"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::DeleteBucketEncryption,
+        name: "DeleteBucketEncryption",
+        iam_action: Some("s3:PutEncryptionConfiguration"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
 ];
 
 pub fn spec(op: Operation) -> &'static OpSpec {
@@ -619,10 +647,10 @@ const BUILT_SUBRESOURCES: &[&str] = &[
     "policyStatus",
     "ownershipControls",
     "publicAccessBlock",
+    "encryption",
 ];
 
 const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
-    "encryption",
     "website",
     "notification",
     "replication",
@@ -715,6 +743,9 @@ pub fn classify(
             (&Method::GET, ["publicAccessBlock"]) => Ok(Operation::GetPublicAccessBlock),
             (&Method::PUT, ["publicAccessBlock"]) => Ok(Operation::PutPublicAccessBlock),
             (&Method::DELETE, ["publicAccessBlock"]) => Ok(Operation::DeletePublicAccessBlock),
+            (&Method::GET, ["encryption"]) => Ok(Operation::GetBucketEncryption),
+            (&Method::PUT, ["encryption"]) => Ok(Operation::PutBucketEncryption),
+            (&Method::DELETE, ["encryption"]) => Ok(Operation::DeleteBucketEncryption),
             (&Method::OPTIONS, []) => Ok(Operation::CorsPreflight),
             (&Method::GET, ["location"]) => Ok(Operation::GetBucketLocation),
             (&Method::GET, ["uploads"]) => Ok(Operation::ListMultipartUploads),
@@ -1498,6 +1529,23 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         hdr("x-amz-acl").or(form_acl)
     };
 
+    let form_field = |k: &str| c.form.as_deref().and_then(|f| f.fields.get(k));
+    let pctx_sse = if c.op == Operation::PostObject {
+        form_field("x-amz-server-side-encryption")
+    } else {
+        hdr("x-amz-server-side-encryption")
+    };
+    let pctx_sse_kms = if c.op == Operation::PostObject {
+        form_field("x-amz-server-side-encryption-aws-kms-key-id")
+    } else {
+        hdr("x-amz-server-side-encryption-aws-kms-key-id")
+    };
+    let pctx_sse_c_alg = if c.op == Operation::PostObject {
+        form_field("x-amz-server-side-encryption-customer-algorithm")
+    } else {
+        hdr("x-amz-server-side-encryption-customer-algorithm")
+    };
+
     let pctx = crate::policy::PolicyRequestContext {
         acl: pctx_acl,
         grant_read: &grant_read,
@@ -1505,9 +1553,9 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         grant_read_acp: &grant_read_acp,
         grant_write_acp: &grant_write_acp,
         grant_full_control: &grant_full_control,
-        sse: hdr("x-amz-server-side-encryption"),
-        sse_kms_key_id: hdr("x-amz-server-side-encryption-aws-kms-key-id"),
-        sse_c_alg: hdr("x-amz-server-side-encryption-customer-algorithm"),
+        sse: pctx_sse,
+        sse_kms_key_id: pctx_sse_kms,
+        sse_c_alg: pctx_sse_c_alg,
         copy_source: copy_src_norm.as_deref(),
         metadata_directive: hdr("x-amz-metadata-directive"),
         tagging_directive: hdr("x-amz-tagging-directive"),
@@ -1941,8 +1989,42 @@ fn authorize_bypass_key(
     authorize_key_action(state, principal, iam, b_id, bucket_cfg, bucket, key, vid, source_ip, referer, true)
 }
 
+fn has_ssec_header(headers: &HeaderMap, form: Option<&post_object::PostForm>) -> bool {
+    const SSEC_HEADERS: &[&str] = &[
+        crate::sse::HDR_SSE_C_ALGO,
+        crate::sse::HDR_SSE_C_KEY,
+        crate::sse::HDR_SSE_C_KEY_MD5,
+        crate::sse::HDR_COPY_SSE_C_ALGO,
+        crate::sse::HDR_COPY_SSE_C_KEY,
+        crate::sse::HDR_COPY_SSE_C_KEY_MD5,
+    ];
+    if SSEC_HEADERS.iter().any(|name| headers.contains_key(*name)) {
+        return true;
+    }
+    form.is_some_and(|f| SSEC_HEADERS.iter().any(|name| f.fields.has(name)))
+}
+
 pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
     let c = &a.resolved.auth.classified;
+    if has_ssec_header(&c.parts.headers, c.form.as_deref()) {
+        let conn = c
+            .parts
+            .extensions
+            .get::<crate::reactor::ConnectionInfo>()
+            .copied()
+            .unwrap_or_default();
+        if !conn.tls && !conn.allow_ssec_over_http {
+            let mut resp = crate::s3_api::bad_request(
+                "InvalidRequest",
+                "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.",
+                c.parts.uri.path(),
+            );
+            if c.parts.method == Method::HEAD {
+                *resp.body_mut() = empty_body();
+            }
+            return Err(resp);
+        }
+    }
     if let Some(ref key) = c.key {
         let host_hdr = c.parts.headers.get(HOST).and_then(|v| v.to_str().ok());
         let invalid_utf8 = raw_s3_key(c.parts.uri.path(), host_hdr)
@@ -2162,6 +2244,9 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::GetPublicAccessBlock => policy::get_public_access_block(state, b_id.unwrap(), bucket).await,
         Operation::PutPublicAccessBlock => policy::put_public_access_block(state, b_id.unwrap(), bucket, &path, c.body).await,
         Operation::DeletePublicAccessBlock => policy::delete_public_access_block(state, b_id.unwrap(), bucket).await,
+        Operation::GetBucketEncryption => encryption::get_bucket_encryption(state, b_id.unwrap(), bucket).await,
+        Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, b_id.unwrap(), bucket, &path, c.body).await,
+        Operation::DeleteBucketEncryption => encryption::delete_bucket_encryption(state, b_id.unwrap(), bucket).await,
     }
 }
 
@@ -2230,6 +2315,9 @@ mod tests {
             (Operation::GetPublicAccessBlock, Method::GET, Some("bkt"), None, "publicAccessBlock", None),
             (Operation::PutPublicAccessBlock, Method::PUT, Some("bkt"), None, "publicAccessBlock", None),
             (Operation::DeletePublicAccessBlock, Method::DELETE, Some("bkt"), None, "publicAccessBlock", None),
+            (Operation::GetBucketEncryption, Method::GET, Some("bkt"), None, "encryption", None),
+            (Operation::PutBucketEncryption, Method::PUT, Some("bkt"), None, "encryption", None),
+            (Operation::DeleteBucketEncryption, Method::DELETE, Some("bkt"), None, "encryption", None),
         ]
     }
 
@@ -2252,27 +2340,6 @@ mod tests {
         assert_eq!(seen.len(), OPS.len(), "every OpSpec row must be covered by the table test");
         for s in OPS {
             assert!(seen.contains(&s.op), "missing {:?}", s.op);
-        }
-    }
-
-    #[test]
-    fn iam_requirements_parity_with_old_function() {
-        for (_, method, b, k, q, copy) in table_cases() {
-            let mut hdrs = HeaderMap::new();
-            if let Some(c) = copy {
-                hdrs.insert("x-amz-copy-source", c.parse().unwrap());
-            }
-            if method == Method::POST && b.is_some() && k.is_none() && q.is_empty() {
-                // PostObject (#119): its key is in the form, so the old path-based function has no row.
-                continue;
-            }
-            let op = classify(&method, b, k, q, &hdrs).unwrap();
-            if op == Operation::CorsPreflight {
-                continue;
-            }
-            let new_reqs = iam_requirements(op, b, k, copy);
-            let old_reqs = crate::iam::requirements(method.as_str(), b, k, q, copy);
-            assert_eq!(new_reqs, old_reqs, "parity mismatch for {:?} ({} ?{})", op, method, q);
         }
     }
 

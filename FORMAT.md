@@ -247,7 +247,7 @@ A tag number is never reused. 0x8000 and above are for tests.
 | Bytes | Field |
 |---|---|
 | 0 | `version: u8 = 1` |
-| 1 | `mode: u8` (`1 = SSE-C`; `2 = SSE-S3` reserved for PR 2; `3 = SSE-KMS` reserved for PR 3) |
+| 1 | `mode: u8` (`1 = SSE-C` 80B; `2 = SSE-S3` 76B; `3 = SSE-KMS` >= 80B variable length) |
 | 2 | `cipher: u8 = 1` (`AES-256-GCM`, 64 KiB plaintext chunks, `AWE1` framing) |
 | 3 | `flags: u8` (`bit 0 = multipart`; bits `1..7 = 0`) |
 | 4..8 | `nonce_prefix: [u8; 4]` (CSPRNG per single-part object; upload-level random prefix for multipart) |
@@ -255,6 +255,13 @@ A tag number is never reused. 0x8000 and above are for tests.
 | 16..32 | `key_md5: [u8; 16]` (mode 1: MD5 of the 32-byte SSE-C customer key for response echo) |
 | 32..48 | `key_salt: [u8; 16]` (mode 1: CSPRNG salt for HKDF-SHA256 DEK derivation and salted HMAC verifier) |
 | 48..80 | `verifier_mac: [u8; 32]` (mode 1: `HMAC-SHA256(key = customer_key, msg = "awanfs-sse-c-verifier-v1" \|\| key_salt)`) |
+| 16..28 | `wrap_nonce: [u8; 12]` (mode 2 & mode 3: CSPRNG AES-256-GCM nonce wrapping the per-object DEK) |
+| 28..76 | `wrapped_dek: [u8; 48]` (mode 2: `AES-256-GCM(key = master_key, nonce = wrap_nonce, aad = "awanfs-sse-s3-wrap-v1", plaintext = dek[32])`, 32B ciphertext + 16B tag) |
+| 28..76 | `wrapped_dek: [u8; 48]` (mode 3: `AES-256-GCM(key = kms_key[key_id], nonce = wrap_nonce, aad = "awanfs-sse-kms-wrap-v1" \|\| key_id_len[2 LE] \|\| key_id \|\| ctx_len[2 LE] \|\| ctx_json, plaintext = dek[32])`) |
+| 76..78 | `key_id_len: u16` LE (mode 3, `1..=2048`) |
+| 78..(78+K) | `key_id_utf8` (mode 3, `K = key_id_len`) |
+| (78+K)..(80+K) | `ctx_len: u16` LE (mode 3, `0..=8192`) |
+| (80+K)..(80+K+C) | `ctx_json_utf8` (mode 3, `C = ctx_len`, sorted canonical JSON or empty) |
 
 ## Attribute update needle (flag 0x200, format 3, #203)
 

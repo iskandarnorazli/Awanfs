@@ -223,7 +223,7 @@ mint = [
 [[feature]]
 id = "encryption"
 name = "Server-side encryption (SSE-C, SSE-S3, SSE-KMS, bucket default encryption)"
-status = "partial"
+status = "done"
 issue = "#121"
 area = "encryption"
 design_section = "8.2"
@@ -270,10 +270,29 @@ server_tests = [
   "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request",
   "server/tests/sse_c_proptest.rs::decrypt_encrypt_roundtrip_and_arbitrary_ranges",
   "server/tests/sse_c_proptest.rs::bit_flip_truncation_and_chunk_swap_always_fail",
+  "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
+  "server/tests/sse_s3_test.rs::bucket_encryption_put_get_delete_validation_and_restart",
+  "server/tests/sse_s3_test.rs::sse_s3_explicit_and_default_single_part_roundtrip_etag_and_ranges",
+  "server/tests/sse_s3_test.rs::sse_s3_plaintext_never_on_disk_or_logs_and_wrong_master_key_refused",
+  "server/tests/sse_s3_test.rs::sse_s3_multipart_explicit_default_and_fsm_refusals",
+  "server/tests/sse_s3_test.rs::sse_s3_copy_and_upload_part_copy_matrix_including_streamed_and_self_copy",
+  "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request",
+  "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
+  "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
+  "server/tests/sse_kms_test.rs::sse_kms_explicit_default_and_context_roundtrip_opaque_etag_and_ranges",
+  "server/tests/sse_kms_test.rs::sse_kms_plaintext_and_keys_never_on_disk_tampered_context_or_missing_key_fails_closed",
+  "server/tests/sse_kms_test.rs::sse_kms_multipart_explicit_default_key_headers_and_fsm_refusals",
+  "server/tests/sse_kms_test.rs::sse_kms_copy_and_upload_part_copy_matrix_including_key_rotation_and_streamed",
+  "server/tests/sse_kms_test.rs::test_sse_kms_post_object_authenticated_request",
+  "server/tests/sse_kms_test.rs::test_sse_kms_default_post_object_authenticated_request",
+  "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
 ]
 
 [feature.ported]
 "test_s3::test_encryption_sse_c_post_object_authenticated_request" = "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request"
+"test_s3::test_sse_s3_default_post_object_authenticated_request" = "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request"
+"test_s3::test_sse_kms_post_object_authenticated_request" = "server/tests/sse_kms_test.rs::test_sse_kms_post_object_authenticated_request"
+"test_s3::test_sse_kms_default_post_object_authenticated_request" = "server/tests/sse_kms_test.rs::test_sse_kms_default_post_object_authenticated_request"
 
 [[feature]]
 id = "lifecycle"
@@ -1723,7 +1742,7 @@ name = "Crash durability, restart recovery, and volume persistence"
 status = "done"
 gaps = { ceph = "not needed: the suites never restart the server; restart is checked by the TLA+ model, its Rust replays and the restart tests" }
 issue = "#29"
-fuzz = ["sim_storage"]
+fuzz = ["sim_storage", "sim_joint_storage"]
 operations = ["Server restart recovery", "Durability modes (group, strict, fast)"]
 server_tests = [
   "server/tests/durability_test.rs::group_mode_covers_a_batch_of_writes_with_one_sync_of_volume_and_journal",
@@ -1859,9 +1878,9 @@ server_tests = [
 id = "compaction"
 name = "Volume compaction, auto-compaction, and I/O throttling"
 status = "done"
-gaps = { fuzz = "#407" }
 issue = "#14"
 user_visible = false
+fuzz = ["sim_storage", "sim_joint_storage"]
 server_tests = [
   "server/tests/compactor_test.rs::test_online_compaction_reclaims_dead_space",
   "server/tests/compaction_safety_test.rs::compacting_the_oldest_of_several_volumes_keeps_every_object_and_every_delete",
@@ -2027,7 +2046,7 @@ server_tests = [
   "server/tests/index_full_test.rs::versioned_err_capacity_rejects_without_mutating_versions_or_uploads",
   "server/tests/index_full_test.rs::versioned_complete_retry_and_midstream_delete_at_capacity_leave_no_object",
 ]
-fuzz = ["meta_segment"]
+fuzz = ["meta_segment", "sim_joint_storage"]
 
 [[feature]]
 id = "volume-format"
@@ -2524,3 +2543,53 @@ default = "BucketOwnerEnforced"
 feature = "acl-ownership"
 what = "default ObjectOwnership for newly created buckets without x-amz-object-ownership (BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter)"
 test = ["server/tests/access_control_test.rs::cli_default_bucket_ownership_flag_accepts_valid_and_rejects_invalid"]
+
+[[setting]]
+id = "max-connections"
+flags = ["--max-connections"]
+env = ["AWANFS_MAX_CONNECTIONS"]
+default = "0"
+feature = "server"
+what = "cap on open client connections (0 = no limit)"
+test = [
+  "server/tests/reactor_hardening_test.rs::max_connections_two_holds_third_until_one_closes",
+  "server/tests/reactor_hardening_test.rs::max_connections_failed_tls_handshakes_do_not_leak_permits",
+  "server/tests/reactor_hardening_test.rs::max_connections_zero_allows_fifty_idle_connections",
+]
+
+[[setting]]
+id = "allow-ssec-over-http"
+flags = ["--allow-ssec-over-http"]
+env = ["AWANFS_ALLOW_SSEC_OVER_HTTP"]
+default = "off"
+feature = "encryption"
+what = "allow SSE-C customer-provided key headers over plain HTTP (for a TLS-terminating proxy or conformance suites)"
+test = [
+  "server/tests/sse_c_test.rs::ssec_over_plain_http_is_refused_by_default",
+  "server/tests/sse_c_test.rs::ssec_over_plain_http_works_when_explicitly_allowed",
+  "server/tests/sse_c_test.rs::ssec_over_tls_works_without_plain_http_switch",
+]
+
+[[setting]]
+id = "sse-master-key-file"
+flags = ["--sse-master-key-file"]
+env = ["AWANFS_SSE_MASTER_KEY_FILE"]
+default = "none"
+feature = "encryption"
+what = "path to a 256-bit local master key (64 hex chars or 32-byte raw/base64) for SSE-S3 DEK wrapping; without it SSE-S3 returns 501 NotImplemented"
+test = [
+  "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
+  "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
+]
+
+[[setting]]
+id = "sse-kms-keys-file"
+flags = ["--sse-kms-keys-file"]
+env = ["AWANFS_SSE_KMS_KEYS_FILE"]
+default = "none"
+feature = "encryption"
+what = "path to a TOML [keys] file mapping KMS key IDs to 256-bit keys (64 hex chars or 32-byte base64) for SSE-KMS DEK wrapping; without it SSE-KMS returns 501 NotImplemented"
+test = [
+  "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
+  "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
+]

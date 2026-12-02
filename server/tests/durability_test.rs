@@ -152,3 +152,123 @@ fn an_unknown_mode_stops_the_binary() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// #538, #542: the writer that ran a failed sync gets the error, and the write is never
+/// reported durable afterwards: the volume is poisoned (owner decision on #542).
+#[test]
+fn a_failed_group_sync_is_reported_and_poisons_the_volume() {
+    let vm = volume("failed_sync", Durability::Group);
+    let seq = vm.write_needle(1, "k", b"payload", 1, 0, 0).unwrap().seq;
+    vm.fail_next_sync();
+    assert!(vm.make_durable(seq).is_err(), "the writer that ran the failed sync gets the error");
+    assert_eq!(syncs(&vm), 0, "the failed sync counted no disk sync");
+    assert!(vm.make_durable(seq).is_err(), "asking again is not answered with durable");
+    assert_eq!(syncs(&vm), 0, "and runs no new sync");
+    assert_eq!(vm.phase(), s3_server::fsm::VolumePhase::Poisoned);
+}
+
+mod during_a_sync {
+    use s3_server::clock::{Clock, SystemClock};
+    use s3_server::fsm::VolumePhase;
+    use s3_server::sim::{CrashMode, SimFault, SimFs, SimOp, SimRng};
+    use s3_server::{Durability, VolumeError, VolumeManager};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    fn keys(vm: &VolumeManager<SimFs>) -> Vec<String> {
+        let mut out = Vec::new();
+        vm.recover_needles(|_, key, _, _, _, _, _, _| out.push(key)).unwrap();
+        out.sort();
+        out
+    }
+
+    /// #538: a sync covers only the writes that finished before it started. A write that lands
+    /// after the volume's sync took its snapshot is not marked durable by that sync: it gets
+    /// a sync of its own, and both writes survive a crash that drops everything unsynced.
+    /// (Reading the last write number after the sync instead of before marks it durable, and
+    /// the crash loses it.)
+    #[test]
+    fn a_write_that_lands_during_a_sync_is_not_marked_durable_by_it() {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let dir = Path::new("sim/during_sync");
+        let fs = SimFs::new();
+        let vm = Arc::new(VolumeManager::open_with(&fs, dir, 1, false, Arc::clone(&clock)).unwrap());
+        vm.set_durability(Durability::Group);
+        let a = vm.write_needle(1, "a", b"first", 1, 0, 0).unwrap().seq;
+        let data = fs.file(&dir.join("volume_0001.dat")).unwrap();
+        let late = Arc::new(Mutex::new(None));
+        {
+            let vm = Arc::clone(&vm);
+            let late = Arc::clone(&late);
+            data.after_next_sync(Box::new(move || {
+                *late.lock().unwrap() = Some(vm.write_needle(1, "b", b"second", 1, 0, 0).unwrap().seq);
+            }));
+        }
+        vm.make_durable(a).unwrap();
+        let b = late.lock().unwrap().expect("the write ran during the sync");
+        let before = data.calls(SimOp::Sync);
+        vm.make_durable(b).unwrap();
+        assert_eq!(data.calls(SimOp::Sync), before + 1, "b landed after the sync's snapshot, so it needs its own sync");
+        let after = fs.crashed(CrashMode::DropUnsynced, &mut SimRng::new(7));
+        let reopened = VolumeManager::open_with(&after, dir, 1, false, clock).unwrap();
+        assert_eq!(keys(&reopened), vec!["a", "b"], "every acknowledged write survives");
+    }
+
+    fn sim_volume(dir: &Path, fs: &SimFs, mode: Durability) -> Arc<VolumeManager<SimFs>> {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let vm = Arc::new(VolumeManager::open_with(fs, dir, 1, false, clock).unwrap());
+        vm.set_durability(mode);
+        vm
+    }
+
+    fn reopened_keys(fs: &SimFs, dir: &Path) -> Vec<String> {
+        let after = fs.crashed(CrashMode::DropUnsynced, &mut SimRng::new(3));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        keys(&VolumeManager::open_with(&after, dir, 1, false, clock).unwrap())
+    }
+
+    /// #542 (owner decision: poison the volume). A sync fails and loses the writes it was
+    /// syncing, as a failed `fsync` on Linux may; a later sync then succeeds without them.
+    /// No writer may be told such a write is durable: before #542 the second `make_durable`
+    /// ran a new sync, it succeeded, and the write was acknowledged and then lost in a crash.
+    #[test]
+    fn after_a_failed_sync_no_writer_is_told_its_write_is_durable() {
+        for mode in [Durability::Group, Durability::Strict] {
+            let dir = Path::new("sim/poison");
+            let fs = SimFs::new();
+            let vm = sim_volume(dir, &fs, mode);
+            let durable = vm.write_needle(1, "before", b"synced first", 1, 0, 0).unwrap().seq;
+            vm.make_durable(durable).unwrap();
+            let lost = vm.write_needle(1, "lost", b"in the failed sync", 1, 0, 0).unwrap().seq;
+            let data = fs.file(&dir.join("volume_0001.dat")).unwrap();
+            data.lose_writes_on_next_failed_sync();
+            data.arm(SimOp::Sync, SimFault::Eio);
+            assert!(vm.make_durable(lost).is_err(), "{:?}: the writer whose sync failed gets the error", mode);
+            assert!(vm.make_durable(lost).is_err(), "{:?}: asking again is not answered with durable", mode);
+            vm.make_durable(durable).expect("a write durable before the failure stays durable");
+            assert_eq!(vm.phase(), VolumePhase::Poisoned, "{:?}", mode);
+            assert!(
+                matches!(vm.write_needle(1, "after", b"x", 1, 0, 0), Err(VolumeError::VolumeFull { .. })),
+                "{:?}: no new write lands in a poisoned volume",
+                mode
+            );
+            assert!(vm.sync_now().is_err(), "{:?}: a sync of a poisoned volume still reports the failure", mode);
+            assert_eq!(reopened_keys(&fs, dir), vec!["before"], "{:?}: only the acknowledged write survives", mode);
+        }
+    }
+
+    /// #542: in `fast` mode the flusher's failed sync poisons the volume too, so no new write
+    /// lands where a later flush could not make it durable.
+    #[test]
+    fn a_failed_flush_in_fast_mode_poisons_the_volume() {
+        let dir = Path::new("sim/poison_fast");
+        let fs = SimFs::new();
+        let vm = sim_volume(dir, &fs, Durability::Fast);
+        vm.write_needle(1, "a", b"one", 1, 0, 0).unwrap();
+        fs.file(&dir.join("volume_0001.dat")).unwrap().arm(SimOp::Sync, SimFault::Eio);
+        assert!(vm.flush_if_dirty().is_err());
+        assert_eq!(vm.phase(), VolumePhase::Poisoned);
+        assert!(matches!(vm.write_needle(1, "b", b"two", 1, 0, 0), Err(VolumeError::VolumeFull { .. })));
+        assert_eq!(vm.flush_if_dirty().unwrap(), false, "the flusher stops syncing a poisoned volume");
+    }
+}

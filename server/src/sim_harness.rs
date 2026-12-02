@@ -10,7 +10,7 @@ use crate::ffi_bridge::{AWAN_FLAG_ACTIVE, AWAN_FLAG_MULTIPART, AWAN_FLAG_TOMBSTO
 use crate::multipart::{decode_extents_manifest, encode_extents_manifest, PartExtent};
 use crate::s3_api::{StreamTicket, StreamsInFlight};
 use crate::sim::{CrashMode, FaultPoint, FaultTracker, SimFault, SimFs, SimOp, SimRng};
-use crate::sim_gen::{SimFileKind, SimOperation, StorageOp};
+use crate::sim_gen::{generate_storage_unguided, SimFileKind, SimOperation, StorageOp};
 use crate::sim_model::{Outcome, SimModel, Survives};
 use crate::vfile::{FileKind, VolFile, VolFs};
 use crate::volume::{
@@ -304,6 +304,37 @@ pub fn run_fuzz_input_with_tracker(
 ) -> Result<(u64, Vec<u8>), String> {
     let decoded = decode_fuzz_input(data);
     run_ops(decoded.seed, decoded.max_span, &decoded.ops, global_tracker)
+}
+
+/// Routes libFuzzer bytes 80% through structured op-stream decoding and 20% through
+/// [`generate_storage_unguided`] (`data[0] % 5 == 0` -> unguided).
+pub fn run_fuzz_input_routed(
+    data: &[u8],
+    global_tracker: Option<&FaultTracker>,
+) -> Result<(u64, Vec<u8>), String> {
+    if !data.is_empty() && data[0] % 5 == 0 {
+        let seed = xxh3_64(data);
+        let op_count = ((seed % FUZZ_MAX_OPS as u64) as usize).max(1);
+        let max_span = FUZZ_SPANS[((seed >> 8) as usize) % FUZZ_SPANS.len()];
+        let mut ops = generate_storage_unguided(seed, op_count);
+        for op in &mut ops {
+            match op {
+                StorageOp::Basic(SimOperation::Put { len, .. })
+                | StorageOp::StreamStart { len, .. } => {
+                    *len = (*len).min(FUZZ_MAX_PAYLOAD);
+                }
+                StorageOp::MultipartPut { parts, .. } => {
+                    for (plen, _) in parts.iter_mut() {
+                        *plen = (*plen).clamp(1, FUZZ_MAX_PART_LEN);
+                    }
+                }
+                _ => {}
+            }
+        }
+        run_ops(seed, max_span, &ops, global_tracker)
+    } else {
+        run_fuzz_input_with_tracker(data, global_tracker)
+    }
 }
 
 fn key_name(key: u8) -> String {
@@ -1273,13 +1304,23 @@ impl SimStorageHarness {
     }
 }
 
-/// Runs a `StorageOp` sequence deterministically against `VolumeManager<SimFs>` and `SimModel`.
-pub fn run_ops(
+/// Summary of a deterministic `VolumeManager<SimFs>` simulation run.
+#[derive(Clone, Debug)]
+pub struct RunSummary {
+    pub trace_hash: u64,
+    pub trace: Vec<u8>,
+    pub state_bucket: u64,
+    pub fault_mask: u64,
+}
+
+/// Runs a `StorageOp` sequence deterministically against `VolumeManager<SimFs>` and `SimModel`,
+/// returning its trace hash, trace bytes, and a compact state bucket for guided corpus scoring.
+pub fn run_ops_with_summary(
     seed: u64,
     max_span: u64,
     ops: &[StorageOp],
     global_tracker: Option<&FaultTracker>,
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<RunSummary, String> {
     let trace_on = std::env::var("AWAN_SIM_TRACE").ok().as_deref() == Some("1");
     let mut harness = SimStorageHarness::new(seed, max_span)?;
     for (idx, op) in ops.iter().enumerate() {
@@ -1290,11 +1331,53 @@ pub fn run_ops(
             return Err(format!("step {} ({:?}): {}", idx, op, err));
         }
     }
+    let tracker = harness.tracker();
     if let Some(gt) = global_tracker {
-        gt.merge(&harness.tracker());
+        gt.merge(&tracker);
     }
-    let hash = xxh3_64(&harness.trace);
-    Ok((hash, harness.trace))
+    let trace_hash = xxh3_64(&harness.trace);
+    let vol_b = (harness.volumes.len().min(3)) as u64;
+    let live_b = match harness.live.len() {
+        0 => 0u64,
+        1..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    };
+    let inflight_b = (harness.in_flight.len().min(3)) as u64;
+    let mut flags = 0u64;
+    if tracker.count(crate::sim::FaultPoint::VolumeRollover) > 0 {
+        flags |= 1 << 0;
+    }
+    if tracker.count(crate::sim::FaultPoint::StreamRelocated) > 0 {
+        flags |= 1 << 1;
+    }
+    if tracker.count(crate::sim::FaultPoint::StreamAbandonedGap) > 0 {
+        flags |= 1 << 2;
+    }
+    if tracker.count(crate::sim::FaultPoint::CompactionMovedLive) > 0 {
+        flags |= 1 << 3;
+    }
+    if tracker.count(crate::sim::FaultPoint::MultipartManifestRecovered) > 0 {
+        flags |= 1 << 4;
+    }
+    let state_bucket = vol_b | (live_b << 2) | (inflight_b << 4) | (flags << 6);
+    Ok(RunSummary {
+        trace_hash,
+        trace: harness.trace,
+        state_bucket,
+        fault_mask: tracker.mask(),
+    })
+}
+
+/// Runs a `StorageOp` sequence deterministically against `VolumeManager<SimFs>` and `SimModel`.
+pub fn run_ops(
+    seed: u64,
+    max_span: u64,
+    ops: &[StorageOp],
+    global_tracker: Option<&FaultTracker>,
+) -> Result<(u64, Vec<u8>), String> {
+    let summary = run_ops_with_summary(seed, max_span, ops, global_tracker)?;
+    Ok((summary.trace_hash, summary.trace))
 }
 
 #[cfg(test)]
@@ -1469,5 +1552,40 @@ mod tests {
                 panic!("fuzz smoke case {} (len {}) failed: {}", case, len, err);
             }
         }
+    }
+
+    #[test]
+    fn fuzz_routed_splits_80_guided_20_unguided_deterministically() {
+        let guided = std::fs::read(corpus_dir().join("184_replay")).expect("184_replay");
+        assert_ne!(guided[0] % 5, 0);
+        assert_eq!(
+            run_fuzz_input_routed(&guided, None).unwrap(),
+            run_fuzz_input(&guided).unwrap(),
+        );
+
+        let unguided = vec![0u8, 12, 34, 56, 78, 90, 11];
+        assert_eq!(unguided[0] % 5, 0);
+        let seed = xxh3_64(&unguided);
+        let op_count = ((seed % FUZZ_MAX_OPS as u64) as usize).max(1);
+        let max_span = FUZZ_SPANS[((seed >> 8) as usize) % FUZZ_SPANS.len()];
+        let mut expected_ops = generate_storage_unguided(seed, op_count);
+        for op in &mut expected_ops {
+            match op {
+                StorageOp::Basic(SimOperation::Put { len, .. })
+                | StorageOp::StreamStart { len, .. } => {
+                    *len = (*len).min(FUZZ_MAX_PAYLOAD);
+                }
+                StorageOp::MultipartPut { parts, .. } => {
+                    for (plen, _) in parts.iter_mut() {
+                        *plen = (*plen).clamp(1, FUZZ_MAX_PART_LEN);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            run_fuzz_input_routed(&unguided, None).unwrap(),
+            run_ops(seed, max_span, &expected_ops, None).unwrap(),
+        );
     }
 }

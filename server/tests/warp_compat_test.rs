@@ -188,8 +188,8 @@ async fn warp_prepare_and_cleanup_trailing_slash_requests_succeed_without_weaken
     let body = res.text().await.unwrap();
     assert!(body.contains("<DeleteResult"), "expected DeleteResult XML, got: {}", body);
 
-    // 8. object-lock (#120), policy, and acl (#122) are now implemented; unimplemented
-    // sub-resources like encryption still answer 501 NotImplemented (Decision 61).
+    // 8. object-lock (#120), policy, acl (#122), and encryption (#121) are now implemented; unimplemented
+    // sub-resources like website still answer 501 NotImplemented (Decision 61).
     let lock_res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?object-lock=", b"")
         .send()
         .await
@@ -218,13 +218,25 @@ async fn warp_prepare_and_cleanup_trailing_slash_requests_succeed_without_weaken
     let acl_body = acl_res.text().await.unwrap();
     assert!(acl_body.contains("<AccessControlPolicy"), "expected AccessControlPolicy, got: {}", acl_body);
 
-    let res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?encryption=", b"")
+    let enc_res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?encryption=", b"")
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "expected 501 for /warp-benchmark-bucket/?encryption=");
+    assert_eq!(enc_res.status(), StatusCode::NOT_FOUND, "expected 404 for /warp-benchmark-bucket/?encryption=");
+    let enc_body = enc_res.text().await.unwrap();
+    assert!(
+        enc_body.contains("<Code>ServerSideEncryptionConfigurationNotFoundError</Code>"),
+        "expected ServerSideEncryptionConfigurationNotFoundError, got: {}",
+        enc_body
+    );
+
+    let res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?website=", b"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "expected 501 for /warp-benchmark-bucket/?website=");
     let body = res.text().await.unwrap();
-    assert!(body.contains("<Code>NotImplemented</Code>"), "expected NotImplemented for /warp-benchmark-bucket/?encryption=, got: {}", body);
+    assert!(body.contains("<Code>NotImplemented</Code>"), "expected NotImplemented for /warp-benchmark-bucket/?website=, got: {}", body);
 
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

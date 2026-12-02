@@ -284,6 +284,65 @@ impl FaultPoint {
             (FileKind::Segment, _, _) => None,
         }
     }
+
+    /// Stable bit index (`0..53`) for compact `u64` novelty masks in `GuidedCorpus`.
+    pub const fn bit_index(self) -> usize {
+        match self {
+            FaultPoint::DataWriteEio => 0,
+            FaultPoint::DataWriteNoSpace => 1,
+            FaultPoint::DataReadEio => 2,
+            FaultPoint::DataReadNoSpace => 3,
+            FaultPoint::DataSetLenEio => 4,
+            FaultPoint::DataSetLenNoSpace => 5,
+            FaultPoint::DataSyncEio => 6,
+            FaultPoint::DataSyncNoSpace => 7,
+            FaultPoint::JournalWriteEio => 8,
+            FaultPoint::JournalWriteNoSpace => 9,
+            FaultPoint::JournalReadEio => 10,
+            FaultPoint::JournalReadNoSpace => 11,
+            FaultPoint::JournalSetLenEio => 12,
+            FaultPoint::JournalSetLenNoSpace => 13,
+            FaultPoint::JournalSyncEio => 14,
+            FaultPoint::JournalSyncNoSpace => 15,
+            FaultPoint::CrashDropUnsynced => 16,
+            FaultPoint::CrashSeededPrefix => 17,
+            FaultPoint::CrashTornWrite => 18,
+            FaultPoint::CrashTorn4kBlock => 19,
+            FaultPoint::CrashBeforeSync => 20,
+            FaultPoint::CrashAfterSync => 21,
+            FaultPoint::LateFailJournalAfterRecord => 22,
+            FaultPoint::LateFailSyncAfterRecord => 23,
+            FaultPoint::StreamRelocated => 24,
+            FaultPoint::StreamLateFailNoRelocate => 25,
+            FaultPoint::StreamAbandonedGap => 26,
+            FaultPoint::CompactionMovedLive => 27,
+            FaultPoint::CompactionBusyInFlight => 28,
+            FaultPoint::MultipartManifestRecovered => 29,
+            FaultPoint::VolumeRollover => 30,
+            FaultPoint::JournalRetryFlushed => 31,
+            FaultPoint::SegmentWriteEio => 32,
+            FaultPoint::SegmentWriteNoSpace => 33,
+            FaultPoint::SegmentReadEio => 34,
+            FaultPoint::SegmentReadNoSpace => 35,
+            FaultPoint::SegmentSetLenEio => 36,
+            FaultPoint::SegmentSetLenNoSpace => 37,
+            FaultPoint::SegmentSyncEio => 38,
+            FaultPoint::SegmentSyncNoSpace => 39,
+            FaultPoint::ManifestWriteEio => 40,
+            FaultPoint::ManifestWriteNoSpace => 41,
+            FaultPoint::ManifestReadEio => 42,
+            FaultPoint::ManifestReadNoSpace => 43,
+            FaultPoint::ManifestSetLenEio => 44,
+            FaultPoint::ManifestSetLenNoSpace => 45,
+            FaultPoint::ManifestSyncEio => 46,
+            FaultPoint::ManifestSyncNoSpace => 47,
+            FaultPoint::MetaFlushCommitted => 48,
+            FaultPoint::MetaManifestSlotSwitch => 49,
+            FaultPoint::MetaCompactL0ToL1 => 50,
+            FaultPoint::MetaCompactDeeperLevel => 51,
+            FaultPoint::MetaManifestTornFallback => 52,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +432,17 @@ impl FaultTracker {
         let counts = self.counts.lock();
         required.iter().copied().filter(|fp| counts.get(fp).copied().unwrap_or(0) == 0).collect()
     }
+
+    pub fn mask(&self) -> u64 {
+        let counts = self.counts.lock();
+        let mut mask = 0u64;
+        for (&fp, &count) in counts.iter() {
+            if count > 0 {
+                mask |= 1u64 << fp.bit_index();
+            }
+        }
+        mask
+    }
 }
 
 /// Summary of what a simulated crash dropped or tore.
@@ -426,6 +496,11 @@ struct SimState {
     bytes_read: u64,
     /// How many times `clone_range_from` ran on this file (#524).
     clone_calls: u64,
+    /// The next sync that fails also loses the writes it was syncing (#542).
+    lose_on_failed_sync: bool,
+    /// Some writes were lost by a failed sync: reads still see them, but no later sync
+    /// writes them, as after a failed `fsync` on Linux.
+    diverged: bool,
     /// Total bytes succeeded on clone calls (#524).
     bytes_cloned: u64,
 }
@@ -446,6 +521,8 @@ impl Default for SimState {
             bytes_read: 0,
             clone_calls: 0,
             bytes_cloned: 0,
+            lose_on_failed_sync: false,
+            diverged: false,
         }
     }
 }
@@ -475,6 +552,18 @@ impl SimState {
 #[derive(Debug, Default)]
 pub struct SimFile {
     state: Mutex<SimState>,
+    after_sync: AfterSync,
+}
+
+/// Callbacks run once, by the next successful `sync_data`, after the sync took its snapshot
+/// and released the file: a test uses one to make a write land while a sync is in progress.
+#[derive(Default)]
+struct AfterSync(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for AfterSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AfterSync({})", self.0.lock().len())
+    }
 }
 
 /// How a crash treats the writes that were not synced.
@@ -493,7 +582,7 @@ impl SimFile {
     }
 
     fn new_with(role: SimFileRole, tracker: Option<Arc<FaultTracker>>) -> Self {
-        SimFile { state: Mutex::new(SimState { role, tracker, ..Default::default() }) }
+        SimFile { state: Mutex::new(SimState { role, tracker, ..Default::default() }), after_sync: AfterSync::default() }
     }
 
     fn with_bytes(bytes: Vec<u8>, role: SimFileRole, tracker: Option<Arc<FaultTracker>>) -> Self {
@@ -505,6 +594,7 @@ impl SimFile {
                 durable: bytes,
                 ..Default::default()
             }),
+            after_sync: AfterSync::default(),
         }
     }
 
@@ -516,6 +606,18 @@ impl SimFile {
     /// Arms an `io::ErrorKind` on the next `clone_range_from` call (FIFO) (#524).
     pub fn arm_clone_error(&self, kind: io::ErrorKind) {
         self.state.lock().clone_errors.push(kind);
+    }
+
+    /// The next armed sync fault also loses the writes that sync was making durable: they
+    /// stay readable, and no later sync writes them (the page cache after a failed `fsync`
+    /// on Linux, #542).
+    pub fn lose_writes_on_next_failed_sync(&self) {
+        self.state.lock().lose_on_failed_sync = true;
+    }
+
+    /// Runs `f` once, right after the next successful `sync_data` of this file.
+    pub fn after_next_sync(&self, f: Box<dyn FnOnce() + Send>) {
+        self.after_sync.0.lock().push(f);
     }
 
     /// Arms `fault` on the next run of `op` (several arms fire in order).
@@ -644,10 +746,30 @@ impl VolFile for SimFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        let mut st = self.state.lock();
-        st.check(SimOp::Sync)?;
-        st.durable = st.current.clone();
-        st.pending.clear();
+        {
+            let mut st = self.state.lock();
+            if let Err(e) = st.check(SimOp::Sync) {
+                if st.lose_on_failed_sync {
+                    st.lose_on_failed_sync = false;
+                    st.pending.clear();
+                    st.diverged = true;
+                }
+                return Err(e);
+            }
+            if st.diverged {
+                let pending = std::mem::take(&mut st.pending);
+                for op in &pending {
+                    apply(&mut st.durable, op);
+                }
+            } else {
+                st.durable = st.current.clone();
+                st.pending.clear();
+            }
+        }
+        let hooks = std::mem::take(&mut *self.after_sync.0.lock());
+        for f in hooks {
+            f();
+        }
         Ok(())
     }
 
@@ -873,6 +995,7 @@ impl VolFs for SimFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     const S: usize = 4096;
 
@@ -1040,5 +1163,25 @@ mod tests {
         assert_eq!(fs.total_bytes_written(|p| p.extension().is_some_and(|e| e == "seg")), 64);
         assert_eq!(fs.total_bytes_read(|p| p.extension().is_some_and(|e| e == "seg")), 32);
         assert_eq!(fs.total_calls(SimOp::Write, |_| true), 2);
+    }
+
+    #[test]
+    fn fault_point_bit_index_unique_and_tracker_mask() {
+        let mut seen = BTreeSet::new();
+        for &fp in FaultPoint::ALL.iter().chain(FaultPoint::JOINT_ALL.iter()) {
+            let idx = fp.bit_index();
+            assert!(idx < 64, "bit index {} out of u64 range for {:?}", idx, fp);
+            seen.insert(idx);
+        }
+        assert_eq!(seen.len(), 53, "all 53 FaultPoint variants must have unique bit indices");
+
+        let tracker = FaultTracker::new();
+        assert_eq!(tracker.mask(), 0);
+        tracker.record(FaultPoint::DataWriteEio);
+        tracker.record(FaultPoint::MetaManifestTornFallback);
+        let m = tracker.mask();
+        assert_eq!(m.count_ones(), 2);
+        assert_ne!(m & (1u64 << FaultPoint::DataWriteEio.bit_index()), 0);
+        assert_ne!(m & (1u64 << FaultPoint::MetaManifestTornFallback.bit_index()), 0);
     }
 }

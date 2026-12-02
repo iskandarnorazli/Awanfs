@@ -952,7 +952,12 @@ fn version_get_response(
     } else {
         None
     };
-    let sse_dek = match crate::sse::authorize_read_ssec(stored_sse.as_ref(), read_sse.as_ref()) {
+    let sse_dek = match crate::sse::authorize_read_sse(
+        stored_sse.as_ref(),
+        read_sse.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
         Ok(d) => d,
         Err(e) => return sse_error_response(e, key, head),
     };
@@ -1253,7 +1258,7 @@ pub async fn copy_object(
     bucket_owner: &str,
     iam: Option<&crate::iam::Iam>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let dst_sse_key = match crate::sse::parse_write_sse_headers(headers) {
+    let dst_sse_req = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1372,7 +1377,12 @@ pub async fn copy_object(
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
-    let src_dek = match crate::sse::authorize_read_ssec(src_sse.as_ref(), src_sse_key.as_ref()) {
+    let src_dek = match crate::sse::authorize_read_sse(
+        src_sse.as_ref(),
+        src_sse_key.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1391,7 +1401,19 @@ pub async fn copy_object(
         Some(v) if v.eq_ignore_ascii_case("REPLACE") => true,
         Some(_) => return Ok(bad_request("InvalidArgument", "Unknown tagging directive.", key)),
     };
-    if src_bucket == bucket && src_key == key && src_vid.is_none() && !replace && !tagging_replace && dst_sse_key.is_none() && src_sse.is_none() {
+    let dst_bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
+    let dst_sse_pair = match crate::sse::resolve_write_sse(
+        &dst_sse_req,
+        dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+        false,
+        src_size,
+    ) {
+        Ok(p) => p,
+        Err(e) => return Ok(sse_error_response(e, key, false)),
+    };
+    if src_bucket == bucket && src_key == key && src_vid.is_none() && !replace && !tagging_replace && dst_sse_pair.is_none() && src_sse.is_none() {
         return Ok(bad_request(
             "InvalidRequest",
             "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.",
@@ -1431,21 +1453,9 @@ pub async fn copy_object(
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, headers, writer_account, bucket_owner, iam, &mut copy_attrs_obj) {
         return Ok(resp);
     }
-    let dst_sse_pair = match dst_sse_key {
-        Some(ref k) => {
-            let attr = match crate::sse::SseAttr::new_ssec(k, false, src_size) {
-                Ok(a) => a,
-                Err(e) => return Ok(internal_error_response(key, &format!("could not initialize SSE-C: {}", e))),
-            };
-            let dek = match attr.derive_dek(k) {
-                Ok(d) => d,
-                Err(e) => return Ok(internal_error_response(key, &format!("could not derive SSE-C key: {}", e))),
-            };
-            copy_attrs_obj.set_sse(&attr);
-            Some((attr, dek))
-        }
-        None => None,
-    };
+    if let Some((ref attr, _)) = dst_sse_pair {
+        copy_attrs_obj.set_sse(attr);
+    }
     let copy_attrs = match copy_attrs_obj.encode() {
         Ok(a) => a,
         Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
@@ -1467,8 +1477,15 @@ pub async fn copy_object(
                 Ok(x) => x,
                 Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
             };
-            let hi = u64::from_be_bytes(ct_md5[0..8].try_into().unwrap());
-            let lo = u64::from_be_bytes(ct_md5[8..16].try_into().unwrap());
+            let (hi, lo) = if dst_attr.uses_opaque_etag() {
+                (
+                    u64::from_be_bytes(ct_md5[0..8].try_into().unwrap()),
+                    u64::from_be_bytes(ct_md5[8..16].try_into().unwrap()),
+                )
+            } else {
+                let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
+                (hi, lo)
+            };
             (Bytes::from(ct), hi, lo)
         } else {
             let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
@@ -1488,8 +1505,15 @@ pub async fn copy_object(
                 Ok(x) => x,
                 Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
             };
-            let hi = u64::from_be_bytes(ct_md5[0..8].try_into().unwrap());
-            let lo = u64::from_be_bytes(ct_md5[8..16].try_into().unwrap());
+            let (hi, lo) = if dst_attr.uses_opaque_etag() {
+                (
+                    u64::from_be_bytes(ct_md5[0..8].try_into().unwrap()),
+                    u64::from_be_bytes(ct_md5[8..16].try_into().unwrap()),
+                )
+            } else {
+                let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
+                (hi, lo)
+            };
             (Bytes::from(ct), hi, lo)
         } else {
             (plain, src_etag_hi, src_etag_lo)
@@ -1844,10 +1868,11 @@ where
         None => None,
     };
     let signed_headers = headers.clone();
-    let write_sse_key = match crate::sse::parse_write_sse_headers(&signed_headers) {
+    let write_sse_req = match crate::sse::parse_write_sse_request(&signed_headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
+    let bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
     let req_checksum = match crate::checksum::requested_checksum(&signed_headers) {
         Ok(c) => c,
         Err(r) => return Ok(bad_request(r.code, r.why, key)),
@@ -1879,24 +1904,27 @@ where
         expected_len.map(|n| n as u64)
     };
     if let Some(len) = stream_len.filter(|&n| n > STREAM_PUT_MIN) {
-        let base_flags = if key.ends_with('/') && write_sse_key.is_none() {
+        let resolved_sse = match crate::sse::resolve_write_sse(
+            &write_sse_req,
+            bkt_cfg.as_deref().and_then(|c| c.encryption()),
+            state.sse_master_key.as_deref(),
+            state.sse_kms_store.as_deref(),
+            false,
+            len,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Ok(sse_error_response(e, key, false)),
+        };
+        let base_flags = if key.ends_with('/') && resolved_sse.is_none() {
             AWAN_FLAG_ACTIVE | AWAN_FLAG_ZERO_BYTE
         } else {
             AWAN_FLAG_ACTIVE
         };
-        let (stream_sse_attr, stream_dek, disk_payload_len, final_put_attrs) = match write_sse_key {
-            Some(ref k) => {
+        let (stream_sse_attr, stream_dek, disk_payload_len, final_put_attrs) = match resolved_sse {
+            Some((attr, dek)) => {
                 let disk_len = match crate::sse::stored_len(len) {
                     Ok(n) => n,
                     Err(_) => return Ok(crate::s3_api::entity_too_large(path, crate::s3_api::MAX_OBJECT_BODY)),
-                };
-                let attr = match crate::sse::SseAttr::new_ssec(k, false, len) {
-                    Ok(a) => a,
-                    Err(e) => return Ok(internal_error_response(key, &format!("could not initialize SSE-C: {}", e))),
-                };
-                let dek = match attr.derive_dek(k) {
-                    Ok(d) => d,
-                    Err(e) => return Ok(internal_error_response(key, &format!("could not derive SSE-C key: {}", e))),
                 };
                 let mut m = put_attrs_map.clone();
                 m.set_sse(&attr);
@@ -1930,8 +1958,8 @@ where
         let cache = &state.sigv4_cache;
         let mut decoder = is_chunked.then(|| {
             let mut verifier = chunk_verifier.take();
-            crate::aws_chunked::ChunkedDecoder::new(move |sha: &str, sig: Option<&str>| {
-                verifier.as_mut().map_or(true, |v| v.check_digest(cache, sha, sig))
+            crate::aws_chunked::ChunkedDecoder::with_check(move |ev: crate::aws_chunked::ChunkCheck<'_>| {
+                verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
             })
         });
         let idle_timeout = state.body_idle_timeout();
@@ -2164,11 +2192,15 @@ where
                             continue;
                         }
                     }
-                    let (etag_hi, etag_lo, etag_hex) = if let Some(cm) = ct_md5 {
-                        let hi = u64::from_be_bytes(cm[0..8].try_into().unwrap());
-                        let lo = u64::from_be_bytes(cm[8..16].try_into().unwrap());
-                        let hex: String = cm.iter().map(|b| format!("{:02x}", b)).collect();
-                        (hi, lo, hex)
+                    let (etag_hi, etag_lo, etag_hex) = if let (Some(ref attr), Some(cm)) = (&stream_sse_attr, ct_md5) {
+                        if attr.uses_opaque_etag() {
+                            let hi = u64::from_be_bytes(cm[0..8].try_into().unwrap());
+                            let lo = u64::from_be_bytes(cm[8..16].try_into().unwrap());
+                            let hex: String = cm.iter().map(|b| format!("{:02x}", b)).collect();
+                            (hi, lo, hex)
+                        } else {
+                            (etag_hi, etag_lo, etag_hex)
+                        }
                     } else {
                         (etag_hi, etag_lo, etag_hex)
                     };
@@ -2361,8 +2393,8 @@ where
     let decoded_bytes = if is_chunked {
         let mut verifier = chunk_verifier.take();
         let cache = &state.sigv4_cache;
-        match crate::aws_chunked::decode_aws_chunked_checked(&raw_bytes, |sha, sig| {
-            verifier.as_mut().map_or(true, |v| v.check_digest(cache, sha, sig))
+        match crate::aws_chunked::decode_aws_chunked_with_check(&raw_bytes, |ev| {
+            verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
         }) {
             Ok(b) => b,
             Err(e) => {
@@ -2454,23 +2486,31 @@ where
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut buf_attrs_map) {
         return Ok(resp);
     }
-    let (buf_sse_attr, stored_bytes, etag_hi, etag_lo, final_etag_hex, flags) = if let Some(ref sse_key) = write_sse_key {
-        let attr = match crate::sse::SseAttr::new_ssec(sse_key, false, payload_len) {
-            Ok(a) => a,
-            Err(e) => return Ok(internal_error_response(key, &format!("could not initialize SSE-C: {}", e))),
-        };
-        let dek = match attr.derive_dek(sse_key) {
-            Ok(d) => d,
-            Err(e) => return Ok(internal_error_response(key, &format!("could not derive SSE-C key: {}", e))),
-        };
+    let resolved_buf_sse = match crate::sse::resolve_write_sse(
+        &write_sse_req,
+        bkt_cfg.as_deref().and_then(|c| c.encryption()),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+        false,
+        payload_len,
+    ) {
+        Ok(r) => r,
+        Err(e) => return Ok(sse_error_response(e, key, false)),
+    };
+    let (buf_sse_attr, stored_bytes, etag_hi, etag_lo, final_etag_hex, flags) = if let Some((attr, dek)) = resolved_buf_sse {
         let (ct, ct_md5) = match crate::sse::encrypt_full(&dek, attr.nonce_prefix(), 0, &decoded_bytes) {
             Ok(r) => r,
-            Err(e) => return Ok(internal_error_response(key, &format!("SSE-C encrypt failed: {}", e))),
+            Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
         };
         buf_attrs_map.set_sse(&attr);
-        let hi = u64::from_be_bytes(ct_md5[0..8].try_into().unwrap());
-        let lo = u64::from_be_bytes(ct_md5[8..16].try_into().unwrap());
-        let hex: String = ct_md5.iter().map(|b| format!("{:02x}", b)).collect();
+        let (hi, lo, hex) = if attr.uses_opaque_etag() {
+            let hi = u64::from_be_bytes(ct_md5[0..8].try_into().unwrap());
+            let lo = u64::from_be_bytes(ct_md5[8..16].try_into().unwrap());
+            let hex: String = ct_md5.iter().map(|b| format!("{:02x}", b)).collect();
+            (hi, lo, hex)
+        } else {
+            (etag_hi, etag_lo, final_etag_hex)
+        };
         (Some(attr), Bytes::from(ct), hi, lo, hex, AWAN_FLAG_ACTIVE)
     } else {
         (None, decoded_bytes, etag_hi, etag_lo, final_etag_hex, flags)
@@ -2660,7 +2700,12 @@ pub async fn get_or_head_object(
         None
     };
 
-    let sse_dek = match crate::sse::authorize_read_ssec(stored_sse.as_ref(), read_sse_key.as_ref()) {
+    let sse_dek = match crate::sse::authorize_read_sse(
+        stored_sse.as_ref(),
+        read_sse_key.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
     };
@@ -3273,7 +3318,12 @@ pub async fn get_object_attributes(
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
     };
-    if let Err(e) = crate::sse::authorize_read_ssec(stored_sse.as_ref(), read_sse_key.as_ref()) {
+    if let Err(e) = crate::sse::authorize_read_sse(
+        stored_sse.as_ref(),
+        read_sse_key.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
         return Ok(sse_error_response(e, key, false));
     }
 

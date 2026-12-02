@@ -189,6 +189,35 @@ fn glob_matching() {
     assert!(!glob_match("a*b", "a"));
 }
 
+#[test]
+fn action_matching_is_case_insensitive_while_resources_stay_exact() {
+    let cfg = r#"
+[[users]]
+name = "mixed"
+account = "team"
+access_key = "AKMIX"
+secret_key = "mix-secret"
+policy = '''{"Statement": [
+  {"Effect": "Allow", "Action": ["s3:GetBucketCors", "s3:get*", "s3:putobject"], "Resource": "arn:aws:s3:::Team-Bkt/*"},
+  {"Effect": "Allow", "Action": "s3:deleteobject", "Resource": "arn:aws:s3:::Team-Bkt/*"}
+]}'''
+"#;
+    let iam = Iam::parse(cfg).unwrap();
+    assert!(iam.allows("AKMIX", "s3:GetBucketCORS", "arn:aws:s3:::Team-Bkt/obj"));
+    assert!(iam.allows("AKMIX", "s3:GetObject", "arn:aws:s3:::Team-Bkt/obj"));
+    assert!(iam.allows("AKMIX", "s3:PutObject", "arn:aws:s3:::Team-Bkt/obj"));
+    assert_eq!(
+        iam.evaluate_user("mixed", "s3:GetBucketCORS", "arn:aws:s3:::Team-Bkt/obj"),
+        s3_server::authz::PolicyMatch::Allow
+    );
+    assert_eq!(
+        iam.may_delete_in_bucket("mixed", "Team-Bkt"),
+        s3_server::authz::PolicyMatch::Allow
+    );
+    // Resource ARNs remain case-sensitive per AWS IAM spec.
+    assert!(!iam.allows("AKMIX", "s3:GetObject", "arn:aws:s3:::team-bkt/obj"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_config_readable_by_others_is_refused() {

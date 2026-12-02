@@ -150,6 +150,11 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Case-insensitive AWS IAM action pattern match (`*` and `?` wildcards).
+pub fn action_match(pattern: &str, action: &str) -> bool {
+    glob_match(&pattern.to_ascii_lowercase(), &action.to_ascii_lowercase())
+}
+
 fn strings(v: &serde_json::Value, field: &str) -> Result<Vec<String>, String> {
     match v {
         serde_json::Value::String(s) => Ok(vec![s.clone()]),
@@ -335,7 +340,7 @@ impl Iam {
         let hits = |e: Effect| {
             u.statements.iter().any(|s| {
                 s.effect == e
-                    && s.actions.iter().any(|a| glob_match(a, action))
+                    && s.actions.iter().any(|a| action_match(a, action))
                     && s.resources.iter().any(|r| glob_match(r, resource))
             })
         };
@@ -359,7 +364,7 @@ impl Iam {
         let probe_key = format!("{}__awanfs_probe__", key_prefix);
         let blanket_deny = u.statements.iter().any(|s| {
             s.effect == Effect::Deny
-                && s.actions.iter().any(|a| glob_match(a, "s3:DeleteObject"))
+                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
                 && s.resources.iter().any(|r| {
                     r == "*"
                         || r == "arn:aws:s3:::*"
@@ -372,7 +377,7 @@ impl Iam {
         }
         let any_allow = u.statements.iter().any(|s| {
             s.effect == Effect::Allow
-                && s.actions.iter().any(|a| glob_match(a, "s3:DeleteObject"))
+                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
                 && s.resources.iter().any(|r| {
                     glob_match(r, &probe_key)
                         || glob_match(r, &bucket_arn)
@@ -391,7 +396,7 @@ impl Iam {
         let Some(u) = self.users.get(access_key) else { return false };
         let hits = |e: Effect| {
             u.statements.iter().any(|s| {
-                s.effect == e && s.actions.iter().any(|a| glob_match(a, action)) && s.resources.iter().any(|r| glob_match(r, resource))
+                s.effect == e && s.actions.iter().any(|a| action_match(a, action)) && s.resources.iter().any(|r| glob_match(r, resource))
             })
         };
         !hits(Effect::Deny) && hits(Effect::Allow)
@@ -466,71 +471,5 @@ impl ReloadingIam {
                 }
             }
         });
-    }
-}
-
-/// The IAM actions and resources a request needs, AWS names (`s3:GetObject` on
-/// `arn:aws:s3:::bucket/key`). DeleteObjects is checked per key in its handler.
-pub fn requirements(method: &str, bucket: Option<&str>, key: Option<&str>, query: &str, copy_source: Option<&str>) -> Vec<(&'static str, String)> {
-    let has = |k: &str| query.split('&').any(|p| p == k || p.starts_with(&format!("{}=", k)));
-    let arn_b = |b: &str| format!("arn:aws:s3:::{}", b);
-    let arn_o = |b: &str, k: &str| format!("arn:aws:s3:::{}/{}", b, k);
-    match (bucket, key) {
-        (None, _) => vec![("s3:ListAllMyBuckets", "arn:aws:s3:::*".to_string())],
-        (Some(b), None) => {
-            let action = match method {
-                "PUT" if has("lifecycle") => "s3:PutLifecycleConfiguration",
-                "DELETE" if has("lifecycle") => "s3:PutLifecycleConfiguration",
-                "GET" if has("lifecycle") => "s3:GetLifecycleConfiguration",
-                "GET" if has("object-lock") => "s3:GetBucketObjectLockConfiguration",
-                "PUT" if has("object-lock") => "s3:PutBucketObjectLockConfiguration",
-                "GET" if has("policy") => "s3:GetBucketPolicy",
-                "PUT" if has("policy") => "s3:PutBucketPolicy",
-                "DELETE" if has("policy") => "s3:DeleteBucketPolicy",
-                "GET" if has("policyStatus") => "s3:GetBucketPolicyStatus",
-                "GET" if has("acl") => "s3:GetBucketAcl",
-                "PUT" if has("acl") => "s3:PutBucketAcl",
-                "GET" if has("ownershipControls") => "s3:GetBucketOwnershipControls",
-                "PUT" if has("ownershipControls") => "s3:PutBucketOwnershipControls",
-                "DELETE" if has("ownershipControls") => "s3:DeleteBucketOwnershipControls",
-                "GET" if has("publicAccessBlock") => "s3:GetBucketPublicAccessBlock",
-                "PUT" if has("publicAccessBlock") => "s3:PutBucketPublicAccessBlock",
-                "DELETE" if has("publicAccessBlock") => "s3:DeleteBucketPublicAccessBlock",
-                "GET" if has("uploads") => "s3:ListBucketMultipartUploads",
-                "POST" if has("delete") => return vec![],
-                "PUT" => "s3:CreateBucket",
-                "DELETE" => "s3:DeleteBucket",
-                "GET" | "HEAD" => "s3:ListBucket",
-                _ => "s3:Unsupported",
-            };
-            vec![(action, arn_b(b))]
-        }
-        (Some(b), Some(k)) => {
-            let action = match method {
-                "GET" if has("uploadId") => "s3:ListMultipartUploadParts",
-                "DELETE" if has("uploadId") => "s3:AbortMultipartUpload",
-                "GET" if has("tagging") => "s3:GetObjectTagging",
-                "PUT" if has("tagging") => "s3:PutObjectTagging",
-                "DELETE" if has("tagging") => "s3:DeleteObjectTagging",
-                "GET" if has("retention") => "s3:GetObjectRetention",
-                "PUT" if has("retention") => "s3:PutObjectRetention",
-                "GET" if has("legal-hold") => "s3:GetObjectLegalHold",
-                "PUT" if has("legal-hold") => "s3:PutObjectLegalHold",
-                "GET" if has("acl") => "s3:GetObjectAcl",
-                "PUT" if has("acl") => "s3:PutObjectAcl",
-                "PUT" | "POST" => "s3:PutObject",
-                "GET" | "HEAD" => "s3:GetObject",
-                "DELETE" => "s3:DeleteObject",
-                _ => "s3:Unsupported",
-            };
-            let mut out = vec![(action, arn_o(b, k))];
-            if method == "PUT" {
-                if let Some(src) = copy_source {
-                    let src = crate::s3_api::percent_decode_path(src.split('?').next().unwrap_or(src));
-                    out.push(("s3:GetObject", format!("arn:aws:s3:::{}", src.trim_start_matches('/'))));
-                }
-            }
-            out
-        }
     }
 }

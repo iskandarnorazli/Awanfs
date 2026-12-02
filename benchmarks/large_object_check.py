@@ -26,7 +26,9 @@ import platform
 import random
 import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -35,6 +37,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from budget_rss import RssSplit, mib_or_nm  # noqa: E402
 from ratio_check import BUCKET, start_awanfs, start_minio  # noqa: E402
+import run_warp_benchmark as rwb  # noqa: E402
 from run_warp_benchmark import get_process_peak_rss_mb  # noqa: E402
 
 MIB = 1 << 20
@@ -220,33 +223,137 @@ def count_for(size: int, budget: int) -> int:
     return max(4, min(32, budget // size))
 
 
-def measure_size(port: int, size: int, body: bytes, budget: int, small_seconds: float, seed: int) -> Dict[str, float]:
+def _run_warp_large(
+    warp_bin: str,
+    host: str,
+    port: int,
+    bucket: str,
+    payload_size: int,
+    concurrency: int,
+    duration_sec: float,
+    mode: str,
+    access_key: str,
+    secret_key: str,
+    objects: Optional[int] = None,
+    timeout_sec: float = 300.0,
+) -> rwb.BenchmarkMetrics:
+    """Run one `warp` phase for large objects with bounded `--objects`."""
+    with tempfile.NamedTemporaryFile(prefix="warp_large_out_", suffix=".json", delete=False) as tf:
+        out_path = tf.name
+    with tempfile.NamedTemporaryFile(prefix="warp_large_err_", suffix=".log", delete=False) as ef:
+        err_path = ef.name
+    bench_prefix = out_path[:-5] + "_data"
+    cmd = rwb.build_warp_command(
+        warp_bin,
+        mode,
+        f"{host}:{port}",
+        access_key,
+        secret_key,
+        bucket,
+        concurrency,
+        duration_sec,
+        rwb.format_size_for_warp(payload_size),
+        benchdata_path=bench_prefix,
+        objects=objects,
+    )
+    try:
+        with open(out_path, "wb") as sink, open(err_path, "wb") as err_sink:
+            proc = subprocess.Popen(cmd, stdout=sink, stderr=err_sink)
+            try:
+                rc = proc.wait(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return rwb.BenchmarkMetrics(0, 0, 0, 0, 0, 0, 0, measured=False, note="warp timed out")
+        with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+        with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+            err_raw = fh.read().strip()
+        m = rwb.parse_warp_json(raw)
+        if not m.measured:
+            err_tail = err_raw.splitlines()[-1].strip() if err_raw else ""
+            if rc != 0 and not m.note:
+                m.note = f"warp exited {rc}"
+            if err_tail:
+                m.note = f"{m.note}: {err_tail}" if m.note else err_tail
+        return m
+    finally:
+        for p in (out_path, err_path, bench_prefix + ".csv.zst", bench_prefix + ".profiles.zip"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def measure_size(
+    port: int,
+    size: int,
+    body: bytes,
+    budget: int,
+    small_seconds: float,
+    seed: int,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, float]:
     """Every metric for one object size against one running server."""
     name = f"s{size // MIB}"
     view = memoryview(body)
     crc = zlib.crc32(view)
     n = count_for(size, budget)
     m: Dict[str, float] = {}
+    use_warp = rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp"
 
     keys1 = [f"/{BUCKET}/{name}-a-{i}" for i in range(n)]
-    t0 = time.perf_counter()
-    for k in keys1:
-        put(port, k, view)
-    m["put_c1_mibs"] = n * size / MIB / (time.perf_counter() - t0)
-
     keys4 = [f"/{BUCKET}/{name}-b-{i}" for i in range(n)]
-    t0 = time.perf_counter()
-    in_parallel(lambda k: put(port, k, view), keys4, 4)
-    m["put_c4_mibs"] = n * size / MIB / (time.perf_counter() - t0)
+    if use_warp:
+        assert warp_bin is not None
+        ak = access_key or rwb.DEFAULT_WARP_ACCESS_KEY
+        sk = secret_key or rwb.DEFAULT_WARP_SECRET_KEY
+        dur_s = max(float(small_seconds), 5.0 if size >= 256 * MIB else 2.0)
+        w1 = _run_warp_large(warp_bin, "127.0.0.1", port, BUCKET, size, 1, dur_s, "put", ak, sk)
+        if not w1.measured:
+            raise NotMeasured(f"warp put c=1 failed: {w1.note}")
+        m["put_c1_mibs"] = w1.mib_per_sec
 
-    t0 = time.perf_counter()
-    firsts = [get(port, k, size, want_crc=crc if i == 0 else None) for i, k in enumerate(keys1)]
-    m["get_first_mibs"] = n * size / MIB / (time.perf_counter() - t0)
-    m["get_first_ttfb_ms"] = statistics.median(t for t, _ in firsts) * 1000.0
+        w4 = _run_warp_large(warp_bin, "127.0.0.1", port, BUCKET, size, 4, dur_s, "put", ak, sk)
+        if not w4.measured:
+            raise NotMeasured(f"warp put c=4 failed: {w4.note}")
+        m["put_c4_mibs"] = w4.mib_per_sec
 
-    t0 = time.perf_counter()
-    in_parallel(lambda k: get(port, k, size), keys1, 4)
-    m["get_again_c4_mibs"] = n * size / MIB / (time.perf_counter() - t0)
+        for k in keys1:
+            put(port, k, view)
+        for k in keys4:
+            put(port, k, view)
+
+        t0 = time.perf_counter()
+        firsts = [get(port, k, size, want_crc=crc if i == 0 else None) for i, k in enumerate(keys1)]
+        m["get_first_mibs"] = n * size / MIB / (time.perf_counter() - t0)
+        m["get_first_ttfb_ms"] = statistics.median(t for t, _ in firsts) * 1000.0
+
+        wg = _run_warp_large(warp_bin, "127.0.0.1", port, BUCKET, size, 4, dur_s, "get", ak, sk, objects=n)
+        if not wg.measured:
+            raise NotMeasured(f"warp get c=4 failed: {wg.note}")
+        m["get_again_c4_mibs"] = wg.mib_per_sec
+    else:
+        t0 = time.perf_counter()
+        for k in keys1:
+            put(port, k, view)
+        m["put_c1_mibs"] = n * size / MIB / (time.perf_counter() - t0)
+
+        t0 = time.perf_counter()
+        in_parallel(lambda k: put(port, k, view), keys4, 4)
+        m["put_c4_mibs"] = n * size / MIB / (time.perf_counter() - t0)
+
+        t0 = time.perf_counter()
+        firsts = [get(port, k, size, want_crc=crc if i == 0 else None) for i, k in enumerate(keys1)]
+        m["get_first_mibs"] = n * size / MIB / (time.perf_counter() - t0)
+        m["get_first_ttfb_ms"] = statistics.median(t for t, _ in firsts) * 1000.0
+
+        t0 = time.perf_counter()
+        in_parallel(lambda k: get(port, k, size), keys1, 4)
+        m["get_again_c4_mibs"] = n * size / MIB / (time.perf_counter() - t0)
 
     rnd = random.Random(seed)
     ranges = []
@@ -349,15 +456,33 @@ def render(results: Dict[str, Dict[str, Dict[str, List[float]]]], mem: Dict[str,
     return "\n".join(lines)
 
 
-def run_server(start, sizes: List[str], bodies: Dict[str, bytes], budget: int, small_seconds: float, seed: int):
+def run_server(
+    start,
+    sizes: List[str],
+    bodies: Dict[str, bytes],
+    budget: int,
+    small_seconds: float,
+    seed: int,
+    driver: str = "auto",
+    warp_bin: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+):
     """({size: metrics}, memory) for one freshly started server."""
+    use_warp = rwb.resolve_driver(driver, warp_bin=warp_bin) == "warp"
     proc, port, data = start()
     try:
         out = {}
         with RssSplit(proc.pid) as split:
             for s in sizes:
                 print(f"  {s} ...", flush=True)
-                out[s] = measure_size(port, SIZES[s], bodies[s], budget, small_seconds, seed)
+                if use_warp:
+                    out[s] = measure_size(
+                        port, SIZES[s], bodies[s], budget, small_seconds, seed,
+                        driver="warp", warp_bin=warp_bin, access_key=access_key, secret_key=secret_key,
+                    )
+                else:
+                    out[s] = measure_size(port, SIZES[s], bodies[s], budget, small_seconds, seed)
         return out, {"peak": get_process_peak_rss_mb(proc.pid) or None, "anon": split.anon, "file": split.file}
     finally:
         proc.terminate()
@@ -378,6 +503,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--budget-mib", type=int, default=512, help="bytes each PUT phase moves, per object size")
     ap.add_argument("--small-seconds", type=float, default=3.0)
     ap.add_argument("--seed", type=int, default=20261114)
+    ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto")
+    ap.add_argument("--warp-bin", default=None)
     ap.add_argument("--report", default="")
     return ap
 
@@ -388,8 +515,12 @@ def main(argv=None) -> int:
     for s in sizes:
         if s not in SIZES:
             sys.exit(f"--sizes: {s!r} is not one of {sorted(SIZES)}")
+    warp_bin = rwb.find_warp_binary(a.warp_bin)
+    resolved_driver = rwb.resolve_driver(a.driver, warp_bin=warp_bin)
+    use_warp = resolved_driver == "warp"
     bodies = {s: os.urandom(SIZES[s]) for s in sizes}
-    starters = {"awanfs": lambda: start_awanfs(a.server_bin)}
+    ak, sk = rwb.DEFAULT_WARP_ACCESS_KEY, rwb.DEFAULT_WARP_SECRET_KEY
+    starters = {"awanfs": (lambda: start_awanfs(a.server_bin, auth=(ak, sk))) if use_warp else (lambda: start_awanfs(a.server_bin))}
     if a.minio_bin:
         starters["minio"] = lambda: start_minio(a.minio_bin, a.mc_bin)
     results: Dict[str, Dict[str, Dict[str, List[float]]]] = {s: {k: {} for k in starters} for s in sizes}
@@ -400,7 +531,13 @@ def main(argv=None) -> int:
         for server in order:
             print(f"run {run + 1}/{a.runs}: {server}", flush=True)
             try:
-                per_size, m = run_server(starters[server], sizes, bodies, a.budget_mib * MIB, a.small_seconds, a.seed + run)
+                if use_warp:
+                    per_size, m = run_server(
+                        starters[server], sizes, bodies, a.budget_mib * MIB, a.small_seconds, a.seed + run,
+                        driver="warp", warp_bin=warp_bin, access_key=ak, secret_key=sk,
+                    )
+                else:
+                    per_size, m = run_server(starters[server], sizes, bodies, a.budget_mib * MIB, a.small_seconds, a.seed + run)
             except NotMeasured as e:
                 failed.append(f"{server}, run {run + 1}: {e}")
                 print(f"  NOT MEASURED: {e}", flush=True)

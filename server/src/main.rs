@@ -1,7 +1,7 @@
 //! awan-storage/server/src/main.rs
 //! S3 Storage Server binary entry point
 
-use s3_server::{start_s3_reactor_with, AuthConfig, Durability, S3ServiceState};
+use s3_server::{AuthConfig, Durability, S3ServiceState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,8 +63,12 @@ Options:
                                    not record (or AWANFS_VERIFY_PAYLOADS_AT_BOOT=1); use it for the first start
                                    after upgrading from a build before #412, and after disk trouble
       --allow-small-parts          Allow multipart non-final parts under 5 MiB (off by default; for benchmarks)
+      --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
+      --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (or AWANFS_SSE_MASTER_KEY_FILE)
+      --sse-kms-keys-file <PATH>   TOML SSE-KMS keys file (or AWANFS_SSE_KMS_KEYS_FILE)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
+      --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
   -h, --help                       Print this help message and exit"
@@ -128,10 +132,29 @@ async fn serve(
     let mut body_idle_timeout = s3_server::body_timeout::DEFAULT_BODY_IDLE_TIMEOUT;
     let mut region = std::env::var("AWANFS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
     let mut allow_small_parts = false;
+    let mut allow_ssec_over_http = std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1");
+    let mut sse_master_key_file: Option<PathBuf> = std::env::var("AWANFS_SSE_MASTER_KEY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut sse_kms_keys_file: Option<PathBuf> = std::env::var("AWANFS_SSE_KMS_KEYS_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut per_bucket_metrics = std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1");
     let mut verify_payloads_at_boot = std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1");
     let mut default_ownership_raw = std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
         .unwrap_or_else(|_| "BucketOwnerEnforced".to_string());
+    let mut max_connections: usize = match std::env::var("AWANFS_MAX_CONNECTIONS") {
+        Ok(v) if !v.is_empty() => match v.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("AWANFS_MAX_CONNECTIONS must be a non-negative integer, not {:?}", v);
+                std::process::exit(2);
+            }
+        },
+        _ => 0,
+    };
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -210,11 +233,37 @@ async fn serve(
             }
         } else if arg == "--allow-small-parts" {
             allow_small_parts = true;
+        } else if arg == "--allow-ssec-over-http" {
+            allow_ssec_over_http = true;
+        } else if arg == "--sse-master-key-file" {
+            let Some(p) = args.next() else {
+                eprintln!("--sse-master-key-file requires a file path");
+                std::process::exit(2);
+            };
+            sse_master_key_file = Some(PathBuf::from(p));
+        } else if arg == "--sse-kms-keys-file" {
+            let Some(p) = args.next() else {
+                eprintln!("--sse-kms-keys-file requires a file path");
+                std::process::exit(2);
+            };
+            sse_kms_keys_file = Some(PathBuf::from(p));
         } else if arg == "--per-bucket-metrics" {
             per_bucket_metrics = true;
         } else if arg == "--worker-threads" {
             // Read before the runtime starts (#456).
             args.next();
+        } else if arg == "--max-connections" {
+            let Some(v) = args.next() else {
+                eprintln!("--max-connections requires a non-negative integer");
+                std::process::exit(2);
+            };
+            match v.parse::<usize>() {
+                Ok(n) => max_connections = n,
+                Err(_) => {
+                    eprintln!("--max-connections must be a non-negative integer, not {:?}", v);
+                    std::process::exit(2);
+                }
+            }
         } else if arg == "--verify-payloads-at-boot" {
             verify_payloads_at_boot = true;
         } else if arg == "--default-bucket-ownership" {
@@ -256,6 +305,11 @@ async fn serve(
     );
     println!("Allocator: {}", allocator);
     println!("Worker threads: {} ({})", workers, worker_source);
+    if max_connections == 0 {
+        println!("Max connections: no limit");
+    } else {
+        println!("Max connections: {}", max_connections);
+    }
 
     let auth = AuthConfig::from_env(allow_anonymous);
     // Users and policies (#53): --config <file> or AWANFS_CONFIG.
@@ -296,6 +350,26 @@ async fn serve(
         }
     };
     let addr: SocketAddr = format!("{}:{}", listen, port).parse()?;
+    let sse_master_key = match sse_master_key_file {
+        Some(ref path) => match s3_server::sse::SseMasterKey::from_file(path) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let sse_kms_store = match sse_kms_keys_file {
+        Some(ref path) => match s3_server::sse::SseKmsStore::from_file(path) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     s3_server::volume::set_verify_payloads_at_boot(verify_payloads_at_boot);
     let mut state = match data_dir {
         Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
@@ -307,6 +381,8 @@ async fn serve(
         },
         None => S3ServiceState::new(),
     };
+    state.sse_master_key = sse_master_key;
+    state.sse_kms_store = sse_kms_store;
     let default_bucket_ownership = match s3_server::acl::parse_ownership_str(&default_ownership_raw) {
         Some(o) => o,
         None => {
@@ -446,9 +522,38 @@ async fn serve(
         }
     }
     s3_server::profile::set_active(profile);
-    let handle = start_s3_reactor_with(addr, Arc::clone(&state), tls).await?;
+    if allow_ssec_over_http {
+        println!("SSE-C over plain HTTP: allowed");
+    }
+    if state.sse_master_key.is_some() {
+        println!("SSE-S3 master key: loaded");
+    }
+    if let Some(ref ks) = state.sse_kms_store {
+        println!("SSE-KMS keys: loaded ({} keys)", ks.len());
+    }
+    let handle = s3_server::reactor::start_s3_reactor_with_config(
+        addr,
+        Arc::clone(&state),
+        s3_server::reactor::ReactorConfig {
+            tls,
+            max_connections,
+            allow_ssec_over_http,
+        },
+    )
+    .await?;
     let plain = match (https, http_port) {
-        (true, Some(p)) => Some(start_s3_reactor_with(format!("{}:{}", listen, p).parse()?, Arc::clone(&state), None).await?),
+        (true, Some(p)) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                format!("{}:{}", listen, p).parse()?,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig {
+                    tls: None,
+                    max_connections,
+                    allow_ssec_over_http,
+                },
+            )
+            .await?,
+        ),
         _ => None,
     };
     println!("S3 Storage Server listening on {}://{} (profile {})", if https { "https" } else { "http" }, handle.local_addr, profile.as_str());

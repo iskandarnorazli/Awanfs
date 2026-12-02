@@ -334,5 +334,43 @@ class WorkflowWiringTests(unittest.TestCase):
                     self.assertIn("env.MC_RELEASE", wf, f"{name} tool cache key must include env.MC_RELEASE")
 
 
+class WarpDriver571Tests(unittest.TestCase):
+    def test_parser_accepts_driver_and_warp_bin(self):
+        args = spl.build_parser().parse_args(["--driver", "warp", "--warp-bin", "/tmp/warp"])
+        self.assertEqual(args.driver, "warp")
+        self.assertEqual(args.warp_bin, "/tmp/warp")
+
+    def test_unconditional_dispatches_to_warp_while_conditional_uses_http(self):
+        from unittest import mock
+
+        fake_bm = rwb.BenchmarkMetrics(2500.0, 9.765625, 0.35, 0.70, 1.10, 1.50, 40.0, measured=True)
+        with mock.patch.object(spl.rwb, "run_warp_phase", return_value=fake_bm) as m_warp:
+            m_put = spl.run_small_put_phase(
+                "127.0.0.1", 9000, "small-put-bench",
+                spl.WorkloadSpec("put_4kib_c1", "4 KiB PUT", 4096, 1, "none"),
+                duration_sec=2.0, driver="warp", warp_bin="/tmp/warp", access_key="ak", secret_key="sk",
+            )
+        m_warp.assert_called_once()
+        self.assertTrue(m_put.measured)
+        self.assertEqual(m_put.ops, 5000)
+        self.assertAlmostEqual(m_put.ops_per_sec, 2500.0)
+        self.assertAlmostEqual(m_put.p50_ms, 0.35)
+        self.assertAlmostEqual(m_put.p99_ms, 1.10)
+
+        srv, seen, _ = ConditionalPutStubPhaseTests()._start_conditional_stub()
+        try:
+            with mock.patch.object(spl.rwb, "run_warp_phase", side_effect=AssertionError("must not use warp for conditional")):
+                m_inm = spl.run_small_put_phase(
+                    "127.0.0.1", srv.server_address[1], "small-put-bench",
+                    spl.WorkloadSpec("put_4kib_if_none_match_c1", "4 KiB PUT (If-None-Match: *)", 4096, 1, "if_none_match_star"),
+                    duration_sec=0.15, phase_tag="w1", driver="warp", warp_bin="/tmp/warp",
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertTrue(m_inm.measured, m_inm.note)
+        self.assertGreater(len([h for h in seen if h["if_none_match"] == "*"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

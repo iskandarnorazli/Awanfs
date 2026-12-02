@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drives a fresh awanfs the way a user does (aws CLI) and keeps the evidence.
-#   bash scripts/verify_drive.sh [feature ...]     features: buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access encryption (default: all)
+#   bash scripts/verify_drive.sh [feature ...]     features: buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery encryption (default: all)
 # Needs: a built server (cargo build --release --manifest-path server/Cargo.toml), the aws CLI, curl.
 # Evidence: verification/evidence/<UTC timestamp>/ (kept after cleanup). Exit 0 only if every journey passed.
 set -uo pipefail
@@ -146,6 +146,11 @@ j_checksums() { local cs; echo "checksum-data" >"$EVID/ck.bin" &&
   [ -n "$cs" ] && [ "$cs" != None ] &&
   S3 head-object --bucket verify-bkt --key ck --checksum-mode ENABLED --query ChecksumSHA256 --output text | grep -qx "$cs" &&
   S3 get-object-attributes --bucket verify-bkt --key ck --object-attributes Checksum ObjectSize --query Checksum.ChecksumSHA256 --output text | grep -qx "$cs"; }
+j_trailer_sig() { local c32; echo "trailer-sig-data" >"$EVID/trl.bin" &&
+  c32=$(S3 put-object --bucket verify-bkt --key trl-crc32 --body "$EVID/trl.bin" --checksum-algorithm CRC32 --query ChecksumCRC32 --output text) &&
+  [ -n "$c32" ] && [ "$c32" != None ] &&
+  S3 get-object --bucket verify-bkt --key trl-crc32 "$EVID/trl.out" --checksum-mode ENABLED --query ChecksumCRC32 --output text | grep -qxF "$c32" &&
+  same "$EVID/trl.bin" "$EVID/trl.out"; }
 j_metadata() { echo "meta-data" >"$EVID/md.bin" &&
   S3 put-object --bucket verify-bkt --key md --body "$EVID/md.bin" --metadata owner=alice --cache-control max-age=60 >/dev/null &&
   S3 head-object --bucket verify-bkt --key md --query 'Metadata.owner' --output text | grep -qx alice &&
@@ -404,30 +409,185 @@ j_access() { local code;
   S3 get-bucket-acl --bucket verify-acl-own --query 'Grants[?Grantee.URI!=null].Permission' --output text | grep -q READ &&
   S3 put-bucket-acl --bucket verify-acl-own --acl private &&
   S3 delete-bucket-ownership-controls --bucket verify-acl-own; }
-j_encryption() { local upid p1 p2 k1 k2;
+j_cross_account() { local ca_dir ca_port ca_url ca_cfg ca_pid="" ok=0 reloaded=0;
+  ca_dir="$(mktemp -d)" &&
+  ca_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  ca_url="http://127.0.0.1:$ca_port" &&
+  ca_cfg="$ca_dir/users.toml" &&
+  cat >"$ca_cfg" <<'TOML' &&
+[[users]]
+name = "alice"
+account = "acct-a"
+id = "alice-id"
+access_key = "AKALICEDRIVE"
+secret_key = "SKALICEDRIVE"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+
+[[users]]
+name = "bob"
+account = "acct-b"
+id = "bob-id"
+access_key = "AKBOBDRIVE00"
+secret_key = "SKBOBDRIVE00"
+policy = '{"Statement":[]}'
+TOML
+  chmod 600 "$ca_cfg" &&
+  (
+    trap '[ -n "${ca_pid:-}" ] && kill "$ca_pid" 2>/dev/null; wait "${ca_pid:-}" 2>/dev/null; rm -rf "$ca_dir"' EXIT
+    "$BIN" --port "$ca_port" --data-dir "$ca_dir/data" --config "$ca_cfg" >>"$EVID/cross-acct-server.log" 2>&1 & ca_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$ca_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
+    [ "$ok" -eq 1 ] &&
+    echo "cross-account-secret" >"$EVID/ca.bin" &&
+    AWS_ACCESS_KEY_ID=AKALICEDRIVE AWS_SECRET_ACCESS_KEY=SKALICEDRIVE aws --endpoint-url "$ca_url" s3api create-bucket --bucket verify-cross >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKALICEDRIVE AWS_SECRET_ACCESS_KEY=SKALICEDRIVE aws --endpoint-url "$ca_url" s3api put-object --bucket verify-cross --key secret.txt --body "$EVID/ca.bin" >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKALICEDRIVE AWS_SECRET_ACCESS_KEY=SKALICEDRIVE aws --endpoint-url "$ca_url" s3api put-bucket-policy --bucket verify-cross --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"bob-id"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::verify-cross/*"}]}' &&
+    ! AWS_ACCESS_KEY_ID=AKBOBDRIVE00 AWS_SECRET_ACCESS_KEY=SKBOBDRIVE00 aws --endpoint-url "$ca_url" s3api get-object --bucket verify-cross --key secret.txt "$EVID/ca-denied.out" 2>"$EVID/ca-denied.err" &&
+    grep -q AccessDenied "$EVID/ca-denied.err" &&
+    cat >"$ca_cfg" <<'TOML' &&
+[[users]]
+name = "alice"
+account = "acct-a"
+id = "alice-id"
+access_key = "AKALICEDRIVE"
+secret_key = "SKALICEDRIVE"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+
+[[users]]
+name = "bob"
+account = "acct-b"
+id = "bob-id"
+access_key = "AKBOBDRIVE00"
+secret_key = "SKBOBDRIVE00"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::verify-cross/*"}]}'
+TOML
+    chmod 600 "$ca_cfg" &&
+    kill -HUP "$ca_pid" &&
+    for _ in $(seq 1 50); do
+      if AWS_ACCESS_KEY_ID=AKBOBDRIVE00 AWS_SECRET_ACCESS_KEY=SKBOBDRIVE00 aws --endpoint-url "$ca_url" s3api get-object --bucket verify-cross --key secret.txt "$EVID/ca.out" >/dev/null 2>&1; then
+        reloaded=1; break
+      fi
+      sleep 0.1
+    done &&
+    [ "$reloaded" -eq 1 ] && same "$EVID/ca.bin" "$EVID/ca.out"
+  ); }
+j_root_recovery() {
+  echo "recover-me" >"$EVID/lockout.bin" &&
+  S3 create-bucket --bucket verify-lockout >/dev/null &&
+  S3 put-object --bucket verify-lockout --key locked.txt --body "$EVID/lockout.bin" >/dev/null &&
+  S3 put-bucket-policy --bucket verify-lockout --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::verify-lockout","arn:aws:s3:::verify-lockout/*"]}]}' &&
+  ! S3 get-object --bucket verify-lockout --key locked.txt "$EVID/lockout-denied.out" 2>"$EVID/lockout-denied.err" &&
+  grep -q AccessDenied "$EVID/lockout-denied.err" &&
+  S3 get-bucket-policy --bucket verify-lockout >/dev/null &&
+  S3 delete-bucket-policy --bucket verify-lockout &&
+  S3 get-object --bucket verify-lockout --key locked.txt "$EVID/lockout.out" >/dev/null &&
+  same "$EVID/lockout.bin" "$EVID/lockout.out"; }
+j_delete_bucket_acl() { local da_dir da_port da_url da_cfg da_pid="" ok=0;
+  da_dir="$(mktemp -d)" &&
+  da_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  da_url="http://127.0.0.1:$da_port" &&
+  da_cfg="$da_dir/users.toml" &&
+  cat >"$da_cfg" <<'TOML' &&
+[[users]]
+name = "alice"
+account = "acct-a"
+id = "alice-id"
+access_key = "AKALICEDEL"
+secret_key = "SKALICEDEL"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+
+[[users]]
+name = "bob"
+account = "acct-b"
+id = "bob-id"
+access_key = "AKBOBDEL00"
+secret_key = "SKBOBDEL00"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+TOML
+  chmod 600 "$da_cfg" &&
+  (
+    trap '[ -n "${da_pid:-}" ] && kill "$da_pid" 2>/dev/null; wait "${da_pid:-}" 2>/dev/null; rm -rf "$da_dir"' EXIT
+    "$BIN" --port "$da_port" --data-dir "$da_dir/data" --config "$da_cfg" >>"$EVID/delete-acl-server.log" 2>&1 & da_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$da_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
+    [ "$ok" -eq 1 ] &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api create-bucket --bucket verify-del-acl --object-ownership ObjectWriter >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api put-bucket-acl --bucket verify-del-acl --grant-full-control id=bob-id &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api get-bucket-acl --bucket verify-del-acl --query 'Grants[?Grantee.ID==`bob-id`].Permission' --output text | grep -qx FULL_CONTROL &&
+    ! AWS_ACCESS_KEY_ID=AKBOBDEL00 AWS_SECRET_ACCESS_KEY=SKBOBDEL00 aws --endpoint-url "$da_url" s3api delete-bucket --bucket verify-del-acl 2>"$EVID/del-acl-denied.err" &&
+    grep -q AccessDenied "$EVID/del-acl-denied.err" &&
+    AWS_ACCESS_KEY_ID=AKALICEDEL AWS_SECRET_ACCESS_KEY=SKALICEDEL aws --endpoint-url "$da_url" s3api delete-bucket --bucket verify-del-acl
+  ); }
+j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" ok=0;
   k1="pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=" && k2="6b+WOZ1T3cqZMxgThRcXAQBrS5mXKdDUphvpxptl9/4=" &&
   S3 create-bucket --bucket verify-ssec &&
   echo "sse-c secret payload" >"$EVID/ssec.bin" &&
-  S3 put-object --bucket verify-ssec --key secret --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" >"$EVID/ssec-put.json" &&
-  grep -q '"SSECustomerAlgorithm": "AES256"' "$EVID/ssec-put.json" &&
-  ! S3 get-object --bucket verify-ssec --key secret "$EVID/ssec-nokey.out" 2>"$EVID/ssec-nokey.err" &&
-  ! S3 head-object --bucket verify-ssec --key secret 2>/dev/null &&
-  ! S3 get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-badkey.out" 2>/dev/null &&
-  S3 get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec.out" >"$EVID/ssec-get.json" &&
-  same "$EVID/ssec.bin" "$EVID/ssec.out" &&
-  S3 get-object --bucket verify-ssec --key secret --range "bytes=6-11" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-range.out" >/dev/null &&
-  grep -qx "secret" "$EVID/ssec-range.out" &&
-  S3 copy-object --bucket verify-ssec --key rotated --copy-source "verify-ssec/secret" --copy-source-sse-customer-algorithm AES256 --copy-source-sse-customer-key "$k1" --copy-source-sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" >/dev/null &&
-  S3 get-object --bucket verify-ssec --key rotated --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-rot.out" >/dev/null &&
-  same "$EVID/ssec.bin" "$EVID/ssec-rot.out" &&
-  upid=$(S3 create-multipart-upload --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query UploadId --output text) &&
-  head -c 5242880 /dev/urandom >"$EVID/ssec-p1.bin" &&
-  p1=$(S3 upload-part --bucket verify-ssec --key mp-ssec --part-number 1 --upload-id "$upid" --body "$EVID/ssec-p1.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
-  p2=$(S3 upload-part --bucket verify-ssec --key mp-ssec --part-number 2 --upload-id "$upid" --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
-  S3 complete-multipart-upload --bucket verify-ssec --key mp-ssec --upload-id "$upid" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$p1},{\"PartNumber\":2,\"ETag\":$p2}]}" >/dev/null &&
-  S3 get-object --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-mp.out" >/dev/null &&
-  cat "$EVID/ssec-p1.bin" "$EVID/ssec.bin" >"$EVID/ssec-mp.want" &&
-  same "$EVID/ssec-mp.want" "$EVID/ssec-mp.out"; }
+  ! S3 put-object --bucket verify-ssec --key plain-denied --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" 2>"$EVID/ssec-plain-denied.err" &&
+  grep -q InvalidRequest "$EVID/ssec-plain-denied.err" &&
+  ! S3 put-object --bucket verify-ssec --key sses3-no-mkey --body "$EVID/ssec.bin" --server-side-encryption AES256 2>"$EVID/sses3-501.err" &&
+  grep -qE "NotImplemented|501" "$EVID/sses3-501.err" &&
+  ! S3 put-object --bucket verify-ssec --key ssekms-no-keys --body "$EVID/ssec.bin" --server-side-encryption aws:kms --ssekms-key-id testkey-1 2>"$EVID/ssekms-501.err" &&
+  grep -qE "NotImplemented|501" "$EVID/ssekms-501.err" &&
+  ssec_dir="$(mktemp -d)" &&
+  printf '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n' >"$ssec_dir/master.key" &&
+  chmod 600 "$ssec_dir/master.key" &&
+  printf '[keys]\n"testkey-1" = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"\n"testkey-2" = "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"\n' >"$ssec_dir/kms.toml" &&
+  chmod 600 "$ssec_dir/kms.toml" &&
+  ssec_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  ssec_url="http://127.0.0.1:$ssec_port" &&
+  (
+    trap '[ -n "${ssec_pid:-}" ] && kill "$ssec_pid" 2>/dev/null; wait "${ssec_pid:-}" 2>/dev/null; rm -rf "$ssec_dir"' EXIT
+    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" AWANFS_ALLOW_SSEC_OVER_HTTP=1 "$BIN" --port "$ssec_port" --data-dir "$ssec_dir" --sse-master-key-file "$ssec_dir/master.key" --sse-kms-keys-file "$ssec_dir/kms.toml" >>"$EVID/ssec-server.log" 2>&1 & ssec_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$ssec_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done &&
+    [ "$ok" -eq 1 ] &&
+    aws --endpoint-url "$ssec_url" s3api create-bucket --bucket verify-ssec &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key secret --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" >"$EVID/ssec-put.json" &&
+    grep -q '"SSECustomerAlgorithm": "AES256"' "$EVID/ssec-put.json" &&
+    ! aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret "$EVID/ssec-nokey.out" 2>"$EVID/ssec-nokey.err" &&
+    ! aws --endpoint-url "$ssec_url" s3api head-object --bucket verify-ssec --key secret 2>/dev/null &&
+    ! aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-badkey.out" 2>/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec.out" >"$EVID/ssec-get.json" &&
+    same "$EVID/ssec.bin" "$EVID/ssec.out" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key secret --range "bytes=6-11" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-range.out" >/dev/null &&
+    grep -qx "secret" "$EVID/ssec-range.out" &&
+    aws --endpoint-url "$ssec_url" s3api copy-object --bucket verify-ssec --key rotated --copy-source "verify-ssec/secret" --copy-source-sse-customer-algorithm AES256 --copy-source-sse-customer-key "$k1" --copy-source-sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" >/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key rotated --sse-customer-algorithm AES256 --sse-customer-key "$k2" --sse-customer-key-md5 "arxBvwY2V4SiOne6yppVPQ==" "$EVID/ssec-rot.out" >/dev/null &&
+    same "$EVID/ssec.bin" "$EVID/ssec-rot.out" &&
+    upid=$(aws --endpoint-url "$ssec_url" s3api create-multipart-upload --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query UploadId --output text) &&
+    head -c 5242880 /dev/urandom >"$EVID/ssec-p1.bin" &&
+    p1=$(aws --endpoint-url "$ssec_url" s3api upload-part --bucket verify-ssec --key mp-ssec --part-number 1 --upload-id "$upid" --body "$EVID/ssec-p1.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
+    p2=$(aws --endpoint-url "$ssec_url" s3api upload-part --bucket verify-ssec --key mp-ssec --part-number 2 --upload-id "$upid" --body "$EVID/ssec.bin" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --query ETag --output text) &&
+    aws --endpoint-url "$ssec_url" s3api complete-multipart-upload --bucket verify-ssec --key mp-ssec --upload-id "$upid" --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$p1},{\"PartNumber\":2,\"ETag\":$p2}]}" >/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key mp-ssec --sse-customer-algorithm AES256 --sse-customer-key "$k1" --sse-customer-key-md5 "DWygnHRtgiJ77HCm+1rvHw==" "$EVID/ssec-mp.out" >/dev/null &&
+    cat "$EVID/ssec-p1.bin" "$EVID/ssec.bin" >"$EVID/ssec-mp.want" &&
+    same "$EVID/ssec-mp.want" "$EVID/ssec-mp.out" &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key sses3-exp --body "$EVID/ssec.bin" --server-side-encryption AES256 >"$EVID/sses3-put.json" &&
+    grep -q '"ServerSideEncryption": "AES256"' "$EVID/sses3-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key sses3-exp "$EVID/sses3-exp.out" >"$EVID/sses3-get.json" &&
+    grep -q '"ServerSideEncryption": "AES256"' "$EVID/sses3-get.json" &&
+    same "$EVID/ssec.bin" "$EVID/sses3-exp.out" &&
+    aws --endpoint-url "$ssec_url" s3api put-bucket-encryption --bucket verify-ssec --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}' &&
+    aws --endpoint-url "$ssec_url" s3api get-bucket-encryption --bucket verify-ssec >"$EVID/sses3-bkt.json" &&
+    grep -q '"SSEAlgorithm": "AES256"' "$EVID/sses3-bkt.json" &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key sses3-def --body "$EVID/ssec.bin" >"$EVID/sses3-def-put.json" &&
+    grep -q '"ServerSideEncryption": "AES256"' "$EVID/sses3-def-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key sses3-def "$EVID/sses3-def.out" >/dev/null &&
+    same "$EVID/ssec.bin" "$EVID/sses3-def.out" &&
+    aws --endpoint-url "$ssec_url" s3api delete-bucket-encryption --bucket verify-ssec &&
+    ! aws --endpoint-url "$ssec_url" s3api get-bucket-encryption --bucket verify-ssec 2>/dev/null &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key ssekms-exp --body "$EVID/ssec.bin" --server-side-encryption aws:kms --ssekms-key-id testkey-1 >"$EVID/ssekms-put.json" &&
+    grep -q '"ServerSideEncryption": "aws:kms"' "$EVID/ssekms-put.json" &&
+    grep -q '"SSEKMSKeyId": "testkey-1"' "$EVID/ssekms-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key ssekms-exp "$EVID/ssekms-exp.out" >"$EVID/ssekms-get.json" &&
+    grep -q '"ServerSideEncryption": "aws:kms"' "$EVID/ssekms-get.json" &&
+    same "$EVID/ssec.bin" "$EVID/ssekms-exp.out" &&
+    ! aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key ssekms-bad --body "$EVID/ssec.bin" --server-side-encryption aws:kms --ssekms-key-id missing-key 2>"$EVID/ssekms-unknown.err" &&
+    grep -q "KMS.NotFoundException" "$EVID/ssekms-unknown.err" &&
+    aws --endpoint-url "$ssec_url" s3api put-bucket-encryption --bucket verify-ssec --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"testkey-2"}}]}' &&
+    aws --endpoint-url "$ssec_url" s3api put-object --bucket verify-ssec --key ssekms-def --body "$EVID/ssec.bin" >"$EVID/ssekms-def-put.json" &&
+    grep -q '"ServerSideEncryption": "aws:kms"' "$EVID/ssekms-def-put.json" &&
+    grep -q '"SSEKMSKeyId": "testkey-2"' "$EVID/ssekms-def-put.json" &&
+    aws --endpoint-url "$ssec_url" s3api get-object --bucket verify-ssec --key ssekms-def "$EVID/ssekms-def.out" >/dev/null &&
+    same "$EVID/ssec.bin" "$EVID/ssekms-def.out"
+  ); }
 
 # Refuse to run a journey whose && chain is split by a `local x;` (see the note above md5q).
 masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:]]+local [^;]*;|&& *local ' || true)
@@ -435,7 +595,7 @@ masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access encryption)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1

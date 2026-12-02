@@ -303,3 +303,30 @@ async fn an_after_record_failure_notes_record_offset_and_relocates_streamed_put(
     assert_eq!(after.0, StatusCode::OK);
     assert!(after.1 == streamed, "after a restart: the relocated streamed PUT wins over the AfterRecord write");
 }
+
+/// #542 (owner decision: poison the volume). After a failed sync the server rolls over at
+/// once: the next PUT is acknowledged from a new volume, and every acknowledged object reads
+/// back after a restart.
+#[tokio::test]
+async fn after_a_failed_sync_the_next_put_lands_in_a_new_volume_and_survives_a_restart() {
+    let dir = temp_dir("poison");
+    let (state, url, handle) = start(&dir).await;
+    let c = reqwest::Client::new();
+    assert_eq!(c.put(format!("{}/late-bkt", url)).send().await.unwrap().status(), StatusCode::OK);
+    let (one, three) = (pattern(2000, 1), pattern(2000, 3));
+    assert_eq!(c.put(format!("{}/late-bkt/one", url)).body(one.clone()).send().await.unwrap().status(), StatusCode::OK);
+    let first = state.active_volume_id.load(Ordering::SeqCst);
+    arm(&state, Fault::Sync);
+    let res = c.put(format!("{}/late-bkt/two", url)).body(pattern(2000, 2)).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "the write whose sync failed is told so");
+    assert_ne!(state.active_volume_id.load(Ordering::SeqCst), first, "the poisoned volume was rolled over at once");
+    assert_eq!(c.put(format!("{}/late-bkt/three", url)).body(three.clone()).send().await.unwrap().status(), StatusCode::OK);
+
+    let (live, after) = get_live_then_restarted(state, handle, &dir, &url, "/late-bkt/three").await;
+    assert!(live.0 == StatusCode::OK && live.1 == three, "live: the write after the failure");
+    assert!(after.0 == StatusCode::OK && after.1 == three, "after a restart: the write after the failure");
+    let (_state, url, _h) = start(&dir).await;
+    let got = c.get(format!("{}/late-bkt/one", url)).send().await.unwrap();
+    assert_eq!(got.status(), StatusCode::OK);
+    assert!(got.bytes().await.unwrap().to_vec() == one, "the write before the failure is still there");
+}

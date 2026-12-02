@@ -34,6 +34,7 @@ Run it on every directory that matters: on GitHub's Windows runners the temp dir
 C: and the workspace on D:, and they are different disks.
 """
 import argparse
+import ctypes
 import mmap
 import os
 import platform
@@ -45,6 +46,39 @@ import time
 BLOCK = 64 * 1024
 IDX_RECORD = 42
 O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+class FlushError(OSError):
+    """Flush failed with an OS error code and formatted message."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(code, message)
+        self.code = code
+        self.message = message.strip()
+
+    def __str__(self) -> str:
+        return f"flush failed: {self.code} {self.message}"
+
+
+def flush_fd(fd: int) -> None:
+    """Flushes `fd` to disk, raising `FlushError` with the Win32 or POSIX error."""
+    if os.name == "nt":
+        import msvcrt
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+        k32.FlushFileBuffers.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(fd)
+        if not k32.FlushFileBuffers(wintypes.HANDLE(handle)):
+            code = ctypes.get_last_error()
+            msg = (ctypes.FormatError(code) or "").strip()
+            raise FlushError(code, msg)
+        return
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        raise FlushError(e.errno or 0, e.strerror or str(e)) from e
 
 
 def open_unbuffered(path: str) -> int:
@@ -82,7 +116,7 @@ def run_variant(directory: str, name: str, count: int, flushes: int, preallocate
     try:
         if preallocate:
             os.ftruncate(fd, BLOCK * count)
-            os.fsync(fd)
+            flush_fd(fd)
         os.lseek(fd, 0, os.SEEK_SET)
         view = None
         if mapped:
@@ -93,10 +127,10 @@ def run_variant(directory: str, name: str, count: int, flushes: int, preallocate
             t0 = time.perf_counter()
             os.write(fd, block)
             if flushes >= 1:
-                os.fsync(fd)
+                flush_fd(fd)
             if flushes >= 2:
                 os.write(idx, record)
-                os.fsync(idx)
+                flush_fd(idx)
             out.append((time.perf_counter() - t0) * 1000.0)
             if view is not None:
                 _ = view[i * BLOCK:i * BLOCK + 4096]  # a GET of what was just written
@@ -130,10 +164,16 @@ def run_contended(directory: str, name: str, count: int, second_handle: bool, un
     block.write(os.urandom(BLOCK))
     stop = threading.Event()
     flushes = [0]
+    flush_err = [None]
 
     def flusher():
         while not stop.is_set():
-            os.fsync(sync_fd)
+            try:
+                flush_fd(sync_fd)
+            except FlushError as e:
+                flush_err[0] = e
+                stop.set()
+                return
             flushes[0] += 1
 
     out = []
@@ -143,10 +183,14 @@ def run_contended(directory: str, name: str, count: int, second_handle: bool, un
         t.start()
         time.sleep(0.05)
         for _ in range(count):
+            if flush_err[0] is not None:
+                raise flush_err[0]
             t0 = time.perf_counter()
             os.write(fd, block)
             out.append((time.perf_counter() - t0) * 1000.0)
             time.sleep(0.001)  # spread the writes over many flushes
+        if flush_err[0] is not None:
+            raise flush_err[0]
     finally:
         stop.set()
         t.join(timeout=10)
@@ -204,6 +248,8 @@ def render(results, count, cmd):
         for label, lat in rows:
             if lat is None:
                 lines.append(f"| {label} | not measured (Windows only) | | |")
+            elif isinstance(lat, str):
+                lines.append(f"| {label} | {lat} | | |")
             else:
                 med = statistics.median(lat)
                 lines.append(f"| {label} | {med:.3f} | {percentile(lat, 0.90):.3f} | {len(lat) / (sum(lat) / 1000.0):.0f} |")
@@ -225,11 +271,19 @@ def main(argv=None):
             rows = []
             for name, label, flushes, pre, unbuf in VARIANTS:
                 print(f"{d}: {label} ...", flush=True)
-                rows.append((label, run_variant(work, name, a.count, flushes, pre, unbuf, mapped=name.startswith("m_"))))
+                try:
+                    rows.append((label, run_variant(work, name, a.count, flushes, pre, unbuf, mapped=name.startswith("m_"))))
+                except FlushError as e:
+                    print(f"{d}: {label}: {e}", flush=True)
+                    rows.append((label, str(e)))
             for name, label, second, unbuf in CONTENDED:
                 print(f"{d}: {label} ...", flush=True)
-                lat, flushes = run_contended(work, name, a.count, second, unbuf)
-                rows.append((f"{label} [{flushes} flushes ran]" if lat is not None else label, lat))
+                try:
+                    lat, flushes = run_contended(work, name, a.count, second, unbuf)
+                    rows.append((f"{label} [{flushes} flushes ran]" if lat is not None else label, lat))
+                except FlushError as e:
+                    print(f"{d}: {label}: {e}", flush=True)
+                    rows.append((label, str(e)))
             results[d] = rows
         finally:
             try:

@@ -412,6 +412,8 @@ pub fn bucket_step(state: BucketState, event: BucketEvent) -> Result<BucketState
 pub enum UploadEncryption {
     None,
     SseC,
+    SseS3,
+    SseKms,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,21 +465,25 @@ pub const SSE_C_UNEXPECTED: Refusal = Refusal {
 /// Transitions for a multipart upload (`#111`, `#121`):
 /// - `Open(None)`: `UploadPart { Absent }` / `ListParts` keep `Open(None)`; `Complete { Absent }` -> `Completed`; `Abort` -> `Aborted`; any SSE-C header on part/complete -> `SSE_C_UNEXPECTED`.
 /// - `Open(SseC)`: `UploadPart { Matched }` keeps `Open(SseC)`; `Complete { Matched }` -> `Completed`; `ListParts` keeps `Open(SseC)`; `Abort` -> `Aborted`; `Absent` -> `SSE_C_REQUIRED`; `Mismatched` -> `SSE_C_MISMATCH`.
+/// - `Open(SseS3)`: `UploadPart { Absent }` / `ListParts` keep `Open(SseS3)`; `Complete { Absent }` -> `Completed`; `Abort` -> `Aborted`; any SSE-C header on part/complete -> `SSE_C_UNEXPECTED`.
+/// - `Open(SseKms)`: same transitions as `Open(SseS3)`.
 /// - `Completed`: `Complete` answers the completed result (`Ok(Completed)`); other events -> `NoSuchUpload`.
 /// - `Aborted`: all events -> `NoSuchUpload`.
 pub fn upload_step(state: UploadState, event: UploadEvent) -> Result<UploadState, Refusal> {
     match (state, event) {
-        (UploadState::Open(UploadEncryption::None), UploadEvent::UploadPart { sse_c: PartSseC::Absent }) => {
-            Ok(UploadState::Open(UploadEncryption::None))
-        }
         (
-            UploadState::Open(UploadEncryption::None),
+            UploadState::Open(enc @ (UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms)),
+            UploadEvent::UploadPart { sse_c: PartSseC::Absent },
+        ) => Ok(UploadState::Open(enc)),
+        (
+            UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
             UploadEvent::UploadPart { sse_c: PartSseC::Matched | PartSseC::Mismatched }
             | UploadEvent::Complete { sse_c: PartSseC::Matched | PartSseC::Mismatched },
         ) => Err(SSE_C_UNEXPECTED),
-        (UploadState::Open(UploadEncryption::None), UploadEvent::Complete { sse_c: PartSseC::Absent }) => {
-            Ok(UploadState::Completed)
-        }
+        (
+            UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
+            UploadEvent::Complete { sse_c: PartSseC::Absent },
+        ) => Ok(UploadState::Completed),
         (UploadState::Open(UploadEncryption::SseC), UploadEvent::UploadPart { sse_c: PartSseC::Matched }) => {
             Ok(UploadState::Open(UploadEncryption::SseC))
         }
@@ -899,6 +905,8 @@ mod tests {
         let states = [
             UploadState::Open(UploadEncryption::None),
             UploadState::Open(UploadEncryption::SseC),
+            UploadState::Open(UploadEncryption::SseS3),
+            UploadState::Open(UploadEncryption::SseKms),
             UploadState::Completed,
             UploadState::Aborted,
         ];
@@ -917,17 +925,23 @@ mod tests {
             for e in events {
                 let res = upload_step(s, e);
                 match (s, e) {
-                    (UploadState::Open(UploadEncryption::None), UploadEvent::UploadPart { sse_c: PartSseC::Absent }) => {
-                        assert_eq!(res, Ok(UploadState::Open(UploadEncryption::None)));
+                    (
+                        UploadState::Open(enc @ (UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms)),
+                        UploadEvent::UploadPart { sse_c: PartSseC::Absent },
+                    ) => {
+                        assert_eq!(res, Ok(UploadState::Open(enc)));
                     }
                     (
-                        UploadState::Open(UploadEncryption::None),
+                        UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
                         UploadEvent::UploadPart { sse_c: PartSseC::Matched | PartSseC::Mismatched }
                         | UploadEvent::Complete { sse_c: PartSseC::Matched | PartSseC::Mismatched },
                     ) => {
                         assert_eq!(res, Err(SSE_C_UNEXPECTED));
                     }
-                    (UploadState::Open(UploadEncryption::None), UploadEvent::Complete { sse_c: PartSseC::Absent }) => {
+                    (
+                        UploadState::Open(UploadEncryption::None | UploadEncryption::SseS3 | UploadEncryption::SseKms),
+                        UploadEvent::Complete { sse_c: PartSseC::Absent },
+                    ) => {
                         assert_eq!(res, Ok(UploadState::Completed));
                     }
                     (UploadState::Open(UploadEncryption::SseC), UploadEvent::UploadPart { sse_c: PartSseC::Matched }) => {
@@ -2270,5 +2284,434 @@ mod expiry_tests {
             ),
             ExpiryAction::RemoveMarker
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Volume lifecycle (#539): which writes and which compaction steps a volume accepts.
+
+/// Where a volume is in its life. Stored in `VolumeManager` as one atomic byte, so the check
+/// on every write takes no lock; `VolumeManager::volume_event` applies `volume_step` to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumePhase {
+    /// Takes new writes (opened, or the newest volume at boot).
+    Active,
+    /// Rolled over: a newer volume takes new writes; writers that already hold this one may
+    /// still reserve here, and reads go on.
+    Full,
+    /// Compaction is about to list it: no reservation lands here any more.
+    Sealed,
+    /// Compaction is copying its live needles out.
+    Compacting,
+    /// Its live needles are copied and its files removed.
+    Removed,
+    /// A sync of it failed (#542): no new write lands here; reads go on, and compaction may
+    /// copy its live needles out like a sealed volume's.
+    Poisoned,
+}
+
+impl VolumePhase {
+    pub const ALL: [VolumePhase; 6] = [
+        VolumePhase::Active,
+        VolumePhase::Full,
+        VolumePhase::Sealed,
+        VolumePhase::Compacting,
+        VolumePhase::Removed,
+        VolumePhase::Poisoned,
+    ];
+
+    pub const fn code(self) -> u8 {
+        match self {
+            VolumePhase::Active => 0,
+            VolumePhase::Full => 1,
+            VolumePhase::Sealed => 2,
+            VolumePhase::Compacting => 3,
+            VolumePhase::Removed => 4,
+            VolumePhase::Poisoned => 5,
+        }
+    }
+
+    pub const fn from_code(c: u8) -> Self {
+        match c {
+            1 => VolumePhase::Full,
+            2 => VolumePhase::Sealed,
+            3 => VolumePhase::Compacting,
+            4 => VolumePhase::Removed,
+            5 => VolumePhase::Poisoned,
+            _ => VolumePhase::Active,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeState {
+    pub phase: VolumePhase,
+    /// Writes that reserved an offset here and have not written their header yet
+    /// (`writers_in_flight`). The counter changes without this function: only `CompactStart`
+    /// reads it.
+    pub in_flight: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeEvent {
+    /// The service opened a newer volume and made it the active one (`roll_volume`).
+    Roll,
+    /// A writer asks for an offset (`enter_write`, after counting itself in flight).
+    Reserve,
+    /// Compaction chose this volume (`seal`).
+    Seal,
+    /// Compaction is ready to list it.
+    CompactStart,
+    /// Its live needles are copied and synced, and it is dropped from the service.
+    CompactDone,
+    /// Copying stopped with an error: the next pass starts again.
+    CompactFailed,
+    /// A sync of this volume or its journal failed (#542).
+    Poison,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeAction {
+    None,
+    /// Drop the pooled write buffers and keep no buffer returned later (#527).
+    RetireBuffers,
+    /// A write still holds an offset here: leave the volume for the next pass.
+    Busy,
+}
+
+pub const VOLUME_SEALED: Refusal = refuse_because("VolumeFull", 503, "the volume is sealed: use the active volume");
+pub const VOLUME_ROLL_NOT_ACTIVE: Refusal = refuse_because("InternalError", 500, "only the active volume rolls over");
+pub const VOLUME_SEAL_GONE: Refusal = refuse_because("InternalError", 500, "a volume being compacted or removed is not sealed again");
+pub const VOLUME_COMPACT_NOT_SEALED: Refusal = refuse_because("InternalError", 500, "compaction lists only a sealed volume");
+pub const VOLUME_NOT_COMPACTING: Refusal = refuse_because("InternalError", 500, "no compaction of this volume is running");
+
+/// The volume lifecycle (#167, #527, #539). `Seal` is accepted from `Active` because a lone
+/// `VolumeManager` does not know whether the service holds it as the active volume; the
+/// service never compacts its active volume (`compact_oldest_volume` checks the id).
+pub fn volume_step(state: VolumeState, event: VolumeEvent) -> Result<(VolumePhase, VolumeAction), Refusal> {
+    use VolumePhase::*;
+    match (state.phase, event) {
+        (Active, VolumeEvent::Roll) => Ok((Full, VolumeAction::RetireBuffers)),
+        (Poisoned, VolumeEvent::Roll) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+        (_, VolumeEvent::Roll) => Err(VOLUME_ROLL_NOT_ACTIVE),
+        (Active | Full, VolumeEvent::Reserve) => Ok((state.phase, VolumeAction::None)),
+        (_, VolumeEvent::Reserve) => Err(VOLUME_SEALED),
+        (Active | Full | Sealed, VolumeEvent::Seal) => Ok((Sealed, VolumeAction::RetireBuffers)),
+        (Poisoned, VolumeEvent::Seal) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+        (Compacting | Removed, VolumeEvent::Seal) => Err(VOLUME_SEAL_GONE),
+        (Sealed | Poisoned, VolumeEvent::CompactStart) if state.in_flight > 0 => Ok((state.phase, VolumeAction::Busy)),
+        (Sealed | Poisoned, VolumeEvent::CompactStart) => Ok((Compacting, VolumeAction::None)),
+        (_, VolumeEvent::CompactStart) => Err(VOLUME_COMPACT_NOT_SEALED),
+        (Compacting, VolumeEvent::CompactDone) => Ok((Removed, VolumeAction::None)),
+        (Compacting, VolumeEvent::CompactFailed) => Ok((Sealed, VolumeAction::None)),
+        (_, VolumeEvent::CompactDone | VolumeEvent::CompactFailed) => Err(VOLUME_NOT_COMPACTING),
+        (Active | Full | Sealed, VolumeEvent::Poison) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+        (Compacting | Removed | Poisoned, VolumeEvent::Poison) => Ok((state.phase, VolumeAction::None)),
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    use VolumePhase::*;
+
+    const EVENTS: [VolumeEvent; 7] = [
+        VolumeEvent::Roll,
+        VolumeEvent::Reserve,
+        VolumeEvent::Seal,
+        VolumeEvent::CompactStart,
+        VolumeEvent::CompactDone,
+        VolumeEvent::CompactFailed,
+        VolumeEvent::Poison,
+    ];
+
+    /// Every (phase, in-flight, event) triple, against the table in `STATE_MACHINES.md`.
+    #[test]
+    fn volume_every_pair_is_decided() {
+        for phase in VolumePhase::ALL {
+            for in_flight in [0usize, 1, 3] {
+                let s = VolumeState { phase, in_flight };
+                for e in EVENTS {
+                    let want: Result<(VolumePhase, VolumeAction), Refusal> = match (phase, e) {
+                        (Active, VolumeEvent::Roll) => Ok((Full, VolumeAction::RetireBuffers)),
+                        (Poisoned, VolumeEvent::Roll) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+                        (_, VolumeEvent::Roll) => Err(VOLUME_ROLL_NOT_ACTIVE),
+                        (Active, VolumeEvent::Reserve) => Ok((Active, VolumeAction::None)),
+                        (Full, VolumeEvent::Reserve) => Ok((Full, VolumeAction::None)),
+                        (_, VolumeEvent::Reserve) => Err(VOLUME_SEALED),
+                        (Active | Full | Sealed, VolumeEvent::Seal) => Ok((Sealed, VolumeAction::RetireBuffers)),
+                        (Poisoned, VolumeEvent::Seal) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+                        (_, VolumeEvent::Seal) => Err(VOLUME_SEAL_GONE),
+                        (Sealed | Poisoned, VolumeEvent::CompactStart) => {
+                            if in_flight == 0 {
+                                Ok((Compacting, VolumeAction::None))
+                            } else {
+                                Ok((phase, VolumeAction::Busy))
+                            }
+                        }
+                        (Active | Full | Sealed, VolumeEvent::Poison) => Ok((Poisoned, VolumeAction::RetireBuffers)),
+                        (_, VolumeEvent::Poison) => Ok((phase, VolumeAction::None)),
+                        (_, VolumeEvent::CompactStart) => Err(VOLUME_COMPACT_NOT_SEALED),
+                        (Compacting, VolumeEvent::CompactDone) => Ok((Removed, VolumeAction::None)),
+                        (Compacting, VolumeEvent::CompactFailed) => Ok((Sealed, VolumeAction::None)),
+                        (_, _) => Err(VOLUME_NOT_COMPACTING),
+                    };
+                    assert_eq!(volume_step(s, e), want, "{:?} {:?}", s, e);
+                }
+            }
+        }
+    }
+
+    /// The rules compaction depends on (#167): no reservation is accepted once compaction has
+    /// chosen the volume, and listing never starts while a write holds an offset.
+    #[test]
+    fn volume_no_write_lands_once_sealed_and_no_listing_with_writes_in_flight() {
+        for phase in VolumePhase::ALL {
+            for in_flight in [0usize, 2] {
+                let s = VolumeState { phase, in_flight };
+                let reserve = volume_step(s, VolumeEvent::Reserve);
+                assert_eq!(reserve.is_ok(), matches!(phase, Active | Full), "{:?}", s);
+                if let Ok((next, _)) = volume_step(s, VolumeEvent::CompactStart) {
+                    assert!(next != Compacting || in_flight == 0, "listing with writes in flight: {:?}", s);
+                }
+            }
+        }
+        assert!(VolumePhase::ALL.iter().all(|p| VolumePhase::from_code(p.code()) == *p));
+    }
+
+    /// The path a volume takes: active, rolled over, sealed, busy once, compacting, a failed
+    /// pass, compacting again, removed.
+    #[test]
+    fn volume_lifecycle_from_active_to_removed() {
+        let at = |phase, in_flight| VolumeState { phase, in_flight };
+        assert_eq!(volume_step(at(Active, 0), VolumeEvent::Roll), Ok((Full, VolumeAction::RetireBuffers)));
+        assert_eq!(volume_step(at(Full, 1), VolumeEvent::Reserve), Ok((Full, VolumeAction::None)), "a writer that held it may still reserve");
+        assert_eq!(volume_step(at(Full, 1), VolumeEvent::Seal), Ok((Sealed, VolumeAction::RetireBuffers)));
+        assert_eq!(volume_step(at(Sealed, 1), VolumeEvent::CompactStart), Ok((Sealed, VolumeAction::Busy)));
+        assert_eq!(volume_step(at(Sealed, 0), VolumeEvent::Seal), Ok((Sealed, VolumeAction::RetireBuffers)), "the next pass seals again");
+        assert_eq!(volume_step(at(Sealed, 0), VolumeEvent::CompactStart), Ok((Compacting, VolumeAction::None)));
+        assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::CompactFailed), Ok((Sealed, VolumeAction::None)));
+        assert_eq!(volume_step(at(Sealed, 0), VolumeEvent::CompactStart), Ok((Compacting, VolumeAction::None)));
+        assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::CompactDone), Ok((Removed, VolumeAction::None)));
+        assert_eq!(volume_step(at(Removed, 0), VolumeEvent::Reserve), Err(VOLUME_SEALED));
+    }
+
+    /// #542: a failed sync poisons the volume. No new write lands in it, rolling over still
+    /// retires its buffers, and compaction may take it once no write is in flight.
+    #[test]
+    fn volume_a_poisoned_volume_takes_no_writes_and_can_be_compacted() {
+        let at = |phase, in_flight| VolumeState { phase, in_flight };
+        for phase in [Active, Full, Sealed] {
+            assert_eq!(volume_step(at(phase, 1), VolumeEvent::Poison), Ok((Poisoned, VolumeAction::RetireBuffers)));
+        }
+        assert_eq!(volume_step(at(Poisoned, 0), VolumeEvent::Reserve), Err(VOLUME_SEALED));
+        assert_eq!(volume_step(at(Poisoned, 0), VolumeEvent::Roll), Ok((Poisoned, VolumeAction::RetireBuffers)));
+        assert_eq!(volume_step(at(Poisoned, 2), VolumeEvent::CompactStart), Ok((Poisoned, VolumeAction::Busy)));
+        assert_eq!(volume_step(at(Poisoned, 0), VolumeEvent::CompactStart), Ok((Compacting, VolumeAction::None)));
+        assert_eq!(volume_step(at(Compacting, 0), VolumeEvent::Poison), Ok((Compacting, VolumeAction::None)));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Durability of a write (#538): when `make_durable` answers, and who runs the shared sync.
+
+/// What a writer asking for durability does, decided by the mode before any shared state is
+/// read (so `Fast` and `Strict` take no lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurabilityRoute {
+    /// Answer now (`Fast`: the flusher syncs later).
+    Done,
+    /// Sync now, alone (`Strict`).
+    SyncNow,
+    /// Join the shared sync (`Group`): run `group_commit_step` under the sync-state lock.
+    Shared,
+}
+
+pub fn durability_route(mode: crate::volume::Durability) -> DurabilityRoute {
+    use crate::volume::Durability;
+    match mode {
+        Durability::Fast => DurabilityRoute::Done,
+        Durability::Strict => DurabilityRoute::SyncNow,
+        Durability::Group => DurabilityRoute::Shared,
+    }
+}
+
+/// The shared sync of one volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncState {
+    /// Every write with a sequence number up to this one is on stable storage.
+    pub synced: u64,
+    /// A writer is running the shared sync.
+    pub syncing: bool,
+    /// A sync of this volume failed (#542). After a failed `fsync` the kernel may have dropped
+    /// the dirty pages and marked them clean, so a later sync can succeed without them: no
+    /// write after `synced` is ever reported durable again.
+    pub poisoned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncEvent {
+    /// A writer in `Group` mode asks for write `seq` to be durable (first ask, or again after
+    /// being woken).
+    Request { seq: u64 },
+    /// A sync of the volume and the journal finished (any caller: the shared sync, `Strict`,
+    /// the `Fast` flusher, `sync_now`). `target` is the last write sequence number read
+    /// *before* the sync started.
+    Synced { target: u64 },
+    /// A sync failed. Nothing is marked durable.
+    SyncFailed,
+    /// The writer running the shared sync is done with it, whether it succeeded or failed.
+    SyncerFinished,
+    /// After its own sync (`Strict`), a writer asks whether write `seq` is durable. Changes
+    /// nothing.
+    Check { seq: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncAction {
+    /// The write is durable: answer.
+    Durable,
+    /// Another writer is syncing: wait to be woken, then send `Request` again.
+    Wait,
+    /// Run the shared sync now, then send `Synced` or `SyncFailed`, then `SyncerFinished`.
+    StartSync,
+    /// Wake every waiting writer.
+    WakeWaiters,
+    /// The write is not durable and never will be in this volume: answer with an error.
+    Failed,
+    /// The first failed sync of this volume: poison the volume (`VolumeEvent::Poison`).
+    Poison,
+    /// Nothing to do.
+    None,
+}
+
+/// Group commit (#29, #538). A failed sync poisons the volume (#542, owner decision
+/// https://github.com/iskandarnorazli/Awanfs/issues/542#issuecomment-7233453361): writes
+/// already durable stay so, every other writer of this volume is answered with an error, and
+/// no later sync raises `synced`.
+pub fn group_commit_step(state: SyncState, event: SyncEvent) -> (SyncState, SyncAction) {
+    match event {
+        SyncEvent::Request { seq } | SyncEvent::Check { seq } if seq <= state.synced => (state, SyncAction::Durable),
+        SyncEvent::Request { .. } | SyncEvent::Check { .. } if state.poisoned => (state, SyncAction::Failed),
+        SyncEvent::Check { .. } => (state, SyncAction::Failed),
+        SyncEvent::Request { .. } if state.syncing => (state, SyncAction::Wait),
+        SyncEvent::Request { .. } => (SyncState { syncing: true, ..state }, SyncAction::StartSync),
+        SyncEvent::Synced { .. } if state.poisoned => (state, SyncAction::None),
+        SyncEvent::Synced { target } => (SyncState { synced: state.synced.max(target), ..state }, SyncAction::None),
+        SyncEvent::SyncFailed if state.poisoned => (state, SyncAction::None),
+        SyncEvent::SyncFailed => (SyncState { poisoned: true, ..state }, SyncAction::Poison),
+        SyncEvent::SyncerFinished => (SyncState { syncing: false, ..state }, SyncAction::WakeWaiters),
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use crate::volume::Durability;
+
+    fn states() -> Vec<SyncState> {
+        let mut out = Vec::new();
+        for synced in [0u64, 4, 5, 6] {
+            for syncing in [false, true] {
+                for poisoned in [false, true] {
+                    out.push(SyncState { synced, syncing, poisoned });
+                }
+            }
+        }
+        out
+    }
+
+    fn events() -> Vec<SyncEvent> {
+        vec![
+            SyncEvent::Request { seq: 5 },
+            SyncEvent::Synced { target: 3 },
+            SyncEvent::Synced { target: 5 },
+            SyncEvent::Synced { target: 9 },
+            SyncEvent::SyncFailed,
+            SyncEvent::SyncerFinished,
+            SyncEvent::Check { seq: 5 },
+        ]
+    }
+
+    #[test]
+    fn durability_route_every_mode_is_decided() {
+        assert_eq!(durability_route(Durability::Fast), DurabilityRoute::Done);
+        assert_eq!(durability_route(Durability::Strict), DurabilityRoute::SyncNow);
+        assert_eq!(durability_route(Durability::Group), DurabilityRoute::Shared);
+    }
+
+    /// Every (state, event) pair, against the table in `STATE_MACHINES.md`.
+    #[test]
+    fn group_commit_every_pair_is_decided() {
+        for s in states() {
+            for e in events() {
+                let (n, a) = group_commit_step(s, e);
+                let want = match e {
+                    SyncEvent::Request { seq } => {
+                        if seq <= s.synced {
+                            (s, SyncAction::Durable)
+                        } else if s.poisoned {
+                            (s, SyncAction::Failed)
+                        } else if s.syncing {
+                            (s, SyncAction::Wait)
+                        } else {
+                            (SyncState { syncing: true, ..s }, SyncAction::StartSync)
+                        }
+                    }
+                    SyncEvent::Check { seq } => (s, if seq <= s.synced { SyncAction::Durable } else { SyncAction::Failed }),
+                    SyncEvent::Synced { target } if !s.poisoned => (SyncState { synced: s.synced.max(target), ..s }, SyncAction::None),
+                    SyncEvent::Synced { .. } => (s, SyncAction::None),
+                    SyncEvent::SyncFailed if !s.poisoned => (SyncState { poisoned: true, ..s }, SyncAction::Poison),
+                    SyncEvent::SyncFailed => (s, SyncAction::None),
+                    SyncEvent::SyncerFinished => (SyncState { syncing: false, ..s }, SyncAction::WakeWaiters),
+                };
+                assert_eq!((n, a), want, "state {:?} event {:?}", s, e);
+            }
+        }
+    }
+
+    /// Properties that hold whatever the pair: `synced` never goes down, only `Synced` raises
+    /// it, and only `Request` with nothing running starts a sync.
+    #[test]
+    fn group_commit_synced_only_rises_and_one_syncer_at_a_time() {
+        for s in states() {
+            for e in events() {
+                let (n, a) = group_commit_step(s, e);
+                assert!(n.synced >= s.synced, "{:?} {:?}", s, e);
+                if !matches!(e, SyncEvent::Synced { .. }) || s.poisoned {
+                    assert_eq!(n.synced, s.synced, "only a finished sync of a healthy volume marks writes durable: {:?} {:?}", s, e);
+                }
+                assert!(n.poisoned || !s.poisoned, "a poisoned volume stays poisoned: {:?} {:?}", s, e);
+                if a == SyncAction::StartSync {
+                    assert!(!s.syncing && n.syncing, "a second syncer: {:?} {:?}", s, e);
+                }
+                if a == SyncAction::Durable {
+                    assert!(matches!(e, SyncEvent::Request { seq } | SyncEvent::Check { seq } if seq <= s.synced));
+                }
+            }
+        }
+    }
+
+    /// #542: a failed sync poisons the volume. The writer that waited is answered with an
+    /// error instead of starting a new sync, a later successful sync (compaction's) marks
+    /// nothing, and writes durable before the failure stay durable.
+    #[test]
+    fn group_commit_a_failed_sync_poisons_the_volume() {
+        let s = SyncState { synced: 1, ..SyncState::default() };
+        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 2 });
+        assert_eq!(a, SyncAction::StartSync);
+        let (s, a) = group_commit_step(s, SyncEvent::Request { seq: 3 });
+        assert_eq!(a, SyncAction::Wait);
+        let (s, a) = group_commit_step(s, SyncEvent::SyncFailed);
+        assert_eq!(a, SyncAction::Poison);
+        let (s, a) = group_commit_step(s, SyncEvent::SyncerFinished);
+        assert_eq!(a, SyncAction::WakeWaiters);
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 3 }).1, SyncAction::Failed, "the woken writer is not told its write is durable");
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 2 }).1, SyncAction::Failed);
+        let (s, _) = group_commit_step(s, SyncEvent::Synced { target: 9 });
+        assert_eq!(s.synced, 1, "a later sync that succeeds marks nothing");
+        assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 1 }).1, SyncAction::Durable, "what was durable stays durable");
+        assert_eq!(group_commit_step(s, SyncEvent::Check { seq: 3 }).1, SyncAction::Failed, "Strict: same rule");
+        assert_eq!(group_commit_step(s, SyncEvent::SyncFailed), (s, SyncAction::None), "poisoned once");
     }
 }

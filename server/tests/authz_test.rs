@@ -7,8 +7,8 @@ use s3_server::authz::{
     BucketTarget, Decision, Grantee, ObjectTarget, PolicyMatch, PublicAccessBlock, Reason,
     DEFAULT_BUCKET_OWNERSHIP,
 };
-use s3_server::iam::{Principal, ReloadingIam};
-use s3_server::ops::{spec, AclPermission, Operation, TargetKind, OPS};
+use s3_server::iam::{Iam, Principal, ReloadingIam};
+use s3_server::ops::{iam_requirements, spec, AclPermission, Operation, TargetKind, OPS};
 use s3_server::request_log::{clf_time, LogSink};
 use s3_server::{
     compute_sigv4_signature, sha256_hex, start_s3_reactor, AuthConfig, S3ServiceState,
@@ -57,7 +57,8 @@ fn op_class(op: Operation) -> OpClass {
         | Operation::GetBucketPolicy
         | Operation::GetBucketPolicyStatus
         | Operation::GetBucketOwnershipControls
-        | Operation::GetPublicAccessBlock => OpClass::Read,
+        | Operation::GetPublicAccessBlock
+        | Operation::GetBucketEncryption => OpClass::Read,
         Operation::GetBucketAcl
         | Operation::GetObjectAcl => OpClass::ReadAcl,
         Operation::PutBucketAcl
@@ -91,7 +92,9 @@ fn op_class(op: Operation) -> OpClass {
         | Operation::PutBucketOwnershipControls
         | Operation::DeleteBucketOwnershipControls
         | Operation::PutPublicAccessBlock
-        | Operation::DeletePublicAccessBlock => OpClass::BucketAdmin,
+        | Operation::DeletePublicAccessBlock
+        | Operation::PutBucketEncryption
+        | Operation::DeleteBucketEncryption => OpClass::BucketAdmin,
     }
 }
 
@@ -240,11 +243,16 @@ fn reference_authorize(
 ) -> bool {
     let sp = spec(op);
 
-    // Step 1: Explicit Deny in bucket policy or caller's identity policy.
+    // Step 1: Explicit Deny in bucket policy or caller's identity policy (root policy recovery excepted, #544).
     if matches!(principal, Principal::User { .. }) && identity_policy == PolicyMatch::ExplicitDeny {
         return false;
     }
-    if bucket.is_some_and(|b| b.policy.explicit_deny) {
+    let recovering = matches!(principal, Principal::Root)
+        && matches!(
+            op,
+            Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
+        );
+    if !recovering && bucket.is_some_and(|b| b.policy.explicit_deny) {
         return false;
     }
 
@@ -315,10 +323,15 @@ fn reference_authorize(
         return true;
     }
 
-    // Step 4: Bucket policy allows for this principal and conditions hold (with RestrictPublicBuckets).
+    // Step 4: Bucket policy allows for this principal and conditions hold (with RestrictPublicBuckets;
+    // for a user of another account, its identity policy must also allow).
+    let cross_account_id_ok = match principal {
+        Principal::User { .. } if !caller_owns_bucket => identity_policy == PolicyMatch::Allow,
+        _ => true,
+    };
     if let Some(b) = bucket {
         let policy_blocked = b.policy.is_public && pab.restrict_public_buckets && !caller_owns_bucket;
-        if b.policy.allow && b.policy.conditions_hold && !policy_blocked {
+        if b.policy.allow && b.policy.conditions_hold && !policy_blocked && cross_account_id_ok {
             return true;
         }
     }
@@ -789,7 +802,14 @@ fn monotonicity_adding_deny_or_removing_allow_never_turns_deny_into_allow() {
         bkt_deny.policy.explicit_deny = true;
         let b_deny = authorize(&principal, op, (sp.target != TargetKind::Service).then_some(&bkt_deny), None, &AuthzContext { identity_policy: id_pol, _marker: PhantomData });
         assert!(!(b_deny.is_allowed() && !base.is_allowed()), "bucket deny flipped Deny->Allow");
-        if sp.target != TargetKind::Service {
+        let recovering = matches!(principal, Principal::Root)
+            && matches!(
+                op,
+                Operation::GetBucketPolicy
+                    | Operation::PutBucketPolicy
+                    | Operation::DeleteBucketPolicy
+            );
+        if sp.target != TargetKind::Service && !recovering {
             assert!(!b_deny.is_allowed(), "bucket explicit deny must deny bucket/object op");
         }
         // Removing allows must satisfy tightened <= base across both Allow and Deny bases.
@@ -1236,4 +1256,429 @@ fn policy_pab_and_ownership_operations_ignore_acl_grants() {
     assert_eq!(spec(Operation::PutBucketAcl).acl_permission, Some(AclPermission::WriteAcp));
     assert_eq!(spec(Operation::GetObjectAcl).acl_permission, Some(AclPermission::ReadAcp));
     assert_eq!(spec(Operation::PutObjectAcl).acl_permission, Some(AclPermission::WriteAcp));
+}
+
+#[test]
+fn cross_account_bucket_policy_requires_identity_policy_allow() {
+    let user_a = Principal::User {
+        account: "acct-a".to_string(),
+        name: "alice".to_string(),
+        id: "id-alice".to_string(),
+    };
+    let user_b = Principal::User {
+        account: "acct-b".to_string(),
+        name: "bob".to_string(),
+        id: "id-bob".to_string(),
+    };
+    let allow_pol = BucketPolicyDecision {
+        explicit_deny: false,
+        allow: true,
+        is_public: false,
+        conditions_hold: true,
+    };
+    let empty_acl = AclGrants::default();
+    let b_enforced = BucketTarget {
+        name: "cross-bkt",
+        owner_account: "acct-a",
+        ownership: BucketOwnership::BucketOwnerEnforced,
+        public_access_block: PublicAccessBlock::default(),
+        policy: allow_pol,
+        acl: &empty_acl,
+    };
+    let obj_target = ObjectTarget {
+        key: "obj",
+        owner_account: "acct-a",
+        acl: &empty_acl,
+    };
+
+    // 1. User of account B with PolicyMatch::NoOpinion must be denied (DefaultDeny).
+    assert_eq!(
+        authorize(
+            &user_b,
+            Operation::GetObject,
+            Some(&b_enforced),
+            Some(&obj_target),
+            &AuthzContext {
+                identity_policy: PolicyMatch::NoOpinion,
+                _marker: PhantomData,
+            },
+        ),
+        Decision::Deny {
+            code: "AccessDenied",
+            reason: Reason::DefaultDeny,
+        }
+    );
+
+    // 2. Same user of account B with PolicyMatch::Allow is allowed via BucketPolicy.
+    assert_eq!(
+        authorize(
+            &user_b,
+            Operation::GetObject,
+            Some(&b_enforced),
+            Some(&obj_target),
+            &AuthzContext {
+                identity_policy: PolicyMatch::Allow,
+                _marker: PhantomData,
+            },
+        ),
+        Decision::Allow(Reason::BucketPolicy)
+    );
+
+    // 3. Same-account user (account A) with NoOpinion is still allowed via BucketPolicy.
+    assert_eq!(
+        authorize(
+            &user_a,
+            Operation::GetObject,
+            Some(&b_enforced),
+            Some(&obj_target),
+            &AuthzContext {
+                identity_policy: PolicyMatch::NoOpinion,
+                _marker: PhantomData,
+            },
+        ),
+        Decision::Allow(Reason::BucketPolicy)
+    );
+
+    // 4. ACL grants to B's user are unchanged (even with identity_policy = NoOpinion).
+    let b_acl = AclGrants {
+        grants: vec![AclGrant {
+            grantee: Grantee::CanonicalUser("id-bob".to_string()),
+            permission: AclPermission::Read,
+        }],
+    };
+    let b_with_acl = BucketTarget {
+        name: "acl-bkt",
+        owner_account: "acct-a",
+        ownership: BucketOwnership::ObjectWriter,
+        public_access_block: PublicAccessBlock::default(),
+        policy: BucketPolicyDecision::none(),
+        acl: &b_acl,
+    };
+    assert_eq!(
+        authorize(
+            &user_b,
+            Operation::GetObject,
+            Some(&b_with_acl),
+            Some(&ObjectTarget {
+                key: "obj",
+                owner_account: "acct-a",
+                acl: &b_acl,
+            }),
+            &AuthzContext {
+                identity_policy: PolicyMatch::NoOpinion,
+                _marker: PhantomData,
+            },
+        ),
+        Decision::Allow(Reason::Acl)
+    );
+
+    // Root and Anonymous remain unaffected by identity policy requirement at step 4.
+    assert_eq!(
+        authorize(
+            &Principal::Anonymous,
+            Operation::GetObject,
+            Some(&BucketTarget {
+                policy: BucketPolicyDecision {
+                    explicit_deny: false,
+                    allow: true,
+                    is_public: true,
+                    conditions_hold: true,
+                },
+                ..b_enforced.clone()
+            }),
+            Some(&obj_target),
+            &AuthzContext {
+                identity_policy: PolicyMatch::NoOpinion,
+                _marker: PhantomData,
+            },
+        ),
+        Decision::Allow(Reason::BucketPolicy)
+    );
+}
+
+/// #544 (#122 review, owner decision Option A): a bucket policy that denies everything does not
+/// lock the root account out of reading, replacing, or deleting that policy.
+#[test]
+fn a_deny_all_bucket_policy_cannot_lock_root_out_of_the_policy() {
+    let acl = AclGrants { grants: vec![] };
+    let deny_all = BucketPolicyDecision {
+        explicit_deny: true,
+        allow: false,
+        is_public: false,
+        conditions_hold: true,
+    };
+    let b = BucketTarget {
+        name: "locked-bkt",
+        owner_account: "",
+        ownership: BucketOwnership::BucketOwnerEnforced,
+        public_access_block: PublicAccessBlock::default(),
+        policy: deny_all,
+        acl: &acl,
+    };
+    let ctx = AuthzContext {
+        identity_policy: PolicyMatch::Allow,
+        _marker: PhantomData,
+    };
+    for op in [
+        Operation::GetBucketPolicy,
+        Operation::PutBucketPolicy,
+        Operation::DeleteBucketPolicy,
+    ] {
+        assert!(
+            matches!(authorize(&Principal::Root, op, Some(&b), None, &ctx), Decision::Allow(_)),
+            "{:?}: root must be able to recover from a deny-all policy",
+            op
+        );
+    }
+    for op in [
+        Operation::GetObject,
+        Operation::PutObject,
+        Operation::DeleteBucket,
+        Operation::PutBucketAcl,
+    ] {
+        assert_eq!(
+            authorize(&Principal::Root, op, Some(&b), None, &ctx),
+            Decision::Deny {
+                code: "AccessDenied",
+                reason: Reason::BucketPolicyDeny,
+            },
+            "{:?}: the deny still applies to root outside the policy itself",
+            op
+        );
+    }
+    let user = Principal::User {
+        account: "".to_string(),
+        name: "u".to_string(),
+        id: "id-u".to_string(),
+    };
+    assert_eq!(
+        authorize(&user, Operation::DeleteBucketPolicy, Some(&b), None, &ctx),
+        Decision::Deny {
+            code: "AccessDenied",
+            reason: Reason::BucketPolicyDeny,
+        },
+        "the exception is for root only"
+    );
+}
+
+fn expected_aws_iam_action(op: Operation) -> Option<&'static str> {
+    match op {
+        Operation::ListBuckets => Some("s3:ListAllMyBuckets"),
+        Operation::CreateBucket => Some("s3:CreateBucket"),
+        Operation::DeleteBucket => Some("s3:DeleteBucket"),
+        Operation::HeadBucket | Operation::ListObjects | Operation::ListObjectsV2 => Some("s3:ListBucket"),
+        Operation::ListObjectVersions => Some("s3:ListBucketVersions"),
+        Operation::GetBucketLocation => Some("s3:GetBucketLocation"),
+        Operation::GetBucketVersioning => Some("s3:GetBucketVersioning"),
+        Operation::PutBucketVersioning => Some("s3:PutBucketVersioning"),
+        Operation::GetBucketLifecycle => Some("s3:GetLifecycleConfiguration"),
+        Operation::PutBucketLifecycle | Operation::DeleteBucketLifecycle => Some("s3:PutLifecycleConfiguration"),
+        Operation::GetBucketCors => Some("s3:GetBucketCORS"),
+        Operation::PutBucketCors | Operation::DeleteBucketCors => Some("s3:PutBucketCORS"),
+        Operation::GetBucketTagging => Some("s3:GetBucketTagging"),
+        Operation::PutBucketTagging | Operation::DeleteBucketTagging => Some("s3:PutBucketTagging"),
+        Operation::CorsPreflight => None,
+        Operation::ListMultipartUploads => Some("s3:ListBucketMultipartUploads"),
+        Operation::DeleteObjects => None,
+        Operation::PutObject
+        | Operation::PostObject
+        | Operation::CopyObject
+        | Operation::CreateMultipartUpload
+        | Operation::UploadPart
+        | Operation::UploadPartCopy
+        | Operation::CompleteMultipartUpload => Some("s3:PutObject"),
+        Operation::GetObject | Operation::HeadObject => Some("s3:GetObject"),
+        Operation::GetObjectAttributes => Some("s3:GetObjectAttributes"),
+        Operation::DeleteObject => Some("s3:DeleteObject"),
+        Operation::AbortMultipartUpload => Some("s3:AbortMultipartUpload"),
+        Operation::ListParts => Some("s3:ListMultipartUploadParts"),
+        Operation::GetObjectTagging => Some("s3:GetObjectTagging"),
+        Operation::PutObjectTagging => Some("s3:PutObjectTagging"),
+        Operation::DeleteObjectTagging => Some("s3:DeleteObjectTagging"),
+        Operation::GetObjectLockConfiguration => Some("s3:GetBucketObjectLockConfiguration"),
+        Operation::PutObjectLockConfiguration => Some("s3:PutBucketObjectLockConfiguration"),
+        Operation::GetObjectRetention => Some("s3:GetObjectRetention"),
+        Operation::PutObjectRetention => Some("s3:PutObjectRetention"),
+        Operation::GetObjectLegalHold => Some("s3:GetObjectLegalHold"),
+        Operation::PutObjectLegalHold => Some("s3:PutObjectLegalHold"),
+        Operation::GetBucketPolicy => Some("s3:GetBucketPolicy"),
+        Operation::PutBucketPolicy => Some("s3:PutBucketPolicy"),
+        Operation::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
+        Operation::GetBucketPolicyStatus => Some("s3:GetBucketPolicyStatus"),
+        Operation::GetBucketAcl => Some("s3:GetBucketAcl"),
+        Operation::PutBucketAcl => Some("s3:PutBucketAcl"),
+        Operation::GetObjectAcl => Some("s3:GetObjectAcl"),
+        Operation::PutObjectAcl => Some("s3:PutObjectAcl"),
+        Operation::GetBucketOwnershipControls => Some("s3:GetBucketOwnershipControls"),
+        Operation::PutBucketOwnershipControls => Some("s3:PutBucketOwnershipControls"),
+        Operation::DeleteBucketOwnershipControls => Some("s3:DeleteBucketOwnershipControls"),
+        Operation::GetPublicAccessBlock => Some("s3:GetBucketPublicAccessBlock"),
+        Operation::PutPublicAccessBlock => Some("s3:PutBucketPublicAccessBlock"),
+        Operation::DeletePublicAccessBlock => Some("s3:DeleteBucketPublicAccessBlock"),
+        Operation::GetBucketEncryption => Some("s3:GetEncryptionConfiguration"),
+        Operation::PutBucketEncryption => Some("s3:PutEncryptionConfiguration"),
+        Operation::DeleteBucketEncryption => Some("s3:PutEncryptionConfiguration"),
+    }
+}
+
+#[test]
+fn every_operation_maps_to_expected_aws_iam_action() {
+    let mut seen = HashSet::new();
+    for row in OPS {
+        let expected = expected_aws_iam_action(row.op);
+        assert_eq!(
+            row.iam_action, expected,
+            "{:?}: OPS has {:?}, AWS Service Authorization Reference expects {:?}",
+            row.op, row.iam_action, expected
+        );
+        seen.insert(row.op);
+    }
+    assert_eq!(seen.len(), OPS.len(), "every OPS entry must be unique and covered");
+}
+
+#[test]
+fn changed_ops_allow_only_aws_iam_action_and_deny_old_action() {
+    let cases: &[(Operation, Option<&str>, &str, &str)] = &[
+        (Operation::PutBucketVersioning, None, "s3:PutBucketVersioning", "s3:CreateBucket"),
+        (Operation::GetBucketVersioning, None, "s3:GetBucketVersioning", "s3:ListBucket"),
+        (Operation::PutBucketCors, None, "s3:PutBucketCORS", "s3:CreateBucket"),
+        (Operation::DeleteBucketCors, None, "s3:PutBucketCORS", "s3:DeleteBucket"),
+        (Operation::PutBucketTagging, None, "s3:PutBucketTagging", "s3:CreateBucket"),
+        (Operation::DeleteBucketTagging, None, "s3:PutBucketTagging", "s3:DeleteBucket"),
+        (Operation::GetBucketLocation, None, "s3:GetBucketLocation", "s3:ListBucket"),
+        (Operation::GetBucketCors, None, "s3:GetBucketCORS", "s3:ListBucket"),
+        (Operation::GetBucketTagging, None, "s3:GetBucketTagging", "s3:ListBucket"),
+        (Operation::ListObjectVersions, None, "s3:ListBucketVersions", "s3:ListBucket"),
+        (Operation::GetObjectAttributes, Some("obj"), "s3:GetObjectAttributes", "s3:GetObject"),
+    ];
+    let acl = AclGrants::default();
+    let bkt = BucketTarget {
+        name: "bkt",
+        owner_account: "acct-owner",
+        ownership: BucketOwnership::BucketOwnerEnforced,
+        public_access_block: PublicAccessBlock::default(),
+        policy: BucketPolicyDecision::none(),
+        acl: &acl,
+    };
+    let obj = ObjectTarget {
+        key: "obj",
+        owner_account: "acct-owner",
+        acl: &acl,
+    };
+    let owner = Principal::User {
+        account: "acct-owner".to_string(),
+        name: "owner".to_string(),
+        id: "id-owner".to_string(),
+    };
+
+    for &(op, key, aws_action, old_action) in cases {
+        let toml_cfg = format!(
+            r#"
+[[users]]
+name = "aws-user"
+access_key = "AKAWS"
+secret_key = "SKAWS"
+policy = '{{"Statement":[{{"Effect":"Allow","Action":"{aws_action}","Resource":"*"}}]}}'
+
+[[users]]
+name = "old-user"
+access_key = "AKOLD"
+secret_key = "SKOLD"
+policy = '{{"Statement":[{{"Effect":"Allow","Action":"{old_action}","Resource":"*"}}]}}'
+"#
+        );
+        let iam = Iam::parse(&toml_cfg).unwrap();
+        let reqs = iam_requirements(op, Some("bkt"), key, None);
+        assert_eq!(reqs.len(), 1, "{:?}: expected single IAM requirement, got {:?}", op, reqs);
+        let (req_action, req_res) = &reqs[0];
+
+        let aws_match = iam.evaluate_user("aws-user", req_action, req_res);
+        let old_match = iam.evaluate_user("old-user", req_action, req_res);
+
+        let obj_ref = key.map(|_| &obj);
+        assert_eq!(
+            authorize(&owner, op, Some(&bkt), obj_ref, &AuthzContext { identity_policy: aws_match, _marker: PhantomData }),
+            Decision::Allow(Reason::OwnerAndIdentityPolicy),
+            "{:?}: policy granting AWS action {} must allow owner",
+            op,
+            aws_action
+        );
+        assert_eq!(
+            authorize(&owner, op, Some(&bkt), obj_ref, &AuthzContext { identity_policy: old_match, _marker: PhantomData }),
+            Decision::Deny { code: "AccessDenied", reason: Reason::DefaultDeny },
+            "{:?}: policy granting only old action {} must be denied",
+            op,
+            old_action
+        );
+    }
+}
+
+#[test]
+fn delete_bucket_ignores_acl_full_control_and_write_grants() {
+    let caller = Principal::User {
+        account: "acct-other".to_string(),
+        name: "other".to_string(),
+        id: "id-other".to_string(),
+    };
+    let owner = Principal::User {
+        account: "acct-owner".to_string(),
+        name: "owner".to_string(),
+        id: "id-owner".to_string(),
+    };
+    let acl = AclGrants {
+        grants: vec![
+            AclGrant {
+                grantee: Grantee::CanonicalUser("id-other".to_string()),
+                permission: AclPermission::FullControl,
+            },
+            AclGrant {
+                grantee: Grantee::CanonicalUser("id-other".to_string()),
+                permission: AclPermission::Write,
+            },
+        ],
+    };
+    let ctx = AuthzContext {
+        identity_policy: PolicyMatch::Allow,
+        _marker: PhantomData,
+    };
+
+    for ownership in [BucketOwnership::ObjectWriter, BucketOwnership::BucketOwnerPreferred] {
+        let b_no_pol = BucketTarget {
+            name: "del-bkt",
+            owner_account: "acct-owner",
+            ownership,
+            public_access_block: PublicAccessBlock::default(),
+            policy: BucketPolicyDecision::none(),
+            acl: &acl,
+        };
+        assert_eq!(
+            authorize(&caller, Operation::DeleteBucket, Some(&b_no_pol), None, &ctx),
+            Decision::Deny {
+                code: "AccessDenied",
+                reason: Reason::DefaultDeny,
+            },
+            "non-owner with FULL_CONTROL and WRITE ACL must be denied DeleteBucket under {:?}",
+            ownership
+        );
+        assert_eq!(
+            authorize(&owner, Operation::DeleteBucket, Some(&b_no_pol), None, &ctx),
+            Decision::Allow(Reason::OwnerAndIdentityPolicy),
+            "owner must still succeed for DeleteBucket"
+        );
+        let b_pol = BucketTarget {
+            policy: BucketPolicyDecision {
+                explicit_deny: false,
+                allow: true,
+                is_public: false,
+                conditions_hold: true,
+            },
+            ..b_no_pol.clone()
+        };
+        assert_eq!(
+            authorize(&caller, Operation::DeleteBucket, Some(&b_pol), None, &ctx),
+            Decision::Allow(Reason::BucketPolicy),
+            "explicit bucket policy Allow must still allow DeleteBucket"
+        );
+    }
+    assert_eq!(spec(Operation::DeleteBucket).acl_permission, None);
 }

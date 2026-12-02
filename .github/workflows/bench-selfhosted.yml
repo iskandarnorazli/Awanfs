@@ -143,7 +143,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           python -c "import os; os.path.exists('selfhosted_ratio.md') and os.remove('selfhosted_ratio.md')"
-          python -u benchmarks/bench.py --runs ${{ inputs.runs || '3' }} --duration ${{ inputs.duration || '30' }} --output selfhosted_ratio.md
+          python -u benchmarks/bench.py --runs ${{ inputs.runs || '3' }} --duration ${{ inputs.duration || '30' }} --driver warp --warp-bin .tmp/warp/warp.exe --output selfhosted_ratio.md
       # Every command here must mean the same in PowerShell and in bash: the runner is a
       # Windows laptop, whose default shell is PowerShell, where "rm -f" is an error (run
       # 43599616475 stopped on it before measuring anything). File work goes through python.
@@ -169,7 +169,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           python -c "import os; os.path.exists('selfhosted_full.md') and os.remove('selfhosted_full.md')"
-          python -u benchmarks/run_warp_benchmark.py --sizes ${{ inputs.sizes || '64KiB,1MiB,1GiB' }} --concurrent 64 --duration ${{ inputs.duration || '30' }}s --runs ${{ inputs.runs || '3' }} --rss-ceiling-mib ${{ inputs.rss_ceiling_mib || '2500' }} --output selfhosted_full.md
+          python -u benchmarks/run_warp_benchmark.py --sizes ${{ inputs.sizes || '64KiB,1MiB,1GiB' }} --concurrent 64 --duration ${{ inputs.duration || '30' }}s --runs ${{ inputs.runs || '3' }} --rss-ceiling-mib ${{ inputs.rss_ceiling_mib || '2500' }} --driver warp --warp-bin .tmp/warp/warp.exe --output selfhosted_full.md
       - name: Does --memory-budget hold on Windows?
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -180,7 +180,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           python -c "import os; os.path.exists('selfhosted_budget.md') and os.remove('selfhosted_budget.md')"
-          python -u benchmarks/budget_rss.py --server-bin server/target/release/awanfs.exe --budget 256MiB --budget-mib 256 --concurrency 64 --size 1MiB --duration 10 --overhead 200 --data-dir "${{ runner.temp }}/budget_rss" --report selfhosted_budget.md
+          python -u benchmarks/budget_rss.py --server-bin server/target/release/awanfs.exe --budget 256MiB --budget-mib 256 --concurrency 64 --size 1MiB --duration 10 --overhead 200 --data-dir "${{ runner.temp }}/budget_rss" --driver warp --warp-bin .tmp/warp/warp.exe --report selfhosted_budget.md
       - name: Market claims benchmark (synced writes, cold reads, 4-dir MinIO, spread)
         if: ${{ !cancelled() && (inputs.mode == 'market_claims' || inputs.mode == 'all') }}
         timeout-minutes: 240
@@ -190,7 +190,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           python -c "import os; p=os.path.join(os.environ['RUNNER_TEMP'],'selfhosted_market_claims.md'); os.path.exists(p) and os.remove(p)"
-          python -u benchmarks/market_claims.py --build --profile ${{ inputs.profile || 'full' }} --runs ${{ inputs.runs || '3' }} --duration ${{ inputs.duration || '30' }} --output ${{runner.temp}}/selfhosted_market_claims.md
+          python -u benchmarks/market_claims.py --build --profile ${{ inputs.profile || 'full' }} --runs ${{ inputs.runs || '3' }} --duration ${{ inputs.duration || '30' }} --warp-bin .tmp/warp/warp.exe --output ${{runner.temp}}/selfhosted_market_claims.md
       - name: Report
         if: always()
         shell: python
