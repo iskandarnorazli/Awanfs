@@ -2,12 +2,12 @@
 
 use md5::{Digest, Md5};
 use reqwest::StatusCode;
-use s3_server::bucket_config::base64_encode;
+use s3_server::bucket_config::{base64_encode, ConfigKind};
 use s3_server::iam::ReloadingIam;
 use s3_server::meta_index::{unpack_flags, FLAG_COMPRESSED};
 use s3_server::reactor::{start_s3_reactor_with_config, ReactorConfig};
 use s3_server::sse::{
-    parse_bucket_encryption_xml, SseAttr, SseMasterKey, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
+    parse_bucket_encryption_xml, SseAttr, SseKmsStore, SseMasterKey, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
     HDR_SSE_C_KEY_MD5, SSE_S3_ATTR_LEN,
 };
 use s3_server::{
@@ -49,6 +49,30 @@ impl Drop for DirGuard {
 async fn spawn_with_master(dir: &Path, master: Option<SseMasterKey>) -> (String, ServerHandle, Arc<S3ServiceState>) {
     let mut inner = S3ServiceState::try_with_data_dir(dir).unwrap();
     inner.sse_master_key = master.map(Arc::new);
+    let st = Arc::new(inner);
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let cfg = ReactorConfig {
+        allow_ssec_over_http: true,
+        ..Default::default()
+    };
+    let h = start_s3_reactor_with_config(addr, Arc::clone(&st), cfg).await.unwrap();
+    (format!("http://{}", h.local_addr), h, st)
+}
+
+/// A server with a master key and an SSE-KMS keys file holding `kms_key_ids` (#614: an aws:kms
+/// bucket default is accepted only when its key is loaded).
+async fn spawn_with_master_and_kms(
+    dir: &Path,
+    master: Option<SseMasterKey>,
+    kms_key_ids: &[&str],
+) -> (String, ServerHandle, Arc<S3ServiceState>) {
+    let mut inner = S3ServiceState::try_with_data_dir(dir).unwrap();
+    inner.sse_master_key = master.map(Arc::new);
+    let mut m = std::collections::BTreeMap::new();
+    for (i, id) in kms_key_ids.iter().enumerate() {
+        m.insert(id.to_string(), SseMasterKey::from_raw([0x50u8 + i as u8; 32]));
+    }
+    inner.sse_kms_store = Some(Arc::new(SseKmsStore::from_map(m)));
     let st = Arc::new(inner);
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let cfg = ReactorConfig {
@@ -168,7 +192,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 async fn sse_s3_without_master_key_returns_501_and_never_stores_plaintext() {
     let dir = temp_dir("nokey501");
     let _g = DirGuard(dir.clone());
-    let (base, h, _st) = spawn_with_master(&dir, None).await;
+    let (base, h, st) = spawn_with_master(&dir, None).await;
     let c = reqwest::Client::new();
 
     assert_eq!(c.put(format!("{}/bkt-501", base)).send().await.unwrap().status(), StatusCode::OK);
@@ -186,11 +210,24 @@ async fn sse_s3_without_master_key_returns_501_and_never_stores_plaintext() {
     assert!(put.text().await.unwrap().contains("NotImplemented"));
     assert_eq!(c.get(format!("{}/bkt-501/explicit", base)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
 
-    // Bucket default AES256 + PutObject without header -> 501 NotImplemented, nothing stored.
-    assert_eq!(
-        c.put(format!("{}/bkt-501?encryption", base)).body(sse_s3_xml()).send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    // PutBucketEncryption AES256 with no master key -> 400 InvalidArgument, nothing stored (#614,
+    // owner decision: refuse the default rather than fail every later PUT).
+    let pbe = c.put(format!("{}/bkt-501?encryption", base)).body(sse_s3_xml()).send().await.unwrap();
+    assert_eq!(pbe.status(), StatusCode::BAD_REQUEST);
+    assert!(pbe.text().await.unwrap().contains("<Code>InvalidArgument</Code>"));
+    let g = c.get(format!("{}/bkt-501?encryption", base)).send().await.unwrap();
+    assert_eq!(g.status(), StatusCode::NOT_FOUND);
+    assert!(g.text().await.unwrap().contains("ServerSideEncryptionConfigurationNotFoundError"));
+
+    // A default stored while a master key was loaded, served after a restart without it: a plain
+    // PutObject -> 501 NotImplemented, nothing stored. Set directly, as the API now refuses it.
+    {
+        let b_id = st.engine.read().lookup_bucket("bkt-501").unwrap();
+        st.bucket_configs
+            .lock()
+            .put_config(b_id, ConfigKind::Encryption, sse_s3_xml().as_bytes())
+            .unwrap();
+    }
     let def_put = c.put(format!("{}/bkt-501/default", base)).body(&marker[..]).send().await.unwrap();
     assert_eq!(def_put.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(c.get(format!("{}/bkt-501/default", base)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
@@ -232,7 +269,8 @@ async fn bucket_encryption_put_get_delete_validation_and_restart() {
     let c = reqwest::Client::new();
 
     {
-        let (base, h, _st) = spawn_with_master(&dir, Some(test_master_key())).await;
+        // The keys file holds kms-key-1 so the aws:kms round trip below is a default this server can apply (#614).
+        let (base, h, _st) = spawn_with_master_and_kms(&dir, Some(test_master_key()), &["kms-key-1"]).await;
         assert_eq!(c.put(format!("{}/enc-cfg", base)).send().await.unwrap().status(), StatusCode::OK);
 
         // Initial GET returns 404 ServerSideEncryptionConfigurationNotFoundError.
