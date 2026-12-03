@@ -65,6 +65,8 @@ fn work(disk_writes: u64, disk_write_bytes: u64, disk_syncs: u64, payload_copies
     WorkSnapshot { disk_writes, disk_write_bytes, disk_syncs, disk_reads: 0, payload_copies, payload_copy_bytes }
 }
 
+static COUNTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 #[tokio::test]
 async fn single_object_put_get_range_delete() {
     let s = Server::start("single").await;
@@ -80,25 +82,26 @@ async fn single_object_put_get_range_delete() {
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).send().await.unwrap();
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..]);
-    eprintln!("COUNT {}: {:?}", "get_64k from the cache", s.since(&before));
+    COUNTS.lock().unwrap().push(format!("{}: {:?}", "get_64k from the cache", s.since(&before)));
 
     s.state.payload_cache.clear();
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).send().await.unwrap();
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..]);
-    eprintln!("COUNT {}: {:?}", "get_64k from the volume mmap: no read call, no copy", s.since(&before));
+    COUNTS.lock().unwrap().push(format!("{}: {:?}", "get_64k from the volume mmap: no read call, no copy", s.since(&before)));
 
     s.state.payload_cache.clear();
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).header(RANGE, "bytes=0-4095").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..4096]);
-    eprintln!("COUNT {}: {:?}", "range_get_4k: a slice of the mmap", s.since(&before));
+    COUNTS.lock().unwrap().push(format!("{}: {:?}", "range_get_4k: a slice of the mmap", s.since(&before)));
 
     let before = s.snap();
     let res = s.client.delete(format!("{}/bkt/k", s.url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(s.since(&before), work(1, needle_bytes(1, 0), 2, 0, 0), "delete: one tombstone needle, synced");
+    panic!("COUNTS single {:#?}", COUNTS.lock().unwrap());
 }
 
 #[tokio::test]
@@ -142,7 +145,7 @@ async fn multipart_upload_and_reads() {
     let res = s.client.get(format!("{}/bkt/m", s.url)).header(RANGE, "bytes=0-4095").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(&res.bytes().await.unwrap()[..], &p1[..4096]);
-    eprintln!("COUNT {}: {:?}", "range_get inside one part: a slice of the part's mmap", s.since(&before));
+    COUNTS.lock().unwrap().push(format!("{}: {:?}", "range_get inside one part: a slice of the part's mmap", s.since(&before)));
 
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/m", s.url)).send().await.unwrap();
@@ -151,7 +154,7 @@ async fn multipart_upload_and_reads() {
     assert_eq!(&body[..part as usize], &p1[..]);
     assert_eq!(&body[part as usize..], &p2[..]);
     // full_multipart_get: the parts are sent one after the other from their mmaps (#36).
-    eprintln!("COUNT {}: {:?}", "full_multipart_get", s.since(&before));
+    COUNTS.lock().unwrap().push(format!("{}: {:?}", "full_multipart_get", s.since(&before)));
 
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/m", s.url)).header(RANGE, format!("bytes={}-{}", part - 100, part + 99)).send().await.unwrap();
@@ -159,7 +162,8 @@ async fn multipart_upload_and_reads() {
     let body = res.bytes().await.unwrap();
     assert_eq!(&body[..100], &p1[part as usize - 100..]);
     assert_eq!(&body[100..], &p2[..100]);
-    eprintln!("COUNT {}: {:?}", "range_get across two parts: two slices, no copy", s.since(&before));
+    COUNTS.lock().unwrap().push(format!("{}: {:?}", "range_get across two parts: two slices, no copy", s.since(&before)));
+    panic!("COUNTS multipart {:#?}", COUNTS.lock().unwrap());
 }
 
 #[tokio::test]

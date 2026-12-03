@@ -483,7 +483,7 @@ async fn range_get_touches_only_overlapped_chunks() {
     assert_eq!(r_big.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(r_big.bytes().await.unwrap().as_ref(), &big[4194290..=4194320]);
     let b_delta = st.work.snapshot().since(&b_snap);
-    eprintln!("COUNT server/tests/sse_c_test.rs: {:?}", b_delta);
+    panic!("COUNT server/tests/sse_c_test.rs: {:?}", b_delta);
 
     // Invalid range -> 416
     assert_eq!(
