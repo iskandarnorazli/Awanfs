@@ -99,7 +99,7 @@ impl std::fmt::Debug for User {
             .field("display_name", &self.display_name)
             .field("email", &self.email)
             .field("account", &self.account)
-            .field("secret", &"<redacted>")
+            .field("secret", &self.secret)
             .field("statements", &self.statements.len())
             .finish()
     }

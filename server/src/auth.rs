@@ -26,7 +26,7 @@ impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConfig")
             .field("access_key", &self.credentials.as_ref().map(|(a, _)| a.as_str()))
-            .field("secret_key", &self.credentials.as_ref().map(|_| "<redacted>"))
+            .field("secret_key", &self.credentials.as_ref().map(|(_, s)| s.as_str()))
             .field("allow_anonymous", &self.allow_anonymous)
             .finish()
     }
