@@ -82,6 +82,8 @@ flowchart TD
 
 ## 3. C-ABI FFI Boundary (`libawan_storage`)
 
+> Removed on 2026-12-03 (#501, owner decision): the `extern "C"` exports and `server/include/awan_storage.h` below no longer exist. Nothing could link them (no cdylib or staticlib), and the planned C client SDK (`SDK_SPECIFICATION.md` §4) is a separate HTTP client. This section records the prototype as it was.
+
 The Rust substrate invokes Awan's native engine across a panic-safe (`std::panic::catch_unwind`), zero-copy `extern "C"` boundary defined in `awan-storage/server/include/awan_storage.h`:
 
 ```c
