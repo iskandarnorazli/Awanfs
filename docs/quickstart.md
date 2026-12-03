@@ -1,0 +1,96 @@
+# Quickstart, Operations Surface, and Testing
+
+`awanfs` is a standalone, single-node S3-compatible object storage daemon in Rust ([`server/src/main.rs`](../server/src/main.rs)). It stores payloads in 4096-byte sector-aligned format-3 WORM needle volumes (growing on write up to `32 GiB`, rolled over automatically), indexes hot rows in a 64-byte columnar `ObjectMeta` table with leveled [`SpillIndex`](../server/src/spill.rs) disk segments (`meta/`), and stages multipart upload parts in `.staging/` files.
+
+## Build from Source and Release Binaries
+
+Build the release binary from the repository root:
+
+```bash
+cargo build --locked --release --manifest-path server/Cargo.toml
+```
+
+Release binaries are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) for each `v*` tag, one per target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-apple-darwin`), each with a `.sha256` file. No release has been published yet. In git, `dist/` tracks only [`dist/SHA256SUMS.txt`](../dist/SHA256SUMS.txt); on Windows, [`scripts/build_release_matrix.py`](../scripts/build_release_matrix.py) compiles the Windows release binary and `cargo check`s the three Linux targets into `dist/`:
+
+```bash
+python scripts/build_release_matrix.py
+```
+
+## Start `awanfs` and Verify with AWS CLI
+
+Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`). Running `awanfs` without credentials, `--config`, or `--allow-anonymous` exits with status code `2` ([`sigv4-auth`](../features.toml#L1014), [`server/tests/auth_test.rs`](../server/tests/auth_test.rs)):
+
+```bash
+AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret \
+  ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"
+.\server\target\release\awanfs.exe --port 9000 --data-dir .\s3-data
+```
+
+In a second terminal, check [`health`](../features.toml#L1060) readiness and run end-to-end [`buckets`](../features.toml#L847) and [`objects`](../features.toml#L930) operations with `aws` (verified continuously by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
+
+```bash
+curl -sf http://127.0.0.1:9000/_awanfs/health/ready
+export AWS_ACCESS_KEY_ID=s3admin
+export AWS_SECRET_ACCESS_KEY=s3secret
+export AWS_DEFAULT_REGION=us-east-1
+
+echo "hello awanfs" > hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
+aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
+cmp -s hello.txt hello.out
+aws --endpoint-url http://127.0.0.1:9000 s3 rm s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 rb s3://quickstart-bkt
+```
+
+See [Configuration](configuration.md) for flags, durability modes, TLS, and IAM policies, [Operations](operations.md) for Docker, `systemd`, health/metrics, and SSE key rotation, and [Clients](clients.md) for SDK and CLI recipes.
+
+## Supported Operations Summary
+
+See [`FEATURES.md`](../FEATURES.md) for live suite coverage and [`API_SPECIFICATION.md`](../API_SPECIFICATION.md) for full request/response details.
+
+| Feature ([`features.toml`](../features.toml)) | Implemented Surface Today |
+| :--- | :--- |
+| [`buckets`](../features.toml#L847) | `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets` (`prefix`, `max-buckets`, `continuation-token`), `GetBucketLocation`. |
+| [`objects`](../features.toml#L930), [`object-metadata`](../features.toml#L599) | `PutObject` (`<= 5 GiB`, streaming `> 4 MiB`), `GetObject`, `HeadObject`, `DeleteObject`, `DeleteObjects` (`1..=1000` keys), `x-amz-meta-*` (`<= 2048 B`), standard HTTP metadata, `response-*` query overrides. |
+| [`copy`](../features.toml#L663) | `CopyObject` (`x-amz-copy-source`, `?versionId`, `COPY`/`REPLACE` metadata & tags directives, `x-amz-copy-source-if-*`; copies payload into a new needle). |
+| [`listing`](../features.toml#L743) | `ListObjectsV2` (`?list-type=2`), `ListObjects` (V1), `prefix`, `delimiter`, `max-keys`, `start-after`, `marker`, `continuation-token`, `encoding-type=url`, `fetch-owner`. |
+| [`ranges`](../features.toml#L909) | Single-span `Range: bytes=start-end`, `bytes=start-`, `bytes=-suffix` (`206` clamped / `416 InvalidRange`). `<= 4 MiB` objects/parts may use cache/mmap; `> 4 MiB` objects & multipart objects stream via `PreadBody`. |
+| [`multipart`](../features.toml#L536) | `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload` (`--allow-small-parts` optional), `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads`, `GET`/`HEAD ?partNumber=N`. |
+| [`conditional`](../features.toml#L470) | `If-None-Match: *` on `PutObject`; full RFC 7232 preconditions on `GetObject`, `HeadObject`, `CopyObject`, `UploadPartCopy` (`PUT If-Match` / `DELETE` conditionals `#112`). |
+| [`versioning`](../features.toml#L692) | `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`, `?versionId` on `Get`/`Head`/`Delete`/`Copy`/`Tagging`/`Attributes`, null versions for suspended buckets. |
+| [`tagging`](../features.toml#L269) | Bucket & object `Put/Get/Delete*Tagging`, `PutObject`/`CreateMultipartUpload` `x-amz-tagging`, `x-amz-tagging-count`. |
+| [`cors`](../features.toml#L191) | `Put/Get/DeleteBucketCors`, `OPTIONS` preflight, actual CORS response headers. |
+| [`checksums`](../features.toml#L220), [`object-attributes-api`](../features.toml#L251) | `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256` on PUT/Multipart, `x-amz-checksum-mode: ENABLED`, `GetObjectAttributes` (`?attributes`). |
+| [`sigv4-auth`](../features.toml#L1014), [`anonymous-and-presigned`](../features.toml#L631), [`iam`](../features.toml#L1029) | `AWS4-HMAC-SHA256` header & presigned query URLs, `aws-chunked` chunk signature verification, `--allow-anonymous`, TOML `--config` IAM users & identity policies (`SigV4KeyCache` shared `RwLock<HashMap>`). |
+| [`compression`](../features.toml#L1037), [`compaction`](../features.toml#L1045), [`restart`](../features.toml#L988), [`memory-budget`](../features.toml#L1111) | Per-bucket `zstd` level 1 in 64 KiB blocks, `group`/`fast`/`strict` durability, automatic 32 GiB rollover, `>= 20%` dead-space auto-compaction, `--memory-budget` cache/body enforcement (`503 SlowDown`). |
+| [`health`](../features.toml#L1060), [`metrics`](../features.toml#L1069), [`tls`](../features.toml#L1078), [`request-log`](../features.toml#L1094), [`access-log`](../features.toml#L1086), [`otlp-tracing`](../features.toml#L1102) | `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `--cert`/`--key`/`--http-port`, stderr JSON request log, `--access-log`, `--otlp-endpoint`. |
+
+## Running the Test and Verification Suites
+
+Run all Rust unit and integration tests:
+
+```bash
+cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
+```
+
+CI runs it on `ubuntu-latest`, `ubuntu-24.04-arm`, and `windows-latest`. `work_count_test.rs` pins the disk writes, syncs, reads, and copies of each request type; the nightly MinIO ratio check is [`benchmarks/ratio_check.py`](../benchmarks/ratio_check.py).
+
+Representative suites in [`server/tests/`](../server/tests/):
+- [`sparse_mmap_test.rs`](../server/tests/sparse_mmap_test.rs): 32 concurrent workers on legacy sparse mode (`AWAN_SPARSE_VOLUME=1` opt-in), boundary recovery, and trailing garbage detection.
+- [`staged_mpu_test.rs`](../server/tests/staged_mpu_test.rs) & [`multipart_conformance_test.rs`](../server/tests/multipart_conformance_test.rs): 16 parallel part upload workers, abort cleanup, XML/ETag/`--allow-small-parts` validation.
+- [`streaming_digest_test.rs`](../server/tests/streaming_digest_test.rs): SIMD vs `StreamingDigest::new_software_fallback()` across 9 buffer sizes, streaming PUT digest, and `BadDigest` tamper check.
+- [`multipart_zero_copy_test.rs`](../server/tests/multipart_zero_copy_test.rs) & [`multipart_get_reads_test.rs`](../server/tests/multipart_get_reads_test.rs): single/multi-part ranges (`<= 4 MiB` and `> 4 MiB` positioned reads).
+- [`edge_cases_test.rs`](../server/tests/edge_cases_test.rs), [`body_timeout_test.rs`](../server/tests/body_timeout_test.rs), & [`memory_admit_test.rs`](../server/tests/memory_admit_test.rs): path traversal, 0-byte objects, `SingleFlight`, `If-None-Match: *` contention, `408 RequestTimeout`, and `503 SlowDown`.
+- [`meta_index_test.rs`](../server/tests/meta_index_test.rs) & [`tiered_meta_test.rs`](../server/tests/tiered_meta_test.rs): `ObjectMeta` layout, collision check, prefix scan, C-ABI FFI, `1,000,000`-object benchmark test, and leveled segment recovery.
+- [`lifecycle_test.rs`](../server/tests/lifecycle_test.rs): XML roundtrip + `run_lifecycle_sweep` tests.
+- [`multipart_sigv4_test.rs`](../server/tests/multipart_sigv4_test.rs), [`auth_test.rs`](../server/tests/auth_test.rs), & [`chunk_signature_test.rs`](../server/tests/chunk_signature_test.rs): SigV4, presigned URLs, skew checks, and `aws-chunked` verification.
+- [`property_tests.rs`](../server/tests/property_tests.rs), [`volume_packing_test.rs`](../server/tests/volume_packing_test.rs), & [`wire_test.rs`](../server/tests/wire_test.rs): 500-case proptests, 4096B needle alignment/recovery, virtual-host vs path routing, and range clamping.
+- End-to-end AWS CLI drive script: `bash scripts/verify_drive.sh`.
