@@ -1,3 +1,9 @@
+// No request handler may panic (#534): a panic drops the connection and, inside a lock,
+// can poison it. Code under `ops/` returns an S3 error instead; a call that truly cannot
+// fail carries an `#[allow]` on the smallest item with its reason. Test code is exempt.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod acl;
 pub mod bucket;
 pub mod cors;
@@ -33,6 +39,39 @@ use crate::s3_api::{
 };
 use crate::xml::s3_error_xml;
 use std::marker::PhantomData;
+
+/// Finishes a `Response::builder()` chain without panicking (#534). The builder fails only
+/// when a header name or value is invalid; every handler answers that with a 500
+/// InternalError instead of dropping the connection.
+pub(crate) trait OrInternalError {
+    fn or_500(self) -> Response<ResponseBody>;
+}
+
+impl OrInternalError for Result<Response<ResponseBody>, hyper::http::Error> {
+    fn or_500(self) -> Response<ResponseBody> {
+        match self {
+            Ok(r) => r,
+            Err(e) => internal_error(&format!("could not build the response: {}", e)),
+        }
+    }
+}
+
+/// A 500 InternalError built without the fallible builder, so it cannot fail itself.
+pub(crate) fn internal_error(detail: &str) -> Response<ResponseBody> {
+    let xml = s3_error_xml("InternalError", detail, "", "req-internal");
+    let mut r = Response::new(full_body(Bytes::from(xml)));
+    *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    r.headers_mut()
+        .insert(CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/xml"));
+    r
+}
+
+/// The two big-endian halves of an MD5 (the ETag's `hi`/`lo`), without a fallible slice
+/// conversion.
+pub(crate) fn md5_halves(m: &[u8; 16]) -> (u64, u64) {
+    let v = u128::from_be_bytes(*m);
+    ((v >> 64) as u64, v as u64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
@@ -616,6 +655,9 @@ pub const OPS: &[OpSpec] = &[
     },
 ];
 
+// `OPS` is a static table with one row per `Operation` variant, so the lookup cannot miss;
+// `classification_table_covers_every_operation` checks the table against the classifier (#534).
+#[allow(clippy::expect_used)]
 pub fn spec(op: Operation) -> &'static OpSpec {
     OPS.iter().find(|s| s.op == op).expect("every Operation variant has an OpSpec row")
 }
@@ -902,7 +944,7 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
                 .status(StatusCode::NOT_IMPLEMENTED)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         Err(ClassifyRefusal::MethodNotAllowed(msg)) => {
             let resource = key.as_deref().or(bucket.as_deref()).unwrap_or("/");
@@ -911,7 +953,7 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
                 .status(StatusCode::METHOD_NOT_ALLOWED)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     };
 
@@ -972,7 +1014,7 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
                 .status(status)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     };
     let principal_label = match &principal {
@@ -997,7 +1039,9 @@ fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authen
     let path = c.parts.uri.path().to_string();
     let iam = state.iam.read().as_ref().map(|r| r.current());
     let now = state.clock.now_ns() / 1_000_000_000;
-    let form = c.form.as_mut().expect("read_form ran for PostObject");
+    let Some(form) = c.form.as_mut() else {
+        return Err(internal_error("PostObject reached authentication without its form"));
+    };
     let refuse = |r: Refusal| post_object::refusal_response(r, &path);
     let signature = crate::post_object::read_signature(&form.fields).map_err(refuse)?;
     let no_keys = state.auth.credentials.is_none() && iam.as_deref().is_none_or(|i| i.is_empty());
@@ -1127,14 +1171,14 @@ fn bucket_not_found_response(op: Operation, bucket: &str) -> Response<ResponseBo
             .status(StatusCode::NOT_FOUND)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap();
+            .or_500();
     }
     let xml = s3_error_xml("NoSuchBucket", "The specified bucket does not exist", bucket, "req-bucket");
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolved, Response<ResponseBody>> {
@@ -1151,7 +1195,9 @@ pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolv
             copy_source: None,
         });
     }
-    let bucket = a.classified.bucket.as_deref().expect("bucket op requires bucket");
+    let Some(bucket) = a.classified.bucket.as_deref() else {
+        return Err(internal_error("a bucket operation reached its handler without a bucket name"));
+    };
     let b_id = match state.engine.read().lookup_bucket(bucket) {
         Ok(id) => id,
         Err(_) => return Err(bucket_not_found_response(a.classified.op, bucket)),
@@ -1429,7 +1475,7 @@ fn access_denied_response(path: &str) -> Response<ResponseBody> {
         .status(StatusCode::FORBIDDEN)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Response<ResponseBody>> {
@@ -1659,8 +1705,9 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             && c.bucket.is_some()
             && c.key.is_some()
             && {
-                let b = c.bucket.as_deref().unwrap();
-                let k = c.key.as_deref().unwrap();
+                // Both are Some: checked just above.
+                let b = c.bucket.as_deref().unwrap_or_default();
+                let k = c.key.as_deref().unwrap_or_default();
                 let mut list_ctx = pctx.clone();
                 list_ctx.prefix = Some(k);
                 let list_pol = evaluate_bucket_policy_decision(
@@ -1730,7 +1777,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         if let Some(raw_expected_src) = c.parts.headers.get("x-amz-copy-source-expected-bucket-owner") {
             let Ok(expected_src) = raw_expected_src.to_str() else {
@@ -2036,7 +2083,7 @@ pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         if let Err(err_code) = validate_s3_key(key) {
             let xml = s3_error_xml(err_code.as_str(), err_code.description(), key, "req-val-key");
@@ -2044,7 +2091,7 @@ pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
                 .status(err_code.status_code())
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     }
 
@@ -2092,6 +2139,16 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
     let bucket = c.bucket.as_deref().unwrap_or("");
     let key = c.key.as_deref().unwrap_or("");
     let writer_account = principal.account().unwrap_or("");
+    // `resolve_bucket` sets `b_id` for every operation whose spec requires an existing bucket,
+    // so a None here is a bug in `OPS`; it is answered with a 500, not a panic (#534).
+    macro_rules! bucket_id {
+        () => {
+            match b_id {
+                Some(id) => id,
+                None => return Ok(internal_error("the operation reached its handler without a bucket id")),
+            }
+        };
+    }
 
     match c.op {
         Operation::ListBuckets => {
@@ -2101,27 +2158,27 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
             service::list_buckets(state, &c.query_map, principal.account(), list_all, iam.as_deref()).await
         }
         Operation::CreateBucket => bucket::create_bucket(state, bucket, &path, &c.parts.headers, writer_account, iam.as_deref(), c.body).await,
-        Operation::DeleteBucket => bucket::delete_bucket(state, b_id.unwrap(), bucket).await,
+        Operation::DeleteBucket => bucket::delete_bucket(state, bucket_id!(), bucket).await,
         Operation::HeadBucket => bucket::head_bucket().await,
-        Operation::ListObjects => bucket::list_objects(state, b_id.unwrap(), bucket, &c.query_map, false, iam.as_deref()).await,
-        Operation::ListObjectsV2 => bucket::list_objects(state, b_id.unwrap(), bucket, &c.query_map, true, iam.as_deref()).await,
-        Operation::ListObjectVersions => bucket::list_object_versions(state, b_id.unwrap(), bucket, &c.query_map, iam.as_deref()).await,
+        Operation::ListObjects => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, false, iam.as_deref()).await,
+        Operation::ListObjectsV2 => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, true, iam.as_deref()).await,
+        Operation::ListObjectVersions => bucket::list_object_versions(state, bucket_id!(), bucket, &c.query_map, iam.as_deref()).await,
         Operation::GetBucketLocation => bucket::get_bucket_location(state).await,
-        Operation::GetBucketVersioning => bucket::get_bucket_versioning(state, b_id.unwrap()).await,
-        Operation::PutBucketVersioning => bucket::put_bucket_versioning(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::GetBucketLifecycle => lifecycle::get_bucket_lifecycle(state, b_id.unwrap(), bucket).await,
-        Operation::PutBucketLifecycle => lifecycle::put_bucket_lifecycle(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::DeleteBucketLifecycle => lifecycle::delete_bucket_lifecycle(state, b_id.unwrap(), bucket).await,
-        Operation::GetBucketCors => cors::get_bucket_cors(state, b_id.unwrap(), bucket).await,
-        Operation::PutBucketCors => cors::put_bucket_cors(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::DeleteBucketCors => cors::delete_bucket_cors(state, b_id.unwrap(), bucket).await,
-        Operation::GetBucketTagging => tagging::get_bucket_tagging(state, b_id.unwrap(), bucket).await,
-        Operation::PutBucketTagging => tagging::put_bucket_tagging(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::DeleteBucketTagging => tagging::delete_bucket_tagging(state, b_id.unwrap(), bucket).await,
-        Operation::CorsPreflight => cors::preflight(state, b_id.unwrap(), &path, &c.parts.headers).await,
+        Operation::GetBucketVersioning => bucket::get_bucket_versioning(state, bucket_id!()).await,
+        Operation::PutBucketVersioning => bucket::put_bucket_versioning(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::GetBucketLifecycle => lifecycle::get_bucket_lifecycle(state, bucket_id!(), bucket).await,
+        Operation::PutBucketLifecycle => lifecycle::put_bucket_lifecycle(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeleteBucketLifecycle => lifecycle::delete_bucket_lifecycle(state, bucket_id!(), bucket).await,
+        Operation::GetBucketCors => cors::get_bucket_cors(state, bucket_id!(), bucket).await,
+        Operation::PutBucketCors => cors::put_bucket_cors(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeleteBucketCors => cors::delete_bucket_cors(state, bucket_id!(), bucket).await,
+        Operation::GetBucketTagging => tagging::get_bucket_tagging(state, bucket_id!(), bucket).await,
+        Operation::PutBucketTagging => tagging::put_bucket_tagging(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeleteBucketTagging => tagging::delete_bucket_tagging(state, bucket_id!(), bucket).await,
+        Operation::CorsPreflight => cors::preflight(state, bucket_id!(), &path, &c.parts.headers).await,
         Operation::ListMultipartUploads => multipart::list_multipart_uploads(state, bucket, &c.query_map, iam.as_deref()).await,
         Operation::DeleteObjects => {
-            let bid = b_id.unwrap();
+            let bid = bucket_id!();
             let st_for_del = Arc::clone(&state);
             let p_for_del = principal.clone();
             let iam_for_del = iam.clone();
@@ -2186,28 +2243,28 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         }
         Operation::PutObject => {
             let verifier = crate::auth::ChunkVerifier::for_request_with(&state.auth, iam.as_deref(), &c.parts.headers);
-            object::put_object(state, b_id.unwrap(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), verifier, c.body).await
+            object::put_object(state, bucket_id!(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), verifier, c.body).await
         }
         Operation::PostObject => {
-            post_object::execute(state, b_id.unwrap(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), c.form, c.body).await
+            post_object::execute(state, bucket_id!(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), c.form, c.body).await
         }
-        Operation::CopyObject => object::copy_object(state, b_id.unwrap(), bucket, key, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref()).await,
+        Operation::CopyObject => object::copy_object(state, bucket_id!(), bucket, key, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref()).await,
         Operation::GetObject => {
             let auth_enabled = state.auth.credentials.is_some() || iam.as_deref().is_some_and(|i| !i.is_empty());
             let is_anon_with_auth = auth_enabled && matches!(principal, Principal::Anonymous);
-            object::get_or_head_object(state, b_id.unwrap(), bucket, key, &c.query_map, &c.parts.headers, false, is_anon_with_auth).await
+            object::get_or_head_object(state, bucket_id!(), bucket, key, &c.query_map, &c.parts.headers, false, is_anon_with_auth).await
         }
         Operation::GetObjectAttributes => {
-            object::get_object_attributes(state, b_id.unwrap(), bucket, key, &c.query_map, &c.parts.headers).await
+            object::get_object_attributes(state, bucket_id!(), bucket, key, &c.query_map, &c.parts.headers).await
         }
         Operation::HeadObject => {
             let auth_enabled = state.auth.credentials.is_some() || iam.as_deref().is_some_and(|i| !i.is_empty());
             let is_anon_with_auth = auth_enabled && matches!(principal, Principal::Anonymous);
-            object::get_or_head_object(state, b_id.unwrap(), bucket, key, &c.query_map, &c.parts.headers, true, is_anon_with_auth).await
+            object::get_or_head_object(state, bucket_id!(), bucket, key, &c.query_map, &c.parts.headers, true, is_anon_with_auth).await
         }
-        Operation::DeleteObject => object::delete_object(state, b_id.unwrap(), key, &c.query_map, &c.parts.headers, bypass_governance).await,
+        Operation::DeleteObject => object::delete_object(state, bucket_id!(), key, &c.query_map, &c.parts.headers, bypass_governance).await,
         Operation::CreateMultipartUpload => {
-            multipart::create_multipart_upload(state, b_id.unwrap(), bucket, key, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref()).await
+            multipart::create_multipart_upload(state, bucket_id!(), bucket, key, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref()).await
         }
         Operation::UploadPart => {
             let verifier = crate::auth::ChunkVerifier::for_request_with(&state.auth, iam.as_deref(), &c.parts.headers);
@@ -2217,36 +2274,36 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
             multipart::upload_part_copy(state, bucket, key, &c.query_map, &c.parts.headers).await
         }
         Operation::CompleteMultipartUpload => {
-            multipart::complete_multipart_upload(state, b_id.unwrap(), bucket, key, &path, &c.query_map, &c.parts.headers, c.body).await
+            multipart::complete_multipart_upload(state, bucket_id!(), bucket, key, &path, &c.query_map, &c.parts.headers, c.body).await
         }
-        Operation::AbortMultipartUpload => multipart::abort_multipart_upload(state, b_id.unwrap(), bucket, key, &c.query_map).await,
+        Operation::AbortMultipartUpload => multipart::abort_multipart_upload(state, bucket_id!(), bucket, key, &c.query_map).await,
         Operation::ListParts => multipart::list_parts(state, bucket, key, &c.query_map, iam.as_deref()).await,
-        Operation::GetObjectTagging => tagging::get_object_tagging(state, b_id.unwrap(), key, &c.query_map).await,
-        Operation::PutObjectTagging => tagging::put_object_tagging(state, b_id.unwrap(), key, &path, &c.query_map, c.body).await,
-        Operation::DeleteObjectTagging => tagging::delete_object_tagging(state, b_id.unwrap(), key, &c.query_map).await,
-        Operation::GetObjectLockConfiguration => lock::get_object_lock_configuration(state, b_id.unwrap(), bucket).await,
-        Operation::PutObjectLockConfiguration => lock::put_object_lock_configuration(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::GetObjectRetention => lock::get_object_retention(state, b_id.unwrap(), key, &c.query_map).await,
-        Operation::PutObjectRetention => lock::put_object_retention(state, b_id.unwrap(), key, &path, &c.query_map, bypass_governance, c.body).await,
-        Operation::GetObjectLegalHold => lock::get_object_legal_hold(state, b_id.unwrap(), key, &c.query_map).await,
-        Operation::PutObjectLegalHold => lock::put_object_legal_hold(state, b_id.unwrap(), key, &path, &c.query_map, c.body).await,
-        Operation::GetBucketPolicy => policy::get_bucket_policy(state, b_id.unwrap(), bucket).await,
-        Operation::PutBucketPolicy => policy::put_bucket_policy(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::DeleteBucketPolicy => policy::delete_bucket_policy(state, b_id.unwrap(), bucket).await,
-        Operation::GetBucketPolicyStatus => policy::get_bucket_policy_status(state, b_id.unwrap(), bucket).await,
-        Operation::GetBucketAcl => acl::get_bucket_acl(state, b_id.unwrap(), iam.as_deref()).await,
-        Operation::PutBucketAcl => acl::put_bucket_acl(state, b_id.unwrap(), bucket, &path, &c.parts.headers, iam.as_deref(), c.body).await,
-        Operation::GetObjectAcl => acl::get_object_acl(state, b_id.unwrap(), bucket, key, &c.query_map, iam.as_deref()).await,
-        Operation::PutObjectAcl => acl::put_object_acl(state, b_id.unwrap(), bucket, key, &path, &c.query_map, &c.parts.headers, iam.as_deref(), c.body).await,
-        Operation::GetBucketOwnershipControls => policy::get_bucket_ownership_controls(state, b_id.unwrap(), bucket).await,
-        Operation::PutBucketOwnershipControls => policy::put_bucket_ownership_controls(state, b_id.unwrap(), bucket, &path, iam.as_deref(), c.body).await,
-        Operation::DeleteBucketOwnershipControls => policy::delete_bucket_ownership_controls(state, b_id.unwrap(), bucket).await,
-        Operation::GetPublicAccessBlock => policy::get_public_access_block(state, b_id.unwrap(), bucket).await,
-        Operation::PutPublicAccessBlock => policy::put_public_access_block(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::DeletePublicAccessBlock => policy::delete_public_access_block(state, b_id.unwrap(), bucket).await,
-        Operation::GetBucketEncryption => encryption::get_bucket_encryption(state, b_id.unwrap(), bucket).await,
-        Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, b_id.unwrap(), bucket, &path, c.body).await,
-        Operation::DeleteBucketEncryption => encryption::delete_bucket_encryption(state, b_id.unwrap(), bucket).await,
+        Operation::GetObjectTagging => tagging::get_object_tagging(state, bucket_id!(), key, &c.query_map).await,
+        Operation::PutObjectTagging => tagging::put_object_tagging(state, bucket_id!(), key, &path, &c.query_map, c.body).await,
+        Operation::DeleteObjectTagging => tagging::delete_object_tagging(state, bucket_id!(), key, &c.query_map).await,
+        Operation::GetObjectLockConfiguration => lock::get_object_lock_configuration(state, bucket_id!(), bucket).await,
+        Operation::PutObjectLockConfiguration => lock::put_object_lock_configuration(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::GetObjectRetention => lock::get_object_retention(state, bucket_id!(), key, &c.query_map).await,
+        Operation::PutObjectRetention => lock::put_object_retention(state, bucket_id!(), key, &path, &c.query_map, bypass_governance, c.body).await,
+        Operation::GetObjectLegalHold => lock::get_object_legal_hold(state, bucket_id!(), key, &c.query_map).await,
+        Operation::PutObjectLegalHold => lock::put_object_legal_hold(state, bucket_id!(), key, &path, &c.query_map, c.body).await,
+        Operation::GetBucketPolicy => policy::get_bucket_policy(state, bucket_id!(), bucket).await,
+        Operation::PutBucketPolicy => policy::put_bucket_policy(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeleteBucketPolicy => policy::delete_bucket_policy(state, bucket_id!(), bucket).await,
+        Operation::GetBucketPolicyStatus => policy::get_bucket_policy_status(state, bucket_id!(), bucket).await,
+        Operation::GetBucketAcl => acl::get_bucket_acl(state, bucket_id!(), iam.as_deref()).await,
+        Operation::PutBucketAcl => acl::put_bucket_acl(state, bucket_id!(), bucket, &path, &c.parts.headers, iam.as_deref(), c.body).await,
+        Operation::GetObjectAcl => acl::get_object_acl(state, bucket_id!(), bucket, key, &c.query_map, iam.as_deref()).await,
+        Operation::PutObjectAcl => acl::put_object_acl(state, bucket_id!(), bucket, key, &path, &c.query_map, &c.parts.headers, iam.as_deref(), c.body).await,
+        Operation::GetBucketOwnershipControls => policy::get_bucket_ownership_controls(state, bucket_id!(), bucket).await,
+        Operation::PutBucketOwnershipControls => policy::put_bucket_ownership_controls(state, bucket_id!(), bucket, &path, iam.as_deref(), c.body).await,
+        Operation::DeleteBucketOwnershipControls => policy::delete_bucket_ownership_controls(state, bucket_id!(), bucket).await,
+        Operation::GetPublicAccessBlock => policy::get_public_access_block(state, bucket_id!(), bucket).await,
+        Operation::PutPublicAccessBlock => policy::put_public_access_block(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeletePublicAccessBlock => policy::delete_public_access_block(state, bucket_id!(), bucket).await,
+        Operation::GetBucketEncryption => encryption::get_bucket_encryption(state, bucket_id!(), bucket).await,
+        Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeleteBucketEncryption => encryption::delete_bucket_encryption(state, bucket_id!(), bucket).await,
     }
 }
 
