@@ -1780,17 +1780,41 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         NeedleHeader::decode(&hdr_bytes)
     }
 
-    /// The attributes block of the needle at `offset` (empty for none), read from the
-    /// mapping and checked (`crate::attrs::Attrs::decode`). HEAD and GET read it only for
+    /// The attributes block of the needle at `offset` (empty for none), read with a positioned
+    /// read and checked (`crate::attrs::Attrs::decode`). HEAD and GET read it only for
     /// rows flagged `FLAG_ATTRS` (#150).
     pub fn read_attrs(&self, offset: u64) -> Result<crate::attrs::Attrs, VolumeError> {
-        let header = self.read_header(offset)?;
+        let (header, first) = self.read_first_sector(offset)?;
         if header.attrs_len == 0 {
             return Ok(crate::attrs::Attrs::new());
         }
-        let mut block = vec![0u8; header.attrs_len as usize];
-        self.read_needle_part(offset, offset + header.attrs_start() as u64, &mut block)?;
+        let block = self.read_needle_range(offset, &first, header.attrs_start(), header.attrs_len as usize)?;
         crate::attrs::Attrs::decode(&block).map_err(|_| VolumeError::CorruptIndex)
+    }
+
+    /// The needle's first sector with its header decoded, in one positioned read. A complete
+    /// needle is padded to whole sectors, so its first sector is always in the file; the header,
+    /// key, attributes and a small payload are usually all in it (#612).
+    fn read_first_sector(&self, offset: u64) -> Result<(NeedleHeader, Vec<u8>), VolumeError> {
+        let mut first = vec![0u8; SECTOR_SIZE];
+        self.read_needle_part(offset, offset, &mut first)?;
+        let mut hdr_bytes = [0u8; 64];
+        hdr_bytes.copy_from_slice(&first[..64]);
+        Ok((NeedleHeader::decode(&hdr_bytes)?, first))
+    }
+
+    /// `len` bytes from `start` in the needle at `offset`: the part inside `first` (its first
+    /// sector) is copied, and only the rest is read.
+    fn read_needle_range(&self, offset: u64, first: &[u8], start: usize, len: usize) -> Result<Vec<u8>, VolumeError> {
+        let mut out = vec![0u8; len];
+        let have = first.len().saturating_sub(start).min(len);
+        if have > 0 {
+            out[..have].copy_from_slice(&first[start..start + have]);
+        }
+        if have < len {
+            self.read_needle_part(offset, offset + (start + have) as u64, &mut out[have..])?;
+        }
+        Ok(out)
     }
 
     /// `write_needle` with a given creation time: a version id, kept by compaction (#31).
@@ -2355,9 +2379,13 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// manifests and attribute updates this way; larger payloads stream (`copy_payload`,
     /// `large_payload_body`).
     pub fn needle_header_and_payload_unverified(&self, offset: u64) -> Result<(NeedleHeader, Bytes), VolumeError> {
-        let header = self.read_header(offset)?;
-        let mut payload = vec![0u8; header.payload_size as usize];
-        self.read_needle_part(offset, offset + header.payload_start() as u64, &mut payload)?;
+        let (header, first) = self.read_first_sector(offset)?;
+        let (start, len) = (header.payload_start(), header.payload_size as usize);
+        if start + len <= first.len() {
+            // A copy of its own: a slice would keep the whole sector alive in the payload cache.
+            return Ok((header, Bytes::copy_from_slice(&first[start..start + len])));
+        }
+        let payload = self.read_needle_range(offset, &first, start, len)?;
         Ok((header, Bytes::from(payload)))
     }
 
