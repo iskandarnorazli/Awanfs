@@ -1,0 +1,85 @@
+# Operations
+
+## Docker and Docker Compose
+
+Build and run directly with Docker:
+
+```bash
+docker build -t awanfs .
+docker run -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
+```
+
+[`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
+
+```yaml
+services:
+  awanfs:
+    build: .
+    container_name: awanfs
+    ports:
+      - "9000:9000"
+    environment:
+      - AWANFS_ACCESS_KEY=s3admin
+      - AWANFS_SECRET_KEY=s3secret
+    volumes:
+      - awanfs_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/_awanfs/health/ready || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  awanfs_data:
+```
+
+Pass `--build` on first run or pull a tagged image if published by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml). Note: [`Dockerfile`](../Dockerfile) hardcodes `--port 9000 --data-dir /data` via `ENTRYPOINT`, so `S3_PORT` / `S3_DATA_DIR` are overridden unless `--entrypoint` is replaced.
+
+## Linux `systemd` Service
+
+Install `awanfs` to `/usr/local/bin/awanfs`, copy [`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) to `/etc/systemd/system/awanfs.service`, and create `/etc/awanfs/awanfs.env` (`chmod 0600`) with:
+
+```ini
+AWANFS_ACCESS_KEY=s3admin
+AWANFS_SECRET_KEY=s3secret
+# AWANFS_LISTEN=0.0.0.0
+# AWANFS_DURABILITY=group
+```
+
+[`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) runs the binary as a hardened service with `DynamicUser=yes`, `StateDirectory=awanfs`, `ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs`, `TimeoutStopSec=45`, and `LimitNOFILE=65536`. Both Docker and `systemd` stop with SIGTERM, which finishes requests in flight and syncs before exit.
+
+## Stopping
+
+Ctrl-C or SIGTERM (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.
+
+## Health, Metrics, Logs, and Traces
+
+- Health probes and scrub report, without authentication: `GET /_awanfs/health/live` (200 while the process serves), `GET /_awanfs/health/ready` (200, or 503 with the reason), and `GET /_awanfs/scrub` (JSON report of the latest background scrub pass counts and any bad needles). `_` cannot appear in a bucket name, so these paths never shadow a bucket.
+- Prometheus metrics, without authentication: `GET /_awanfs/metrics` (requests and latency per S3 operation, bytes in and out, volume use, payload cache hits, the disk and copy counters from [`server/src/work.rs`](../server/src/work.rs), integrity counters `awanfs_read_checksum_failures_total`, `awanfs_corrupt_needles_total`, and `awanfs_scrub_pass_duration_seconds`, and `awanfs_log_lines_dropped_total`: the per-request log on stderr is written by a background thread, so a stderr nobody reads costs log lines, counted there, and never stalls requests).
+- Dashboards and alerts: [`deploy/grafana/awanfs-dashboard.json`](../deploy/grafana/awanfs-dashboard.json) (Grafana) and [`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml) (Prometheus rules), both built on `/_awanfs/metrics`.
+- Access log (off by default): `--access-log <file>` or `--access-log -` for stdout (or `AWANFS_ACCESS_LOG`) writes one line per request in the Amazon S3 server access log format: requester access key, operation, bucket, key, status, error code, bytes, time, request ID. It is written by a background thread through a bounded 4,096-line queue, so a slow or full log target never stalls requests: lines that do not fit are dropped and counted in `awanfs_log_lines_dropped_total`. It is a log, not an audit record.
+- Traces (off by default): `--otlp-endpoint http://collector:4318` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) exports a span per request, with child spans for volume writes and syncs, over OTLP/HTTP JSON to Tempo, Jaeger or an OpenTelemetry Collector. A W3C `traceparent` header continues the caller's trace.
+
+## Encryption Keys and Rotation
+
+- `--sse-master-key-file <path>` (or `AWANFS_SSE_MASTER_KEY_FILE=<path>`) loads one or more 256-bit local master keys (one 64-hex or 44-char base64 key per non-empty line, `#` starts a comment; a file of exactly 32 raw bytes is read as a single legacy key; duplicate keys are refused at startup) used to wrap per-object SSE-S3 DEKs (`x-amz-server-side-encryption: AES256` and `/?encryption` bucket default encryption). New writes use the first key and store an 8-byte key fingerprint bound in the wrap AAD (`TAG_SSE` mode 2 version 2, #598). To rotate the master key without downtime, prepend the new key as the first line while keeping the old key below it across a restart (so existing v1 and v2 objects remain readable while new writes use the new key), and remove the old key only after no object still uses it (re-encrypt by copying objects with `CopyObject` before retiring the old key). Without `--sse-master-key-file`, requests that require SSE-S3 return `501 NotImplemented` (#121). On Unix the file must be mode `600` (`chmod 600 <path>`): the server refuses to start when group or others can read it, as it does for `--sse-kms-keys-file` (#602).
+- `--sse-kms-keys-file <path>` (or `AWANFS_SSE_KMS_KEYS_FILE=<path>`) loads named 256-bit local KMS keys from a TOML `[keys]` table (`"key-id" = "<64 hex or 44-char base64>"`) used to wrap per-object SSE-KMS DEKs (`x-amz-server-side-encryption: aws:kms` and `/?encryption` bucket default `aws:kms` encryption). Without it, requests that require SSE-KMS return `501 NotImplemented` (#121).
+
+## Storage Internals and Module Index
+
+- **Metadata index ([`metadata-index`](../features.toml#L1130)):** [`ObjectMeta`](../server/src/meta_index.rs#L15-L26) is `64` bytes per in-memory row (`key_hash`, `bucket_flags`, `vol_offset`, `size`, `etag_hi`, `etag_lo`, `created_at`, `key_slice`) indexing 1,000,000 objects in ~40 MB of RAM, backed by an append-only `key_arena`, `HashMap<(u32, u64), Vec<usize>>` collision chains, per-bucket `BTreeMap` key index, and leveled [`SpillIndex`](../server/src/spill.rs) segments under `meta/` for keys past the in-memory limit (plus key/index structures in heap).
+- **Growing volumes ([`volume-format`](../features.toml#L1138)):** Format-3 needle files (`volume_NNNN.dat` + `.idx`) grow as written up to `32 GiB` (same layout on every platform per decision 52; `AWAN_SPARSE_VOLUME=1` opts into 32 GiB sparse pre-allocation, which previously cost 7.75 ms per commit on Windows and is kept only for existing sparse directories). Reads go through a memory mapping redone when a read reaches past it, and `compaction.rs` runs in the background on volumes at least 20% dead at up to `--compaction-rate`. On restart, the store replays `buckets.manifest` and scans `volume_*.dat` sequentially, truncating torn tails back to a 4096-byte boundary.
+- **Staged multipart ([`multipart`](../features.toml#L536)):** `UploadPart` writes `.staging/<upload-id>/part_<num>.dat` files in parallel (avoiding Windows kernel `FO_SYNCHRONOUS_IO` lock contention on shared volume handles). `CompleteMultipartUpload` keeps part payloads in `.staging/` and records an `AWNMPU1` manifest needle in the active volume so recovery rebuilds the object; `AbortMultipartUpload` removes staged files.
+- **Streaming digests and zero-copy range reads:** `StreamingDigest` computes MD5 and Castagnoli CRC32C in one pass with runtime SSE4.2 / AVX2 / ARMv8 CRC detection and a 256-entry lookup table fallback (`test_streaming_put_object_computes_digests_during_ingest`). `PayloadCache` and `SingleFlight` serve buffered reads `<= 4 MiB` via `Bytes::from_owner(MmapOwner(mmap)).slice(...)`, bounded by `--memory-budget` (`total/2` for cache minus `min(cache/4, 64 MiB)` spill cache; `2 GiB` fallback). Objects and multipart objects `> 4 MiB` stream via positioned page-cache reads (`PreadBody`).
+
+Modules in [`server/src/`](../server/src/):
+- [`server/src/meta_index.rs`](../server/src/meta_index.rs): Columnar Struct-of-Arrays (SoA) table storing 64-byte packed metadata records with open-addressing lookup and contiguous key arena.
+- [`server/src/volume.rs`](../server/src/volume.rs): 4096B sector-aligned WORM needle volume manager (growing volumes; `open_sparse` for volumes made sparse before decision 52), crash recovery scanner, and needle verification.
+- [`server/src/direct_io.rs`](../server/src/direct_io.rs): Sector-aligned buffer allocations (`AlignedBuffer`), Windows `FSCTL_SET_SPARSE` direct controls, and lock-free positional I/O (`seek_read` / `seek_write`).
+- [`server/src/multipart.rs`](../server/src/multipart.rs): High-concurrency S3 Multipart Upload manager tracking parallel staged part files, memory-mapped extent caches, and zero-copy part concatenation.
+- [`server/src/digest.rs`](../server/src/digest.rs): Real-time dual-hasher pipeline concurrently calculating MD5 and Castagnoli CRC32C over streaming TCP frames with AVX2/SSE4.2 detection and software table fallback.
+- [`server/src/s3_api.rs`](../server/src/s3_api.rs): S3 REST API router supporting Virtual-Host and Path-Style routing, bucket CRUD, object CRUD, RFC 9110 Range GETs, and commit-time key-locked conditional writes and deletes.
+- [`server/src/sigv4.rs`](../server/src/sigv4.rs): AWS Signature Version 4 HMAC-SHA256 signature calculator, chunked streaming decoder, and presigned URL validator.
+- [`server/src/compaction.rs`](../server/src/compaction.rs): Automated volume garbage collection copying live needles into fresh volume files to reclaim tombstoned storage.
+- [`server/src/mvcc.rs`](../server/src/mvcc.rs): Multi-version concurrency control providing read-isolation for in-flight requests while new versions are written.
