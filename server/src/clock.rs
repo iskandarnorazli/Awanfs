@@ -52,14 +52,13 @@ impl Clock for ManualClock {
     }
 }
 
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+const WEEKDAYS: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+const MONTHS: [&[u8; 3]; 12] = [
+    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];
 
-/// Formats `ns` since the Unix epoch as an RFC 7231 IMF-fixdate HTTP-date
-/// (`"Thu, 01 Jan 1970 00:00:00 GMT"`).
-pub fn format_http_date(ns: u64) -> String {
+#[inline]
+fn civil_date_parts(ns: u64) -> (usize, i64, usize, i64, u64) {
     let secs = ns / 1_000_000_000;
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -76,12 +75,54 @@ pub fn format_http_date(ns: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (wday, d, m as usize, y, rem)
+}
 
+#[inline]
+fn write_2d(buf: &mut [u8], pos: usize, val: u64) {
+    buf[pos] = b'0' + (val / 10) as u8;
+    buf[pos + 1] = b'0' + (val % 10) as u8;
+}
+
+/// Formats `ns` since the Unix epoch into a 29-byte RFC 7231 IMF-fixdate buffer
+/// (`"Thu, 01 Jan 1970 00:00:00 GMT"`) without allocating. Returns `None` outside 0..=9999.
+pub fn format_http_date_buf(ns: u64) -> Option<[u8; 29]> {
+    let (wday, d, m, y, rem) = civil_date_parts(ns);
+    if !(0..=9999).contains(&y) {
+        return None;
+    }
+    let y = y as u64;
+    let mut buf = *b"Thu, 01 Jan 1970 00:00:00 GMT";
+    buf[0..3].copy_from_slice(WEEKDAYS[wday]);
+    write_2d(&mut buf, 5, d as u64);
+    buf[8..11].copy_from_slice(MONTHS[m - 1]);
+    buf[12] = b'0' + (y / 1000) as u8;
+    buf[13] = b'0' + ((y / 100) % 10) as u8;
+    buf[14] = b'0' + ((y / 10) % 10) as u8;
+    buf[15] = b'0' + (y % 10) as u8;
+    write_2d(&mut buf, 17, rem / 3600);
+    write_2d(&mut buf, 20, (rem / 60) % 60);
+    write_2d(&mut buf, 23, rem % 60);
+    Some(buf)
+}
+
+/// Formats milliseconds since the Unix epoch into a 29-byte RFC 7231 IMF-fixdate buffer.
+pub fn format_http_date_ms_buf(ms: u64) -> Option<[u8; 29]> {
+    format_http_date_buf(ms.saturating_mul(1_000_000))
+}
+
+/// Formats `ns` since the Unix epoch as an RFC 7231 IMF-fixdate HTTP-date
+/// (`"Thu, 01 Jan 1970 00:00:00 GMT"`).
+pub fn format_http_date(ns: u64) -> String {
+    if let Some(buf) = format_http_date_buf(ns) {
+        return std::str::from_utf8(&buf).expect("ASCII HTTP date").to_owned();
+    }
+    let (wday, d, m, y, rem) = civil_date_parts(ns);
     format!(
         "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-        WEEKDAYS[wday],
+        std::str::from_utf8(WEEKDAYS[wday]).unwrap(),
         d,
-        MONTHS[(m - 1) as usize],
+        std::str::from_utf8(MONTHS[m - 1]).unwrap(),
         y,
         rem / 3600,
         (rem / 60) % 60,

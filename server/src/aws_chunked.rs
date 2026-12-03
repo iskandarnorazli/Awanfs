@@ -57,7 +57,8 @@ fn valid_trailer_value(val: &str) -> bool {
 pub struct ChunkedDecoder<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> {
     state: State,
     line: Vec<u8>,
-    signature: Option<String>,
+    sig_buf: String,
+    has_sig: bool,
     hasher: sha2::Sha256,
     trailers: Vec<(String, String)>,
     trailer_last_bare_lf: bool,
@@ -71,7 +72,8 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
         ChunkedDecoder {
             state: State::Header,
             line: Vec::new(),
-            signature: None,
+            sig_buf: String::new(),
+            has_sig: false,
             hasher: sha2::Sha256::new(),
             trailers: Vec::new(),
             trailer_last_bare_lf: false,
@@ -85,7 +87,11 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
         self.decoded
     }
 
-    fn push_trailer_line(&mut self, line: &[u8], required_name: Option<&str>) -> Result<(), &'static str> {
+    fn push_trailer_line_into(
+        trailers: &mut Vec<(String, String)>,
+        line: &[u8],
+        required_name: Option<&str>,
+    ) -> Result<(), &'static str> {
         let line_str = std::str::from_utf8(line).map_err(|_| "InvalidRequest")?;
         let (raw_name, raw_val) = line_str.split_once(':').ok_or("InvalidRequest")?;
         if !valid_trailer_name(raw_name) || !valid_trailer_value(raw_val) {
@@ -96,20 +102,21 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                 return Err("InvalidRequest");
             }
         }
-        if self.trailers.len() >= MAX_TRAILER_HEADERS {
+        if trailers.len() >= MAX_TRAILER_HEADERS {
             return Err("InvalidRequest");
         }
-        self.trailers.push((raw_name.to_ascii_lowercase(), raw_val.trim().to_string()));
+        trailers.push((raw_name.to_ascii_lowercase(), raw_val.trim().to_string()));
         Ok(())
     }
 
     fn end_chunk(&mut self) -> Result<(), &'static str> {
         use sha2::Digest;
-        let digest = std::mem::replace(&mut self.hasher, sha2::Sha256::new()).finalize();
-        let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+        let digest: [u8; 32] = std::mem::replace(&mut self.hasher, sha2::Sha256::new()).finalize().into();
+        let hex = crate::sigv4::hex_lower_32(&digest);
+        let sha256 = std::str::from_utf8(&hex).expect("hex_lower_32 produces ASCII");
         (self.check)(ChunkCheck::Chunk {
-            sha256: &hex,
-            signature: self.signature.as_deref(),
+            sha256,
+            signature: if self.has_sig { Some(self.sig_buf.as_str()) } else { None },
         })
     }
 
@@ -142,7 +149,13 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                         return Err(PushError::Decode("MalformedChunkHeader"));
                     }
                     let n = usize::from_str_radix(size, 16).map_err(|_| PushError::Decode("MalformedChunkHeader"))?;
-                    self.signature = fields.find_map(|f| f.trim().strip_prefix("chunk-signature=")).map(String::from);
+                    self.sig_buf.clear();
+                    if let Some(sig) = fields.find_map(|f| f.trim().strip_prefix("chunk-signature=")) {
+                        self.sig_buf.push_str(sig);
+                        self.has_sig = true;
+                    } else {
+                        self.has_sig = false;
+                    }
                     self.line.clear();
                     if n == 0 {
                         self.end_chunk().map_err(PushError::Decode)?;
@@ -198,8 +211,9 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                         }
                         continue;
                     }
-                    let line_bytes = std::mem::take(&mut self.line);
-                    self.push_trailer_line(&line_bytes[..content_end], None).map_err(PushError::Decode)?;
+                    let res = Self::push_trailer_line_into(&mut self.trailers, &self.line[..content_end], None);
+                    self.line.clear();
+                    res.map_err(PushError::Decode)?;
                     self.trailer_last_bare_lf = !had_cr;
                 }
                 State::TrailerPostBlank => {
@@ -225,9 +239,13 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                         continue;
                     }
                     let content_end = self.line.len() - 2;
-                    let line_bytes = std::mem::take(&mut self.line);
-                    self.push_trailer_line(&line_bytes[..content_end], Some("x-amz-trailer-signature"))
-                        .map_err(PushError::Decode)?;
+                    let res = Self::push_trailer_line_into(
+                        &mut self.trailers,
+                        &self.line[..content_end],
+                        Some("x-amz-trailer-signature"),
+                    );
+                    self.line.clear();
+                    res.map_err(PushError::Decode)?;
                     self.state = State::TrailerEnd(0);
                 }
                 State::TrailerEnd(seen) => {

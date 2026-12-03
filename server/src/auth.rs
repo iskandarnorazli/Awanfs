@@ -7,9 +7,10 @@
 //! from the zero-size chunk's signature (owner decision 14, #550).
 
 use crate::iam::{Iam, Principal};
-use crate::sigv4::{compute_sigv4_signature, parse_iso8601_epoch, SigV4KeyCache};
+use crate::sigv4::{parse_iso8601_epoch, SigV4KeyCache};
 use hyper::HeaderMap;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 /// Who may call the server.
 #[derive(Clone, Debug)]
@@ -35,12 +36,12 @@ impl AuthConfig {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
+    let digest: [u8; 32] = Sha256::digest(data).into();
+    let hex = crate::sigv4::hex_lower_32(&digest);
+    std::str::from_utf8(&hex).expect("hex_lower_32 produces ASCII").to_string()
 }
 
 /// RFC 3986 encoding as SigV4 wants it: unreserved characters stay, everything else is %XX.
@@ -50,7 +51,9 @@ fn uri_encode(s: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -104,64 +107,113 @@ enum HeaderText {
     Utf8,
 }
 
-fn header_text(bytes: &[u8], how: HeaderText) -> Option<String> {
-    match how {
-        HeaderText::Latin1 => Some(bytes.iter().map(|&b| b as char).collect()),
-        HeaderText::Utf8 => std::str::from_utf8(bytes).ok().map(str::to_string),
-    }
+fn needs_utf8_header_reading(headers: &HeaderMap, signed_headers_raw: &str) -> bool {
+    signed_headers_raw
+        .split(';')
+        .flat_map(|name| headers.get_all(name).iter())
+        .any(|v| {
+            let b = v.as_bytes();
+            !b.is_ascii() && std::str::from_utf8(b).is_ok()
+        })
 }
 
-/// The readings to try for these signed headers: Latin-1, then UTF-8 when it reads some value
-/// differently. Each still needs the secret to match.
-fn header_readings(headers: &HeaderMap, signed: &[&str]) -> Vec<HeaderText> {
-    let mut out = vec![HeaderText::Latin1];
-    let differs = signed.iter().flat_map(|n| headers.get_all(*n).iter()).any(|v| {
-        let b = v.as_bytes();
-        !b.is_ascii() && std::str::from_utf8(b).is_ok()
-    });
-    if differs {
-        out.push(HeaderText::Utf8);
-    }
-    out
-}
+/// Feeds a single header value with SigV4 `trim_all` (strip leading/trailing `0x20`, collapse
+/// consecutive `' '` runs to one `' '`, preserving HTAB and non-`0x20` bytes) directly into `hasher`.
+fn update_trimmed_header_bytes(hasher: &mut Sha256, raw: &[u8], how: HeaderText) {
+    let feed_ascii_or_utf8_bytes = |h: &mut Sha256, bytes: &[u8]| {
+        let mut start = 0;
+        let mut end = bytes.len();
+        while start < end && bytes[start] == b' ' {
+            start += 1;
+        }
+        while end > start && bytes[end - 1] == b' ' {
+            end -= 1;
+        }
+        let trimmed = &bytes[start..end];
+        let mut i = 0;
+        let mut seg_start = 0;
+        while i < trimmed.len() {
+            if trimmed[i] == b' ' {
+                let mut j = i + 1;
+                while j < trimmed.len() && trimmed[j] == b' ' {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    h.update(&trimmed[seg_start..=i]);
+                    seg_start = j;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        if seg_start < trimmed.len() {
+            h.update(&trimmed[seg_start..]);
+        }
+    };
 
-/// Trims leading/trailing ASCII space (`0x20`) and collapses consecutive `' '` runs into one
-/// `' '`, preserving HTAB (`\t`) and non-`0x20` bytes to match AWS SigV4 `trim_all`.
-fn trim_ascii_spaces(v: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    let mut prev_space = true;
-    for ch in v.trim_matches(' ').chars() {
-        if ch == ' ' {
+    if raw.is_ascii() || how == HeaderText::Utf8 {
+        feed_ascii_or_utf8_bytes(hasher, raw);
+        return;
+    }
+
+    // Latin-1 fallback for non-ASCII bytes: trim only ASCII spaces, encode each byte as char UTF-8.
+    let mut start = 0;
+    let mut end = raw.len();
+    while start < end && raw[start] == b' ' {
+        start += 1;
+    }
+    while end > start && raw[end - 1] == b' ' {
+        end -= 1;
+    }
+    let mut prev_space = false;
+    let mut tmp = [0u8; 4];
+    for &b in &raw[start..end] {
+        if b == b' ' {
             if !prev_space {
-                out.push(' ');
+                hasher.update(b" ");
                 prev_space = true;
             }
         } else {
-            out.push(ch);
             prev_space = false;
+            if b < 0x80 {
+                hasher.update(&[b]);
+            } else {
+                let s = (b as char).encode_utf8(&mut tmp);
+                hasher.update(s.as_bytes());
+            }
         }
     }
-    out
 }
 
-fn canonical_headers(headers: &HeaderMap, signed: &[&str], how: HeaderText) -> Result<String, &'static str> {
-    let mut out = String::new();
-    for name in signed {
-        let values: Vec<String> = headers
-            .get_all(*name)
-            .iter()
-            .filter_map(|v| header_text(v.as_bytes(), how))
-            .map(|v| trim_ascii_spaces(&v))
-            .collect();
-        if values.is_empty() {
+fn hash_canonical_headers(
+    hasher: &mut Sha256,
+    headers: &HeaderMap,
+    signed_headers_raw: &str,
+    how: HeaderText,
+) -> Result<(), &'static str> {
+    for name in signed_headers_raw.split(';') {
+        let mut count = 0usize;
+        for v in headers.get_all(name) {
+            let b = v.as_bytes();
+            if how == HeaderText::Utf8 && !b.is_ascii() && std::str::from_utf8(b).is_err() {
+                continue;
+            }
+            if count == 0 {
+                hasher.update(name.as_bytes());
+                hasher.update(b":");
+            } else {
+                hasher.update(b",");
+            }
+            update_trimmed_header_bytes(hasher, b, how);
+            count += 1;
+        }
+        if count == 0 {
             return Err("AuthorizationHeaderMalformed");
         }
-        out.push_str(name);
-        out.push(':');
-        out.push_str(&values.join(","));
-        out.push('\n');
+        hasher.update(b"\n");
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -177,16 +229,21 @@ struct Parsed<'a> {
     date8: &'a str,
     region: &'a str,
     service: &'a str,
-    signed_headers: Vec<&'a str>,
+    signed_headers: &'a str,
     signature: &'a str,
 }
 
 fn parse_credential(cred: &str) -> Result<(&str, &str, &str, &str), &'static str> {
-    let parts: Vec<&str> = cred.split('/').collect();
-    if parts.len() != 5 || parts[4] != "aws4_request" {
+    let mut it = cred.split('/');
+    let ak = it.next().ok_or("AuthorizationHeaderMalformed")?;
+    let date8 = it.next().ok_or("AuthorizationHeaderMalformed")?;
+    let region = it.next().ok_or("AuthorizationHeaderMalformed")?;
+    let service = it.next().ok_or("AuthorizationHeaderMalformed")?;
+    let tail = it.next().ok_or("AuthorizationHeaderMalformed")?;
+    if it.next().is_some() || tail != "aws4_request" {
         return Err("AuthorizationHeaderMalformed");
     }
-    Ok((parts[0], parts[1], parts[2], parts[3]))
+    Ok((ak, date8, region, service))
 }
 
 /// Checks one request. `Err` carries the S3 error code to answer with.
@@ -243,7 +300,7 @@ pub fn authenticate_with(
         Some(v) => Some(v.to_str().map_err(|_| "AuthorizationHeaderMalformed")?),
         None => None,
     };
-    let pairs = query_pairs(raw_query);
+    let pairs = if raw_query.is_empty() { Vec::new() } else { query_pairs(raw_query) };
     let q = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
     let presigned = q("X-Amz-Algorithm").is_some()
         || q("X-Amz-Signature").is_some()
@@ -257,7 +314,7 @@ pub fn authenticate_with(
         return if cfg.allow_anonymous { Ok(Principal::Anonymous) } else { Err("InvalidAccessKeyId") };
     }
 
-    let (p, amz_date, payload_hash, skip) = if let Some(h) = auth_header {
+    let (p, amz_date, payload_hash, skip): (Parsed<'_>, Cow<'_, str>, Cow<'_, str>, Option<&str>) = if let Some(h) = auth_header {
         let rest = h.strip_prefix("AWS4-HMAC-SHA256").ok_or("AuthorizationHeaderMalformed")?.trim();
         let mut cred = None;
         let mut signed = None;
@@ -273,31 +330,30 @@ pub fn authenticate_with(
             }
         }
         let (access_key, date8, region, service) = parse_credential(cred.ok_or("AuthorizationHeaderMalformed")?)?;
-        let (amz_date, req_epoch) = crate::sigv4::sigv4_request_time(headers).ok_or("AuthorizationHeaderMalformed")?;
+        let (amz_date, req_epoch) = crate::sigv4::sigv4_request_time_cow(headers).ok_or("AuthorizationHeaderMalformed")?;
         if req_epoch.abs_diff(now_sec) > 900 {
             return Err("RequestTimeTooSkewed");
         }
         let payload_hash = headers
             .get("x-amz-content-sha256")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or(EMPTY_SHA256)
-            .to_string();
+            .unwrap_or(EMPTY_SHA256);
         let parsed = Parsed {
             access_key,
             date8,
             region,
             service,
-            signed_headers: signed.ok_or("AuthorizationHeaderMalformed")?.split(';').collect(),
+            signed_headers: signed.ok_or("AuthorizationHeaderMalformed")?,
             signature: sig.ok_or("AuthorizationHeaderMalformed")?,
         };
-        (parsed, amz_date, payload_hash, None)
+        (parsed, amz_date, Cow::Borrowed(payload_hash), None)
     } else {
         if q("X-Amz-Algorithm") != Some("AWS4-HMAC-SHA256") {
             return Err("AuthorizationQueryParametersError");
         }
         let (access_key, date8, region, service) = parse_credential(q("X-Amz-Credential").ok_or("AuthorizationQueryParametersError")?)?;
-        let amz_date = q("X-Amz-Date").ok_or("AuthorizationQueryParametersError")?.to_string();
-        let req_epoch = parse_iso8601_epoch(&amz_date).ok_or("AuthorizationQueryParametersError")?;
+        let amz_date = q("X-Amz-Date").ok_or("AuthorizationQueryParametersError")?;
+        let req_epoch = parse_iso8601_epoch(amz_date).ok_or("AuthorizationQueryParametersError")?;
         let expires: u64 = q("X-Amz-Expires").and_then(|v| v.parse().ok()).ok_or("AuthorizationQueryParametersError")?;
         if expires == 0 || expires > 604_800 {
             return Err("AuthorizationQueryParametersError");
@@ -313,35 +369,57 @@ pub fn authenticate_with(
             date8,
             region,
             service,
-            signed_headers: q("X-Amz-SignedHeaders").ok_or("AuthorizationQueryParametersError")?.split(';').collect(),
+            signed_headers: q("X-Amz-SignedHeaders").ok_or("AuthorizationQueryParametersError")?,
             signature: q("X-Amz-Signature").ok_or("AuthorizationQueryParametersError")?,
         };
-        (parsed, amz_date, "UNSIGNED-PAYLOAD".to_string(), Some("X-Amz-Signature"))
+        (parsed, Cow::Borrowed(amz_date), Cow::Borrowed("UNSIGNED-PAYLOAD"), Some("X-Amz-Signature"))
     };
 
     let (principal, secret) = secret_for(cfg, iam, p.access_key).ok_or("InvalidAccessKeyId")?;
-    let scope = format!("{}/{}/{}/aws4_request", p.date8, p.region, p.service);
-    let signature = p.signature.to_ascii_lowercase();
-    for how in header_readings(headers, &p.signed_headers) {
-        let canonical_request = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            method,
-            if raw_path.is_empty() { "/" } else { raw_path },
-            canonical_query(&pairs, skip),
-            canonical_headers(headers, &p.signed_headers, how)?,
-            p.signed_headers.join(";"),
-            payload_hash
-        );
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            scope,
-            sha256_hex(canonical_request.as_bytes())
-        );
-        let expected = compute_sigv4_signature(cache, secret, p.date8, p.region, p.service, &string_to_sign);
-        if constant_time_eq(&expected, &signature) {
-            return Ok(principal);
+    let signing_key = cache.get_or_derive(secret, p.date8, p.region, p.service);
+    let path_bytes = if raw_path.is_empty() { b"/" } else { raw_path.as_bytes() };
+
+    let verify_reading = |how: HeaderText| -> Result<bool, &'static str> {
+        let mut hasher = Sha256::new();
+        hasher.update(method.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(path_bytes);
+        hasher.update(b"\n");
+        if !pairs.is_empty() {
+            let cq = canonical_query(&pairs, skip);
+            hasher.update(cq.as_bytes());
         }
+        hasher.update(b"\n");
+        hash_canonical_headers(&mut hasher, headers, p.signed_headers, how)?;
+        hasher.update(b"\n");
+        hasher.update(p.signed_headers.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(payload_hash.as_bytes());
+        let cr_digest: [u8; 32] = hasher.finalize().into();
+        let cr_hex = crate::sigv4::hex_lower_32(&cr_digest);
+        let expected = crate::sigv4::hmac_sha256_hex_parts(
+            &signing_key,
+            &[
+                b"AWS4-HMAC-SHA256\n",
+                amz_date.as_bytes(),
+                b"\n",
+                p.date8.as_bytes(),
+                b"/",
+                p.region.as_bytes(),
+                b"/",
+                p.service.as_bytes(),
+                b"/aws4_request\n",
+                &cr_hex,
+            ],
+        );
+        Ok(crate::sigv4::constant_time_eq_ascii_ci(&expected, p.signature.as_bytes()))
+    };
+
+    if verify_reading(HeaderText::Latin1)? {
+        return Ok(principal);
+    }
+    if needs_utf8_header_reading(headers, p.signed_headers) && verify_reading(HeaderText::Utf8)? {
+        return Ok(principal);
     }
     Err("SignatureDoesNotMatch")
 }
@@ -350,7 +428,11 @@ pub fn authenticate_with(
 /// Unsigned and streaming payloads have nothing to compare and pass.
 pub fn payload_hash_ok(headers: &HeaderMap, body: &[u8]) -> bool {
     match headers.get("x-amz-content-sha256").and_then(|v| v.to_str().ok()) {
-        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => sha256_hex(body).eq_ignore_ascii_case(h),
+        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let digest: [u8; 32] = Sha256::digest(body).into();
+            let hex = crate::sigv4::hex_lower_32(&digest);
+            crate::sigv4::constant_time_eq_ascii_ci(&hex, h.as_bytes())
+        }
         _ => true,
     }
 }
@@ -430,25 +512,38 @@ impl ChunkVerifier {
     /// Checks the next chunk: its signature must be the HMAC of
     /// `AWS4-HMAC-SHA256-PAYLOAD\n<date>\n<scope>\n<previous signature>\n<sha256("")>\n<sha256(data)>`.
     pub fn check(&mut self, cache: &SigV4KeyCache, data: &[u8], signature: Option<&str>) -> bool {
-        self.check_digest(cache, &sha256_hex(data), signature)
+        let digest: [u8; 32] = Sha256::digest(data).into();
+        let hex = crate::sigv4::hex_lower_32(&digest);
+        let s = std::str::from_utf8(&hex).expect("hex_lower_32 produces ASCII");
+        self.check_digest(cache, s, signature)
     }
 
     /// `check` for a chunk whose SHA-256 (hex) was computed as it arrived.
     pub fn check_digest(&mut self, cache: &SigV4KeyCache, data_sha256: &str, signature: Option<&str>) -> bool {
         let Some(signature) = signature else { return false };
-        let sts = format!(
-            "AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}/{}/{}/aws4_request\n{}\n{}\n{}",
-            self.amz_date,
-            self.date8,
-            self.region,
-            self.service,
-            self.previous,
-            EMPTY_SHA256,
-            data_sha256
+        let signing_key = cache.get_or_derive(&self.secret, &self.date8, &self.region, &self.service);
+        let expected = crate::sigv4::hmac_sha256_hex_parts(
+            &signing_key,
+            &[
+                b"AWS4-HMAC-SHA256-PAYLOAD\n",
+                self.amz_date.as_bytes(),
+                b"\n",
+                self.date8.as_bytes(),
+                b"/",
+                self.region.as_bytes(),
+                b"/",
+                self.service.as_bytes(),
+                b"/aws4_request\n",
+                self.previous.as_bytes(),
+                b"\n",
+                EMPTY_SHA256.as_bytes(),
+                b"\n",
+                data_sha256.as_bytes(),
+            ],
         );
-        let expected = compute_sigv4_signature(cache, &self.secret, &self.date8, &self.region, &self.service, &sts);
-        if constant_time_eq(&expected, &signature.to_ascii_lowercase()) {
-            self.previous = expected;
+        if crate::sigv4::constant_time_eq_ascii_ci(&expected, signature.as_bytes()) {
+            self.previous.clear();
+            self.previous.push_str(std::str::from_utf8(&expected).expect("hex_lower_32 produces ASCII"));
             true
         } else {
             false
@@ -480,25 +575,36 @@ impl ChunkVerifier {
             return Err("InvalidRequest");
         }
         canonical_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut canonical = String::new();
+        let mut hasher = Sha256::new();
         for (k, v) in canonical_pairs {
-            canonical.push_str(&k);
-            canonical.push(':');
-            canonical.push_str(&v);
-            canonical.push('\n');
+            hasher.update(k.as_bytes());
+            hasher.update(b":");
+            hasher.update(v.as_bytes());
+            hasher.update(b"\n");
         }
-        let sts = format!(
-            "AWS4-HMAC-SHA256-TRAILER\n{}\n{}/{}/{}/aws4_request\n{}\n{}",
-            self.amz_date,
-            self.date8,
-            self.region,
-            self.service,
-            self.previous,
-            sha256_hex(canonical.as_bytes()),
+        let cr_digest: [u8; 32] = hasher.finalize().into();
+        let cr_hex = crate::sigv4::hex_lower_32(&cr_digest);
+        let signing_key = cache.get_or_derive(&self.secret, &self.date8, &self.region, &self.service);
+        let expected = crate::sigv4::hmac_sha256_hex_parts(
+            &signing_key,
+            &[
+                b"AWS4-HMAC-SHA256-TRAILER\n",
+                self.amz_date.as_bytes(),
+                b"\n",
+                self.date8.as_bytes(),
+                b"/",
+                self.region.as_bytes(),
+                b"/",
+                self.service.as_bytes(),
+                b"/aws4_request\n",
+                self.previous.as_bytes(),
+                b"\n",
+                &cr_hex,
+            ],
         );
-        let expected = compute_sigv4_signature(cache, &self.secret, &self.date8, &self.region, &self.service, &sts);
-        if constant_time_eq(&expected, &sig.to_ascii_lowercase()) {
-            self.previous = expected;
+        if crate::sigv4::constant_time_eq_ascii_ci(&expected, sig.as_bytes()) {
+            self.previous.clear();
+            self.previous.push_str(std::str::from_utf8(&expected).expect("hex_lower_32 produces ASCII"));
             Ok(())
         } else {
             Err("SignatureDoesNotMatch")
