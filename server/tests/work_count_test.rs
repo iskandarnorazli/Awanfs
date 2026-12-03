@@ -91,14 +91,14 @@ async fn single_object_put_get_range_delete() {
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).send().await.unwrap();
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..]);
-    assert_eq!(s.since(&before), reads(2), "get_64k cold: the first sector, then the rest of the payload; no copy counted");
+    assert_eq!(s.since(&before), reads(1), "get_64k cold: one hinted positioned read; no copy counted");
 
     s.state.payload_cache.clear();
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).header(RANGE, "bytes=0-4095").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..4096]);
-    assert_eq!(s.since(&before), reads(2), "range_get_4k cold: the payload is read as for get_64k");
+    assert_eq!(s.since(&before), reads(1), "range_get_4k cold: one hinted positioned read, as for get_64k");
 
     let before = s.snap();
     let res = s.client.delete(format!("{}/bkt/k", s.url)).send().await.unwrap();

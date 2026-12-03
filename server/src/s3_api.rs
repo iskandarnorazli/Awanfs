@@ -4105,10 +4105,22 @@ impl S3ServiceState {
         }
     }
 
+    /// Sector-rounded needle length hint from key and logical payload size (#643).
+    fn needle_len_hint(key_len: usize, logical_size: usize) -> Option<usize> {
+        let raw = 64usize.checked_add(key_len)?.checked_add(logical_size)?;
+        let sector = crate::direct_io::SECTOR_SIZE;
+        Some(raw.div_ceil(sector) * sector)
+    }
+
     /// Reads and verifies a payload. An error means the bytes could not be read or failed
     /// their CRC; callers answer 500, never a body of zeros.
     pub fn load_payload(&self, b_id: u32, vol_offset: u64, expected_size: usize) -> Result<Bytes, VolumeError> {
-        self.load_payload_for(b_id, &format!("bucket:{}/offset:{}", b_id, vol_offset), vol_offset, expected_size)
+        if let Some(cached) = self.try_cached_payload(b_id, vol_offset, expected_size) {
+            return Ok(cached);
+        }
+        self.load_payload_from_disk(b_id, vol_offset, expected_size, None, || {
+            std::borrow::Cow::Owned(format!("bucket:{}/offset:{}", b_id, vol_offset))
+        })
     }
 
     /// Returns cached payload bytes if already verified in `payload_cache` (or empty for 0-byte objects).
@@ -4132,13 +4144,14 @@ impl S3ServiceState {
         b_id: u32,
         vol_offset: u64,
         expected_size: usize,
+        len_hint: Option<usize>,
         err_key: impl FnOnce() -> std::borrow::Cow<'a, str>,
     ) -> Result<Bytes, VolumeError> {
         if vol_offset == 0 {
             return Err(VolumeError::CorruptIndex);
         }
         let (vm, local) = self.volume_for(vol_offset)?;
-        let bytes = match vm.read_needle_bytes_verified(b_id, local) {
+        let bytes = match vm.read_needle_bytes_verified_with_hint(b_id, local, len_hint) {
             Ok(b) => b,
             Err(e) => {
                 let k = err_key();
@@ -4160,7 +4173,13 @@ impl S3ServiceState {
         if let Some(cached) = self.try_cached_payload(b_id, vol_offset, expected_size) {
             return Ok(cached);
         }
-        self.load_payload_from_disk(b_id, vol_offset, expected_size, || std::borrow::Cow::Borrowed(key))
+        self.load_payload_from_disk(
+            b_id,
+            vol_offset,
+            expected_size,
+            Self::needle_len_hint(key.len(), expected_size),
+            || std::borrow::Cow::Borrowed(key),
+        )
     }
 
     /// Reads and verifies a payload, formatting `bucket/key` only if corruption logging is needed.
@@ -4175,9 +4194,13 @@ impl S3ServiceState {
         if let Some(cached) = self.try_cached_payload(b_id, vol_offset, expected_size) {
             return Ok(cached);
         }
-        self.load_payload_from_disk(b_id, vol_offset, expected_size, || {
-            std::borrow::Cow::Owned(format!("{}/{}", bucket, key))
-        })
+        self.load_payload_from_disk(
+            b_id,
+            vol_offset,
+            expected_size,
+            Self::needle_len_hint(key.len(), expected_size),
+            || std::borrow::Cow::Owned(format!("{}/{}", bucket, key)),
+        )
     }
 
     /// A body that sends `len` bytes from payload offset `start` of a large object with
