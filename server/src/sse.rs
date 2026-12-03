@@ -61,12 +61,19 @@ pub const HDR_COPY_SSE_C_ALGO: &str = "x-amz-copy-source-server-side-encryption-
 pub const HDR_COPY_SSE_C_KEY: &str = "x-amz-copy-source-server-side-encryption-customer-key";
 pub const HDR_COPY_SSE_C_KEY_MD5: &str = "x-amz-copy-source-server-side-encryption-customer-key-md5";
 
-fn zeroize(buf: &mut [u8]) {
+pub(crate) fn zeroize(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid, aligned mutable reference to a `u8` inside `buf`.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Overwrites a secret string's bytes with zeros (#501). Zeros are valid UTF-8, so the string
+/// stays valid until it is dropped.
+pub(crate) fn zeroize_string(s: &mut String) {
+    // SAFETY: only zero bytes are written, which keeps the contents valid UTF-8.
+    zeroize(unsafe { s.as_bytes_mut() });
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {

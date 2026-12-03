@@ -219,3 +219,9 @@ name = "authz"
 path = "fuzz_targets/authz.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "compress"
+path = "fuzz_targets/compress.rs"
+test = false
+doc = false
