@@ -380,6 +380,9 @@ impl MultipartManager {
 
     /// Starts a part whose body arrives in pieces (#36): see `PartWriter`.
     pub fn begin_part(&self, upload_id: &str, part_number: u32) -> std::io::Result<PartWriter> {
+        if !upload_id_is_path_safe(upload_id) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "upload id is not a single path component"));
+        }
         let upload_dir = self.staging_dir.join(upload_id);
         let path = upload_dir.join(format!("part_{:05}.dat", part_number));
         let nanos = self.clock.now_ns();
@@ -401,6 +404,9 @@ impl MultipartManager {
 
     /// Verifies that `upload_id` exists and belongs to `(bucket, key)` (#122).
     pub fn validate_upload_target(&self, upload_id: &str, bucket: &str, key: &str) -> Result<(), &'static str> {
+        if !upload_id_is_path_safe(upload_id) {
+            return Err("NoSuchUpload");
+        }
         if let Some(u) = self.uploads.read().get(upload_id) {
             return if u.bucket == bucket && u.key == key {
                 Ok(())
@@ -767,6 +773,15 @@ impl Default for MultipartManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// True when `id` names one directory inside the staging directory and nothing else (#501): not
+/// empty, no `..`, and no `/`, `\\`, `:` (a Windows drive prefix) or NUL.
+pub fn upload_id_is_path_safe(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && !id.contains("..")
+        && !id.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
 }
 
 pub fn initiate_multipart_upload_result_xml(bucket: &str, key: &str, upload_id: &str) -> String {

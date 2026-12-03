@@ -12,13 +12,32 @@ use hyper::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
-/// Who may call the server.
-#[derive(Clone, Debug)]
+/// Who may call the server. `Debug` never prints the secret key, and the key is wiped when the
+/// config is dropped (#501).
+#[derive(Clone)]
 pub struct AuthConfig {
     /// Access key and secret; `None` means no signed request can be accepted.
     pub credentials: Option<(String, String)>,
     /// Unsigned requests are allowed (and signed ones are not checked when there are no keys).
     pub allow_anonymous: bool,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("access_key", &self.credentials.as_ref().map(|(a, _)| a.as_str()))
+            .field("secret_key", &self.credentials.as_ref().map(|_| "<redacted>"))
+            .field("allow_anonymous", &self.allow_anonymous)
+            .finish()
+    }
+}
+
+impl Drop for AuthConfig {
+    fn drop(&mut self) {
+        if let Some((_, secret)) = self.credentials.as_mut() {
+            crate::sse::zeroize_string(secret);
+        }
+    }
 }
 
 impl AuthConfig {
@@ -449,6 +468,12 @@ pub struct ChunkVerifier {
     amz_date: String,
     previous: String,
     expect_trailer: bool,
+}
+
+impl Drop for ChunkVerifier {
+    fn drop(&mut self) {
+        crate::sse::zeroize_string(&mut self.secret);
+    }
 }
 
 impl ChunkVerifier {
