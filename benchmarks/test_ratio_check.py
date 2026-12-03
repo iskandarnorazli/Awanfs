@@ -106,6 +106,20 @@ class RssCeiling(unittest.TestCase):
         _, _, bad = rc.check_rss({"awanfs": [2600.0], "minio": [1.0]}, base)
         self.assertEqual(len(bad), 1, "the committed ceiling must catch an RSS regression")
 
+    def test_the_committed_ceiling_sits_just_above_the_measured_warp_runs(self):
+        """AwanFS peak RSS in the ratio job under warp: runs 46417542659, 46420618555,
+        46514003651, 46611758112 and 46916754729 (#599). The ceiling accepts each of them and
+        refuses a run about 240 MiB above the highest."""
+        import json
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "ratio_baseline.json"), encoding="utf-8") as fh:
+            base = json.load(fh)
+        for peak in (2099.6, 2109.4, 1592.4, 2112.7, 1311.4):
+            _, _, bad = rc.check_rss({"awanfs": [peak], "minio": [1.0]}, base)
+            self.assertEqual(bad, [], f"a normal run of {peak} MiB must pass")
+        _, _, bad = rc.check_rss({"awanfs": [2350.0], "minio": [1.0]}, base)
+        self.assertEqual(len(bad), 1, "2350 MiB is 237 MiB above the highest normal run")
+
 
 class AffinityTests(unittest.TestCase):
     def test_ratio_check_pins_client_and_servers_when_pinnable(self):

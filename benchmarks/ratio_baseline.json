@@ -3,8 +3,8 @@
   "_source": "CI run 46420618555 (commit 13f6df5, 2026-11-30), MinIO warp load generator (#568, owner decision Option A)",
   "_note": "Recalibrated for MinIO warp with 40% tolerance; tighten after a week of nightly warp runs shows the spread.",
   "tolerance": 0.4,
-  "rss_ceiling_mib": 2500,
-  "_rss_ceiling_source": "AwanFS peak RSS was 2109.4 MiB (run 46420618555) and 2099.6 MiB (run 46417542659) with default 2 GiB payload cache under warp; ceiling set to 2500 MiB while budget_rss.py enforces --memory-budget 256MiB in the same workflow.",
+  "rss_ceiling_mib": 2300,
+  "_rss_ceiling_source": "AwanFS peak RSS in the ratio job under warp: 2099.6 (run 46417542659), 2109.4 (46420618555), 1592.4 (46514003651), 2112.7 (46611758112), 1311.4 MiB (46916754729). The runner has 16 GB, so the default budget is 2 GiB and the payload cache at most half of it; the rest of the peak is mapped volume file pages and heap. Ceiling 2300 MiB is about 190 MiB above the highest run (#599). budget_rss.py enforces --memory-budget 256MiB in the same workflow.",
   "ratios": {
     "put_64k": 1.73,
     "get_64k": 2.84,
