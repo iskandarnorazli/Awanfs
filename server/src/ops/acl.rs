@@ -1,5 +1,6 @@
 //! Bucket and object ACL HTTP handlers (`GET`/`PUT ?acl`) (#122).
 
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{HeaderMap, Response, StatusCode};
@@ -14,7 +15,7 @@ fn no_such_key(key: &str) -> Response<ResponseBody> {
         .status(StatusCode::NOT_FOUND)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 use crate::acl::{
     acl_from_headers, has_grant_headers, owner_for_account, parse_acl_xml, render_acl_xml,
@@ -36,7 +37,7 @@ fn forbidden_pab(resource: &str) -> Response<ResponseBody> {
         .status(StatusCode::FORBIDDEN)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub async fn get_bucket_acl(
@@ -61,7 +62,7 @@ pub async fn get_bucket_acl(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(render_acl_xml(&acp))))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn put_bucket_acl(
@@ -143,7 +144,7 @@ pub async fn put_bucket_acl(
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn get_object_acl(
@@ -217,7 +218,7 @@ pub async fn get_object_acl(
         builder = builder.header("x-amz-version-id", crate::versions::id_string(target_vid));
     }
     let _ = bucket;
-    Ok(builder.body(full_body(Bytes::from(render_acl_xml(&acp)))).unwrap())
+    Ok(builder.body(full_body(Bytes::from(render_acl_xml(&acp)))).or_500())
 }
 
 pub async fn put_object_acl(
@@ -343,7 +344,7 @@ pub async fn put_object_acl(
             if let Some(vid) = outcome.version_id {
                 builder = builder.header("x-amz-version-id", vid);
             }
-            Ok(builder.body(empty_body()).unwrap())
+            Ok(builder.body(empty_body()).or_500())
         }
         Err(crate::s3_api::SetAttrError::Refused { refusal, delete_marker }) => {
             let mut builder = Response::builder()
@@ -356,7 +357,7 @@ pub async fn put_object_acl(
                 }
             }
             let err_xml = s3_error_xml(refusal.code, refusal.why, key, "req-acl");
-            Ok(builder.body(full_body(Bytes::from(err_xml))).unwrap())
+            Ok(builder.body(full_body(Bytes::from(err_xml))).or_500())
         }
         Err(crate::s3_api::SetAttrError::TooLarge) => Ok(bad_request(
             "MetadataTooLarge",

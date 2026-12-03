@@ -1,6 +1,7 @@
 //! Bucket policy (`?policy`, `?policyStatus`), Public Access Block (`?publicAccessBlock`), and
 //! Ownership Controls (`?ownershipControls`) HTTP handlers (#122).
 
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
@@ -27,7 +28,7 @@ fn config_err_response(err: ConfigError, bucket: &str) -> Response<ResponseBody>
                 .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap()
+                .or_500()
         }
         ConfigError::TooLarge { max, .. } => bad_request(
             "InvalidRequest",
@@ -41,7 +42,7 @@ fn config_err_response(err: ConfigError, bucket: &str) -> Response<ResponseBody>
                 .status(StatusCode::from_u16(r.status).unwrap_or(StatusCode::NOT_FOUND))
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap()
+                .or_500()
         }
         ConfigError::Io(e) => internal_error_response(bucket, &format!("config io error: {}", e)),
     }
@@ -53,7 +54,7 @@ fn not_found_err(code: &str, message: &str, bucket: &str) -> Response<ResponseBo
         .status(StatusCode::NOT_FOUND)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub async fn get_bucket_policy(
@@ -70,7 +71,7 @@ pub async fn get_bucket_policy(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
             .body(full_body(bytes))
-            .unwrap()),
+            .or_500()),
         None => Ok(not_found_err(
             "NoSuchBucketPolicy",
             "The bucket policy does not exist",
@@ -118,7 +119,7 @@ pub async fn put_bucket_policy(
             .status(StatusCode::FORBIDDEN)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     if let Err(e) = state.bucket_configs.lock().put_config(b_id, ConfigKind::Policy, &body_bytes) {
         return Ok(config_err_response(e, bucket));
@@ -128,7 +129,7 @@ pub async fn put_bucket_policy(
         .status(StatusCode::NO_CONTENT)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn delete_bucket_policy(
@@ -144,7 +145,7 @@ pub async fn delete_bucket_policy(
         .status(StatusCode::NO_CONTENT)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn get_bucket_policy_status(
@@ -164,7 +165,7 @@ pub async fn get_bucket_policy_status(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(policy_status_xml(is_public))))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn get_bucket_ownership_controls(
@@ -181,7 +182,7 @@ pub async fn get_bucket_ownership_controls(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(render_ownership_xml(own))))
-            .unwrap()),
+            .or_500()),
         None => Ok(not_found_err(
             "OwnershipControlsNotFoundError",
             "The bucket ownership controls were not found",
@@ -246,7 +247,7 @@ pub async fn put_bucket_ownership_controls(
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn delete_bucket_ownership_controls(
@@ -262,7 +263,7 @@ pub async fn delete_bucket_ownership_controls(
         .status(StatusCode::NO_CONTENT)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn get_public_access_block(
@@ -285,7 +286,7 @@ pub async fn get_public_access_block(
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(render_pab_xml(pab))))
-                .unwrap())
+                .or_500())
         }
         None => Ok(not_found_err(
             "NoSuchPublicAccessBlockConfiguration",
@@ -336,7 +337,7 @@ pub async fn put_public_access_block(
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn delete_public_access_block(
@@ -352,5 +353,5 @@ pub async fn delete_public_access_block(
         .status(StatusCode::NO_CONTENT)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
