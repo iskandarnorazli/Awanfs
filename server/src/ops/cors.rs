@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 use hyper::{HeaderMap, Response, StatusCode};
@@ -22,7 +23,7 @@ fn xml_error(status: StatusCode, code: &str, msg: &str, resource: &str) -> Respo
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 fn insert_header(headers: &mut HeaderMap, name: HeaderName, val: &str) {
@@ -85,7 +86,7 @@ pub async fn put_bucket_cors(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
             Ok(xml_error(status, e.code(), &e.to_string(), bucket))
@@ -110,7 +111,7 @@ pub async fn get_bucket_cors(
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(body))
-                .unwrap())
+                .or_500())
         }
         None => Ok(xml_error(
             StatusCode::NOT_FOUND,
@@ -139,7 +140,7 @@ pub async fn delete_bucket_cors(
             .status(StatusCode::NO_CONTENT)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             Ok(xml_error(status, e.code(), &e.to_string(), bucket))
@@ -193,7 +194,7 @@ pub async fn preflight(
                 .status(StatusCode::OK)
                 .header(CONTENT_LENGTH, "0")
                 .body(empty_body())
-                .unwrap();
+                .or_500();
             apply_cors_headers(resp.headers_mut(), &ans, true);
             Ok(resp)
         }

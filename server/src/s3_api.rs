@@ -601,15 +601,22 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-pub fn md5_to_etag_hex(hi: u64, lo: u64) -> String {
+pub fn md5_to_etag_hex_buf(hi: u64, lo: u64) -> [u8; 32] {
     let mut bytes = [0u8; 16];
     bytes[0..8].copy_from_slice(&hi.to_be_bytes());
     bytes[8..16].copy_from_slice(&lo.to_be_bytes());
-    let mut s = String::with_capacity(32);
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
+    let mut out = [0u8; 32];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
-    s
+    out
+}
+
+pub fn md5_to_etag_hex(hi: u64, lo: u64) -> String {
+    let out = md5_to_etag_hex_buf(hi, lo);
+    std::str::from_utf8(&out).expect("hex is ASCII").to_string()
 }
 
 pub fn compute_md5(data: &[u8]) -> (u64, u64, String, [u8; 16]) {
@@ -619,10 +626,7 @@ pub fn compute_md5(data: &[u8]) -> (u64, u64, String, [u8; 16]) {
     let bytes: [u8; 16] = result.into();
     let hi = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
     let lo = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-    let mut hex = String::with_capacity(32);
-    for b in bytes {
-        hex.push_str(&format!("{:02x}", b));
-    }
+    let hex = md5_to_etag_hex(hi, lo);
     (hi, lo, hex, bytes)
 }
 
@@ -4107,25 +4111,38 @@ impl S3ServiceState {
         self.load_payload_for(b_id, &format!("bucket:{}/offset:{}", b_id, vol_offset), vol_offset, expected_size)
     }
 
-    /// Reads and verifies a payload, attributing any checksum mismatch to `key` in logs and scrub.
-    pub fn load_payload_for(&self, b_id: u32, key: &str, vol_offset: u64, expected_size: usize) -> Result<Bytes, VolumeError> {
+    /// Returns cached payload bytes if already verified in `payload_cache` (or empty for 0-byte objects).
+    pub fn try_cached_payload(&self, b_id: u32, vol_offset: u64, expected_size: usize) -> Option<Bytes> {
         if expected_size == 0 {
-            return Ok(Bytes::new());
+            return Some(Bytes::new());
         }
         if vol_offset == 0 {
-            return Err(VolumeError::CorruptIndex);
+            return None;
         }
         let (vol_id, local_off) = crate::split_offset(vol_offset);
         if self.scrub.is_bad(vol_id, local_off) {
             self.payload_cache.remove(b_id, vol_offset);
-        } else if let Some(cached) = self.payload_cache.get(b_id, vol_offset) {
-            return Ok(cached);
+            return None;
+        }
+        self.payload_cache.get(b_id, vol_offset)
+    }
+
+    fn load_payload_from_disk<'a>(
+        &self,
+        b_id: u32,
+        vol_offset: u64,
+        expected_size: usize,
+        err_key: impl FnOnce() -> std::borrow::Cow<'a, str>,
+    ) -> Result<Bytes, VolumeError> {
+        if vol_offset == 0 {
+            return Err(VolumeError::CorruptIndex);
         }
         let (vm, local) = self.volume_for(vol_offset)?;
         let bytes = match vm.read_needle_bytes_verified(b_id, local) {
             Ok(b) => b,
             Err(e) => {
-                self.record_read_corruption(vol_offset, key, &e);
+                let k = err_key();
+                self.record_read_corruption(vol_offset, &k, &e);
                 return Err(e);
             }
         };
@@ -4136,6 +4153,31 @@ impl S3ServiceState {
             self.payload_cache.insert(b_id, vol_offset, bytes.clone());
         }
         Ok(bytes)
+    }
+
+    /// Reads and verifies a payload, attributing any checksum mismatch to `key` in logs and scrub.
+    pub fn load_payload_for(&self, b_id: u32, key: &str, vol_offset: u64, expected_size: usize) -> Result<Bytes, VolumeError> {
+        if let Some(cached) = self.try_cached_payload(b_id, vol_offset, expected_size) {
+            return Ok(cached);
+        }
+        self.load_payload_from_disk(b_id, vol_offset, expected_size, || std::borrow::Cow::Borrowed(key))
+    }
+
+    /// Reads and verifies a payload, formatting `bucket/key` only if corruption logging is needed.
+    pub fn load_payload_for_bucket_key(
+        &self,
+        b_id: u32,
+        bucket: &str,
+        key: &str,
+        vol_offset: u64,
+        expected_size: usize,
+    ) -> Result<Bytes, VolumeError> {
+        if let Some(cached) = self.try_cached_payload(b_id, vol_offset, expected_size) {
+            return Ok(cached);
+        }
+        self.load_payload_from_disk(b_id, vol_offset, expected_size, || {
+            std::borrow::Cow::Owned(format!("{}/{}", bucket, key))
+        })
     }
 
     /// A body that sends `len` bytes from payload offset `start` of a large object with
@@ -5201,7 +5243,8 @@ pub async fn handle_s3_request(
     }
     let started = std::time::Instant::now();
     let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
-    let op = operation_name(req.method(), &parse_s3_target(req.uri().path(), host), req.uri().query().unwrap_or(""), req.headers());
+    let target = parse_s3_target(req.uri().path(), host);
+    let op = operation_name(req.method(), &target, req.uri().query().unwrap_or(""), req.headers());
     let bytes_in = content_length(req.headers());
     let is_head = req.method() == Method::HEAD;
     let method = req.method().clone();
@@ -5215,14 +5258,14 @@ pub async fn handle_s3_request(
         .get("access-control-request-method")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let (bucket, key) = match parse_s3_target(req.uri().path(), host) {
+    let (bucket, key) = match target {
         ParsedTarget::Service => (String::new(), String::new()),
         ParsedTarget::Bucket { bucket } => (bucket, String::new()),
         ParsedTarget::Object { bucket, key } => (bucket, key),
     };
     let request_id = crate::request_log::new_request_id();
     // One span per request (#43); exported only when an OTLP endpoint is configured.
-    let traceparent = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let traceparent = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).unwrap_or("");
     let span = tracing::info_span!(
         "s3.request",
         request_id = %request_id,

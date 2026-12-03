@@ -46,12 +46,31 @@ where
     })
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// 24 upper-case hex digits into a stack buffer.
+pub(crate) fn new_request_id_buf() -> [u8; 24] {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)) as u32;
+    let ctr = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut buf = [0u8; 24];
+    for (i, &b) in start.to_be_bytes().iter().enumerate() {
+        buf[i * 2] = HEX_UPPER[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_UPPER[(b & 0x0f) as usize];
+    }
+    for (i, &b) in ctr.to_be_bytes().iter().enumerate() {
+        buf[8 + i * 2] = HEX_UPPER[(b >> 4) as usize];
+        buf[8 + i * 2 + 1] = HEX_UPPER[(b & 0x0f) as usize];
+    }
+    buf
+}
+
 /// 24 upper-case hex digits: the process start time in seconds and a counter, so IDs are
 /// unique within a process and do not repeat across restarts.
 pub fn new_request_id() -> String {
-    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let start = *START.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-    format!("{:08X}{:016X}", start as u32, COUNTER.fetch_add(1, Ordering::Relaxed))
+    let buf = new_request_id_buf();
+    std::str::from_utf8(&buf).expect("ASCII request ID").to_owned()
 }
 
 /// The ID of the request this task is answering, if any.
@@ -184,8 +203,28 @@ pub fn clf_time(secs: u64) -> String {
     format!("{:02}/{}/{}:{:02}:{:02}:{:02} +0000", d, MONTHS[(m - 1) as usize], y, rem / 3600, rem / 60 % 60, rem % 60)
 }
 
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+#[inline]
+fn push_u128_dec(out: &mut String, mut v: u128) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 39];
+    let mut pos = buf.len();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.push_str(std::str::from_utf8(&buf[pos..]).expect("ASCII decimal"));
+}
+
+#[inline]
+pub fn push_json_escaped(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        return;
+    }
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -193,10 +232,26 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX_LOWER[((code >> 4) & 0xf) as usize],
+                    HEX_LOWER[(code & 0xf) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&esc).expect("ASCII escape"));
+            }
             c => out.push(c),
         }
     }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    push_json_escaped(&mut out, s);
     out
 }
 
@@ -216,24 +271,41 @@ pub struct RequestRecord<'a> {
 impl RequestRecord<'_> {
     pub fn to_json(&self) -> String {
         let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let reason_field = match self.authz_reason {
-            Some(r) => format!(",\"authz_reason\":\"{}\"", json_escape(r)),
-            None => String::new(),
-        };
-        format!(
-            "{{\"ts_ms\":{},\"level\":\"info\",\"request_id\":\"{}\",\"method\":\"{}\",\"operation\":\"{}\",\"bucket\":\"{}\",\"key\":\"{}\",\"status\":{},\"bytes_in\":{},\"bytes_out\":{},\"duration_us\":{}{}}}",
-            ts_ms,
-            json_escape(self.request_id),
-            json_escape(self.method),
-            json_escape(self.operation),
-            json_escape(self.bucket),
-            json_escape(self.key),
-            self.status,
-            self.bytes_in,
-            self.bytes_out,
-            self.duration_us,
-            reason_field
-        )
+        let cap = 224
+            + self.request_id.len()
+            + self.method.len()
+            + self.operation.len()
+            + self.bucket.len()
+            + self.key.len()
+            + self.authz_reason.map_or(0, |r| 18 + r.len());
+        let mut out = String::with_capacity(cap);
+        out.push_str("{\"ts_ms\":");
+        push_u128_dec(&mut out, ts_ms);
+        out.push_str(",\"level\":\"info\",\"request_id\":\"");
+        push_json_escaped(&mut out, self.request_id);
+        out.push_str("\",\"method\":\"");
+        push_json_escaped(&mut out, self.method);
+        out.push_str("\",\"operation\":\"");
+        push_json_escaped(&mut out, self.operation);
+        out.push_str("\",\"bucket\":\"");
+        push_json_escaped(&mut out, self.bucket);
+        out.push_str("\",\"key\":\"");
+        push_json_escaped(&mut out, self.key);
+        out.push_str("\",\"status\":");
+        push_u128_dec(&mut out, self.status as u128);
+        out.push_str(",\"bytes_in\":");
+        push_u128_dec(&mut out, self.bytes_in as u128);
+        out.push_str(",\"bytes_out\":");
+        push_u128_dec(&mut out, self.bytes_out as u128);
+        out.push_str(",\"duration_us\":");
+        push_u128_dec(&mut out, self.duration_us as u128);
+        if let Some(reason) = self.authz_reason {
+            out.push_str(",\"authz_reason\":\"");
+            push_json_escaped(&mut out, reason);
+            out.push('"');
+        }
+        out.push('}');
+        out
     }
 }
 

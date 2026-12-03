@@ -31,7 +31,7 @@ hmac = "0.12"
 crc32c = "0.6"
 crc32fast = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-quick-xml = "0.36"
+quick-xml = "0.42"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 serde = { version = "1", features = ["derive"] }

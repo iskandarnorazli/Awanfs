@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
@@ -42,7 +43,7 @@ pub async fn put_bucket_lifecycle(
             .status(StatusCode::BAD_REQUEST)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     let res = {
         let mut bc = state.bucket_configs.lock();
@@ -63,7 +64,7 @@ pub async fn put_bucket_lifecycle(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
             let xml = s3_error_xml(e.code(), &e.to_string(), bucket, "req-lc");
@@ -71,7 +72,7 @@ pub async fn put_bucket_lifecycle(
                 .status(status)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -88,7 +89,7 @@ pub async fn get_bucket_lifecycle(
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
         None => {
             let xml = s3_error_xml(
@@ -101,7 +102,7 @@ pub async fn get_bucket_lifecycle(
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -131,7 +132,7 @@ pub async fn delete_bucket_lifecycle(
                 .status(StatusCode::NO_CONTENT)
                 .header(CONTENT_LENGTH, "0")
                 .body(empty_body())
-                .unwrap())
+                .or_500())
         }
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -140,7 +141,7 @@ pub async fn delete_bucket_lifecycle(
                 .status(status)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }

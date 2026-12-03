@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
@@ -101,40 +102,50 @@ fn parse_create_bucket_location(body: &[u8]) -> Result<Option<String>, &'static 
         return Ok(None);
     }
     let mut reader = quick_xml::Reader::from_str(text);
-    reader.config_mut().trim_text(true);
     let mut root_seen = false;
     let mut in_location = false;
+    let mut text_buf = String::new();
     let mut location: Option<String> = None;
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => {
                 let name = e.local_name();
                 if !root_seen {
-                    if name.as_ref() != b"CreateBucketConfiguration" {
+                    if name.as_ref() != "CreateBucketConfiguration" {
                         return Err("MalformedXML");
                     }
                     root_seen = true;
-                } else if name.as_ref() == b"LocationConstraint" {
+                } else if name.as_ref() == "LocationConstraint" {
                     in_location = true;
+                    text_buf.clear();
                 }
             }
             Ok(quick_xml::events::Event::Empty(e)) => {
                 let name = e.local_name();
-                if !root_seen && name.as_ref() != b"CreateBucketConfiguration" {
+                if !root_seen && name.as_ref() != "CreateBucketConfiguration" {
                     return Err("MalformedXML");
                 }
-                if name.as_ref() == b"CreateBucketConfiguration" {
+                if name.as_ref() == "CreateBucketConfiguration" {
                     root_seen = true;
                 }
             }
-            Ok(quick_xml::events::Event::Text(e)) => {
-                if in_location {
-                    let t = e.unescape().map_err(|_| "MalformedXML")?.into_owned();
-                    location = Some(t);
-                }
+            Ok(quick_xml::events::Event::Text(e)) if in_location => {
+                text_buf.push_str(&e.as_ref());
+            }
+            Ok(quick_xml::events::Event::GeneralRef(e)) if in_location => {
+                crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| "MalformedXML")?;
+            }
+            Ok(quick_xml::events::Event::GeneralRef(e)) => {
+                let mut tmp = String::new();
+                crate::request_xml::append_xml_general_ref(&mut tmp, &e).map_err(|()| "MalformedXML")?;
             }
             Ok(quick_xml::events::Event::End(e)) => {
-                if e.local_name().as_ref() == b"LocationConstraint" {
+                if e.local_name().as_ref() == "LocationConstraint" {
+                    let trimmed = text_buf.trim();
+                    if !trimmed.is_empty() {
+                        location = Some(trimmed.to_string());
+                    }
+                    text_buf.clear();
                     in_location = false;
                 }
             }
@@ -164,7 +175,7 @@ pub async fn create_bucket(
             .status(StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::BAD_REQUEST))
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
 
     let lock_requested = match crate::object_lock::parse_bucket_object_lock_header(headers) {
@@ -255,7 +266,7 @@ pub async fn create_bucket(
                 .status(StatusCode::OK)
                 .header(CONTENT_LENGTH, "0")
                 .body(empty_body())
-                .unwrap()),
+                .or_500()),
             Err(refusal) => {
                 let msg = if refusal == crate::fsm::BUCKET_ALREADY_OWNED_BY_YOU {
                     "Your previous request to create the named bucket succeeded and you already own it."
@@ -267,7 +278,7 @@ pub async fn create_bucket(
                     .status(StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::CONFLICT))
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap())
+                    .or_500())
             }
         };
     }
@@ -310,7 +321,7 @@ pub async fn create_bucket(
                 .status(StatusCode::OK)
                 .header(CONTENT_LENGTH, "0")
                 .body(empty_body())
-                .unwrap())
+                .or_500())
         }
         Err(AWAN_ERR_INVALID_ARG) => {
             let xml = s3_error_xml("InvalidBucketName", "The specified bucket is not valid.", bucket, "req-b-err");
@@ -318,7 +329,7 @@ pub async fn create_bucket(
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
         Err(_) => {
             let xml = s3_error_xml("InternalError", "Failed to create bucket", bucket, "req-b-err");
@@ -326,7 +337,7 @@ pub async fn create_bucket(
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -336,7 +347,7 @@ pub async fn head_bucket() -> Result<Response<ResponseBody>, hyper::Error> {
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
         .body(empty_body())
-        .unwrap())
+        .or_500())
 }
 
 pub async fn delete_bucket(
@@ -351,7 +362,7 @@ pub async fn delete_bucket(
             .status(StatusCode::CONFLICT)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     match engine.delete_bucket(b_id) {
         Ok(()) => {
@@ -364,7 +375,7 @@ pub async fn delete_bucket(
                 .status(StatusCode::NO_CONTENT)
                 .header(CONTENT_LENGTH, "0")
                 .body(empty_body())
-                .unwrap())
+                .or_500())
         }
         Err(AWAN_ERR_BUCKET_NOT_EMPTY) => {
             let xml = s3_error_xml("BucketNotEmpty", "The bucket you tried to delete is not empty", bucket, "req-del-b");
@@ -372,7 +383,7 @@ pub async fn delete_bucket(
                 .status(StatusCode::CONFLICT)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
         Err(_) => {
             let xml = s3_error_xml("InternalError", "Bucket delete error", bucket, "req-del-b");
@@ -380,7 +391,7 @@ pub async fn delete_bucket(
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -392,7 +403,7 @@ pub async fn get_bucket_location(state: Arc<S3ServiceState>) -> Result<Response<
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn get_bucket_versioning(
@@ -413,7 +424,7 @@ pub async fn get_bucket_versioning(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 fn refusal_response(r: crate::fsm::Refusal, resource: &str) -> Response<ResponseBody> {
@@ -423,7 +434,7 @@ fn refusal_response(r: crate::fsm::Refusal, resource: &str) -> Response<Response
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub async fn put_bucket_versioning(
@@ -453,7 +464,7 @@ pub async fn put_bucket_versioning(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(Ok(refusal)) => Ok(refusal_response(refusal, bucket)),
         Err(Err(e)) => Ok(internal_error_response(
             bucket,
@@ -560,7 +571,7 @@ pub async fn list_objects(
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     };
     let (prefix, delimiter, url_encode, fetch_owner, max_keys, start) = (
@@ -648,7 +659,7 @@ pub async fn list_objects(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn list_object_versions(
@@ -719,7 +730,7 @@ pub async fn list_object_versions(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
 
     let mut keys: BTreeMap<String, Option<crate::meta_index::ObjectMeta>> = BTreeMap::new();
@@ -876,7 +887,7 @@ pub async fn list_object_versions(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 struct DeletedOutcome<'a> {
@@ -1012,7 +1023,7 @@ pub async fn delete_objects(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 #[cfg(test)]

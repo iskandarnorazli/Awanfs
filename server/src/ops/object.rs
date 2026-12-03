@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::header::{
@@ -70,14 +71,14 @@ fn finish_put(
     let mut b = with_sse_headers(
         Response::builder()
             .status(StatusCode::OK)
-            .header(ETAG, format!("\"{}\"", etag_hex))
+            .header(ETAG, quoted_etag_hex_header(etag_hex))
             .header(CONTENT_LENGTH, "0"),
         sse,
     );
     if let Some((alg, val)) = checksum {
         b = b.header(alg.header_name(), val);
     }
-    b.body(empty_body()).unwrap()
+    b.body(empty_body()).or_500()
 }
 
 /// A write whose needle is whole in the volume was indexed as on success (#184, owner decision
@@ -99,7 +100,7 @@ fn put_ok_response(
     let mut b = with_sse_headers(
         Response::builder()
             .status(StatusCode::OK)
-            .header(ETAG, format!("\"{}\"", etag_hex))
+            .header(ETAG, quoted_etag_hex_header(etag_hex))
             .header(CONTENT_LENGTH, "0"),
         sse,
     );
@@ -109,7 +110,7 @@ fn put_ok_response(
     if let Some((alg, val)) = checksum {
         b = b.header(alg.header_name(), val);
     }
-    b.body(empty_body()).unwrap()
+    b.body(empty_body()).or_500()
 }
 
 pub(crate) fn sse_error_response(
@@ -127,7 +128,7 @@ pub(crate) fn sse_error_response(
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(body)
-        .unwrap()
+        .or_500()
 }
 
 pub(crate) fn with_sse_headers(
@@ -462,7 +463,7 @@ pub(super) fn apply_object_ownership_and_acl(
                 .status(StatusCode::FORBIDDEN)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         attrs.set_acl_xml(&crate::acl::render_acl_xml(&acp));
     } else {
@@ -580,6 +581,11 @@ impl<'a> ResponseOverrides<'a> {
             if val.bytes().any(|b| b == b'\r' || b == b'\n') {
                 return Err(bad_request("InvalidArgument", "Response override value must not contain CR or LF.", key));
             }
+            // NUL and other control characters pass the check above but are not valid header
+            // values: the response builder would fail and the handler panic (#534).
+            if hyper::header::HeaderValue::from_str(val).is_err() {
+                return Err(bad_request("InvalidArgument", "Response override value is not a valid header value.", key));
+            }
         }
         Ok(ov)
     }
@@ -664,7 +670,7 @@ pub(crate) fn no_such_version(key: &str, head: bool) -> Response<ResponseBody> {
         .status(StatusCode::NOT_FOUND)
         .header(CONTENT_TYPE, "application/xml")
         .body(body)
-        .unwrap()
+        .or_500()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,13 +743,88 @@ pub(crate) fn last_modified_secs_from_ns(ns: u64) -> u64 {
     }
 }
 
-pub(crate) fn format_object_etag(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> String {
-    let hex = md5_to_etag_hex(etag_hi, etag_lo);
+fn format_object_etag_buf(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> ([u8; 40], usize) {
+    let hex = crate::s3_api::md5_to_etag_hex_buf(etag_hi, etag_lo);
+    let mut buf = [0u8; 40];
+    buf[0] = b'"';
+    buf[1..33].copy_from_slice(&hex);
+    let mut pos = 33;
     if is_multipart {
-        format!("\"{}-{}\"", hex, part_count)
-    } else {
-        format!("\"{}\"", hex)
+        buf[pos] = b'-';
+        pos += 1;
+        let mut n = part_count;
+        let mut digits = [0u8; 5];
+        let mut dlen = 0;
+        loop {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            dlen += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for i in (0..dlen).rev() {
+            buf[pos] = digits[i];
+            pos += 1;
+        }
     }
+    buf[pos] = b'"';
+    pos += 1;
+    (buf, pos)
+}
+
+// The buffer holds only `"`, hex digits, `-` and decimal digits, all valid header bytes (#534).
+#[allow(clippy::expect_used)]
+fn etag_header_value(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> hyper::header::HeaderValue {
+    let (buf, len) = format_object_etag_buf(etag_hi, etag_lo, is_multipart, part_count);
+    hyper::header::HeaderValue::from_bytes(&buf[..len]).expect("etag is valid HeaderValue")
+}
+
+// `etag_hex` is hex the server computed; quoted, it is always a valid header value (#534).
+#[allow(clippy::expect_used)]
+fn quoted_etag_hex_header(etag_hex: &str) -> hyper::header::HeaderValue {
+    let b = etag_hex.as_bytes();
+    if b.len() <= 64 {
+        let mut buf = [0u8; 66];
+        buf[0] = b'"';
+        buf[1..1 + b.len()].copy_from_slice(b);
+        buf[1 + b.len()] = b'"';
+        if let Ok(v) = hyper::header::HeaderValue::from_bytes(&buf[..2 + b.len()]) {
+            return v;
+        }
+    }
+    hyper::header::HeaderValue::try_from(format!("\"{}\"", etag_hex)).expect("etag header")
+}
+
+// Only ASCII digits go into the buffer, all valid header bytes (#534).
+#[allow(clippy::expect_used)]
+fn u64_header_value(mut v: u64) -> hyper::header::HeaderValue {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    hyper::header::HeaderValue::from_bytes(&buf[pos..]).expect("digits are valid HeaderValue")
+}
+
+// An IMF-fixdate is ASCII letters, digits, spaces, `,` and `:`, all valid header bytes (#534).
+#[allow(clippy::expect_used)]
+fn http_date_ms_header_value(ms: u64) -> hyper::header::HeaderValue {
+    match crate::clock::format_http_date_ms_buf(ms) {
+        Some(buf) => hyper::header::HeaderValue::from_bytes(&buf).expect("HTTP date is valid HeaderValue"),
+        None => hyper::header::HeaderValue::from_static(""),
+    }
+}
+
+pub(crate) fn format_object_etag(etag_hi: u64, etag_lo: u64, is_multipart: bool, part_count: u16) -> String {
+    let (buf, len) = format_object_etag_buf(etag_hi, etag_lo, is_multipart, part_count);
+    // The buffer is ASCII, so the lossy conversion never replaces a byte (#534).
+    String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
 pub(crate) fn live_object_facts(state: &S3ServiceState, b_id: u32, key: &str) -> Option<ObjectFacts> {
@@ -790,7 +871,7 @@ pub(crate) fn check_write_precondition(
                     .status(StatusCode::NOT_FOUND)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap(),
+                    .or_500(),
             )
         }
     }
@@ -809,7 +890,7 @@ pub(super) fn precondition_failure_response(
             if let Some(f) = facts {
                 b = b.header(ETAG, &f.etag).header(LAST_MODIFIED, format_http_date(f.last_modified_secs));
             }
-            b.body(empty_body()).unwrap()
+            b.body(empty_body()).or_500()
         }
         PreconditionOutcome::PreconditionFailed => {
             let mut b = Response::builder().status(StatusCode::PRECONDITION_FAILED);
@@ -817,7 +898,7 @@ pub(super) fn precondition_failure_response(
                 b = b.header(ETAG, &f.etag).header(LAST_MODIFIED, format_http_date(f.last_modified_secs));
             }
             if is_head {
-                b.header(CONTENT_LENGTH, "0").body(empty_body()).unwrap()
+                b.header(CONTENT_LENGTH, "0").body(empty_body()).or_500()
             } else {
                 let xml = s3_error_xml(
                     "PreconditionFailed",
@@ -825,7 +906,7 @@ pub(super) fn precondition_failure_response(
                     key,
                     "req-precond",
                 );
-                b.header(CONTENT_TYPE, "application/xml").body(full_body(Bytes::from(xml))).unwrap()
+                b.header(CONTENT_TYPE, "application/xml").body(full_body(Bytes::from(xml))).or_500()
             }
         }
     }
@@ -874,7 +955,7 @@ fn version_get_response(
             .header(CONTENT_TYPE, "application/xml")
             .header("x-amz-delete-marker", "false")
             .body(body)
-            .unwrap();
+            .or_500();
     };
     if v.marker {
         if precondition(headers, None, false) == PreconditionOutcome::PreconditionFailed {
@@ -896,7 +977,7 @@ fn version_get_response(
             .header("x-amz-delete-marker", "true")
             .header("x-amz-version-id", v.id_string())
             .body(body)
-            .unwrap();
+            .or_500();
     }
     let etag_val = version_etag(&v);
     let lm_secs = last_modified_secs_from_ns(v.modified);
@@ -932,7 +1013,7 @@ fn version_get_response(
                     .status(StatusCode::BAD_REQUEST)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(body)
-                    .unwrap();
+                    .or_500();
             }
             Some(extents)
         } else if pn > 1 {
@@ -945,7 +1026,7 @@ fn version_get_response(
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(body)
-                .unwrap();
+                .or_500();
         } else {
             None
         }
@@ -1026,7 +1107,7 @@ fn version_get_response(
             stored_sse.as_ref(),
         )
         .body(body)
-        .unwrap();
+        .or_500();
     }
     let tag_count = view.attrs.tag_count();
     let cksum_mode = checksum_mode_enabled(headers);
@@ -1045,7 +1126,9 @@ fn version_get_response(
         stored_sse.as_ref(),
     );
     if let Some(dek) = sse_dek {
-        let sse_attr = stored_sse.as_ref().expect("dek implies stored_sse");
+        let Some(sse_attr) = stored_sse.as_ref() else {
+            return internal_error_response(key, "a data key was resolved for an object without SSE");
+        };
         let what = format!("{}/{}", bucket, key);
         if let Some(h) = range {
             match parse_range_header(h, v.size) {
@@ -1080,7 +1163,7 @@ fn version_get_response(
                         .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
                         .header(CONTENT_LENGTH, len.to_string())
                         .body(body)
-                        .unwrap();
+                        .or_500();
                 }
                 Err(()) => {
                     let body = if head {
@@ -1098,7 +1181,7 @@ fn version_get_response(
                         .header(CONTENT_TYPE, "application/xml")
                         .header(CONTENT_RANGE, format!("bytes */{}", v.size))
                         .body(body)
-                        .unwrap();
+                        .or_500();
                 }
                 Ok(None) => {}
             }
@@ -1131,7 +1214,7 @@ fn version_get_response(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, v.size.to_string())
             .body(body)
-            .unwrap();
+            .or_500();
     }
     if !head && !is_compressed && v.size > VERIFY_WHILE_SENDING_MIN {
         let what = format!("{}/{}", bucket, key);
@@ -1159,7 +1242,7 @@ fn version_get_response(
                         .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
                         .header(CONTENT_LENGTH, len.to_string())
                         .body(body.boxed())
-                        .unwrap();
+                        .or_500();
                 }
                 Err(()) => {
                     return Response::builder()
@@ -1172,7 +1255,7 @@ fn version_get_response(
                             key,
                             "req-range-err",
                         ))))
-                        .unwrap();
+                        .or_500();
                 }
                 Ok(None) => {}
             }
@@ -1196,7 +1279,7 @@ fn version_get_response(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, v.size.to_string())
             .body(body.boxed())
-            .unwrap();
+            .or_500();
     }
     let bytes = if head {
         Bytes::new()
@@ -1219,7 +1302,7 @@ fn version_get_response(
                     .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
                     .header(CONTENT_LENGTH, (r.end - r.start + 1).to_string())
                     .body(body)
-                    .unwrap();
+                    .or_500();
             }
             Err(()) => {
                 return Response::builder()
@@ -1232,7 +1315,7 @@ fn version_get_response(
                         key,
                         "req-range-err",
                     ))))
-                    .unwrap();
+                    .or_500();
             }
             Ok(None) => {}
         }
@@ -1242,7 +1325,7 @@ fn version_get_response(
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, v.size.to_string())
         .body(body)
-        .unwrap()
+        .or_500()
     })();
     with_expiration(resp, exp_hdr)
 }
@@ -1266,7 +1349,10 @@ pub async fn copy_object(
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
-    let copy_source = headers.get("x-amz-copy-source").expect("CopyObject requires x-amz-copy-source");
+    // `classify` picks CopyObject only when the header is present.
+    let Some(copy_source) = headers.get("x-amz-copy-source") else {
+        return Ok(internal_error_response(key, "CopyObject reached its handler without x-amz-copy-source"));
+    };
     let copy_source_raw = copy_source.to_str().unwrap_or("");
     let (copy_path, copy_query) = copy_source_raw.split_once('?').unwrap_or((copy_source_raw, ""));
     let src_vid: Option<String> = copy_query
@@ -1283,7 +1369,7 @@ pub async fn copy_object(
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     };
 
@@ -1297,7 +1383,7 @@ pub async fn copy_object(
                     .status(StatusCode::NOT_FOUND)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             }
         };
         let src_meta = if src_vid.is_some() {
@@ -1311,7 +1397,7 @@ pub async fn copy_object(
                         .status(StatusCode::NOT_FOUND)
                         .header(CONTENT_TYPE, "application/xml")
                         .body(full_body(Bytes::from(xml)))
-                        .unwrap());
+                        .or_500());
                 }
             }
         };
@@ -1338,7 +1424,7 @@ pub async fn copy_object(
                     .status(StatusCode::BAD_REQUEST)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             }
             let src_facts = ObjectFacts {
                 etag: version_etag(&v),
@@ -1478,10 +1564,7 @@ pub async fn copy_object(
                 Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
             };
             let (hi, lo) = if dst_attr.uses_opaque_etag() {
-                (
-                    u64::from_be_bytes(ct_md5[0..8].try_into().unwrap()),
-                    u64::from_be_bytes(ct_md5[8..16].try_into().unwrap()),
-                )
+                super::md5_halves(&ct_md5)
             } else {
                 let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
                 (hi, lo)
@@ -1506,10 +1589,7 @@ pub async fn copy_object(
                 Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
             };
             let (hi, lo) = if dst_attr.uses_opaque_etag() {
-                (
-                    u64::from_be_bytes(ct_md5[0..8].try_into().unwrap()),
-                    u64::from_be_bytes(ct_md5[8..16].try_into().unwrap()),
-                )
+                super::md5_halves(&ct_md5)
             } else {
                 let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
                 (hi, lo)
@@ -1647,7 +1727,7 @@ pub async fn copy_object(
         };
         return Ok(resp
             .body(full_body(Bytes::from(copy_object_result_xml(&etag_hex, &crate::versions::iso8601(ts)))))
-            .unwrap());
+            .or_500());
     }
     if let Err(code) = state.commit_unversioned_put(
         b_id,
@@ -1683,7 +1763,7 @@ pub async fn copy_object(
         Some(v) => resp.header("x-amz-copy-source-version-id", v.as_str()),
         None => resp,
     };
-    Ok(resp.body(full_body(Bytes::from(xml))).unwrap())
+    Ok(resp.body(full_body(Bytes::from(xml))).or_500())
 }
 
 /// Bounded hash-and-write pipeline driver for streamed `PutObject` requests, driven by
@@ -1844,7 +1924,7 @@ where
             .status(StatusCode::LENGTH_REQUIRED)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     let mut md5_values = headers.get_all("content-md5").iter();
     let content_md5_hdr = match md5_values.next() {
@@ -1861,7 +1941,7 @@ where
                     .status(StatusCode::BAD_REQUEST)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             };
             Some(valid_md5.to_string())
         }
@@ -2061,7 +2141,9 @@ where
                         let cur_buf = &mut pipe.cur_buf;
                         let recycle_rx = &mut pipe.recycle_rx;
                         let work = &pipe.work;
-                        let digest_ref = digest.as_mut().expect("digest present while filling");
+                        let Some(digest_ref) = digest.as_mut() else {
+                            return Ok(internal_error_response(key, "the PUT pipeline lost its digest while filling"));
+                        };
                         let mut append_decoded = |mut d: &[u8]| -> Result<(), String> {
                             if total_fed + d.len() as u64 > len {
                                 return Err("more bytes than the declared length".to_string());
@@ -2102,7 +2184,7 @@ where
                                     .status(status)
                                     .header(CONTENT_TYPE, "application/xml")
                                     .body(full_body(Bytes::from(s3_error_xml(e, "Error decoding chunked body", key, "req-put-obj"))))
-                                    .unwrap();
+                                    .or_500();
                                 pipe.abort(crate::fsm::PipelineEvent::HashError, key, Ok(resp));
                                 drain_body(&mut body, 64 << 20).await;
                                 continue;
@@ -2180,7 +2262,10 @@ where
                             continue;
                         }
                     }
-                    let (etag_hi, etag_lo, etag_hex, raw_md5, _) = digest.take().expect("digest present").finalize();
+                    let Some(done_digest) = digest.take() else {
+                        return Ok(internal_error_response(key, "the PUT pipeline's digest was already taken"));
+                    };
+                    let (etag_hi, etag_lo, etag_hex, raw_md5, _) = done_digest.finalize();
                     if let Some(ref content_md5) = content_md5_hdr {
                         if content_md5 != &crate::digest::base64_encode(&raw_md5) {
                             drop(writer);
@@ -2194,8 +2279,7 @@ where
                     }
                     let (etag_hi, etag_lo, etag_hex) = if let (Some(ref attr), Some(cm)) = (&stream_sse_attr, ct_md5) {
                         if attr.uses_opaque_etag() {
-                            let hi = u64::from_be_bytes(cm[0..8].try_into().unwrap());
-                            let lo = u64::from_be_bytes(cm[8..16].try_into().unwrap());
+                            let (hi, lo) = super::md5_halves(&cm);
                             let hex: String = cm.iter().map(|b| format!("{:02x}", b)).collect();
                             (hi, lo, hex)
                         } else {
@@ -2255,7 +2339,9 @@ where
                 crate::fsm::PipelineState::Done => break,
             }
         }
-        let (mut writer, etag_hi, etag_lo, etag_hex, stream_cksum_out) = outcome.expect("Done guarantees outcome");
+        let Some((mut writer, etag_hi, etag_lo, etag_hex, stream_cksum_out)) = outcome else {
+            return Ok(internal_error_response(key, "the PUT pipeline finished without an outcome"));
+        };
         let _key_guard = state.lock_key(b_id, key).await;
         if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
             return Ok(resp);
@@ -2371,7 +2457,7 @@ where
             .status(StatusCode::BAD_REQUEST)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
 
     if let Some(exp) = expected_len {
@@ -2386,7 +2472,7 @@ where
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     }
 
@@ -2407,7 +2493,7 @@ where
                     })
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             }
         }
     } else {
@@ -2427,7 +2513,7 @@ where
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     }
 
@@ -2504,8 +2590,7 @@ where
         };
         buf_attrs_map.set_sse(&attr);
         let (hi, lo, hex) = if attr.uses_opaque_etag() {
-            let hi = u64::from_be_bytes(ct_md5[0..8].try_into().unwrap());
-            let lo = u64::from_be_bytes(ct_md5[8..16].try_into().unwrap());
+            let (hi, lo) = super::md5_halves(&ct_md5);
             let hex: String = ct_md5.iter().map(|b| format!("{:02x}", b)).collect();
             (hi, lo, hex)
         } else {
@@ -2597,7 +2682,7 @@ pub async fn get_or_head_object(
                     .status(StatusCode::BAD_REQUEST)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(body)
-                    .unwrap());
+                    .or_500());
             }
         },
         None => None,
@@ -2612,7 +2697,7 @@ pub async fn get_or_head_object(
             .status(StatusCode::BAD_REQUEST)
             .header(CONTENT_TYPE, "application/xml")
             .body(body)
-            .unwrap());
+            .or_500());
     }
     let vid = query_map.get("versionId").map(|s| s.as_str());
     if vid.is_some() || state.versions.read().has(b_id, key) {
@@ -2638,7 +2723,7 @@ pub async fn get_or_head_object(
                     .header(CONTENT_TYPE, "application/xml")
                     .header("x-amz-delete-marker", "false")
                     .body(body)
-                    .unwrap());
+                    .or_500());
             }
         };
         let flags = unpack_flags(m.bucket_flags);
@@ -2652,12 +2737,10 @@ pub async fn get_or_head_object(
     let is_compressed = unpack_flags(meta.bucket_flags) & crate::meta_index::FLAG_COMPRESSED != 0;
     let cksum_mode = checksum_mode_enabled(headers);
 
-    let etag_val = format_object_etag(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags));
-    let lm_secs = last_modified_secs_from_ms(meta.created_at);
-    let facts = ObjectFacts {
-        etag: etag_val.clone(),
-        last_modified_secs: lm_secs,
-    };
+    let has_precondition = headers.contains_key("if-match")
+        || headers.contains_key("if-unmodified-since")
+        || headers.contains_key("if-none-match")
+        || headers.contains_key("if-modified-since");
     let stored_sse = match view.attrs.sse() {
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
@@ -2679,7 +2762,7 @@ pub async fn get_or_head_object(
                     .status(StatusCode::BAD_REQUEST)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(body)
-                    .unwrap());
+                    .or_500());
             }
             Some(extents)
         } else if pn > 1 {
@@ -2692,7 +2775,7 @@ pub async fn get_or_head_object(
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(body)
-                .unwrap());
+                .or_500());
         } else {
             None
         }
@@ -2710,10 +2793,17 @@ pub async fn get_or_head_object(
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
     };
 
-    match precondition(headers, Some(&facts), false) {
-        PreconditionOutcome::Proceed => {}
-        outcome => return Ok(precondition_failure_response(outcome, Some(&facts), key, is_head)),
+    if has_precondition {
+        let facts = ObjectFacts {
+            etag: format_object_etag(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags)),
+            last_modified_secs: last_modified_secs_from_ms(meta.created_at),
+        };
+        match precondition(headers, Some(&facts), false) {
+            PreconditionOutcome::Proceed => {}
+            outcome => return Ok(precondition_failure_response(outcome, Some(&facts), key, is_head)),
+        }
     }
+    let etag_val = etag_header_value(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags));
     let exp_hdr = crate::lifecycle::expiration_header_for_attrs(
         &state,
         b_id,
@@ -2762,14 +2852,14 @@ pub async fn get_or_head_object(
                 .header(CONTENT_TYPE, view.content_type())
                 .header(ETAG, etag_val)
                 .header(ACCEPT_RANGES, "bytes")
-                .header("x-amz-mp-parts-count", parts_count.to_string())
-                .header(CONTENT_LENGTH, ext.part_size.to_string())
-                .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)),
+                .header("x-amz-mp-parts-count", u64_header_value(parts_count as u64))
+                .header(CONTENT_LENGTH, u64_header_value(ext.part_size))
+                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
             &view.attrs,
             ext.checksum.as_ref(),
         ), exp_hdr.as_deref()), stored_sse.as_ref())
         .body(body)
-        .unwrap());
+        .or_500());
     }
 
     let range_hdr = headers.get("Range").and_then(|v| v.to_str().ok());
@@ -2779,7 +2869,9 @@ pub async fn get_or_head_object(
         match range_opt {
             Ok(Some(range)) => {
                 if let Some(dek) = sse_dek {
-                    let sse_attr = stored_sse.as_ref().expect("dek implies stored_sse");
+                    let Some(sse_attr) = stored_sse.as_ref() else {
+                        return Ok(internal_error_response(key, "a data key was resolved for an object without SSE"));
+                    };
                     let len = range.end - range.start + 1;
                     let body = if is_head {
                         empty_body()
@@ -2810,10 +2902,10 @@ pub async fn get_or_head_object(
                         .header(ETAG, etag_val)
                         .header(ACCEPT_RANGES, "bytes")
                         .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
-                        .header(CONTENT_LENGTH, len.to_string())
-                        .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
+                        .header(CONTENT_LENGTH, u64_header_value(len))
+                        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
                         .body(body)
-                        .unwrap());
+                        .or_500());
                 }
                 if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {
                     let len = range.end - range.start + 1;
@@ -2837,10 +2929,10 @@ pub async fn get_or_head_object(
                         .header(ETAG, etag_val)
                         .header(ACCEPT_RANGES, "bytes")
                         .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
-                        .header(CONTENT_LENGTH, len.to_string())
-                        .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref())
+                        .header(CONTENT_LENGTH, u64_header_value(len))
+                        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
                         .body(body.boxed())
-                        .unwrap());
+                        .or_500());
                 }
                 let sub_bytes = if is_head {
                     Bytes::new()
@@ -2895,10 +2987,10 @@ pub async fn get_or_head_object(
                                 .header(ETAG, etag_val)
                                 .header(ACCEPT_RANGES, "bytes")
                                 .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
-                                .header(CONTENT_LENGTH, (range.end - range.start + 1).to_string())
-                                .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref())
+                                .header(CONTENT_LENGTH, u64_header_value(range.end - range.start + 1))
+                                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
                                 .body(ChunksBody(chunks).boxed())
-                                .unwrap());
+                                .or_500());
                         }
                     } else {
                         return Ok(internal_error_response(key, "the multipart object's part list is missing"));
@@ -2912,7 +3004,7 @@ pub async fn get_or_head_object(
                     let loaded = if meta.size > VERIFY_WHILE_SENDING_MIN {
                         state.load_payload_unverified(b_id, meta.vol_offset, meta.size as usize).map(|(b, _)| b)
                     } else {
-                        state.load_payload_for(b_id, &format!("{}/{}", bucket, key), meta.vol_offset, meta.size as usize)
+                        state.load_payload_for_bucket_key(b_id, bucket, key, meta.vol_offset, meta.size as usize)
                     };
                     let full = match loaded {
                         Ok(b) => b,
@@ -2935,10 +3027,10 @@ pub async fn get_or_head_object(
                     .header(ETAG, etag_val)
                     .header(ACCEPT_RANGES, "bytes")
                     .header(CONTENT_RANGE, content_range)
-                    .header(CONTENT_LENGTH, (range.end - range.start + 1).to_string())
-                    .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), tag_count), exp_hdr.as_deref())
+                    .header(CONTENT_LENGTH, u64_header_value(range.end - range.start + 1))
+                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
                     .body(body)
-                    .unwrap());
+                    .or_500());
             }
             Err(()) => {
                 let xml = s3_error_xml("InvalidRange", "The requested range cannot be satisfied.", key, "req-range-err");
@@ -2948,14 +3040,16 @@ pub async fn get_or_head_object(
                     .header(CONTENT_TYPE, "application/xml")
                     .header(CONTENT_RANGE, format!("bytes */{}", meta.size))
                     .body(body)
-                    .unwrap());
+                    .or_500());
             }
             Ok(None) => {}
         }
     }
 
     if let Some(dek) = sse_dek {
-        let sse_attr = stored_sse.as_ref().expect("dek implies stored_sse");
+        let Some(sse_attr) = stored_sse.as_ref() else {
+            return Ok(internal_error_response(key, "a data key was resolved for an object without SSE"));
+        };
         let body = if is_head {
             empty_body()
         } else if meta.size > VERIFY_WHILE_SENDING_MIN {
@@ -2984,10 +3078,10 @@ pub async fn get_or_head_object(
             .with_object_metadata(&view, &overrides)
             .header(ETAG, etag_val)
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, meta.size.to_string())
-            .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
+            .header(CONTENT_LENGTH, u64_header_value(meta.size))
+            .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
             .body(body)
-            .unwrap());
+            .or_500());
     }
 
     if is_multipart && !is_head {
@@ -3006,10 +3100,10 @@ pub async fn get_or_head_object(
                 .with_object_metadata(&view, &overrides)
                 .header(ETAG, etag_val)
                 .header(ACCEPT_RANGES, "bytes")
-                .header(CONTENT_LENGTH, meta.size.to_string())
-                .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+                .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
                 .body(body.boxed())
-                .unwrap());
+                .or_500());
         }
         let mut chunks = std::collections::VecDeque::with_capacity(extents.len());
         for ext in extents {
@@ -3028,10 +3122,10 @@ pub async fn get_or_head_object(
             .with_object_metadata(&view, &overrides)
             .header(ETAG, etag_val)
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, meta.size.to_string())
-            .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+            .header(CONTENT_LENGTH, u64_header_value(meta.size))
+            .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
             .body(ChunksBody(chunks).boxed())
-            .unwrap());
+            .or_500());
     }
 
     if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {
@@ -3052,27 +3146,36 @@ pub async fn get_or_head_object(
             .with_object_metadata(&view, &overrides)
             .header(ETAG, etag_val)
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, meta.size.to_string())
-            .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+            .header(CONTENT_LENGTH, u64_header_value(meta.size))
+            .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
             .body(body.boxed())
-            .unwrap());
+            .or_500());
     }
 
     let payload = if is_head {
         Bytes::new()
+    } else if !is_compressed {
+        if let Some(cached) = state.try_cached_payload(b_id, meta.vol_offset, meta.size as usize) {
+            cached
+        } else {
+            let single_flight_key = format!("{}/{}/{}", bucket, key, meta.vol_offset);
+            let state_for_read = Arc::clone(&state);
+            state
+                .single_flight
+                .execute_or_join(&single_flight_key, || async move {
+                    state_for_read
+                        .load_payload_for_bucket_key(b_id, bucket, key, meta.vol_offset, meta.size as usize)
+                        .unwrap_or_default()
+                })
+                .await
+        }
     } else {
         let single_flight_key = format!("{}/{}/{}", bucket, key, meta.vol_offset);
         let state_for_read = Arc::clone(&state);
         state
             .single_flight
             .execute_or_join(&single_flight_key, || async move {
-                if is_compressed {
-                    state_for_read.load_compressed(b_id, meta.vol_offset, meta.size).unwrap_or_default()
-                } else {
-                    state_for_read
-                        .load_payload_for(b_id, &format!("{}/{}", bucket, key), meta.vol_offset, meta.size as usize)
-                        .unwrap_or_default()
-                }
+                state_for_read.load_compressed(b_id, meta.vol_offset, meta.size).unwrap_or_default()
             })
             .await
     };
@@ -3086,10 +3189,10 @@ pub async fn get_or_head_object(
         .with_object_metadata(&view, &overrides)
         .header(ETAG, etag_val)
         .header(ACCEPT_RANGES, "bytes")
-        .header(CONTENT_LENGTH, meta.size.to_string())
-        .header(LAST_MODIFIED, crate::clock::format_http_date_ms(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+        .header(CONTENT_LENGTH, u64_header_value(meta.size))
+        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
         .body(body)
-        .unwrap())
+        .or_500())
 }
 
 pub async fn delete_object(
@@ -3117,7 +3220,7 @@ pub async fn delete_object(
                 if removed.is_some_and(|v| v.marker) {
                     b = b.header("x-amz-delete-marker", "true");
                 }
-                b.body(empty_body()).unwrap()
+                b.body(empty_body()).or_500()
             }
             Err(crate::s3_api::DeleteError::PreconditionFailed(facts)) => {
                 precondition_failure_response(PreconditionOutcome::PreconditionFailed, facts.as_ref(), key, false)
@@ -3128,7 +3231,7 @@ pub async fn delete_object(
                     .status(StatusCode::FORBIDDEN)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap()
+                    .or_500()
             }
             Err(crate::s3_api::DeleteError::Internal(e)) => internal_error_response(key, &e),
         });
@@ -3149,7 +3252,7 @@ pub async fn delete_object(
                 .status(StatusCode::FORBIDDEN)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         Err(crate::s3_api::DeleteError::Internal(e)) => return Ok(internal_error_response(key, &e)),
     };
@@ -3157,7 +3260,7 @@ pub async fn delete_object(
     if let Some(m) = marker {
         b = b.header("x-amz-delete-marker", "true").header("x-amz-version-id", m);
     }
-    Ok(b.body(empty_body()).unwrap())
+    Ok(b.body(empty_body()).or_500())
 }
 
 
@@ -3273,7 +3376,7 @@ pub async fn get_object_attributes(
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         };
         if v.marker {
             let (status, code, msg) = if id.is_some() {
@@ -3288,7 +3391,7 @@ pub async fn get_object_attributes(
                 .header("x-amz-delete-marker", "true")
                 .header("x-amz-version-id", v.id_string())
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         (v.id(), v.vol_offset, v.flags, v.size, v.etag_hi, v.etag_lo, v.part_count, crate::clock::format_http_date(v.modified), Some(v.id_string()))
     } else {
@@ -3302,7 +3405,7 @@ pub async fn get_object_attributes(
                         .status(StatusCode::NOT_FOUND)
                         .header(CONTENT_TYPE, "application/xml")
                         .body(full_body(Bytes::from(xml)))
-                        .unwrap());
+                        .or_500());
                 }
             }
         };
@@ -3409,5 +3512,5 @@ pub async fn get_object_attributes(
     if let Some(vid_str) = version_id_str {
         b = b.header("x-amz-version-id", vid_str);
     }
-    Ok(b.body(full_body(Bytes::from(xml))).unwrap())
+    Ok(b.body(full_body(Bytes::from(xml))).or_500())
 }

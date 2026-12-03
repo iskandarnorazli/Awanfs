@@ -14,7 +14,7 @@ decisions are numbered in [`ARCHITECTURE.md`](ARCHITECTURE.md); stored bytes are
 
 ## Which issues
 
-- Work on any unblocked issue labelled `ready:antigravity` or `ready:claude` with no `wip:` label (owner, 2026-11-24). An empty queue means stop and say so.
+- Work on any unblocked issue labelled `ready:antigravity` or `ready:claude` with no `wip:` label (owner, 2026-11-24). Claude may take `ready:antigravity` issues too, adding `wip:claude` when it starts ([owner, 2026-12-03](https://github.com/iskandarnorazli/Awanfs/issues/618#issuecomment-7372074570)). An empty queue means stop and say so.
 - **A bug you found yourself** may be fixed on an issue you file, without a `ready:*` label, when all of these hold ([owner, 2026-11-26](https://github.com/iskandarnorazli/Awanfs/issues/413#issuecomment-7181818860)):
   - the issue has its gate written before any code;
   - a test fails first, and the negative control is recorded;
@@ -38,6 +38,7 @@ decisions are numbered in [`ARCHITECTURE.md`](ARCHITECTURE.md); stored bytes are
 4. Push the branch and open a **draft** PR. Never push `main` directly and never force-push.
 5. **Wait for the PR's checks and read them:** `gh pr checks <pr>`. Every check passes, including `s3tests`; it runs the ceph suite when the PR changes server code and passes in seconds otherwise. A failing or pending check means the work is not done: fix it, or stop and say why. `main` requires these checks, so a red PR cannot merge. Check the evidence comment with `python3 scripts/check_gate_comment.py <issue>` so every gate line is answered.
 6. Comment on the issue: each gate line, its command and its result, and the `gh pr checks <pr>` output pasted as it printed. A suite-wide line ("cargo test passed") does not answer a line that names something else (a journey, a test list, a run id). Remove `wip:`. Once every required check in `gh pr checks <pr>` is green and `python3 scripts/check_gate_comment.py <issue>` exits `0`, mark the PR ready and merge it with `gh pr ready <pr> && gh pr merge <pr> --squash --delete-branch`, then close the linked issue (owner, 2026-11-24). If any check fails or a stop condition triggers, leave the PR as draft, add `needs-review` or `needs-decision`, and stop.
+   **A PR on an issue labelled `security` is never merged by the agent that built it** ([owner, 2026-12-03](https://github.com/iskandarnorazli/Awanfs/issues/618#issuecomment-7372074570)). The builder posts the evidence, leaves the PR as draft and adds `needs-review`; the other agent (Claude or Antigravity) or the owner reviews it and merges it. Either agent may merge any PR it did not build, security ones included. PRs built by Claude's helpers count as built by Claude. (#575 and #576 were merged by their builder against such a condition written on #121.)
 7. Stop and leave a comment when the work needs a file the issue does not list, a design decision, or a change to an existing test's expectation. Removing a test from `tests/s3tests/passing.txt` is a change to a test's expectation.
 
 ## Gate commands
@@ -86,3 +87,7 @@ at sizes up to 1 MiB ([owner, 2026-11-26](https://github.com/iskandarnorazli/Awa
 - **MinIO does not flush PUTs on Windows** (its fdatasync is a no-op there). Its Windows PUT rows are not durable writes. They are never a target: a Windows gate "at or above MinIO" compares with servers that sync their writes (RustFS) and notes MinIO's row (owner, 2026-11-19, #57).
 - **The laptop's checkout has the self-hosted runner inside it** (`actions-runner/`, with its credentials and private key). It is in `.gitignore`; still stage files by name, never with `git add -A` or `git add .`.
 - **This repository's workflows run under PowerShell on the self-hosted runner.** Use python for file work in steps without `shell: bash`.
+- **A check that runs only nightly guards nothing on the PR.** `budget_rss.py` ran only in nightly workflows, so a memory regression would have merged first (#605). A check a change must pass runs in a PR job; the nightly copy is for trends.
+- **A negative control shows its mechanism fired.** Re-applying #126 on today's code first did nothing (payload cache 0.0 MiB in the PUT phase, run 47037684598), so the guard's "pass" meant nothing. Before reading the verdict, check the number the regression moves (here PUT-phase file pages: 7.4 MiB normal, 265 to 285 MiB regressed).
+- **A ceiling's note says what the number is made of.** The ratio job's 2.1 GB peak was written up as "the 2 GiB payload cache"; on that runner the cache is at most 1 GiB and the rest is mapped file pages (#599). A ceiling set from a wrong account cannot be judged.
+- **Read a measurement's table, not its summary.** #557's summary listed only gains while its table showed 1-core slowdowns from 2 runs per cell; 5 alternating runs on one machine showed none (run 47026753910). A summary states every row that goes against the claim, and a cell decides nothing on 2 runs.

@@ -51,12 +51,23 @@ pub struct CompletedPart {
     pub checksum_sha256: Option<String>,
 }
 
-fn unescape_text(t: &quick_xml::events::BytesText<'_>) -> Result<String, Refusal> {
-    t.unescape().map(|s| s.into_owned()).map_err(|_| MALFORMED_XML)
+pub(crate) fn append_xml_general_ref(
+    dst: &mut String,
+    e: &quick_xml::events::BytesRef<'_>,
+) -> Result<(), ()> {
+    if let Some(ch) = e.resolve_char_ref().map_err(|_| ())? {
+        dst.push(ch);
+        return Ok(());
+    }
+    if let Some(s) = quick_xml::escape::resolve_xml_entity(e.as_ref()) {
+        dst.push_str(s);
+        return Ok(());
+    }
+    Err(())
 }
 
 fn cdata_text(c: quick_xml::events::BytesCData<'_>) -> Result<String, Refusal> {
-    String::from_utf8(c.into_inner().into_owned()).map_err(|_| MALFORMED_XML)
+    Ok(c.into_inner().into_owned())
 }
 
 fn is_delete_leaf(path: &[String]) -> bool {
@@ -115,7 +126,7 @@ pub fn parse_delete_objects(body: &str) -> Result<DeleteRequest, Refusal> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8(e.local_name().as_ref().to_vec()).map_err(|_| MALFORMED_XML)?;
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if seen_root || name != "Delete" {
                         return Err(MALFORMED_XML);
@@ -180,7 +191,7 @@ pub fn parse_delete_objects(body: &str) -> Result<DeleteRequest, Refusal> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8(e.local_name().as_ref().to_vec()).map_err(|_| MALFORMED_XML)?;
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     return Err(MALFORMED_XML);
                 }
@@ -210,7 +221,21 @@ pub fn parse_delete_objects(body: &str) -> Result<DeleteRequest, Refusal> {
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                let v = unescape_text(&t)?;
+                let v = t.as_ref();
+                push_delete_text(
+                    &path,
+                    &mut quiet,
+                    &mut cur_key,
+                    &mut cur_vid,
+                    &mut cur_etag,
+                    &mut cur_lmt,
+                    &mut cur_size,
+                    &v,
+                )?;
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let mut v = String::new();
+                append_xml_general_ref(&mut v, &r).map_err(|()| MALFORMED_XML)?;
                 push_delete_text(
                     &path,
                     &mut quiet,
@@ -290,7 +315,7 @@ pub fn parse_versioning(body: &str) -> Result<VersioningRequest, Refusal> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8(e.local_name().as_ref().to_vec()).map_err(|_| MALFORMED_XML)?;
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if seen_root || name != "VersioningConfiguration" {
                         return Err(MALFORMED_XML);
@@ -316,7 +341,7 @@ pub fn parse_versioning(body: &str) -> Result<VersioningRequest, Refusal> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8(e.local_name().as_ref().to_vec()).map_err(|_| MALFORMED_XML)?;
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if seen_root || name != "VersioningConfiguration" {
                         return Err(MALFORMED_XML);
@@ -329,7 +354,24 @@ pub fn parse_versioning(body: &str) -> Result<VersioningRequest, Refusal> {
                 return Err(MALFORMED_XML);
             }
             Ok(Event::Text(t)) => {
-                let v = unescape_text(&t)?;
+                let v = t.as_ref();
+                match path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
+                    ["VersioningConfiguration", "Status"] => {
+                        status.get_or_insert_with(String::new).push_str(&v);
+                    }
+                    ["VersioningConfiguration", n] if is_mfa(n) => {
+                        mfa_delete.get_or_insert_with(String::new).push_str(&v);
+                    }
+                    _ => {
+                        if !v.trim().is_empty() {
+                            return Err(MALFORMED_XML);
+                        }
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let mut v = String::new();
+                append_xml_general_ref(&mut v, &r).map_err(|()| MALFORMED_XML)?;
                 match path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
                     ["VersioningConfiguration", "Status"] => {
                         status.get_or_insert_with(String::new).push_str(&v);
@@ -438,7 +480,7 @@ pub fn parse_complete_multipart(body: &str) -> Result<Vec<CompletedPart>, Refusa
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8(e.local_name().as_ref().to_vec()).map_err(|_| MALFORMED_XML)?;
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if seen_root || name != "CompleteMultipartUpload" {
                         return Err(MALFORMED_XML);
@@ -467,7 +509,7 @@ pub fn parse_complete_multipart(body: &str) -> Result<Vec<CompletedPart>, Refusa
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8(e.local_name().as_ref().to_vec()).map_err(|_| MALFORMED_XML)?;
+                let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     return Err(MALFORMED_XML);
                 }
@@ -482,7 +524,12 @@ pub fn parse_complete_multipart(body: &str) -> Result<Vec<CompletedPart>, Refusa
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                let v = unescape_text(&t)?;
+                let v = t.as_ref();
+                append_text(&path, &mut draft, &v)?;
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let mut v = String::new();
+                append_xml_general_ref(&mut v, &r).map_err(|()| MALFORMED_XML)?;
                 append_text(&path, &mut draft, &v)?;
             }
             Ok(Event::CData(c)) => {

@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
@@ -27,7 +28,7 @@ fn xml_error(status: StatusCode, code: &str, msg: &str, resource: &str) -> Respo
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 fn resolve_target(
@@ -76,7 +77,7 @@ fn resolve_target(
                 .header("x-amz-delete-marker", "true")
                 .header("x-amz-version-id", v.id_string())
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         return Ok(TargetNeedle {
             vol_offset: v.vol_offset,
@@ -128,7 +129,7 @@ pub async fn get_object_tagging(
     if let Some(ref v) = target.version {
         b = b.header("x-amz-version-id", v.id_string());
     }
-    Ok(b.body(full_body(Bytes::from(xml))).unwrap())
+    Ok(b.body(full_body(Bytes::from(xml))).or_500())
 }
 
 pub async fn put_object_tagging(
@@ -202,7 +203,7 @@ pub async fn put_bucket_tagging(
             .status(StatusCode::NO_CONTENT)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
             Ok(xml_error(status, e.code(), &e.to_string(), bucket))
@@ -235,7 +236,7 @@ pub async fn get_bucket_tagging(
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
         None => Ok(xml_error(
             StatusCode::NOT_FOUND,
@@ -264,7 +265,7 @@ pub async fn delete_bucket_tagging(
             .status(StatusCode::NO_CONTENT)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             Ok(xml_error(status, e.code(), &e.to_string(), bucket))
@@ -304,7 +305,7 @@ fn map_set_attr_error(key: &str, err: SetAttrError) -> Response<ResponseBody> {
                 .header("x-amz-delete-marker", "true")
                 .header("x-amz-version-id", vid_str)
                 .body(full_body(Bytes::from(xml)))
-                .unwrap()
+                .or_500()
         }
         SetAttrError::Refused { refusal, .. } => {
             let status = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::NOT_FOUND);
@@ -337,7 +338,7 @@ async fn update_object_tags(
                     if let Some(vid_str) = out.version_id {
                         b = b.header("x-amz-version-id", vid_str);
                     }
-                    b.body(empty_body()).unwrap()
+                    b.body(empty_body()).or_500()
                 }
                 Err(e) => map_set_attr_error(key, e),
             };
@@ -358,7 +359,7 @@ async fn update_object_tags(
         if let Some(ref v) = target.version {
             b = b.header("x-amz-version-id", v.id_string());
         }
-        return b.body(empty_body()).unwrap();
+        return b.body(empty_body()).or_500();
     }
     upd.set(TAG_TAGGING, &encode_tags(&TagSet::default()));
     match state.set_attribute_group(b_id, key, vid, upd).await {
@@ -367,7 +368,7 @@ async fn update_object_tags(
             if let Some(vid_str) = out.version_id {
                 b = b.header("x-amz-version-id", vid_str);
             }
-            b.body(empty_body()).unwrap()
+            b.body(empty_body()).or_500()
         }
         Err(e) => map_set_attr_error(key, e),
     }

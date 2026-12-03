@@ -129,7 +129,9 @@ pub fn decode_range(stored: &[u8], start: u64, end: u64) -> Result<(Vec<u8>, usi
     }
     let first = (start / l.block as u64) as usize;
     let last = ((end - 1) / l.block as u64) as usize;
-    let mut out = Vec::with_capacity((end - start) as usize);
+    // The size comes from the payload's own header: reserve at most a few blocks up front, so a
+    // corrupt header claiming gigabytes fails on its first bad block, not on the allocation (#501).
+    let mut out = Vec::with_capacity(((end - start) as usize).min(4 * l.block));
     for i in first..=last {
         let block_start = i as u64 * l.block as u64;
         let want = (l.logical - block_start).min(l.block as u64) as usize;

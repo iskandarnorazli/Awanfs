@@ -405,6 +405,7 @@ impl<Fs: VolFs> NeedleWriter<Fs> {
         let journaled = self.vm.append_index(header.key_hash, self.offset, self.total_len, self.payload_size, self.flags, self.crc);
         // The header is on disk: the record is whole, journaled or not, so it is no gap.
         self.vm.gaps.lock().remove(&self.offset);
+        self.vm.committed_end.fetch_max(self.offset + self.total_len, Ordering::SeqCst);
         let seq = self.vm.written_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let loc = NeedleLocation {
             volume_id: self.vm.volume_id,
@@ -461,7 +462,7 @@ impl Durability {
     }
 }
 
-use crate::fsm::{group_commit_step, SyncAction, SyncEvent, SyncState};
+use crate::fsm::{group_commit_step, waiter_step, PollOutcome, SyncAction, SyncEvent, SyncState, WaiterEvent, WaiterSet};
 
 /// Why `sync_files_once` failed: `fsync` when a sync of the volume or the journal failed
 /// (which poisons the volume, #542), not when a pending journal record could not be written.
@@ -939,14 +940,11 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     durability: std::sync::atomic::AtomicU8,
     /// Sequence number of the last write whose needle and journal record are written.
     written_seq: AtomicU64,
+    /// Highest byte offset of a needle whose header+payload landed in the volume (excluding
+    /// unwritten trailing reservations from VolumeFull/ensure_allocated/write faults).
+    committed_end: AtomicU64,
     sync_state: Mutex<SyncInner>,
     sync_done: Condvar,
-}
-
-struct AsyncWaiter {
-    seq: u64,
-    id: u64,
-    waker: Waker,
 }
 
 #[derive(Default)]
@@ -954,17 +952,20 @@ struct SyncInner {
     state: SyncState,
     blocking_waiters: usize,
     next_waiter_id: u64,
-    async_waiters: Vec<AsyncWaiter>,
-    elected_waiter: Option<u64>,
+    /// Who waits and who is elected: decided by `fsm::waiter_step` (#601).
+    waiters: WaiterSet,
+    /// The waker of each waiting or elected writer, by id.
+    wakers: std::collections::HashMap<u64, Waker>,
 }
 
-fn pop_next_waiter(waiters: &mut Vec<AsyncWaiter>) -> Option<AsyncWaiter> {
-    let idx = waiters
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, w)| (w.seq, w.id))
-        .map(|(i, _)| i)?;
-    Some(waiters.swap_remove(idx))
+impl SyncInner {
+    /// Carries out `fsm::waiter_step` for `event`; returns the wakers to wake once the lock is
+    /// released.
+    fn waiter_event(&mut self, event: WaiterEvent) -> Vec<Waker> {
+        let plan = waiter_step(&self.waiters, event);
+        self.waiters = plan.waiters;
+        plan.wake.iter().filter_map(|id| self.wakers.remove(id)).collect()
+    }
 }
 
 struct SyncerGuard<'a, Fs: VolFs>(&'a VolumeManager<Fs>);
@@ -1006,69 +1007,52 @@ impl<Fs: VolFs> Future for DurableWait<'_, Fs> {
     type Output = GroupWaitResult;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut to_wake = None;
-        let out = {
+        let (out, to_wake) = {
             let mut inner = self.vm.sync_state.lock();
-            let was_elected = self.active && inner.elected_waiter == Some(self.id);
-            if was_elected {
-                inner.elected_waiter = None;
-            }
             let (next, action) = group_commit_step(inner.state, SyncEvent::Request { seq: self.seq });
             inner.state = next;
-            match action {
-                SyncAction::Durable => {
-                    if self.active {
-                        inner.async_waiters.retain(|w| w.id != self.id);
-                        self.active = false;
-                    }
-                    if was_elected && !inner.state.syncing && !inner.state.poisoned {
-                        if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
-                            inner.elected_waiter = Some(next_waiter.id);
-                            to_wake = Some(next_waiter.waker);
-                        }
-                    }
-                    Poll::Ready(GroupWaitResult::Durable)
-                }
-                SyncAction::Failed => {
-                    if self.active {
-                        inner.async_waiters.retain(|w| w.id != self.id);
-                        self.active = false;
-                    }
-                    Poll::Ready(GroupWaitResult::Failed)
-                }
-                SyncAction::StartSync => {
-                    if self.active {
-                        inner.async_waiters.retain(|w| w.id != self.id);
-                        self.active = false;
-                    }
-                    Poll::Ready(GroupWaitResult::StartSync)
-                }
-                SyncAction::Wait => {
-                    if self.id == 0 {
-                        inner.next_waiter_id += 1;
-                        self.id = inner.next_waiter_id;
-                    }
-                    let id = self.id;
-                    self.active = true;
-                    if let Some(entry) = inner.async_waiters.iter_mut().find(|w| w.id == id) {
-                        if !entry.waker.will_wake(cx.waker()) {
-                            entry.waker.clone_from(cx.waker());
-                        }
-                    } else {
-                        inner.async_waiters.push(AsyncWaiter {
-                            seq: self.seq,
-                            id,
-                            waker: cx.waker().clone(),
-                        });
-                    }
-                    Poll::Pending
-                }
+            let outcome = match action {
+                SyncAction::Durable => PollOutcome::Durable,
+                SyncAction::Failed => PollOutcome::Failed,
+                SyncAction::StartSync => PollOutcome::StartSync,
+                SyncAction::Wait => PollOutcome::Wait,
                 SyncAction::WakeWaiters | SyncAction::Poison | SyncAction::None => {
                     unreachable!("Request gives {:?}", action)
                 }
+            };
+            if outcome == PollOutcome::Wait && self.id == 0 {
+                inner.next_waiter_id += 1;
+                self.id = inner.next_waiter_id;
             }
+            let (syncing, poisoned) = (inner.state.syncing, inner.state.poisoned);
+            let to_wake = inner.waiter_event(WaiterEvent::Polled { id: self.id, seq: self.seq, outcome, syncing, poisoned });
+            let out = match outcome {
+                PollOutcome::Wait => {
+                    self.active = true;
+                    match inner.wakers.get_mut(&self.id) {
+                        Some(w) if w.will_wake(cx.waker()) => {}
+                        Some(w) => w.clone_from(cx.waker()),
+                        None => {
+                            inner.wakers.insert(self.id, cx.waker().clone());
+                        }
+                    }
+                    Poll::Pending
+                }
+                done => {
+                    if self.active {
+                        inner.wakers.remove(&self.id);
+                        self.active = false;
+                    }
+                    Poll::Ready(match done {
+                        PollOutcome::Durable => GroupWaitResult::Durable,
+                        PollOutcome::Failed => GroupWaitResult::Failed,
+                        _ => GroupWaitResult::StartSync,
+                    })
+                }
+            };
+            (out, to_wake)
         };
-        if let Some(waker) = to_wake {
+        for waker in to_wake {
             waker.wake();
         }
         out
@@ -1080,21 +1064,13 @@ impl<Fs: VolFs> Drop for DurableWait<'_, Fs> {
         if !self.active {
             return;
         }
-        let mut to_wake = None;
-        {
+        let to_wake = {
             let mut inner = self.vm.sync_state.lock();
-            inner.async_waiters.retain(|w| w.id != self.id);
-            if inner.elected_waiter == Some(self.id) {
-                inner.elected_waiter = None;
-                if !inner.state.syncing && !inner.state.poisoned {
-                    if let Some(next) = pop_next_waiter(&mut inner.async_waiters) {
-                        inner.elected_waiter = Some(next.id);
-                        to_wake = Some(next.waker);
-                    }
-                }
-            }
-        }
-        if let Some(waker) = to_wake {
+            inner.wakers.remove(&self.id);
+            let (syncing, poisoned) = (inner.state.syncing, inner.state.poisoned);
+            inner.waiter_event(WaiterEvent::Cancelled { id: self.id, syncing, poisoned })
+        };
+        for waker in to_wake {
             waker.wake();
         }
     }
@@ -1280,6 +1256,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             journal_end: Mutex::new(journal_len),
             durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             written_seq: AtomicU64::new(0),
+            committed_end: AtomicU64::new(scan_offset),
             sync_state: Mutex::new(SyncInner::default()),
             sync_done: Condvar::new(),
             current_offset: AtomicU64::new(scan_offset),
@@ -1480,26 +1457,8 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             inner.state = next;
             if action == SyncAction::WakeWaiters {
                 wake_blocking = inner.blocking_waiters > 0;
-                if inner.state.poisoned {
-                    inner.elected_waiter = None;
-                    to_wake.extend(inner.async_waiters.drain(..).map(|w| w.waker));
-                } else {
-                    let synced = inner.state.synced;
-                    let mut i = 0;
-                    while i < inner.async_waiters.len() {
-                        if inner.async_waiters[i].seq <= synced {
-                            to_wake.push(inner.async_waiters.swap_remove(i).waker);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if let Some(next_waiter) = pop_next_waiter(&mut inner.async_waiters) {
-                        inner.elected_waiter = Some(next_waiter.id);
-                        to_wake.push(next_waiter.waker);
-                    } else {
-                        inner.elected_waiter = None;
-                    }
-                }
+                let (synced, poisoned) = (inner.state.synced, inner.state.poisoned);
+                to_wake = inner.waiter_event(WaiterEvent::SyncFinished { synced, poisoned });
             }
             action
         };
@@ -1895,6 +1854,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         }
         self.work.disk_write(total_len);
 
+        self.committed_end.fetch_max(offset + total_len, Ordering::SeqCst);
         let journaled = self.append_index(key_hash, offset, total_len, payload_size, flags, payload_crc32c);
         let seq = self.written_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let loc = NeedleLocation {
@@ -1992,6 +1952,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             hdr.flags,
             hdr.payload_crc32c,
         );
+        self.committed_end.fetch_max(offset + total_len, Ordering::SeqCst);
         let seq = self.written_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let loc = NeedleLocation {
             volume_id: self.volume_id,
@@ -2408,6 +2369,13 @@ impl<Fs: VolFs> VolumeManager<Fs> {
 
     pub fn offset(&self) -> u64 {
         self.current_offset.load(Ordering::SeqCst)
+    }
+
+    /// Safe `ReplayFrom` watermark for metadata checkpoints (#604): highest offset of a needle
+    /// whose bytes landed in the volume, excluding unwritten trailing reservations that disappear
+    /// when reopen scans `current_offset` back to the last intact needle.
+    pub fn committed_end(&self) -> u64 {
+        self.committed_end.load(Ordering::SeqCst)
     }
 
     /// Scans the volume sequentially from superblock offset to EOF, validating headers

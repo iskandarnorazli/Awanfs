@@ -210,54 +210,7 @@ fn test_lexicographical_prefix_scan() {
     assert_eq!(out[2].vol_offset, 16384); // "d.jpg"
 }
 
-#[test]
-fn test_c_abi_ffi_panic_safety() {
-    unsafe {
-        let engine_ptr = awan_storage_init(100, 1024, 65536);
-        assert!(!engine_ptr.is_null());
-
-        let mut bucket_id = 0u32;
-        let bname = b"test-c-abi";
-        let rc = awan_storage_bucket_create(engine_ptr, bname.as_ptr(), bname.len() as u32, &mut bucket_id);
-        assert_eq!(rc, AWAN_OK);
-        assert_eq!(bucket_id, 1);
-
-        // Pass null pointers: verify clean structured error without crashing
-        let rc_null = awan_storage_bucket_create(std::ptr::null_mut(), bname.as_ptr(), bname.len() as u32, &mut bucket_id);
-        assert_eq!(rc_null, AWAN_ERR_INVALID_ARG);
-
-        let key = b"my-file.txt";
-        let put_rc = awan_storage_index_put(
-            engine_ptr,
-            bucket_id,
-            key.as_ptr(),
-            key.len() as u16,
-            4096,
-            12345,
-            0x1234,
-            0x5678,
-            0,
-            0,
-        );
-        assert_eq!(put_rc, AWAN_OK);
-
-        let mut out_meta = AwanObjectMeta::default();
-        let get_rc = awan_storage_index_get(
-            engine_ptr,
-            bucket_id,
-            key.as_ptr(),
-            key.len() as u16,
-            &mut out_meta,
-        );
-        assert_eq!(get_rc, AWAN_OK);
-        assert_eq!(out_meta.size, 12345);
-        assert_eq!(out_meta.vol_offset, 4096);
-
-        awan_storage_destroy(engine_ptr);
-    }
-}
-
-/// `put_object` without a time (the path `s3_storage_index_put` takes) stamps the current
+/// `put_object` without a time stamps the current
 /// time, as it did before #158. #158 made it pass 0, and lifecycle expiry compares
 /// `created_at + ttl` with now, so such objects would expire on the next pass.
 #[test]

@@ -1,0 +1,8 @@
+# ThreadSanitizer suppressions for `TSan (race tests)` in .github/workflows/security.yml.
+# Only third-party C code that is not built with TSan goes here; never an AwanFS function.
+
+# OpenSSL's one-time context setup, reached from reqwest::Client::new() in tests (job
+# 144178318715): libssl and libcrypto are not instrumented, so their internal locking is invisible.
+race:openssl::ssl::connector::ctx
+called_from_lib:libssl
+called_from_lib:libcrypto

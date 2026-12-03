@@ -4,6 +4,9 @@ on:
   push:
     branches: [ "main" ]
     paths:
+      - 'server/Cargo.toml'
+      - 'server/Cargo.lock'
+      - 'deny.toml'
       - 'server/src/**'
       - 'server/tests/concurrent_io_test.rs'
       - 'server/tests/versioning_stream_race_test.rs'
@@ -11,12 +14,18 @@ on:
       - '.github/workflows/security.yml'
   pull_request:
     paths:
+      - 'server/Cargo.toml'
+      - 'server/Cargo.lock'
+      - 'deny.toml'
       - 'server/src/**'
       - 'server/tests/concurrent_io_test.rs'
       - 'server/tests/versioning_stream_race_test.rs'
       - 'server/tsan.supp'
       - '.github/workflows/security.yml'
   workflow_dispatch:
+  schedule:
+    # Weekly: a new RustSec advisory against a locked crate fails here without a PR (#535).
+    - cron: '17 3 * * 1'
 
 permissions:
   contents: read
@@ -26,6 +35,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  deny:
+    name: Dependencies (cargo deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-deny (pinned)
+        run: cargo install cargo-deny --version 0.22.2 --locked
+      - name: cargo deny check (advisories, bans, licenses, sources)
+        run: cargo deny --manifest-path server/Cargo.toml check
+
   miri:
     name: Miri (unsafe modules)
     runs-on: ubuntu-latest
@@ -56,7 +76,7 @@ jobs:
       - name: Run ThreadSanitizer over race tests
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
-          TSAN_OPTIONS: "halt_on_error=1"
+          TSAN_OPTIONS: "halt_on_error=1 suppressions=${{ github.workspace }}/server/tsan.supp"
         run: |
           cargo +nightly-2026-12-01 test --locked -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
