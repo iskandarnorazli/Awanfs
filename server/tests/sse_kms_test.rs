@@ -2,7 +2,7 @@
 
 use md5::{Digest, Md5};
 use reqwest::StatusCode;
-use s3_server::bucket_config::base64_encode;
+use s3_server::bucket_config::{base64_encode, ConfigKind};
 use s3_server::iam::ReloadingIam;
 use s3_server::meta_index::{unpack_flags, FLAG_COMPRESSED};
 use s3_server::reactor::{start_s3_reactor_with_config, ReactorConfig};
@@ -225,15 +225,19 @@ async fn sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_return
         .unwrap();
     assert_eq!(r_cp.status(), StatusCode::NOT_IMPLEMENTED);
 
-    assert_eq!(
-        c.put(format!("{}/bkt-501?encryption", base1))
-            .body(sse_kms_xml(KMS_KEY_1))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    // PutBucketEncryption aws:kms with no keys file -> 400 InvalidArgument (#614, owner decision).
+    let pbe = c.put(format!("{}/bkt-501?encryption", base1)).body(sse_kms_xml(KMS_KEY_1)).send().await.unwrap();
+    assert_eq!(pbe.status(), StatusCode::BAD_REQUEST);
+    assert!(pbe.text().await.unwrap().contains("<Code>InvalidArgument</Code>"));
+    // A default stored while a keys file was loaded, served after a restart without it: set
+    // directly, as the API now refuses it. A plain PUT -> 501, nothing stored.
+    {
+        let b_id = st1.engine.read().lookup_bucket("bkt-501").unwrap();
+        st1.bucket_configs
+            .lock()
+            .put_config(b_id, ConfigKind::Encryption, sse_kms_xml(KMS_KEY_1).as_bytes())
+            .unwrap();
+    }
     let r_def = c.put(format!("{}/bkt-501/def-fail", base1)).body("kms-def").send().await.unwrap();
     assert_eq!(r_def.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(c.get(format!("{}/bkt-501/secret", base1)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
@@ -250,7 +254,7 @@ async fn sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_return
 
     let dir2 = temp_dir("kms_bad400");
     let _g2 = DirGuard(dir2.clone());
-    let (base2, h2, _st2) = spawn_with_kms(&dir2, Some(test_kms_store()), Some(test_master_key())).await;
+    let (base2, h2, st2) = spawn_with_kms(&dir2, Some(test_kms_store()), Some(test_master_key())).await;
     assert_eq!(c.put(format!("{}/bkt-400", base2)).send().await.unwrap().status(), StatusCode::OK);
 
     // aws:kms without key-id -> 400 InvalidArgument
@@ -325,15 +329,19 @@ async fn sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_return
     assert_eq!(unk_mpu.status(), StatusCode::BAD_REQUEST);
     assert!(unk_mpu.text().await.unwrap().contains("<Code>KMS.NotFoundException</Code>"));
 
-    assert_eq!(
-        c.put(format!("{}/bkt-400?encryption", base2))
-            .body(sse_kms_xml("testkey-not-present"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    // PutBucketEncryption naming a key the keys file does not hold -> 400 InvalidArgument (#614).
+    let pbe = c.put(format!("{}/bkt-400?encryption", base2)).body(sse_kms_xml("testkey-not-present")).send().await.unwrap();
+    assert_eq!(pbe.status(), StatusCode::BAD_REQUEST);
+    assert!(pbe.text().await.unwrap().contains("<Code>InvalidArgument</Code>"));
+    // A default whose key was later removed from the keys file: set directly; a plain PUT -> 400
+    // KMS.NotFoundException.
+    {
+        let b_id = st2.engine.read().lookup_bucket("bkt-400").unwrap();
+        st2.bucket_configs
+            .lock()
+            .put_config(b_id, ConfigKind::Encryption, sse_kms_xml("testkey-not-present").as_bytes())
+            .unwrap();
+    }
     let unk_def = c.put(format!("{}/bkt-400/unkdef", base2)).body("a").send().await.unwrap();
     assert_eq!(unk_def.status(), StatusCode::BAD_REQUEST);
     assert!(unk_def.text().await.unwrap().contains("<Code>KMS.NotFoundException</Code>"));

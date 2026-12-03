@@ -1947,6 +1947,32 @@ pub struct BucketEncryptionConfig {
     pub bucket_key_enabled: Option<bool>,
 }
 
+/// Whether this server can apply `cfg` as a bucket default (#614): AES256 needs a master key;
+/// aws:kms needs a keys file holding the named key. A default it cannot apply would make every
+/// later plain PUT to the bucket fail, so `PutBucketEncryption` refuses it with this message.
+pub fn check_bucket_default_servable(
+    cfg: &BucketEncryptionConfig,
+    master_key: Option<&SseMasterKey>,
+    kms_store: Option<&SseKmsStore>,
+) -> Result<(), &'static str> {
+    match &cfg.default_sse {
+        BucketDefaultSse::Aes256 => match master_key {
+            Some(_) => Ok(()),
+            None => Err("AES256 bucket encryption needs the server to run with --sse-master-key-file."),
+        },
+        BucketDefaultSse::AwsKms { kms_master_key_id } => {
+            let Some(store) = kms_store else {
+                return Err("aws:kms bucket encryption needs the server to run with --sse-kms-keys-file.");
+            };
+            match kms_master_key_id.as_deref().filter(|k| !k.is_empty()) {
+                None => Err("aws:kms bucket encryption needs a KMSMasterKeyID."),
+                Some(id) if store.get(id).is_none() => Err("The KMSMasterKeyID is not in the server's KMS keys file."),
+                Some(_) => Ok(()),
+            }
+        }
+    }
+}
+
 /// Parses `<ServerSideEncryptionConfiguration>` XML (`PUT /?encryption`).
 pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, SseHeaderError> {
     use quick_xml::events::Event;
@@ -2356,6 +2382,27 @@ pub fn authorize_read_ssec(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn check_bucket_default_servable_every_case() {
+        let aes = BucketEncryptionConfig { default_sse: BucketDefaultSse::Aes256, bucket_key_enabled: None };
+        let kms = |id: Option<&str>| BucketEncryptionConfig {
+            default_sse: BucketDefaultSse::AwsKms { kms_master_key_id: id.map(str::to_string) },
+            bucket_key_enabled: None,
+        };
+        let master = SseMasterKey::from_raw([1u8; 32]);
+        let mut m = BTreeMap::new();
+        m.insert("k1".to_string(), SseMasterKey::from_raw([2u8; 32]));
+        let store = SseKmsStore::from_map(m);
+
+        assert!(check_bucket_default_servable(&aes, Some(&master), None).is_ok());
+        assert!(check_bucket_default_servable(&aes, None, Some(&store)).is_err());
+        assert!(check_bucket_default_servable(&kms(Some("k1")), None, Some(&store)).is_ok());
+        assert!(check_bucket_default_servable(&kms(Some("k1")), Some(&master), None).is_err());
+        assert!(check_bucket_default_servable(&kms(Some("nope")), None, Some(&store)).is_err());
+        assert!(check_bucket_default_servable(&kms(None), None, Some(&store)).is_err());
+        assert!(check_bucket_default_servable(&kms(Some("")), None, Some(&store)).is_err());
+    }
     use super::*;
 
     const CEPH_KEY_B64: &str = "pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=";
