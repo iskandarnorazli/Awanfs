@@ -1760,14 +1760,23 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         Ok(flags | crate::meta_index::FLAG_ATTRS)
     }
 
-    /// Reads and CRC-verifies the 64-byte needle header at `offset` from the mapping.
-    pub fn read_header(&self, offset: u64) -> Result<NeedleHeader, VolumeError> {
-        let mmap = self.get_or_remap(offset + SECTOR_SIZE as u64)?;
-        if offset as usize + 64 > mmap.len() {
-            return Err(VolumeError::TornNeedleAtOffset(offset));
+    /// `buf.len()` bytes at `at` with a positioned read through the page cache, for the needle
+    /// at `needle`: a read past the end of the file is a torn needle. Small reads never map the
+    /// volume (#612, owner decision option A): on Windows a mapping of the file being written made
+    /// every `FlushFileBuffers` scale with the mapped pages, about 10x slower PUTs.
+    fn read_needle_part(&self, needle: u64, at: u64, buf: &mut [u8]) -> Result<(), VolumeError> {
+        self.work.disk_read();
+        match self.file.read_at(at, buf) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(VolumeError::TornNeedleAtOffset(needle)),
+            Err(e) => Err(e.into()),
         }
+    }
+
+    /// Reads and CRC-verifies the 64-byte needle header at `offset` with a positioned read (#612).
+    pub fn read_header(&self, offset: u64) -> Result<NeedleHeader, VolumeError> {
         let mut hdr_bytes = [0u8; 64];
-        hdr_bytes.copy_from_slice(&mmap[offset as usize..offset as usize + 64]);
+        self.read_needle_part(offset, offset, &mut hdr_bytes)?;
         NeedleHeader::decode(&hdr_bytes)
     }
 
@@ -1775,23 +1784,13 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// mapping and checked (`crate::attrs::Attrs::decode`). HEAD and GET read it only for
     /// rows flagged `FLAG_ATTRS` (#150).
     pub fn read_attrs(&self, offset: u64) -> Result<crate::attrs::Attrs, VolumeError> {
-        let mmap = self.get_or_remap(offset + SECTOR_SIZE as u64)?;
-        if offset as usize + 64 > mmap.len() {
-            return Err(VolumeError::TornNeedleAtOffset(offset));
-        }
-        let mut hdr_bytes = [0u8; 64];
-        hdr_bytes.copy_from_slice(&mmap[offset as usize..offset as usize + 64]);
-        let header = NeedleHeader::decode(&hdr_bytes)?;
+        let header = self.read_header(offset)?;
         if header.attrs_len == 0 {
             return Ok(crate::attrs::Attrs::new());
         }
-        let start = offset as usize + header.attrs_start();
-        let end = start + header.attrs_len as usize;
-        let mmap = if end > mmap.len() { self.get_or_remap(end as u64)? } else { mmap };
-        if end > mmap.len() {
-            return Err(VolumeError::TornNeedleAtOffset(offset));
-        }
-        crate::attrs::Attrs::decode(&mmap[start..end]).map_err(|_| VolumeError::CorruptIndex)
+        let mut block = vec![0u8; header.attrs_len as usize];
+        self.read_needle_part(offset, offset + header.attrs_start() as u64, &mut block)?;
+        crate::attrs::Attrs::decode(&block).map_err(|_| VolumeError::CorruptIndex)
     }
 
     /// `write_needle` with a given creation time: a version id, kept by compaction (#31).
@@ -2351,33 +2350,15 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         Ok(header.payload_size)
     }
 
-    /// Decodes the CRC-protected 64-byte needle header and returns it alongside an unverified
-    /// slice of the volume mapping covering the payload (#323).
+    /// Decodes the CRC-protected 64-byte needle header and returns it with the payload, read with
+    /// positioned reads and not checked (#323, #612). Callers read objects up to 4 MiB, multipart
+    /// manifests and attribute updates this way; larger payloads stream (`copy_payload`,
+    /// `large_payload_body`).
     pub fn needle_header_and_payload_unverified(&self, offset: u64) -> Result<(NeedleHeader, Bytes), VolumeError> {
-        let mmap = self.get_or_remap(offset + SECTOR_SIZE as u64)?;
-        if (offset as usize + 64) > mmap.len() {
-            return Err(VolumeError::TornNeedleAtOffset(offset));
-        }
-
-        let mut hdr_bytes = [0u8; 64];
-        hdr_bytes.copy_from_slice(&mmap[offset as usize..offset as usize + 64]);
-        let header = NeedleHeader::decode(&hdr_bytes)?;
-        let total_len = header.total_len();
-
-        let mmap = if (offset + total_len) as usize > mmap.len() {
-            self.get_or_remap(offset + total_len)?
-        } else {
-            mmap
-        };
-
-        let p_start = offset as usize + header.payload_start();
-        let p_end = p_start + header.payload_size as usize;
-        if p_end > mmap.len() {
-            return Err(VolumeError::TornNeedleAtOffset(offset));
-        }
-
-        let full_bytes = Bytes::from_owner(MmapOwner(mmap));
-        Ok((header, full_bytes.slice(p_start..p_end)))
+        let header = self.read_header(offset)?;
+        let mut payload = vec![0u8; header.payload_size as usize];
+        self.read_needle_part(offset, offset + header.payload_start() as u64, &mut payload)?;
+        Ok((header, Bytes::from(payload)))
     }
 
     /// A needle's payload as a slice of the mapping, with its header checked and its bytes
