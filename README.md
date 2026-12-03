@@ -164,6 +164,7 @@ AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
   policy = '''{"Statement": [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"],
                               "Resource": ["arn:aws:s3:::photos", "arn:aws:s3:::photos/*"]}]}'''
   ```
+  A fuller starter file, with two accounts, a read-only user and a compressed bucket, is [`deploy/awanfs.example.toml`](deploy/awanfs.example.toml); a test loads it with the server's parser.
 - `--allow-anonymous` (or `AWANFS_ALLOW_ANONYMOUS=1`) also accepts unsigned requests, for local tests and benchmarks. Without keys and without that flag the server refuses to start (exit code 2). It is refused together with users in `--config` (also exit code 2): unsigned requests are not checked against any policy, so anyone reaching the port would get more access than the users you restricted (#130).
 - `--profile production` (or `AWANFS_PROFILE=production`) refuses to start, exit code 2, with one line per reason, when:
   - anonymous access is on;
