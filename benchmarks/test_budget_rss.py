@@ -126,6 +126,54 @@ class CacheShare(unittest.TestCase):
         self.assertIsNone(br.cache_mib(1))
 
 
+class PutFilePages(unittest.TestCase):
+    """PUT-phase file pages (RssFile), #605. Main, run 46916754729: 7.4 MiB in the PUT phase of
+    both the 1 MiB and the 4 KiB unique-key runs. The #126 mechanism re-applied
+    (try/126-budget-guard, run 47038978842): 285.4 and 265.0 MiB. Rows are
+    (mode, MiB/s, ops/s, p99, peak, anon, file, cache)."""
+
+    MIB = 1 << 20
+    MAIN = [("put", 183.10, 183.1, 836.61, 287.2, 276.1, 7.4, 96.0),
+            ("get", 2829.54, 2829.5, 44.63, 407.7, 278.5, 266.3, 96.0)]
+    REGRESSED = [("put", 194.93, 194.9, 656.31, 457.9, 172.4, 285.4, 0.0),
+                 ("get", 3453.37, 3453.4, 42.60, 457.9, 176.5, 266.5, 96.0)]
+    REGRESSED_4K = [("put", 45.84, 11734.8, 18.61, 318.8, 53.0, 265.0, 0.0),
+                    ("get", 126.93, 32495.2, 7.41, 318.8, 54.1, 54.2, 1.0)]
+
+    def test_main_is_ok_under_a_64_mib_put_file_ceiling(self):
+        self.assertEqual(br.verdict(self.MAIN, 407.7, 256, 200, self.MIB, put_file_ceiling=64.0), ("ok", []))
+
+    def test_the_126_mechanism_is_over_on_both_workloads(self):
+        result, reasons = br.verdict(self.REGRESSED, 400.0, 256, 200, self.MIB, put_file_ceiling=64.0)
+        self.assertEqual(result, "OVER")
+        self.assertIn("put", reasons[0])
+        self.assertIn("285.4", reasons[0])
+        self.assertIn("64.0", reasons[0])
+        self.assertEqual(br.verdict(self.REGRESSED_4K, 318.8, 256, 4 * 1024, 4096,
+                                    put_file_ceiling=64.0)[0], "OVER")
+
+    def test_without_the_flag_nothing_changes(self):
+        self.assertEqual(br.verdict(self.REGRESSED, 400.0, 256, 200, self.MIB), ("ok", []))
+
+    def test_file_pages_not_measured_leave_the_verdict_alone(self):
+        rows = [r[:6] + (None,) + r[7:] for r in self.REGRESSED]
+        self.assertEqual(br.verdict(rows, 400.0, 256, 200, self.MIB, put_file_ceiling=64.0), ("ok", []))
+
+    def test_the_report_states_the_put_file_pages_against_the_ceiling(self):
+        md = br.format_report("cmd", "256MiB", 256, 200, self.REGRESSED, 400.0, {}, self.MIB,
+                              split_kind="linux", put_file_ceiling=64.0)
+        self.assertIn("PUT-phase file pages 285.4 MiB against a ceiling of 64.0 MiB", md)
+        rows = [r[:6] + (None,) + r[7:] for r in self.MAIN]
+        md = br.format_report("cmd", "256MiB", 256, 200, rows, 400.0, {}, self.MIB,
+                              split_kind="linux", put_file_ceiling=64.0)
+        self.assertIn("PUT-phase file pages not measured", md)
+
+    def test_the_flag_parses_and_defaults_off(self):
+        self.assertIsNone(br.build_parser().parse_args(["--server-bin", "x"]).put_file_ceiling)
+        a = br.build_parser().parse_args(["--server-bin", "x", "--put-file-ceiling", "64"])
+        self.assertEqual(a.put_file_ceiling, 64.0)
+
+
 class Cli(unittest.TestCase):
     def test_the_parsers_defaults_are_the_workflow_steps_values(self):
         a = br.build_parser().parse_args(["--server-bin", "x"])

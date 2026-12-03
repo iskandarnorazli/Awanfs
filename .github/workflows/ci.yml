@@ -172,6 +172,18 @@ jobs:
             tail -n 30 "$LOG" || true
             exit 1
           fi
+      - name: PUTs do not fault stored payloads into memory (#126, #605)
+        timeout-minutes: 10
+        run: |
+          python3 -m pip install --disable-pip-version-check psutil==6.1.1
+          python3 -u benchmarks/budget_rss.py --server-bin server/target/release/awanfs \
+            --budget 256MiB --budget-mib 256 --concurrency 64 --size 1MiB --duration 10 \
+            --overhead 200 --put-file-ceiling 64 --driver warp --warp-bin .tmp/warp/warp \
+            --data-dir "$RUNNER_TEMP/budget_1m"
+          python3 -u benchmarks/budget_rss.py --server-bin server/target/release/awanfs \
+            --budget 256MiB --budget-mib 256 --size 4KiB --unique-keys --concurrency 64 --duration 20 \
+            --overhead 200 --put-file-ceiling 64 --driver warp --warp-bin .tmp/warp/warp \
+            --data-dir "$RUNNER_TEMP/budget_4k"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -169,6 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--driver", choices=("auto", "warp", "python"), default="auto",
                     help="load generator driver (default: auto)")
     ap.add_argument("--warp-bin", default=None, help="path to MinIO warp binary")
+    ap.add_argument("--put-file-ceiling", type=float, default=None, metavar="MIB",
+                    help="fail when the PUT phase's file pages (RssFile, Linux) exceed this: a PUT that "
+                         "faults stored payloads into memory (#126, #605)")
     return ap
 
 
@@ -181,7 +184,16 @@ def over_ceiling(peak_mib: float, budget_mib: float, overhead: float) -> bool:
     return peak_mib > ceiling_mib(budget_mib, overhead)
 
 
-def verdict(rows, peak_mib: float, budget_mib: float, overhead: float, size_bytes: int) -> "tuple[str, list]":
+def put_file_pages(rows):
+    """The PUT phase's file pages (RssFile) in MiB, or None when not measured (Windows)."""
+    for row in rows:
+        if row[0] == "put" and len(row) > 6:
+            return row[6]
+    return None
+
+
+def verdict(rows, peak_mib: float, budget_mib: float, overhead: float, size_bytes: int,
+            put_file_ceiling: "float | None" = None) -> "tuple[str, list]":
     """("ok" | "OVER" | "NOT MEASURED", reasons). A phase that moved fewer bytes than one object
     did not measure anything: the first runs of this script answered every request 404
     (no bucket) and reported 532 ops/s, 0.00 MiB/s and an idle server's 17 MiB as "ok"."""
@@ -191,9 +203,14 @@ def verdict(rows, peak_mib: float, budget_mib: float, overhead: float, size_byte
             reasons.append(f"{mode} moved {mib:.2f} MiB/s at {ops:.1f} ops/s: the requests failed")
     if reasons:
         return "NOT MEASURED", reasons
+    over = []
     if over_ceiling(peak_mib, budget_mib, overhead):
-        return "OVER", [f"peak RSS {peak_mib:.1f} MiB over {ceiling_mib(budget_mib, overhead):.1f} MiB"]
-    return "ok", []
+        over.append(f"peak RSS {peak_mib:.1f} MiB over {ceiling_mib(budget_mib, overhead):.1f} MiB")
+    put_file = put_file_pages(rows)
+    if put_file_ceiling is not None and put_file is not None and put_file > put_file_ceiling:
+        over.append(f"put phase file pages {put_file:.1f} MiB over {put_file_ceiling:.1f} MiB: "
+                    "a PUT faults stored payloads into memory (#126)")
+    return ("OVER", over) if over else ("ok", [])
 
 
 def metric(text: str, name: str):
@@ -252,9 +269,10 @@ def format_report(
     split_kind: "str | None" = None,
     now=None,
     env_extra: "dict | None" = None,
+    put_file_ceiling: "float | None" = None,
 ) -> str:
     ceiling = ceiling_mib(budget_mib, overhead)
-    result, reasons = verdict(rows, peak, budget_mib, overhead, size_bytes)
+    result, reasons = verdict(rows, peak, budget_mib, overhead, size_bytes, put_file_ceiling)
     kind = split_kind or _detect_split_kind(rows)
     if kind == "windows":
         header = ("| phase | MiB/s | ops/s | P99 ms | peak RSS MiB | "
@@ -297,6 +315,16 @@ def format_report(
         f"(budget {budget_mib:.0f} + overhead {overhead:.0f}): **{result}**."
         + ("".join(f"\n- {r}" for r in reasons)),
         "",
+    ]
+    if put_file_ceiling is not None:
+        pf = put_file_pages(rows)
+        lines += [
+            ("PUT-phase file pages not measured (no RssFile on this platform); "
+             f"the ceiling of {put_file_ceiling:.1f} MiB was not checked.") if pf is None else
+            f"PUT-phase file pages {pf:.1f} MiB against a ceiling of {put_file_ceiling:.1f} MiB.",
+            "",
+        ]
+    lines += [
         "The budget bounds the payload cache and the bytes in-flight request bodies hold. The "
         "overhead above it is the binary, the runtime, the resident pages of the volume mapping "
         "and the index.",
@@ -355,11 +383,13 @@ def main(argv=None) -> int:
         proc.kill()
         proc.wait()
 
-    result, reasons = verdict(rows, peak, a.budget_mib, a.overhead, SIZES[a.size])
+    result, reasons = verdict(rows, peak, a.budget_mib, a.overhead, SIZES[a.size], a.put_file_ceiling)
     cmd = (f"python benchmarks/budget_rss.py --budget {a.budget} --concurrency {a.concurrency} "
            f"--size {a.size} --duration {a.duration} --overhead {a.overhead}"
-           + (" --unique-keys" if a.unique_keys else ""))
-    report = format_report(cmd, a.budget, a.budget_mib, a.overhead, rows, peak, seen_env, SIZES[a.size], env_extra=env_extra)
+           + (" --unique-keys" if a.unique_keys else "")
+           + (f" --put-file-ceiling {a.put_file_ceiling:g}" if a.put_file_ceiling is not None else ""))
+    report = format_report(cmd, a.budget, a.budget_mib, a.overhead, rows, peak, seen_env, SIZES[a.size],
+                           env_extra=env_extra, put_file_ceiling=a.put_file_ceiling)
     print(report)
     if a.report:
         with open(a.report, "w", encoding="utf-8") as fh:
