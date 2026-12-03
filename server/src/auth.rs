@@ -207,6 +207,7 @@ fn hash_canonical_headers(
             }
             update_trimmed_header_bytes(hasher, b, how);
             count += 1;
+            break;
         }
         if count == 0 {
             return Err("AuthorizationHeaderMalformed");
