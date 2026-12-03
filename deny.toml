@@ -21,7 +21,6 @@ allow = [
     "BSL-1.0",
     "ISC",
     "LGPL-2.1-or-later",
-    "MIT",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
