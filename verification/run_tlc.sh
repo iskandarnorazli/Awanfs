@@ -3,9 +3,9 @@
 #   fixed*.cfg must pass: the design the server implements (fixed_stream*.cfg: with
 #   streamed PUTs that take the key lock only to commit, #154).
 #   Every other .cfg turns one fix off and must FAIL with AckedStateSurvivesRestart
-#   violated (or the invariant its first line names after "Must fail:"): proof that the
-#   check can catch the bug that fix prevents.
-#   group_commit_*.cfg check GroupCommit.tla (#538), manifest_* Manifest.tla, levels_* Levels.tla.
+#   violated (or the invariant/temporal property its first line names after "Must fail:"):
+#   proof that the check can catch the bug that fix prevents.
+#   group_commit_*.cfg check GroupCommit.tla (#538, #607), manifest_* Manifest.tla, levels_* Levels.tla.
 # Usage: bash verification/run_tlc.sh            (needs Java 11+ and network on first run)
 set -euo pipefail
 cd "$(dirname "$0")/tla"
@@ -35,7 +35,17 @@ for cfg in *.cfg; do
   else
     inv="$(sed -n '1s/.*Must fail: \([A-Za-z]*\).*/\1/p' "$cfg")"
     inv="${inv:-AckedStateSurvivesRestart}"
-    if grep -q "Invariant $inv is violated" <<<"$out"; then echo "ok    $name: the check catches the bug this fix prevents ($inv)"; else echo "FAIL  $name: expected $inv to be violated"; echo "$out" | tail -40; status=1; fi
+    is_prop=0
+    if awk '/^[[:space:]]*PROPERTIES([[:space:]]|$)/{p=1} /^[[:space:]]*(INVARIANTS?|CONSTANTS?|SPECIFICATION|INIT|NEXT|SYMMETRY|CONSTRAINT|VIEW|CHECK_DEADLOCK)\b/{if (!/^[[:space:]]*PROPERTIES/) p=0} p' "$cfg" | grep -qw "$inv"; then
+      is_prop=1
+    fi
+    if [ "$is_prop" -eq 1 ]; then
+      if grep -q "Temporal properties were violated" <<<"$out"; then echo "ok    $name: the check catches the bug this fix prevents ($inv)"; else echo "FAIL  $name: expected temporal property $inv to be violated"; echo "$out" | tail -40; status=1; fi
+    elif grep -q "Invariant $inv is violated" <<<"$out"; then
+      echo "ok    $name: the check catches the bug this fix prevents ($inv)"
+    else
+      echo "FAIL  $name: expected $inv to be violated"; echo "$out" | tail -40; status=1
+    fi
   fi
 done
 exit $status
