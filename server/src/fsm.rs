@@ -2604,6 +2604,113 @@ pub fn group_commit_step(state: SyncState, event: SyncEvent) -> (SyncState, Sync
     }
 }
 
+/// Writers waiting on a volume's shared sync, and the one elected to run the next sync (#557,
+/// #601). `waiting` holds `(seq, id)`; an elected writer has been taken out of `waiting` and
+/// woken, and runs the next sync unless its own write turns out durable first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaiterSet {
+    pub waiting: Vec<(u64, u64)>,
+    pub elected: Option<u64>,
+}
+
+/// What `group_commit_step` answered a waiter's `Request`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollOutcome {
+    Durable,
+    Failed,
+    StartSync,
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaiterEvent {
+    /// The shared sync finished (`SyncAction::WakeWaiters`); `synced` and `poisoned` are the
+    /// sync state after it.
+    SyncFinished { synced: u64, poisoned: bool },
+    /// Waiter `id` (write `seq`) polled and got `outcome`; `syncing` and `poisoned` are the
+    /// sync state after its `Request`.
+    Polled { id: u64, seq: u64, outcome: PollOutcome, syncing: bool, poisoned: bool },
+    /// Waiter `id` was dropped before it was answered.
+    Cancelled { id: u64, syncing: bool, poisoned: bool },
+}
+
+/// The new waiter set, and the waiters to wake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaiterPlan {
+    pub waiters: WaiterSet,
+    pub wake: Vec<u64>,
+}
+
+/// Takes the oldest waiting writer (smallest `(seq, id)`) out of `waiting`, elects it and wakes it.
+fn elect_next(w: &mut WaiterSet, wake: &mut Vec<u64>) {
+    if let Some(idx) = w.waiting.iter().enumerate().min_by_key(|(_, k)| **k).map(|(i, _)| i) {
+        let (_, id) = w.waiting.swap_remove(idx);
+        w.elected = Some(id);
+        wake.push(id);
+    }
+}
+
+/// Who is woken and who runs the next shared sync (#601). Pure: `volume.rs` keeps the wakers and
+/// carries out the plan under the sync lock.
+/// - A finished sync wakes every waiter it covered and elects the oldest of the rest; a poisoned
+///   volume wakes everyone and elects no one (they all get `Failed`).
+/// - An elected writer whose own write turned out durable hands the turn to the next waiter, unless
+///   a sync is running (it will wake them) or the volume is poisoned.
+/// - A dropped elected writer hands the turn on the same way, so no waiter is stranded.
+pub fn waiter_step(set: &WaiterSet, event: WaiterEvent) -> WaiterPlan {
+    let mut w = set.clone();
+    let mut wake = Vec::new();
+    match event {
+        WaiterEvent::SyncFinished { poisoned: true, .. } => {
+            w.elected = None;
+            wake.extend(w.waiting.drain(..).map(|(_, id)| id));
+        }
+        WaiterEvent::SyncFinished { synced, poisoned: false } => {
+            w.waiting.retain(|&(seq, id)| {
+                if seq <= synced {
+                    wake.push(id);
+                    false
+                } else {
+                    true
+                }
+            });
+            w.elected = None;
+            elect_next(&mut w, &mut wake);
+        }
+        WaiterEvent::Polled { id, seq, outcome, syncing, poisoned } => {
+            let was_elected = w.elected == Some(id);
+            if was_elected {
+                w.elected = None;
+            }
+            match outcome {
+                PollOutcome::Wait => {
+                    if !w.waiting.iter().any(|&(_, i)| i == id) {
+                        w.waiting.push((seq, id));
+                    }
+                }
+                PollOutcome::Durable => {
+                    w.waiting.retain(|&(_, i)| i != id);
+                    if was_elected && !syncing && !poisoned {
+                        elect_next(&mut w, &mut wake);
+                    }
+                }
+                PollOutcome::Failed | PollOutcome::StartSync => w.waiting.retain(|&(_, i)| i != id),
+            }
+        }
+        WaiterEvent::Cancelled { id, syncing, poisoned } => {
+            w.waiting.retain(|&(_, i)| i != id);
+            if w.elected == Some(id) {
+                w.elected = None;
+                if !syncing && !poisoned {
+                    elect_next(&mut w, &mut wake);
+                }
+            }
+        }
+    }
+    WaiterPlan { waiters: w, wake }
+}
+
+
 #[cfg(test)]
 mod durability_tests {
     use super::*;
@@ -2713,5 +2820,98 @@ mod durability_tests {
         assert_eq!(group_commit_step(s, SyncEvent::Request { seq: 1 }).1, SyncAction::Durable, "what was durable stays durable");
         assert_eq!(group_commit_step(s, SyncEvent::Check { seq: 3 }).1, SyncAction::Failed, "Strict: same rule");
         assert_eq!(group_commit_step(s, SyncEvent::SyncFailed), (s, SyncAction::None), "poisoned once");
+    }
+
+    fn waiter_sets() -> Vec<WaiterSet> {
+        // Writer 1 is "self" in the events below; 3 and 4 are other waiters; 2 is another elected writer.
+        let waiting_options: [&[(u64, u64)]; 4] = [&[], &[(5, 3)], &[(5, 3), (9, 4)], &[(5, 1), (9, 4)]];
+        let mut out = Vec::new();
+        for waiting in waiting_options {
+            for elected in [None, Some(1), Some(2)] {
+                if elected.is_some_and(|e| waiting.iter().any(|&(_, i)| i == e)) {
+                    continue; // an elected writer is never also waiting
+                }
+                out.push(WaiterSet { waiting: waiting.to_vec(), elected });
+            }
+        }
+        out
+    }
+
+    fn waiter_events() -> Vec<WaiterEvent> {
+        let mut out = Vec::new();
+        for poisoned in [false, true] {
+            for synced in [0u64, 5, 9] {
+                out.push(WaiterEvent::SyncFinished { synced, poisoned });
+            }
+            for syncing in [false, true] {
+                for outcome in [PollOutcome::Durable, PollOutcome::Failed, PollOutcome::StartSync, PollOutcome::Wait] {
+                    out.push(WaiterEvent::Polled { id: 1, seq: 5, outcome, syncing, poisoned });
+                }
+                for id in [1, 2, 3] {
+                    out.push(WaiterEvent::Cancelled { id, syncing, poisoned });
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn waiter_election_every_pair_is_decided() {
+        for set in waiter_sets() {
+            for ev in waiter_events() {
+                let plan = waiter_step(&set, ev);
+                let w = &plan.waiters;
+                let ctx = format!("{:?} + {:?} -> {:?}", set, ev, plan);
+                // At most one elected, never also waiting, and woken at most once.
+                if let Some(e) = w.elected {
+                    assert!(!w.waiting.iter().any(|&(_, i)| i == e), "elected is waiting: {}", ctx);
+                    assert!(plan.wake.contains(&e) || set.elected == Some(e), "a new elected writer is woken: {}", ctx);
+                }
+                let mut woken = plan.wake.clone();
+                woken.sort();
+                woken.dedup();
+                assert_eq!(woken.len(), plan.wake.len(), "a waiter woken twice: {}", ctx);
+                // Only waiting writers are woken, and a woken writer leaves `waiting`.
+                for id in &plan.wake {
+                    assert!(set.waiting.iter().any(|&(_, i)| i == *id), "woke a writer that was not waiting: {}", ctx);
+                    assert!(!w.waiting.iter().any(|&(_, i)| i == *id), "a woken writer is still waiting: {}", ctx);
+                }
+                match ev {
+                    WaiterEvent::SyncFinished { poisoned: true, .. } => {
+                        assert!(w.waiting.is_empty() && w.elected.is_none(), "poison wakes everyone: {}", ctx);
+                    }
+                    WaiterEvent::SyncFinished { synced, poisoned: false } => {
+                        assert!(w.waiting.iter().all(|&(seq, _)| seq > synced), "a covered waiter left waiting: {}", ctx);
+                        assert!(w.waiting.is_empty() || w.elected.is_some(), "waiters left with nobody elected: {}", ctx);
+                        let covered = set.waiting.iter().filter(|&&(seq, _)| seq <= synced).count();
+                        assert!(plan.wake.len() <= covered + 1, "woke more than the covered waiters and one syncer: {}", ctx);
+                    }
+                    WaiterEvent::Polled { id, outcome, syncing, poisoned, .. } => {
+                        assert_ne!(w.elected, Some(id), "a writer that polled is no longer elected: {}", ctx);
+                        let waits = w.waiting.iter().any(|&(_, i)| i == id);
+                        assert_eq!(waits, outcome == PollOutcome::Wait, "{}", ctx);
+                        if set.elected == Some(id) && outcome == PollOutcome::Durable && !syncing && !poisoned {
+                            assert!(w.waiting.is_empty() || w.elected.is_some(), "an answered elected writer stranded the rest: {}", ctx);
+                        }
+                    }
+                    WaiterEvent::Cancelled { id, syncing, poisoned } => {
+                        assert!(!w.waiting.iter().any(|&(_, i)| i == id) && w.elected != Some(id), "{}", ctx);
+                        if set.elected == Some(id) && !syncing && !poisoned {
+                            assert!(w.waiting.is_empty() || w.elected.is_some(), "a dropped elected writer stranded the rest: {}", ctx);
+                        } else {
+                            assert!(plan.wake.is_empty(), "a cancel that hands nothing on wakes nobody: {}", ctx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waiter_election_wakes_only_covered_and_the_oldest_next() {
+        let set = WaiterSet { waiting: vec![(9, 4), (5, 3), (7, 5)], elected: None };
+        let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced: 5, poisoned: false });
+        assert_eq!(plan.wake, vec![3, 5]);
+        assert_eq!(plan.waiters, WaiterSet { waiting: vec![(9, 4)], elected: Some(5) });
     }
 }
