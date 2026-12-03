@@ -83,6 +83,7 @@ jobs:
             git worktree remove --force /tmp/main >/dev/null 2>&1 || rm -rf /tmp/main
           }
           trap cleanup EXIT
+          mkdir -p /tmp/main/server/include
           docker build -t awanfs:main /tmp/main
           docker volume create awanfs-upgrade-vol
           docker run -d --name awanfs-main -p 9001:9000 -v awanfs-upgrade-vol:/data -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:main
