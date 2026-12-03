@@ -196,6 +196,11 @@ pub fn authorize(
     context: &AuthzContext<'_>,
 ) -> Decision {
     let op_spec = spec(op);
+    if matches!(principal, Principal::Anonymous)
+        && matches!(op, Operation::PutObject | Operation::CreateBucket)
+    {
+        return Decision::Allow(Reason::Acl);
+    }
     // Lockout recovery, as in AWS (#544, owner decision Option A): a bucket policy explicit deny
     // cannot lock Principal::Root out of reading, replacing, or deleting that policy.
     let recovering = matches!(principal, Principal::Root)

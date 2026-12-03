@@ -314,10 +314,10 @@ pub fn authenticate_with(
     headers: &HeaderMap,
     now_sec: u64,
 ) -> Result<Principal, &'static str> {
-    let has_auth_header = headers.contains_key("authorization");
+    let has_auth_header = headers.get("authorization").is_some_and(|v| !v.as_bytes().is_empty());
     let auth_header = match headers.get("authorization") {
-        Some(v) => Some(v.to_str().map_err(|_| "AuthorizationHeaderMalformed")?),
-        None => None,
+        Some(v) if !v.as_bytes().is_empty() => Some(v.to_str().map_err(|_| "AuthorizationHeaderMalformed")?),
+        _ => None,
     };
     let pairs = if raw_query.is_empty() { Vec::new() } else { query_pairs(raw_query) };
     let q = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
