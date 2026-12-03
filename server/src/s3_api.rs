@@ -4105,11 +4105,9 @@ impl S3ServiceState {
         }
     }
 
-    /// Sector-rounded needle length hint from key and logical payload size (#643).
-    fn needle_len_hint(key_len: usize, logical_size: usize) -> Option<usize> {
-        let raw = 64usize.checked_add(key_len)?.checked_add(logical_size)?;
-        let sector = crate::direct_io::SECTOR_SIZE;
-        Some(raw.div_ceil(sector) * sector)
+    /// Negative control (#643): pass no length hint (first-sector path).
+    fn needle_len_hint(_key_len: usize, _logical_size: usize) -> Option<usize> {
+        None
     }
 
     /// Reads and verifies a payload. An error means the bytes could not be read or failed
