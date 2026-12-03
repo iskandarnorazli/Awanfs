@@ -1750,11 +1750,30 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// needle is padded to whole sectors, so its first sector is always in the file; the header,
     /// key, attributes and a small payload are usually all in it (#612).
     fn read_first_sector(&self, offset: u64) -> Result<(NeedleHeader, Vec<u8>), VolumeError> {
-        let mut first = vec![0u8; SECTOR_SIZE];
-        self.read_needle_part(offset, offset, &mut first)?;
+        self.read_needle_prefix(offset, SECTOR_SIZE)
+    }
+
+    /// Reads `bytes` (at least one sector) from `offset` and decodes the 64-byte needle header.
+    fn read_needle_prefix(&self, offset: u64, bytes: usize) -> Result<(NeedleHeader, Vec<u8>), VolumeError> {
+        let mut buf = vec![0u8; bytes];
+        self.read_needle_part(offset, offset, &mut buf)?;
         let mut hdr_bytes = [0u8; 64];
-        hdr_bytes.copy_from_slice(&first[..64]);
-        Ok((NeedleHeader::decode(&hdr_bytes)?, first))
+        hdr_bytes.copy_from_slice(&buf[..64]);
+        Ok((NeedleHeader::decode(&hdr_bytes)?, buf))
+    }
+
+    /// Reads the hinted needle length in one positioned read (#643), falling back to the first
+    /// sector if a larger-than-actual hint runs past EOF.
+    fn read_needle_with_hint(&self, offset: u64, hint_bytes: Option<usize>) -> Result<(NeedleHeader, Vec<u8>), VolumeError> {
+        const MAX_HINT_BYTES: usize = 8 * 1024 * 1024;
+        let want = hint_bytes
+            .map(|n| n.clamp(SECTOR_SIZE, MAX_HINT_BYTES).div_ceil(SECTOR_SIZE) * SECTOR_SIZE)
+            .unwrap_or(SECTOR_SIZE);
+        match self.read_needle_prefix(offset, want) {
+            Ok(res) => Ok(res),
+            Err(VolumeError::TornNeedleAtOffset(_)) if want > SECTOR_SIZE => self.read_first_sector(offset),
+            Err(e) => Err(e),
+        }
     }
 
     /// `len` bytes from `start` in the needle at `offset`: the part inside `first` (its first
@@ -2196,13 +2215,24 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         Ok(payload)
     }
 
-    /// Reads a needle payload from the mapping and verifies `bucket_id` and `payload_crc32c`
-    /// stored in its 64-byte CRC-protected header (#323, Decision 7A).
+    /// Reads a needle payload with positioned reads and verifies `bucket_id` and `payload_crc32c`
+    /// stored in its 64-byte CRC-protected header (#323, Decision 7A, #612).
     pub fn read_needle_bytes_verified(&self, bucket_id: u32, offset: u64) -> Result<Bytes, VolumeError> {
-        self.read_needle_bytes_checked(bucket_id, None, offset)
+        self.read_needle_bytes_checked(bucket_id, None, offset, None)
     }
 
-    /// Reads a needle payload from the mapping and verifies `bucket_id`, `key_hash`, and
+    /// Like `read_needle_bytes_verified`, using `hint_bytes` to read the whole needle in one
+    /// positioned read when known (#643).
+    pub fn read_needle_bytes_verified_with_hint(
+        &self,
+        bucket_id: u32,
+        offset: u64,
+        hint_bytes: Option<usize>,
+    ) -> Result<Bytes, VolumeError> {
+        self.read_needle_bytes_checked(bucket_id, None, offset, hint_bytes)
+    }
+
+    /// Reads a needle payload with positioned reads and verifies `bucket_id`, `key_hash`, and
     /// `payload_crc32c` against its CRC-protected header (#203).
     pub fn read_needle_bytes_for_key(
         &self,
@@ -2210,7 +2240,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         key_hash: u64,
         offset: u64,
     ) -> Result<Bytes, VolumeError> {
-        self.read_needle_bytes_checked(bucket_id, Some(key_hash), offset)
+        self.read_needle_bytes_checked(bucket_id, Some(key_hash), offset, None)
     }
 
     fn read_needle_bytes_checked(
@@ -2218,8 +2248,9 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         bucket_id: u32,
         expected_key_hash: Option<u64>,
         offset: u64,
+        hint_bytes: Option<usize>,
     ) -> Result<Bytes, VolumeError> {
-        let (header, payload) = self.needle_header_and_payload_unverified(offset)?;
+        let (header, payload) = self.needle_header_and_payload_unverified_with_hint(offset, hint_bytes)?;
         if header.bucket_id != bucket_id as u16 {
             return Err(VolumeError::CorruptIndex);
         }
@@ -2333,13 +2364,35 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// manifests and attribute updates this way; larger payloads stream (`copy_payload`,
     /// `large_payload_body`).
     pub fn needle_header_and_payload_unverified(&self, offset: u64) -> Result<(NeedleHeader, Bytes), VolumeError> {
-        let (header, first) = self.read_first_sector(offset)?;
-        let (start, len) = (header.payload_start(), header.payload_size as usize);
-        if start + len <= first.len() {
-            // A copy of its own: a slice would keep the whole sector alive in the payload cache.
-            return Ok((header, Bytes::copy_from_slice(&first[start..start + len])));
+        self.needle_header_and_payload_unverified_with_hint(offset, None)
+    }
+
+    /// Like `needle_header_and_payload_unverified`, reading `hint_bytes` (rounded to sectors) in
+    /// one positioned read when given (#643). If the payload extends beyond the hinted read, the
+    /// remainder is read with `read_needle_range`; a wrong hint never returns wrong bytes.
+    pub fn needle_header_and_payload_unverified_with_hint(
+        &self,
+        offset: u64,
+        hint_bytes: Option<usize>,
+    ) -> Result<(NeedleHeader, Bytes), VolumeError> {
+        let (header, buf) = self.read_needle_with_hint(offset, hint_bytes)?;
+        let start = header.payload_start();
+        let len = usize::try_from(header.payload_size).map_err(|_| VolumeError::CorruptIndex)?;
+        let end = start.checked_add(len).ok_or(VolumeError::CorruptIndex)?;
+        if end <= buf.len() {
+            if len == 0 {
+                return Ok((header, Bytes::new()));
+            }
+            // Copy small payloads so the payload cache never retains a full sector for a tiny
+            // object; slice larger buffers in place when padding is at most 1/16 of the payload.
+            let payload = if buf.len() - len <= len / 16 {
+                Bytes::from(buf).slice(start..end)
+            } else {
+                Bytes::copy_from_slice(&buf[start..end])
+            };
+            return Ok((header, payload));
         }
-        let payload = self.read_needle_range(offset, &first, start, len)?;
+        let payload = self.read_needle_range(offset, &buf, start, len)?;
         Ok((header, Bytes::from(payload)))
     }
 
