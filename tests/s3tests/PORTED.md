@@ -84,3 +84,18 @@ A missing or unreadable `x-amz-date` gets 400 `AuthorizationHeaderMalformed`. Th
 | `test_s3::test_object_raw_get_x_amz_expires_out_max_range` | Suite expects 403 AccessDenied for `X-Amz-Expires` above 7 days; owner decision ([#122](https://github.com/iskandarnorazli/Awanfs/issues/122#issuecomment-7216749965) option 3A-ii) returns 400 `AuthorizationQueryParametersError` | `server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port` |
 | `test_s3::test_object_raw_get_x_amz_expires_out_positive_range` | Suite expects 403 AccessDenied for negative `X-Amz-Expires`; owner decision ([#122](https://github.com/iskandarnorazli/Awanfs/issues/122#issuecomment-7216749965) option 3A-ii) returns 400 `AuthorizationQueryParametersError` | `server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port` |
 | `test_s3::test_object_raw_put_authenticated_expired` | Suite expects 403 AccessDenied for `X-Amz-Expires=-1`; owner decision ([#122](https://github.com/iskandarnorazli/Awanfs/issues/122#issuecomment-7216749965) option 3A-ii) returns 400 `AuthorizationQueryParametersError` | `server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port` |
+
+
+## Authorization header hooks and tagging policy (#644)
+
+The suite's four `bad_authorization_{empty,none}` tests register a `before-call` hook in botocore, which runs before signing, so the request reaches the server with a valid signature. The tagging policy test registers `x-amz-tagging` on `client` while calling `put_object` with `alt_client`, so the request arrives untagged. These ports send the intended requests directly (owner decision, [#644](https://github.com/iskandarnorazli/Awanfs/issues/644#issuecomment-7381121242)).
+
+For `Authorization: ""` (`*_bad_authorization_empty`), AwanFS rejects the present-but-malformed header in `authenticate_with` with 400 `AuthorizationHeaderMalformed` (matching `sigv2_ports_test.rs`); the suite expected 403 against RGW. Omitting `Authorization` (`*_bad_authorization_none`) reaches authorization as `Principal::Anonymous` and gets 403 `AccessDenied`.
+
+| suite test | why ported | AwanFS test |
+|---|---|---|
+| `test_headers::test_object_create_bad_authorization_empty` | botocore signs after `before-call` hook; sends `Authorization: ""` directly (400 `AuthorizationHeaderMalformed`; the suite expects 403) | `server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_empty` |
+| `test_headers::test_object_create_bad_authorization_none` | botocore signs after `before-call` hook; sends no `Authorization` header directly (403 `AccessDenied`) | `server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_none` |
+| `test_headers::test_bucket_create_bad_authorization_empty` | botocore signs after `before-call` hook; sends `Authorization: ""` directly (400 `AuthorizationHeaderMalformed`; the suite expects 403) | `server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_empty` |
+| `test_headers::test_bucket_create_bad_authorization_none` | botocore signs after `before-call` hook; sends no `Authorization` header directly (403 `AccessDenied`) | `server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_none` |
+| `test_s3::test_bucket_policy_put_obj_request_obj_tag` | suite registers `x-amz-tagging` hook on `client` while sending PUT with `alt_client`; port tests `alt` untagged (403 `AccessDenied`), wrong tag (403 `AccessDenied`), and `security=public` (200) | `server/tests/s3tests_ports_test.rs::test_bucket_policy_put_obj_request_obj_tag` |

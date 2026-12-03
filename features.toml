@@ -121,10 +121,20 @@ server_tests = [
   "server/tests/parser_robustness_test.rs::parse_s3_target_leading_slash_key_fuzz_regression",
   "server/tests/parser_robustness_test.rs::parse_s3_target_vhost_slash_in_host_does_not_yield_slash_bucket",
   "server/tests/operation_table_test.rs::unknown_subresources_answer_501_and_store_nothing",
+  "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_empty",
+  "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_none",
+  "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_empty",
+  "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_none",
 ]
 moved = [
   { test = "test_headers::test_object_create_bad_contentlength_none", to = "request-headers-unsendable", decision = "https://github.com/iskandarnorazli/Awanfs/issues/160#issuecomment-6998463532" },
 ]
+
+[feature.ported]
+"test_headers::test_object_create_bad_authorization_empty" = "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_empty"
+"test_headers::test_object_create_bad_authorization_none" = "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_none"
+"test_headers::test_bucket_create_bad_authorization_empty" = "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_empty"
+"test_headers::test_bucket_create_bad_authorization_none" = "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_none"
 
 [[feature]]
 id = "rgw-only"
@@ -684,13 +694,15 @@ server_tests = [
   "server/tests/tagging_test.rs::test_multipart_upload_tagging",
   "server/tests/tagging_test.rs::test_get_object_tagging_sorted_by_key",
   "server/tests/tagging_test.rs::test_bucket_tagging_put_get_delete_and_404_when_unset",
+  "server/tests/s3tests_ports_test.rs::test_bucket_policy_put_obj_request_obj_tag",
 ]
 drive = ["tagging"]
 fuzz = ["tagging_xml"]
 
-# Its other ceph tests pass; these fail only because each each calls PutBucketPolicy first (owner, 2026-11-21).
-[feature.waits_on]
-"test_s3::test_bucket_policy_put_obj_request_obj_tag" = "policy"
+# Ported in #644 because the upstream suite registers the x-amz-tagging hook on client
+# while sending PutObject with alt_client.
+[feature.ported]
+"test_s3::test_bucket_policy_put_obj_request_obj_tag" = "server/tests/s3tests_ports_test.rs::test_bucket_policy_put_obj_request_obj_tag"
 
 [[feature]]
 id = "policy"
