@@ -15,6 +15,7 @@ name = "awanfs"
 path = "src/main.rs"
 
 [dependencies]
+time = "=0.1.43"
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
