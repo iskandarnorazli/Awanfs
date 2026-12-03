@@ -3,11 +3,18 @@
 
 use proptest::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use s3_server::ffi_bridge::AwanStorageEngine;
 use s3_server::s3_api::{compute_md5, md5_to_etag_hex};
 
-static INJECT_RANGE_OFF_BY_ONE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Per thread (#620): a test that injects the fault must not change other tests' results.
+    /// proptest runs a test's cases on that test's own thread.
+    static INJECT_RANGE_OFF_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn set_range_fault(on: bool) {
+    INJECT_RANGE_OFF_BY_ONE.with(|f| f.set(on));
+}
 
 /// Helper: calculates RFC 9110 range slice on a payload
 fn calculate_range_slice(payload: &[u8], start: usize, end: usize) -> Option<&[u8]> {
@@ -17,7 +24,7 @@ fn calculate_range_slice(payload: &[u8], start: usize, end: usize) -> Option<&[u
     }
     let actual_end = std::cmp::min(end, size - 1);
 
-    if INJECT_RANGE_OFF_BY_ONE.load(Ordering::Relaxed) {
+    if INJECT_RANGE_OFF_BY_ONE.with(|f| f.get()) {
         // Off-by-one fault injection for negative control:
         if actual_end + 2 <= size {
             return Some(&payload[start..actual_end + 2]);
@@ -122,11 +129,32 @@ proptest! {
 
 #[test]
 fn test_negative_control_range_shrink_on_fault() {
-    INJECT_RANGE_OFF_BY_ONE.store(true, Ordering::Relaxed);
+    set_range_fault(true);
     let payload = vec![0x42u8; 10];
     let computed = calculate_range_slice(&payload, 0, 5);
-    INJECT_RANGE_OFF_BY_ONE.store(false, Ordering::Relaxed);
+    set_range_fault(false);
 
     // Negative control: off-by-one injection must produce mismatch with standard slice
     assert_ne!(computed.unwrap(), &payload[0..=5], "Injected off-by-one must cause slice mismatch");
+}
+
+/// #620: turning the fault injection on in one test must not change what another test running
+/// in parallel computes.
+#[test]
+fn fault_injection_on_one_thread_does_not_reach_another() {
+    let on = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let checked = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (on2, checked2) = (std::sync::Arc::clone(&on), std::sync::Arc::clone(&checked));
+    let injector = std::thread::spawn(move || {
+        set_range_fault(true);
+        on2.wait();
+        checked2.wait();
+        set_range_fault(false);
+    });
+    on.wait();
+    let payload: Vec<u8> = (0..100u8).collect();
+    let got = calculate_range_slice(&payload, 10, 19).map(|s| s.to_vec());
+    checked.wait();
+    injector.join().unwrap();
+    assert_eq!(got.as_deref(), Some(&payload[10..=19]), "another thread's fault injection changed this result");
 }

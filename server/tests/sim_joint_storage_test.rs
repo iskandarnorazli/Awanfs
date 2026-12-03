@@ -714,3 +714,36 @@ fn joint_guided_80_20_determinism_and_novelty_beats_pure_unguided() {
         unguided_fp_count
     );
 }
+
+#[test]
+fn regression_issue_604_seeded_prefix_fuzz_crash() {
+    // 30-byte unguided reproducer from crash-541aff1d9b6d2bb69a9af6c6a3e2f76c1d11ce83 (#604):
+    // hex: ffffffffffcb4f58635cffffcfcfcfcfcfcfcfcfcfcfcfcf2bcbffffff65
+    let input: [u8; 30] = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xcb, 0x4f, 0x58, 0x63, 0x5c,
+        0xff, 0xff, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf,
+        0xcf, 0xcf, 0xcf, 0xcf, 0x2b, 0xcb, 0xff, 0xff, 0xff, 0x65,
+    ];
+    s3_server::sim_joint::run_joint_fuzz_input_routed(&input, None)
+        .expect("crash-541aff1d9b6d2bb69a9af6c6a3e2f76c1d11ce83 must not diverge");
+}
+
+#[test]
+fn regression_nightly_seed_882_trailing_gap_replay_from() {
+    // Exact 11-op shrunk sequence from nightly seed 882 (run 46923949810, span=65536).
+    let ops = [
+        JointOp::Put { key: 68, len: 4096, fill: 4597634901059258954 },
+        JointOp::Fault { file: JointFileKind::Segment, op: SimOp::SetLen, fault: SimFault::Eio },
+        JointOp::Fault { file: JointFileKind::Data, op: SimOp::SetLen, fault: SimFault::Eio },
+        JointOp::FlushMeta,
+        JointOp::Put { key: 51, len: 1559, fill: 1190536136407870532 },
+        JointOp::FlushMeta,
+        JointOp::Crash { mode: CrashMode::SeededPrefix },
+        JointOp::Fault { file: JointFileKind::Journal, op: SimOp::SetLen, fault: SimFault::NoSpace },
+        JointOp::Put { key: 58, len: 2519, fill: 5328766351334908543 },
+        JointOp::FlushMeta,
+        JointOp::Crash { mode: CrashMode::DropUnsynced },
+    ];
+    run_joint_ops(882, 65536, &ops, None)
+        .expect("shrunk nightly seed 882 must not diverge");
+}

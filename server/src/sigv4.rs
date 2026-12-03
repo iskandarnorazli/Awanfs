@@ -40,8 +40,15 @@ pub fn set_fault_tamper_sigv4(tamper: bool) {
     FAULT_TAMPER_SIGV4.store(tamper, Ordering::SeqCst);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// (secret key, date, region, service). `Debug` never prints the secret (#501).
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey(String, String, String, String);
+
+impl std::fmt::Debug for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CacheKey").field(&"<redacted>").field(&self.1).field(&self.2).field(&self.3).finish()
+    }
+}
 
 trait CacheKeyRef {
     fn parts(&self) -> (&str, &str, &str, &str);

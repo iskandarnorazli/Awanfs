@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::CONTENT_TYPE;
 use hyper::{Response, StatusCode};
@@ -93,5 +94,5 @@ pub async fn list_buckets(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }

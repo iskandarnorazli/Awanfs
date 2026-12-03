@@ -5,12 +5,16 @@
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper::service::service_fn;
+use hyper::body::Body as _;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use hyper_util::server::graceful::GracefulShutdown;
@@ -66,6 +70,201 @@ pub fn accept_backoff(prev: Option<Duration>, err: &io::Error) -> Duration {
     match prev {
         Some(d) if !d.is_zero() => d.saturating_mul(2).min(MAX_ACCEPT_BACKOFF),
         _ => INITIAL_ACCEPT_BACKOFF,
+    }
+}
+
+/// When an idle connection closes (#499): `None` while a request is in flight or bytes moved
+/// within `idle`; otherwise the instant to check again, or `Some(now)` to close now. Pure, so the
+/// rule is tested without sockets.
+pub fn idle_close_at(
+    in_flight: usize,
+    last_io: tokio::time::Instant,
+    now: tokio::time::Instant,
+    idle: Duration,
+) -> IdleCheck {
+    if in_flight > 0 {
+        return IdleCheck::Busy;
+    }
+    let deadline = last_io + idle;
+    if deadline <= now {
+        IdleCheck::Close
+    } else {
+        IdleCheck::WaitUntil(deadline)
+    }
+}
+
+/// The answer of [`idle_close_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleCheck {
+    /// A request is in flight: the connection is not idle.
+    Busy,
+    /// No request and no byte for the idle timeout: close the connection.
+    Close,
+    /// Not idle long enough yet: check again at this instant.
+    WaitUntil(tokio::time::Instant),
+}
+
+/// Requests in flight on one connection, counted by its service (#499).
+#[derive(Debug, Default)]
+pub struct ConnActivity {
+    in_flight: AtomicUsize,
+}
+
+impl ConnActivity {
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn begin(self: &Arc<Self>) -> InFlight {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlight(Arc::clone(self))
+    }
+}
+
+/// One request in flight; released when its response body is finished or dropped, so a response
+/// that streams slowly (waiting on the read budget, say) never counts as idle.
+struct InFlight(Arc<ConnActivity>);
+
+/// A response body that holds its request's [`InFlight`] until the body ends (#499).
+struct InFlightBody {
+    inner: crate::s3_api::ResponseBody,
+    _in_flight: InFlight,
+}
+
+impl hyper::body::Body for InFlightBody {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A client socket that reads as closed once the connection has had no request in flight and
+/// no byte read or written for `idle` (#499). HTTP/1.1 keep-alive and HTTP/2 connections both
+/// end this way, so an idle client never holds a `--max-connections` slot or a file descriptor
+/// past the idle timeout.
+pub struct IdleIo<T> {
+    inner: T,
+    activity: Arc<ConnActivity>,
+    idle: Duration,
+    last_io: tokio::time::Instant,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    closed: bool,
+}
+
+impl<T> IdleIo<T> {
+    pub fn new(inner: T, activity: Arc<ConnActivity>, idle: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            inner,
+            activity,
+            idle,
+            last_io: now,
+            timer: Box::pin(tokio::time::sleep_until(now + idle)),
+            closed: false,
+        }
+    }
+
+    /// Polls the idle timer; true when the connection should read as closed.
+    fn poll_idle(&mut self, cx: &mut Context<'_>) -> bool {
+        loop {
+            if self.timer.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            match idle_close_at(self.activity.in_flight(), self.last_io, now, self.idle) {
+                IdleCheck::Close => return true,
+                IdleCheck::Busy => {
+                    self.last_io = now;
+                    self.timer.as_mut().reset(now + self.idle);
+                }
+                IdleCheck::WaitUntil(at) => self.timer.as_mut().reset(at),
+            }
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if this.closed {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                if buf.filled().len() > before {
+                    this.last_io = tokio::time::Instant::now();
+                }
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                if this.poll_idle(cx) {
+                    this.closed = true;
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        let res = Pin::new(&mut this.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                this.last_io = tokio::time::Instant::now();
+            }
+        }
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        let res = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                this.last_io = tokio::time::Instant::now();
+            }
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -235,10 +434,17 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             let _ = stream.set_nodelay(true);
                             let state_clone = Arc::clone(&state);
                             let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http };
+                            let activity = Arc::new(ConnActivity::default());
+                            let stream = IdleIo::new(stream, Arc::clone(&activity), state.header_idle_timeout());
                             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
                                 req.extensions_mut().insert(conn_info);
-                                handle_s3_request(Arc::clone(&state_clone), req)
+                                let in_flight = activity.begin();
+                                let fut = handle_s3_request(Arc::clone(&state_clone), req);
+                                async move {
+                                    let resp = fut.await?;
+                                    Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
+                                }
                             });
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
@@ -317,6 +523,55 @@ mod tests {
         let _client = client_res.unwrap();
         let _ = stream.set_nodelay(true);
         assert_eq!(stream.nodelay().unwrap(), true);
+    }
+
+    #[test]
+    fn idle_close_at_every_case() {
+        let t0 = tokio::time::Instant::now();
+        let idle = Duration::from_millis(300);
+        // A request in flight is never idle, however long since the last byte.
+        assert_eq!(idle_close_at(1, t0, t0 + Duration::from_secs(3600), idle), IdleCheck::Busy);
+        // No request: close once `idle` has passed since the last byte, not before.
+        assert_eq!(idle_close_at(0, t0, t0 + idle, idle), IdleCheck::Close);
+        assert_eq!(idle_close_at(0, t0, t0 + Duration::from_secs(5), idle), IdleCheck::Close);
+        assert_eq!(
+            idle_close_at(0, t0, t0 + Duration::from_millis(100), idle),
+            IdleCheck::WaitUntil(t0 + idle)
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_io_reads_as_closed_after_the_idle_timeout_and_not_while_busy() {
+        let (client, server) = tokio::io::duplex(64);
+        let activity = Arc::new(ConnActivity::default());
+        let mut io = IdleIo::new(server, Arc::clone(&activity), Duration::from_millis(100));
+        let mut buf = [0u8; 8];
+        use tokio::io::AsyncReadExt;
+
+        // A request in flight: no EOF even after five idle timeouts.
+        let busy = activity.begin();
+        let r = tokio::time::timeout(Duration::from_millis(500), io.read(&mut buf)).await;
+        assert!(r.is_err(), "read must stay pending while a request is in flight");
+        drop(busy);
+
+        // No request: the read ends with EOF once the timeout passes.
+        let n = tokio::time::timeout(Duration::from_secs(5), io.read(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(n, 0);
+        // And stays closed.
+        assert_eq!(io.read(&mut buf).await.unwrap(), 0);
+        drop(client);
+    }
+
+    #[test]
+    fn a_response_body_keeps_its_request_in_flight_until_dropped() {
+        let activity = Arc::new(ConnActivity::default());
+        let body = InFlightBody {
+            inner: crate::s3_api::full_body(bytes::Bytes::from_static(b"x")),
+            _in_flight: activity.begin(),
+        };
+        assert_eq!(activity.in_flight(), 1, "the handler returned, the body has not been sent");
+        drop(body);
+        assert_eq!(activity.in_flight(), 0);
     }
 
     #[test]

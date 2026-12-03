@@ -8,7 +8,7 @@ Split from `awan-lang/awan-storage` on 2026-11-12, with its git history. Measure
 
 ---
 
-## Status (2026-11-13): not production-ready yet
+## Status (2026-12-03): not production-ready yet
 
 Read this before you run it anywhere that matters. Plan of record: the Phase 1-4 milestones and [`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md); decisions in [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12); on-disk format in [`FORMAT.md`](FORMAT.md).
 
@@ -18,7 +18,7 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
 - **Bodies:** a PUT or UploadPart above 4 MiB streams to disk, `aws-chunked` included (#36); bodies above 5 GiB get 400 `EntityTooLarge` before they are read. GETs above 4 MiB and multipart GETs stream via positioned reads outside the volume mapping (#155).
 - **Observability:** request logs with request IDs; OTLP/HTTP traces with `--otlp-endpoint` (#43).
 - **Versioning** per bucket (#31), **Object Lock** (GOVERNANCE/COMPLIANCE retention and legal hold, #120), **Lifecycle** expiration rules (`?lifecycle`, noncurrent versions, delete markers, multipart abort, #118), and opt-in **zstd compression** per bucket in the config file (#51).
-- **Conformance:** the ceph s3-tests suite passes 335 of 886 tests (94 skipped; main at 38660ee, 2026-11-19), checked nightly and on every pull request that changes server code; the tracker is #123. The plan to pass the rest is [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md), and [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md) gives every test its area and owner.
+- **Conformance:** the ceph s3-tests suite: 683 tests are listed in `tests/s3tests/passing.txt` and must keep passing on every pull request that changes server code (count: `grep -vcE '^\s*(#|$)' tests/s3tests/passing.txt`, 2026-12-03); the nightly run tracks the rest; the tracker is #123. The plan to pass the rest is [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md), and [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md) gives every test its area and owner.
 - **Browser form uploads** (POST object, #119): HTML forms and SDK presigned POSTs signed with SigV4, with policy conditions, `success_action_status` and redirects; a file above 4 MiB streams. SigV2-signed forms are refused (AwanFS accepts SigV4 only), so the suite's 36 POST tests run as SigV4 versions in [`server/tests/post_object_suite_test.rs`](server/tests/post_object_suite_test.rs) ([`tests/s3tests/PORTED.md`](tests/s3tests/PORTED.md)).
 - **Access & Authorization:** Bucket policies (`?policy`, `?policyStatus`), bucket and object ACLs (`?acl`, canned ACLs, `x-amz-grant-*`), Object Ownership Controls (`?ownershipControls`, defaulting to `BucketOwnerEnforced` via `--default-bucket-ownership` / `AWANFS_DEFAULT_BUCKET_OWNERSHIP`), Public Access Block (`?publicAccessBlock`), and anonymous access governed by `authorize()` (#122, #151).
 - **Not yet:** replication and erasure coding across nodes (the remaining items are in #123's area issues).
@@ -39,7 +39,7 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
 3. **4096-Byte Sector-Aligned WORM Needle Volume Storage:**
    - Sequential append-only write path eliminating filesystem inode exhaustion.
    - Castagnoli CRC32C checksum verification on every needle header for silent bitrot scrubbing.
-   - A compactor exists (`compaction.rs`) but is not wired into the server and is not yet safe to run (#14).
+   - The compactor (`compaction.rs`) runs in the background on volumes at least 20 % dead, at most `--compaction-rate` (#14, #28).
 
 4. **Staged Parallel Part Files for Multipart Uploads:**
    - Multipart parts stream in parallel to independent file handles under `.staging/<upload-id>/part_<num>.dat`.
@@ -47,7 +47,7 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
    - Parts stay in their staged files; `CompleteMultipartUpload` writes the part list to the volume as a manifest needle, so recovery rebuilds the object. `AbortMultipartUpload` removes the staged files.
 
 5. **Streaming Hardware-Accelerated MD5 & CRC32C Dual Checksum Pipeline:**
-   - `StreamingDigest` computes MD5 and CRC32C in one pass. The PUT path collects the whole body first, so the digest is not yet computed while the body streams in (#36).
+   - `StreamingDigest` computes MD5 and CRC32C in one pass; a streamed PUT computes its MD5 while the body arrives (#36, `test_streaming_put_object_computes_digests_during_ingest`).
    - Automatic CPU runtime detection (SSE4.2, AVX2, ARMv8 CRC) with a 256-entry software Castagnoli lookup table fallback, ensuring 100% bit-identical digests on hypervisors or non-AVX machines.
    - Full `Content-MD5` header verification and composite multipart ETag calculation (`"<md5>-<parts>"`).
 
@@ -141,7 +141,7 @@ AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
 - `--per-bucket-metrics` (or `AWANFS_PER_BUCKET_METRICS=1`) keeps the `awanfs_bucket_*` gauges above 1000 buckets, where they stop by default.
 - `--allow-small-parts` accepts multipart parts under 5 MiB before the last one (off by default; for benchmarks).
 - `--allow-ssec-over-http` (or `AWANFS_ALLOW_SSEC_OVER_HTTP=1`) permits SSE-C customer-provided key headers over plain HTTP, for use behind a TLS-terminating proxy or in plain-HTTP conformance suites. Off by default: SSE-C headers over plain HTTP return `400 InvalidRequest` unless TLS is enabled (`--cert`/`--key`). When enabled, startup prints `SSE-C over plain HTTP: allowed` (#543).
-- `--sse-master-key-file <path>` (or `AWANFS_SSE_MASTER_KEY_FILE=<path>`) loads a 256-bit local master key (64 hex characters or 44-char base64, trimmed) used to wrap per-object SSE-S3 DEKs (`x-amz-server-side-encryption: AES256` and `/?encryption` bucket default encryption). Without it, requests that require SSE-S3 return `501 NotImplemented` (#121). On Unix the file must be mode `600` (`chmod 600 <path>`): the server refuses to start when group or others can read it, as it does for `--sse-kms-keys-file` (#602).
+- `--sse-master-key-file <path>` (or `AWANFS_SSE_MASTER_KEY_FILE=<path>`) loads one or more 256-bit local master keys (one 64-hex or 44-char base64 key per non-empty line, `#` starts a comment; a file of exactly 32 raw bytes is read as a single legacy key; duplicate keys are refused at startup) used to wrap per-object SSE-S3 DEKs (`x-amz-server-side-encryption: AES256` and `/?encryption` bucket default encryption). New writes use the first key and store an 8-byte key fingerprint bound in the wrap AAD (`TAG_SSE` mode 2 version 2, #598). To rotate the master key without downtime, prepend the new key as the first line while keeping the old key below it across a restart (so existing v1 and v2 objects remain readable while new writes use the new key), and remove the old key only after no object still uses it (re-encrypt by copying objects with `CopyObject` before retiring the old key). Without `--sse-master-key-file`, requests that require SSE-S3 return `501 NotImplemented` (#121). On Unix the file must be mode `600` (`chmod 600 <path>`): the server refuses to start when group or others can read it, as it does for `--sse-kms-keys-file` (#602).
 - `--sse-kms-keys-file <path>` (or `AWANFS_SSE_KMS_KEYS_FILE=<path>`) loads named 256-bit local KMS keys from a TOML `[keys]` table (`"key-id" = "<64 hex or 44-char base64>"`) used to wrap per-object SSE-KMS DEKs (`x-amz-server-side-encryption: aws:kms` and `/?encryption` bucket default `aws:kms` encryption). Without it, requests that require SSE-KMS return `501 NotImplemented` (#121).
 - Lifecycle rules are applied by a background sweep every 1/24 of a lifecycle day: hourly by default, so an object can outlive its expiration by up to an hour. A pass costs about 2.8 s of CPU per million objects under a rule (`measurements/2026-11-27-lifecycle-sweep-cost.md`, #486). `--lifecycle-day-seconds <n>` (test use only, default `86400`; the server warns when it is set) shortens the day, and the sweep with it, down to every 500 ms.
 - `--scrub-mib-per-sec <n>` (or `AWANFS_SCRUB_MIB_PER_SEC`, default `10`) caps the background needle scrub read rate in MiB/s; `0` disables the background scrub (#155).
@@ -164,6 +164,7 @@ AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
   policy = '''{"Statement": [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"],
                               "Resource": ["arn:aws:s3:::photos", "arn:aws:s3:::photos/*"]}]}'''
   ```
+  A fuller starter file, with two accounts, a read-only user and a compressed bucket, is [`deploy/awanfs.example.toml`](deploy/awanfs.example.toml); a test loads it with the server's parser.
 - `--allow-anonymous` (or `AWANFS_ALLOW_ANONYMOUS=1`) also accepts unsigned requests, for local tests and benchmarks. Without keys and without that flag the server refuses to start (exit code 2). It is refused together with users in `--config` (also exit code 2): unsigned requests are not checked against any policy, so anyone reaching the port would get more access than the users you restricted (#130).
 - `--profile production` (or `AWANFS_PROFILE=production`) refuses to start, exit code 2, with one line per reason, when:
   - anonymous access is on;
@@ -219,9 +220,7 @@ python benchmarks/run_warp_benchmark.py --sizes 64KiB,1MiB,1GiB,10GiB --concurre
 
 ## 5. Standalone Binary Distribution
 
-Pre-compiled standalone binaries with SHA-256 integrity verification:
-- `dist/awanfs-x86_64-windows.exe` (Windows x86_64 Release Binary)
-- `dist/SHA256SUMS.txt` (SHA-256 Checksum Manifest)
+Release binaries are built by `.github/workflows/release.yml` for each `v*` tag, one per target, each with a `.sha256` file. No release has been published yet. `scripts/build_release_matrix.py` builds the same set locally into `dist/`.
 
 The repository can be copied or shared standalone as a complete, independent Rust project.
 

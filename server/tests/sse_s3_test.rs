@@ -6,9 +6,10 @@ use s3_server::bucket_config::base64_encode;
 use s3_server::iam::ReloadingIam;
 use s3_server::meta_index::{unpack_flags, FLAG_COMPRESSED};
 use s3_server::reactor::{start_s3_reactor_with_config, ReactorConfig};
+use s3_server::attrs::TAG_SSE;
 use s3_server::sse::{
-    parse_bucket_encryption_xml, SseAttr, SseMasterKey, HDR_SSE, HDR_SSE_C_ALGO, HDR_SSE_C_KEY,
-    HDR_SSE_C_KEY_MD5, SSE_S3_ATTR_LEN,
+    authorize_read_sse, decrypt_full, parse_bucket_encryption_xml, SseAttr, SseMasterKey, HDR_SSE,
+    HDR_SSE_C_ALGO, HDR_SSE_C_KEY, HDR_SSE_C_KEY_MD5, SSE_S3_ATTR_LEN,
 };
 use s3_server::{
     compute_sigv4_signature, sha256_hex, start_s3_reactor, AuthConfig, S3ServiceState,
@@ -360,7 +361,9 @@ async fn sse_s3_explicit_and_default_single_part_roundtrip_etag_and_ranges() {
     assert_eq!(rg.headers().get(HDR_SSE).unwrap().to_str().unwrap(), "AES256");
     assert_eq!(rg.bytes().await.unwrap().as_ref(), &big_data[65530..=131080]);
     let delta = st.work.snapshot().since(&snap);
-    assert!(delta.disk_reads <= 4, "streamed SSE-S3 range GET read too many chunks: {}", delta.disk_reads);
+    // At most 4 chunk reads, plus one positioned read of the needle's first sector for its
+    // attributes (#612: the volume is no longer mapped, so that read is counted).
+    assert!(delta.disk_reads <= 5, "streamed SSE-S3 range GET read too many chunks: {}", delta.disk_reads);
 
     // Decision 121-B Option A: never cache plaintext in payload_cache.
     assert_eq!(st.payload_cache.len(), 0);
@@ -869,4 +872,241 @@ fn sse_master_key_file_refused_when_readable_by_others() {
     let a = loaded.wrap_dek_with_nonce(&dek, [7u8; 12]).unwrap();
     let b = expected.wrap_dek_with_nonce(&dek, [7u8; 12]).unwrap();
     assert_eq!(a, b, "key loaded from the file equals the parsed key");
+}
+
+
+/// Writes a master key file at mode 600 on Unix, as the server requires (#602).
+fn write_key_file(path: &std::path::Path, contents: impl AsRef<[u8]>) {
+    std::fs::write(path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sse_s3_master_key_rotation_single_multipart_copy_and_retire() {
+    let dir = temp_dir("rotate_s3");
+    let _g = DirGuard(dir.clone());
+    let k1_raw = [0x17u8; 32];
+    let k2_raw = [0x9Eu8; 32];
+    let hex_k1: String = k1_raw.iter().map(|b| format!("{:02x}", b)).collect();
+    let hex_k2: String = k2_raw.iter().map(|b| format!("{:02x}", b)).collect();
+    let key_path = dir.join("master.keys");
+    let c = reqwest::Client::new();
+
+    let single_data = pseudo_bytes(9_000, 101);
+    let p1 = pseudo_bytes(70_000, 102);
+    let p2 = pseudo_bytes(12_000, 103);
+    let mut mpu_data = p1.clone();
+    mpu_data.extend_from_slice(&p2);
+    let copy_data = pseudo_bytes(5_000, 104);
+    let new_k2_data = pseudo_bytes(4_096, 105);
+
+    // Phase 1: write single, multipart, and copy SSE-S3 objects under K1
+    write_key_file(&key_path, format!("{}\n", hex_k1));
+    {
+        let mk = SseMasterKey::from_file(&key_path).unwrap();
+        let (base, h, st) = spawn_with_master(&dir, Some(mk)).await;
+        st.multipart
+            .enforce_min_part_size
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(c.put(format!("{}/rot-bkt", base)).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            c.put(format!("{}/rot-bkt/single", base))
+                .header(HDR_SSE, "AES256")
+                .body(single_data.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let init = c
+            .post(format!("{}/rot-bkt/mpu?uploads", base))
+            .header(HDR_SSE, "AES256")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init.status(), StatusCode::OK);
+        let uid = extract_tag(&init.text().await.unwrap(), "UploadId").unwrap();
+        let r1 = c
+            .put(format!("{}/rot-bkt/mpu?partNumber=1&uploadId={}", base, uid))
+            .body(p1.clone())
+            .send()
+            .await
+            .unwrap();
+        let et1 = r1.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let r2 = c
+            .put(format!("{}/rot-bkt/mpu?partNumber=2&uploadId={}", base, uid))
+            .body(p2.clone())
+            .send()
+            .await
+            .unwrap();
+        let et2 = r2.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let comp = c
+            .post(format!("{}/rot-bkt/mpu?uploadId={}", base, uid))
+            .body(format!(
+                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+                et1, et2
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(comp.status(), StatusCode::OK);
+
+        assert_eq!(
+            c.put(format!("{}/rot-bkt/src-plain", base))
+                .body(copy_data.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let cp = c
+            .put(format!("{}/rot-bkt/copied", base))
+            .header("x-amz-copy-source", "/rot-bkt/src-plain")
+            .header(HDR_SSE, "AES256")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp.status(), StatusCode::OK);
+        h.shutdown();
+    }
+
+    // Phase 2: restart with K2\n# previous\nK1\n -> all K1 objects read; new PUT uses v2 + key_fp(K2)
+    write_key_file(&key_path, format!("{}\n# retired key\n{}\n", hex_k2, hex_k1));
+    {
+        let mk = SseMasterKey::from_file(&key_path).unwrap();
+        let (base, h, st) = spawn_with_master(&dir, Some(mk)).await;
+
+        for (key, expected) in [
+            ("single", single_data.as_slice()),
+            ("mpu", mpu_data.as_slice()),
+            ("copied", copy_data.as_slice()),
+        ] {
+            let g = c.get(format!("{}/rot-bkt/{}", base, key)).send().await.unwrap();
+            assert_eq!(g.status(), StatusCode::OK, "get {} after K2+K1 restart", key);
+            assert_eq!(g.headers().get(HDR_SSE).unwrap().to_str().unwrap(), "AES256");
+            assert_eq!(g.bytes().await.unwrap().as_ref(), expected);
+        }
+
+        assert_eq!(
+            c.put(format!("{}/rot-bkt/new-k2", base))
+                .header(HDR_SSE, "AES256")
+                .body(new_k2_data.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let b_id = st.engine.read().lookup_bucket("rot-bkt").unwrap();
+        let meta = st.engine.read().get_object(b_id, b"new-k2").unwrap();
+        let view = st
+            .object_view_for(b_id, "new-k2", 0, meta.vol_offset, unpack_flags(meta.bucket_flags))
+            .unwrap();
+        let raw_sse = view.attrs.get(TAG_SSE).expect("TAG_SSE must be stored");
+        assert_eq!(raw_sse.len(), 84, "new write must store 84-byte v2 TAG_SSE");
+        assert_eq!(raw_sse[0], 2, "version byte must be 2");
+        assert_eq!(raw_sse[1], 2, "mode byte must be 2");
+        let want_fp2 = hmac_sha256(&k2_raw, b"awanfs-sse-s3-key-id-v1");
+        assert_eq!(&raw_sse[76..84], &want_fp2[..8]);
+
+        let g_new = c.get(format!("{}/rot-bkt/new-k2", base)).send().await.unwrap();
+        assert_eq!(g_new.status(), StatusCode::OK);
+        assert_eq!(g_new.bytes().await.unwrap().as_ref(), new_k2_data.as_slice());
+        h.shutdown();
+    }
+
+    // Phase 3: restart with K2 alone -> K1 objects fail with 500 and no plaintext; K2 object reads
+    write_key_file(&key_path, format!("{}\n", hex_k2));
+    {
+        let mk = SseMasterKey::from_file(&key_path).unwrap();
+        let (base, h, _st) = spawn_with_master(&dir, Some(mk)).await;
+
+        for (key, forbidden) in [
+            ("single", &single_data[..64]),
+            ("mpu", &mpu_data[..64]),
+            ("copied", &copy_data[..64]),
+        ] {
+            let g = c.get(format!("{}/rot-bkt/{}", base, key)).send().await.unwrap();
+            assert_eq!(g.status(), StatusCode::INTERNAL_SERVER_ERROR, "K1 object {} must fail under K2 only", key);
+            let body = g.bytes().await.unwrap();
+            assert!(!body.windows(forbidden.len()).any(|w| w == forbidden), "plaintext leaked for {}", key);
+        }
+
+        let g_new = c.get(format!("{}/rot-bkt/new-k2", base)).send().await.unwrap();
+        assert_eq!(g_new.status(), StatusCode::OK);
+        assert_eq!(g_new.bytes().await.unwrap().as_ref(), new_k2_data.as_slice());
+        h.shutdown();
+    }
+}
+
+#[test]
+fn sse_s3_v1_76b_fixture_reads_under_multi_key_k2_then_k1() {
+    // Exact 76-byte v1 TAG_SSE record + AWE1 ciphertext produced by unmodified main:
+    // K1 = [0x17; 32], DEK = [0x33; 32], wrap_nonce = [0xAA; 12], nonce_prefix = [1, 2, 3, 4], plaintext = b"hello-v1-key!"
+    const V1_FIXTURE_76B: [u8; 76] = [
+        1, 2, 1, 0, 1, 2, 3, 4, 13, 0, 0, 0, 0, 0, 0, 0, 170, 170, 170, 170, 170, 170, 170, 170,
+        170, 170, 170, 170, 2, 177, 121, 211, 109, 229, 72, 70, 89, 121, 96, 48, 119, 140, 29, 157,
+        213, 226, 25, 46, 127, 8, 74, 235, 153, 126, 252, 117, 200, 172, 9, 202, 252, 193, 178, 0,
+        28, 120, 43, 81, 105, 173, 196, 174, 62, 0, 90, 91,
+    ];
+    const V1_AWE1_CT: [u8; 45] = [
+        65, 87, 69, 49, 13, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 216, 101, 70, 252, 80, 221, 54, 5,
+        34, 100, 49, 249, 126, 44, 39, 165, 124, 241, 49, 133, 46, 155, 102, 176, 148, 240, 17, 166,
+        73,
+    ];
+
+    assert_eq!(SseAttr::plaintext_size_from_raw(&V1_FIXTURE_76B), Some(13));
+    let v1_attr = SseAttr::decode(&V1_FIXTURE_76B).expect("76-byte v1 TAG_SSE fixture must decode");
+    assert_eq!(v1_attr.encode(), V1_FIXTURE_76B);
+
+    let hex_k1: String = [0x17u8; 32].iter().map(|b| format!("{:02x}", b)).collect();
+    let hex_k2: String = [0x9Eu8; 32].iter().map(|b| format!("{:02x}", b)).collect();
+    let ring = SseMasterKey::parse(format!("{}\n{}\n", hex_k2, hex_k1).as_bytes()).unwrap();
+
+    let dek = authorize_read_sse(Some(&v1_attr), None, Some(&ring), None)
+        .expect("v1 fixture must unwrap under K2\\nK1")
+        .expect("DEK present");
+    let plain = decrypt_full(&dek, Some([1, 2, 3, 4]), 0, 13, &V1_AWE1_CT).unwrap();
+    assert_eq!(plain, b"hello-v1-key!");
+
+    let k2_only = SseMasterKey::parse(hex_k2.as_bytes()).unwrap();
+    let err = authorize_read_sse(Some(&v1_attr), None, Some(&k2_only), None).unwrap_err();
+    assert_eq!(err.status, 500);
+}
+
+#[tokio::test]
+async fn sse_master_key_file_cli_multiline_comments_and_duplicate_refused() {
+    let dir = temp_dir("cli_mkey_rot");
+    let _g = DirGuard(dir.clone());
+    let hex_k1: String = [0x17u8; 32].iter().map(|b| format!("{:02x}", b)).collect();
+    let b64_k2 = base64_encode(&[0x9Eu8; 32]);
+
+    let key_path = dir.join("multi.keys");
+    write_key_file(&key_path, format!("# primary\n{}\n\n# legacy\n{}\n", b64_k2, hex_k1));
+    let (_child, _port, lines) = spawn_awanfs_cli(&dir, &["--sse-master-key-file", key_path.to_str().unwrap()]);
+    assert!(
+        lines.iter().any(|l| l.contains("SSE-S3 master key: loaded")),
+        "startup lines: {:?}",
+        lines
+    );
+
+    let dup_path = dir.join("dup.keys");
+    let b64_k1 = base64_encode(&[0x17u8; 32]);
+    write_key_file(&dup_path, format!("{}\n{}\n", hex_k1, b64_k1));
+    let out = Command::new(env!("CARGO_BIN_EXE_awanfs"))
+        .args(["--port", "0", "--listen", "127.0.0.1", "--allow-anonymous", "--data-dir"])
+        .arg(&dir)
+        .args(["--sse-master-key-file"])
+        .arg(&dup_path)
+        .output()
+        .expect("run awanfs with duplicate master keys");
+    assert!(!out.status.success(), "duplicate master keys must refuse startup");
 }

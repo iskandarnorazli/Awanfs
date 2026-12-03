@@ -520,7 +520,7 @@ impl JointHarness {
         }
         let rf = ReplayFrom {
             volume_id: self.active_id,
-            offset: self.active_vm().offset(),
+            offset: self.active_vm().committed_end(),
         };
         let entries: Vec<SegEntry> = self
             .memtable
@@ -668,7 +668,7 @@ impl JointHarness {
         if !self.memtable.is_empty() {
             let rf = ReplayFrom {
                 volume_id: self.active_id,
-                offset: self.active_vm().offset(),
+                offset: self.active_vm().committed_end(),
             };
             let entries: Vec<SegEntry> = self
                 .memtable

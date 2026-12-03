@@ -447,7 +447,9 @@ async fn sse_kms_explicit_default_and_context_roundtrip_opaque_etag_and_ranges()
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(r.bytes().await.unwrap().as_ref(), &big_data[start..=end]);
     let d = st.work.snapshot().since(&snap);
-    assert!(d.disk_reads <= 4, "range GET read too many chunks: {}", d.disk_reads);
+    // At most 4 chunk reads, plus one positioned read of the needle's first sector for its
+    // attributes (#612: the volume is no longer mapped, so that read is counted).
+    assert!(d.disk_reads <= 5, "range GET read too many chunks: {}", d.disk_reads);
     assert_eq!(st.payload_cache.len(), 0, "SSE-KMS plaintext must never enter payload_cache");
 
     h.shutdown();

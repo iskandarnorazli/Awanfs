@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG};
 use hyper::{HeaderMap, Response, StatusCode};
@@ -36,7 +37,7 @@ fn upload_sse_refusal(r: crate::fsm::Refusal, key: &str, req_id: &str) -> Respon
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub async fn list_multipart_uploads(
@@ -168,7 +169,7 @@ pub async fn list_multipart_uploads(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn create_multipart_upload(
@@ -261,7 +262,7 @@ pub async fn create_multipart_upload(
             .header("x-amz-checksum-algorithm", alg.name())
             .header("x-amz-checksum-type", ct.as_str());
     }
-    Ok(resp.body(full_body(Bytes::from(xml))).unwrap())
+    Ok(resp.body(full_body(Bytes::from(xml))).or_500())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,7 +283,7 @@ pub async fn upload_part(
             .status(StatusCode::NOT_FOUND)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     let part_num: u32 = match query_map["partNumber"].parse() {
         Ok(n) => n,
@@ -292,7 +293,7 @@ pub async fn upload_part(
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     };
 
@@ -329,7 +330,7 @@ pub async fn upload_part(
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
         enum PartMsg {
             Data(crate::work::InflightBuf),
@@ -482,7 +483,9 @@ pub async fn upload_part(
                                 match fed {
                                     Ok(()) => {
                                         let mut send_err_ev = None;
-                                        let sender = tx.as_ref().expect("pipeline sender present while filling");
+                                        let Some(sender) = tx.as_ref() else {
+                                            return Ok(internal_error_response(key, "the part pipeline lost its sender while filling"));
+                                        };
                                         for full_buf in ready {
                                             if sender.send(PartMsg::Data(full_buf)).await.is_err() {
                                                 let (ev, fail) = match writer_task.take() {
@@ -598,7 +601,10 @@ pub async fn upload_part(
                             }
                         }
                         drop(recycle_rx.take());
-                        match writer_task.take().expect("part writer task present").await {
+                        let Some(task) = writer_task.take() else {
+                            return Ok(internal_error_response(key, "the part writer task was already joined"));
+                        };
+                        match task.await {
                             Ok(Ok(Some(p))) => {
                                 staged_path = Some(p);
                                 crate::fsm::PartPipelineEvent::Drained
@@ -650,7 +656,7 @@ pub async fn upload_part(
                                 .status(status)
                                 .header(CONTENT_TYPE, "application/xml")
                                 .body(full_body(Bytes::from(s3_error_xml(e, "Error decoding chunked body", key, "req-up-part"))))
-                                .unwrap())
+                                .or_500())
                         }
                         PipelineFailure::BadRequest(code, msg) => Ok(bad_request(code, &msg, key)),
                         PipelineFailure::Internal(msg) => Ok(internal_error_response(key, &msg)),
@@ -659,15 +665,19 @@ pub async fn upload_part(
                 crate::fsm::PartPipelineState::Done => break,
             }
         }
-        let staged_path = staged_path.expect("Done state guarantees staged_path");
+        let Some(staged_path) = staged_path else {
+            return Ok(internal_error_response(key, "the part pipeline finished without a staged file"));
+        };
         let raw_md5: [u8; 16] = if let Some(eh) = sse_etag.take() {
             let _ = md5.take();
             eh.finish()
         } else {
-            md5.take().expect("md5 hasher present").finalize().into()
+            match md5.take() {
+                Some(h) => h.finalize().into(),
+                None => return Ok(internal_error_response(key, "the part's MD5 hasher was already taken")),
+            }
         };
-        let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
-        let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
+        let (hi, lo) = super::md5_halves(&raw_md5);
         let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
         return Ok(
             match state.multipart.upload_part(upload_id, part_num, 0, len, raw_md5, hi, lo, hex.clone(), Some(staged_path)) {
@@ -683,7 +693,7 @@ pub async fn upload_part(
                         state.multipart.set_part_checksum(upload_id, part_num, alg, val.clone());
                         b = b.header(alg.header_name(), val);
                     }
-                    b.body(empty_body()).unwrap()
+                    b.body(empty_body()).or_500()
                 }
                 Err(err) => {
                     let status = if err == "NoSuchUpload" {
@@ -695,7 +705,7 @@ pub async fn upload_part(
                         .status(status)
                         .header(CONTENT_TYPE, "application/xml")
                         .body(full_body(Bytes::from(s3_error_xml(err, "Failed to upload part", key, "req-up-part"))))
-                        .unwrap()
+                        .or_500()
                 }
             },
         );
@@ -715,7 +725,7 @@ pub async fn upload_part(
             .status(StatusCode::BAD_REQUEST)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     let decoded_bytes = if is_chunked {
         let mut verifier = chunk_verifier.take();
@@ -734,7 +744,7 @@ pub async fn upload_part(
                     })
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             }
         }
     } else {
@@ -765,8 +775,7 @@ pub async fn upload_part(
         };
         let (hi, lo, hex, raw_md5) = if attr.uses_opaque_etag() {
             let raw_md5 = crate::sse::ssec_part_etag(dek, part_num, &decoded_bytes);
-            let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
-            let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
+            let (hi, lo) = super::md5_halves(&raw_md5);
             let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
             (hi, lo, hex, raw_md5)
         } else {
@@ -814,7 +823,7 @@ pub async fn upload_part(
                 state.multipart.set_part_checksum(upload_id, part_num, alg, val.clone());
                 b = b.header(alg.header_name(), val);
             }
-            Ok(b.body(empty_body()).unwrap())
+            Ok(b.body(empty_body()).or_500())
         }
         Err(err) => {
             let xml = s3_error_xml(err, "Failed to upload part", key, "req-up-part");
@@ -827,7 +836,7 @@ pub async fn upload_part(
                 .status(status)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -869,7 +878,7 @@ pub async fn complete_multipart_upload(
                 .status(StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST))
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     };
     let upload_complete_meta = state.multipart.upload_complete_info(upload_id);
@@ -911,7 +920,7 @@ pub async fn complete_multipart_upload(
             .status(StatusCode::NOT_FOUND)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     if let Some(cached) = state.multipart.get_completed_result(upload_id) {
         if cached.bucket == bucket && cached.key == key {
@@ -935,7 +944,7 @@ pub async fn complete_multipart_upload(
             if let Some((alg, ref ct, ref val)) = cached.checksum {
                 resp = resp.header(alg.header_name(), val.as_str()).header("x-amz-checksum-type", ct.as_str());
             }
-            return Ok(resp.body(full_body(Bytes::from(xml))).unwrap());
+            return Ok(resp.body(full_body(Bytes::from(xml))).or_500());
         }
     }
 
@@ -1117,7 +1126,7 @@ pub async fn complete_multipart_upload(
                     .status(StatusCode::NOT_FOUND)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             }
             let mut version_id = None;
             if let Some((extra, ts)) = stamp {
@@ -1206,7 +1215,7 @@ pub async fn complete_multipart_upload(
             if let Some((alg, ct, val)) = final_cksum {
                 resp = resp.header(alg.header_name(), val).header("x-amz-checksum-type", ct);
             }
-            Ok(resp.body(full_body(Bytes::from(xml))).unwrap())
+            Ok(resp.body(full_body(Bytes::from(xml))).or_500())
         }
         Err(err) => {
             let xml = s3_error_xml(err, "CompleteMultipartUpload error", key, "req-cmp-part");
@@ -1219,7 +1228,7 @@ pub async fn complete_multipart_upload(
                 .status(status)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -1239,21 +1248,21 @@ pub async fn abort_multipart_upload(
             .status(StatusCode::NOT_FOUND)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     match state.multipart.abort_upload(upload_id) {
         Ok(()) => Ok(Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(err) => {
             let xml = s3_error_xml(err, "NoSuchUpload", key, "req-ab-part");
             Ok(Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -1300,7 +1309,7 @@ pub async fn upload_part_copy(
             .status(StatusCode::NOT_FOUND)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     let dst_sse_req = match crate::sse::parse_write_sse_request(headers) {
         Ok(k) => k,
@@ -1335,7 +1344,10 @@ pub async fn upload_part_copy(
         None => None,
     };
 
-    let copy_source = headers.get("x-amz-copy-source").expect("UploadPartCopy requires x-amz-copy-source");
+    // `classify` picks UploadPartCopy only when the header is present.
+    let Some(copy_source) = headers.get("x-amz-copy-source") else {
+        return Ok(internal_error_response(key, "UploadPartCopy reached its handler without x-amz-copy-source"));
+    };
     let copy_source_raw = copy_source.to_str().unwrap_or("");
     let (copy_path, copy_query) = copy_source_raw.split_once('?').unwrap_or((copy_source_raw, ""));
     let src_vid: Option<String> = copy_query
@@ -1359,7 +1371,7 @@ pub async fn upload_part_copy(
                     .status(StatusCode::NOT_FOUND)
                     .header(CONTENT_TYPE, "application/xml")
                     .body(full_body(Bytes::from(xml)))
-                    .unwrap());
+                    .or_500());
             }
         };
         let src_meta = if src_vid.is_some() {
@@ -1373,7 +1385,7 @@ pub async fn upload_part_copy(
                         .status(StatusCode::NOT_FOUND)
                         .header(CONTENT_TYPE, "application/xml")
                         .body(full_body(Bytes::from(xml)))
-                        .unwrap());
+                        .or_500());
                 }
             }
         };
@@ -1458,7 +1470,7 @@ pub async fn upload_part_copy(
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap());
+                .or_500());
         }
     }
 
@@ -1507,8 +1519,7 @@ pub async fn upload_part_copy(
         };
         let (hi, lo, hex, raw_md5) = if dattr.uses_opaque_etag() {
             let raw_md5 = crate::sse::ssec_part_etag(ddek, part_num, part_slice);
-            let hi = u64::from_be_bytes(raw_md5[0..8].try_into().unwrap());
-            let lo = u64::from_be_bytes(raw_md5[8..16].try_into().unwrap());
+            let (hi, lo) = super::md5_halves(&raw_md5);
             let hex: String = raw_md5.iter().map(|b| format!("{:02x}", b)).collect();
             (hi, lo, hex, raw_md5)
         } else {
@@ -1549,7 +1560,7 @@ pub async fn upload_part_copy(
             if let Some(v) = copied_vid {
                 resp = resp.header("x-amz-copy-source-version-id", v);
             }
-            Ok(resp.body(full_body(Bytes::from(xml))).unwrap())
+            Ok(resp.body(full_body(Bytes::from(xml))).or_500())
         }
         Err(err) => {
             let xml = s3_error_xml(err, "Failed to upload part", key, "req-upc");
@@ -1562,7 +1573,7 @@ pub async fn upload_part_copy(
                 .status(status)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }
@@ -1649,7 +1660,7 @@ pub async fn list_parts(
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
         _ => {
             let xml = s3_error_xml("NoSuchUpload", "The specified upload does not exist", key, "req-lp");
@@ -1657,7 +1668,7 @@ pub async fn list_parts(
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
-                .unwrap())
+                .or_500())
         }
     }
 }

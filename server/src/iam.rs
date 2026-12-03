@@ -79,7 +79,8 @@ struct Statement {
     resources: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+/// `Debug` never prints `secret` (#501).
+#[derive(Clone)]
 pub struct User {
     pub name: String,
     pub id: String,
@@ -88,6 +89,20 @@ pub struct User {
     pub account: String,
     pub secret: String,
     statements: Vec<Statement>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("account", &self.account)
+            .field("secret", &"<redacted>")
+            .field("statements", &self.statements.len())
+            .finish()
+    }
 }
 
 /// Who signed a request.
