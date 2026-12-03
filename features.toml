@@ -2034,7 +2034,6 @@ server_tests = [
   "server/tests/meta_index_test.rs::test_hash_collision_full_key_check",
   "server/tests/meta_index_test.rs::bench_1m_metadata_index",
   "server/tests/meta_index_test.rs::test_lexicographical_prefix_scan",
-  "server/tests/meta_index_test.rs::test_c_abi_ffi_panic_safety",
   "server/tests/meta_index_test.rs::put_object_without_a_time_stamps_the_current_time",
   "server/tests/metadata_spill_test.rs::test_s3_reactor_spill_database_end_to_end",
   "server/tests/metadata_spill_test.rs::test_spill_index_crud_and_prefix_scan",

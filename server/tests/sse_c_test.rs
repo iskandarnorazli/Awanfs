@@ -483,7 +483,9 @@ async fn range_get_touches_only_overlapped_chunks() {
     assert_eq!(r_big.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(r_big.bytes().await.unwrap().as_ref(), &big[4194290..=4194320]);
     let b_delta = st.work.snapshot().since(&b_snap);
-    assert!(b_delta.disk_reads <= 4, "streamed range GET issued too many disk reads: {}", b_delta.disk_reads);
+    // At most 4 chunk reads, plus one positioned read of the needle's first sector for its
+    // attributes (#612: the volume is no longer mapped, so that read is counted).
+    assert!(b_delta.disk_reads <= 5, "streamed range GET issued too many disk reads: {}", b_delta.disk_reads);
 
     // Invalid range -> 416
     assert_eq!(

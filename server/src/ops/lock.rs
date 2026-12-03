@@ -1,5 +1,6 @@
 //! Object Lock HTTP handlers (`GET`/`PUT ?object-lock`, `?retention`, `?legal-hold`, #120).
 
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
@@ -25,7 +26,7 @@ fn xml_error(status: StatusCode, code: &str, message: &str, resource: &str) -> R
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 fn refusal_response(r: crate::fsm::Refusal, resource: &str) -> Response<ResponseBody> {
@@ -95,7 +96,7 @@ fn resolve_target_version(
             .header("x-amz-delete-marker", "true")
             .header("x-amz-version-id", v.id_string())
             .body(full_body(Bytes::from(xml)))
-            .unwrap());
+            .or_500());
     }
     Ok((v.id(), v.vol_offset, v.flags))
 }
@@ -124,7 +125,7 @@ fn map_set_attr_error(err: SetAttrError, key: &str, has_vid: bool) -> Response<R
                 b = b.header("x-amz-version-id", dm_vid);
             }
             let _ = refusal;
-            b.body(full_body(Bytes::from(xml))).unwrap()
+            b.body(full_body(Bytes::from(xml))).or_500()
         }
         SetAttrError::Refused { refusal, delete_marker: None } => refusal_response(refusal, key),
         SetAttrError::TooLarge => bad_request(
@@ -154,7 +155,7 @@ pub async fn get_object_lock_configuration(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn put_object_lock_configuration(
@@ -194,7 +195,7 @@ pub async fn put_object_lock_configuration(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(Ok(refusal)) => Ok(refusal_response(refusal, bucket)),
         Err(Err(e)) => Ok(xml_error(
             StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -249,7 +250,7 @@ pub async fn get_object_retention(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(retention_xml(&ret))))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn put_object_retention(
@@ -306,7 +307,7 @@ pub async fn put_object_retention(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => Ok(map_set_attr_error(e, key, vid.is_some())),
     }
 }
@@ -355,7 +356,7 @@ pub async fn get_object_legal_hold(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(legal_hold_xml(on))))
-        .unwrap())
+        .or_500())
 }
 
 pub async fn put_object_legal_hold(
@@ -403,7 +404,7 @@ pub async fn put_object_legal_hold(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => Ok(map_set_attr_error(e, key, vid.is_some())),
     }
 }

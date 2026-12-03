@@ -315,6 +315,7 @@ impl MultipartManager {
                     attr @ crate::sse::SseAttr::SseS3 {
                         wrap_nonce,
                         wrapped_dek,
+                        key_fp,
                         ..
                     },
                 ),
@@ -325,7 +326,7 @@ impl MultipartManager {
                     code: "InternalError",
                     why: "SSE-S3 master key is not loaded for encrypted multipart upload",
                 })?;
-                let dek = mk.unwrap_dek(*wrap_nonce, wrapped_dek).map_err(|_| {
+                let dek = mk.unwrap_dek_for(*key_fp, *wrap_nonce, wrapped_dek).map_err(|_| {
                     crate::fsm::Refusal {
                         status: 500,
                         code: "InternalError",

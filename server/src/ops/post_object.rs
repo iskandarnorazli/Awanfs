@@ -9,6 +9,7 @@
 //! size, so a body that does not match can never be stored (#119 invariant: an upload that
 //! fails any check leaves no live object).
 
+use super::OrInternalError;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -64,7 +65,7 @@ pub(crate) fn refusal_response(r: Refusal, resource: &str) -> Response<ResponseB
         .status(StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST))
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 /// Is this POST to a bucket a form upload?
@@ -242,9 +243,10 @@ impl Body for FormFileBody {
                     // The bytes that complete the file wait until the parser has seen it end.
                     let complete = s.done && s.failed.lock().is_none() && s.seen == s.limit;
                     if s.emitted + len < s.limit || complete {
-                        let b = s.queue.pop_front().expect("front exists");
-                        s.emitted += len;
-                        return Poll::Ready(Some(Ok(Frame::data(b))));
+                        if let Some(b) = s.queue.pop_front() {
+                            s.emitted += len;
+                            return Poll::Ready(Some(Ok(Frame::data(b))));
+                        }
                     }
                 }
                 if s.done {
@@ -369,7 +371,9 @@ pub async fn execute(
     form: Option<Box<PostForm>>,
     mut body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let mut form = form.expect("read_form ran for PostObject");
+    let Some(mut form) = form else {
+        return Ok(super::internal_error("PostObject reached its handler without its form"));
+    };
     let Some(content_length) = content_length(req_headers) else {
         return Ok(refusal_response(MISSING_LENGTH, path));
     };
@@ -470,8 +474,8 @@ pub async fn execute(
         po::Success::Redirect(url) => {
             // The object is stored; a redirect URL that cannot be a header still gets a 204.
             match hyper::header::HeaderValue::from_str(&url) {
-                Ok(v) => out.status(StatusCode::SEE_OTHER).header(LOCATION, v).header(CONTENT_LENGTH, "0").body(empty_body()).unwrap(),
-                Err(_) => out.status(StatusCode::NO_CONTENT).body(empty_body()).unwrap(),
+                Ok(v) => out.status(StatusCode::SEE_OTHER).header(LOCATION, v).header(CONTENT_LENGTH, "0").body(empty_body()).or_500(),
+                Err(_) => out.status(StatusCode::NO_CONTENT).body(empty_body()).or_500(),
             }
         }
         po::Success::Created => out
@@ -479,8 +483,8 @@ pub async fn execute(
             .header(LOCATION, location.as_str())
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(po::post_response_xml(&location, bucket, key, &etag))))
-            .unwrap(),
-        po::Success::Empty(200) => out.status(StatusCode::OK).header(LOCATION, location.as_str()).header(CONTENT_LENGTH, "0").body(empty_body()).unwrap(),
-        po::Success::Empty(_) => out.status(StatusCode::NO_CONTENT).header(LOCATION, location.as_str()).body(empty_body()).unwrap(),
+            .or_500(),
+        po::Success::Empty(200) => out.status(StatusCode::OK).header(LOCATION, location.as_str()).header(CONTENT_LENGTH, "0").body(empty_body()).or_500(),
+        po::Success::Empty(_) => out.status(StatusCode::NO_CONTENT).header(LOCATION, location.as_str()).body(empty_body()).or_500(),
     })
 }

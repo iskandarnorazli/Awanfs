@@ -1,0 +1,45 @@
+# A starter config for `awanfs --config awanfs.toml` (or AWANFS_CONFIG).
+#
+# - The file holds secrets: on Unix the server refuses it unless only its owner can read it
+#   (`chmod 600 awanfs.toml`).
+# - The secrets below are placeholders. With `--profile production` the server refuses any secret
+#   shorter than 32 bytes, so replace them with long random strings.
+# - `server/tests/example_config_test.rs` loads this file with the server's own parser, so it
+#   stays valid as the format changes.
+
+# Two accounts. Users in the same `account` share ownership of buckets and objects; `account`
+# defaults to `name`.
+
+# Account "team-a": an administrator for its bucket ...
+[[users]]
+name = "alice"
+account = "team-a"
+access_key = "AKALICEEXAMPLE"
+secret_key = "change-me-alice-to-a-long-random-secret"
+policy = '''{"Statement": [{"Effect": "Allow", "Action": "s3:*",
+                            "Resource": ["arn:aws:s3:::team-a-data", "arn:aws:s3:::team-a-data/*"]}]}'''
+
+# ... and a reader in the same account: it may read and list, never write.
+[[users]]
+name = "reports"
+account = "team-a"
+access_key = "AKREPORTSEXAMPLE"
+secret_key = "change-me-reports-to-a-long-random-secret"
+policy = '''{"Statement": [
+    {"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"],
+     "Resource": ["arn:aws:s3:::team-a-data", "arn:aws:s3:::team-a-data/*"]},
+    {"Effect": "Deny", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::*"}]}'''
+
+# Account "team-b": its own bucket, nothing of team-a's.
+[[users]]
+name = "bob"
+account = "team-b"
+access_key = "AKBOBEXAMPLE"
+secret_key = "change-me-bob-to-a-long-random-secret"
+policy = '''{"Statement": [{"Effect": "Allow", "Action": "s3:*",
+                            "Resource": ["arn:aws:s3:::team-b-logs", "arn:aws:s3:::team-b-logs/*"]}]}'''
+
+# Per-bucket settings: new objects in team-b-logs are compressed with zstd. The default is "none".
+[[buckets]]
+name = "team-b-logs"
+compression = "zstd"

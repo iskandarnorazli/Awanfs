@@ -1,3 +1,4 @@
+use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
@@ -16,7 +17,7 @@ fn xml_error(status: StatusCode, code: &str, msg: &str, resource: &str) -> Respo
         .status(status)
         .header(CONTENT_TYPE, "application/xml")
         .body(full_body(Bytes::from(xml)))
-        .unwrap()
+        .or_500()
 }
 
 pub async fn put_bucket_encryption(
@@ -81,7 +82,7 @@ pub async fn put_bucket_encryption(
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
             Ok(xml_error(status, e.code(), &e.to_string(), bucket))
@@ -100,7 +101,7 @@ pub async fn get_bucket_encryption(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml")
             .body(full_body(Bytes::from(bucket_encryption_xml(enc))))
-            .unwrap()),
+            .or_500()),
         None => Ok(xml_error(
             StatusCode::NOT_FOUND,
             "ServerSideEncryptionConfigurationNotFoundError",
@@ -134,7 +135,7 @@ pub async fn delete_bucket_encryption(
             .status(StatusCode::NO_CONTENT)
             .header(CONTENT_LENGTH, "0")
             .body(empty_body())
-            .unwrap()),
+            .or_500()),
         Err(e) => {
             let status =
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

@@ -64,7 +64,7 @@ Options:
                                    after upgrading from a build before #412, and after disk trouble
       --allow-small-parts          Allow multipart non-final parts under 5 MiB (off by default; for benchmarks)
       --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
-      --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (or AWANFS_SSE_MASTER_KEY_FILE)
+      --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (one 64-hex/base64 key per line, `#` comments; first wraps new writes; or 32 raw bytes; or AWANFS_SSE_MASTER_KEY_FILE)
       --sse-kms-keys-file <PATH>   TOML SSE-KMS keys file (or AWANFS_SSE_KMS_KEYS_FILE)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
@@ -525,8 +525,8 @@ async fn serve(
     if allow_ssec_over_http {
         println!("SSE-C over plain HTTP: allowed");
     }
-    if state.sse_master_key.is_some() {
-        println!("SSE-S3 master key: loaded");
+    if let Some(ref mk) = state.sse_master_key {
+        println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
     }
     if let Some(ref ks) = state.sse_kms_store {
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());

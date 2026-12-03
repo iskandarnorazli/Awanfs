@@ -3,7 +3,7 @@
 //!
 //! Security properties (documented in `SECURITY.md` and `FORMAT.md`):
 //! - SSE-C: per-object 256-bit DEK derived via `HKDF-SHA256(salt = key_salt, ikm = customer_key, info = "awanfs-sse-c-dek-v1")`.
-//! - SSE-S3: random per-object 256-bit DEK wrapped under the configured master key via `AES-256-GCM` with AAD `"awanfs-sse-s3-wrap-v1"`.
+//! - SSE-S3: random per-object 256-bit DEK wrapped under the primary master key via `AES-256-GCM` with AAD `"awanfs-sse-s3-wrap-v2" || key_fp[8]` (or legacy v1 AAD `"awanfs-sse-s3-wrap-v1"`).
 //! - 64 KiB plaintext chunks with per-chunk 16-byte GCM authentication tag (`65,552` bytes stored per full chunk).
 //! - 12-byte GCM nonce = `nonce_prefix[4] || part_number[4 BE] || chunk_index[4 BE]`.
 //! - 13-byte GCM AAD = `"AWE1" || part_number[4 BE] || chunk_index[4 BE] || is_last_chunk[1]`.
@@ -33,6 +33,7 @@ pub const AWE1_TAG_LEN: usize = 16;
 pub const AWE1_CHUNK_STORED: usize = AWE1_CHUNK_PLAIN + AWE1_TAG_LEN;
 
 pub const SSE_ATTR_VERSION: u8 = 1;
+pub const SSE_ATTR_VERSION_V2: u8 = 2;
 pub const SSE_MODE_C: u8 = 1;
 pub const SSE_MODE_S3: u8 = 2;
 pub const SSE_MODE_KMS: u8 = 3;
@@ -40,7 +41,10 @@ pub const SSE_CIPHER_AES256_GCM: u8 = 1;
 pub const SSE_FLAG_MULTIPART: u8 = 1;
 pub const SSE_C_ATTR_LEN: usize = 80;
 pub const SSE_S3_WRAPPED_LEN: usize = 48;
-pub const SSE_S3_ATTR_LEN: usize = 76;
+pub const SSE_S3_V1_ATTR_LEN: usize = 76;
+pub const SSE_S3_V2_ATTR_LEN: usize = 84;
+pub const SSE_S3_ATTR_LEN: usize = SSE_S3_V2_ATTR_LEN;
+pub const SSE_S3_KEY_FP_LEN: usize = 8;
 pub const SSE_KMS_MIN_ATTR_LEN: usize = 80;
 pub const SSE_KMS_MAX_KEY_ID_LEN: usize = 2048;
 pub const SSE_KMS_MAX_CTX_LEN: usize = 8192;
@@ -49,6 +53,9 @@ const HKDF_DEK_INFO: &[u8] = b"awanfs-sse-c-dek-v1";
 const VERIFIER_DOMAIN: &[u8] = b"awanfs-sse-c-verifier-v1";
 const PART_ETAG_DOMAIN: &[u8] = b"awanfs-ssec-part-etag-v1";
 const SSE_S3_WRAP_AAD: &[u8] = b"awanfs-sse-s3-wrap-v1";
+const SSE_S3_WRAP_AAD_V2_PREFIX: &[u8] = b"awanfs-sse-s3-wrap-v2";
+const SSE_S3_KEY_FP_DOMAIN: &[u8] = b"awanfs-sse-s3-key-id-v1";
+const SSE_S3_WRAP_AAD_V2_LEN: usize = SSE_S3_WRAP_AAD_V2_PREFIX.len() + SSE_S3_KEY_FP_LEN;
 const SSE_KMS_WRAP_AAD_PREFIX: &[u8] = b"awanfs-sse-kms-wrap-v1";
 
 pub const HDR_SSE: &str = "x-amz-server-side-encryption";
@@ -131,70 +138,74 @@ impl SseHeaderError {
     }
 }
 
-/// 256-bit SSE-S3 master key loaded from `--sse-master-key-file`. Zeroized on drop and redacted
-/// from `Debug`.
-#[derive(Clone)]
-pub struct SseMasterKey {
-    raw: [u8; 32],
+#[cfg(test)]
+thread_local! {
+    static GCM_UNWRAP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Drop for SseMasterKey {
+#[cfg(test)]
+fn test_gcm_unwrap_calls() -> usize {
+    GCM_UNWRAP_CALLS.with(|c| c.get())
+}
+
+/// Computes the 8-byte key fingerprint: `HMAC-SHA256(key = master_raw, msg = "awanfs-sse-s3-key-id-v1")[0..8]`.
+pub fn sse_s3_key_fingerprint(master_raw: &[u8; 32]) -> [u8; SSE_S3_KEY_FP_LEN] {
+    let hkey = hmac::Key::new(HMAC_SHA256, master_raw);
+    let tag = hmac::sign(&hkey, SSE_S3_KEY_FP_DOMAIN);
+    let mut out = [0u8; SSE_S3_KEY_FP_LEN];
+    out.copy_from_slice(&tag.as_ref()[..SSE_S3_KEY_FP_LEN]);
+    out
+}
+
+fn sse_s3_wrap_aad_v2(key_fp: &[u8; SSE_S3_KEY_FP_LEN]) -> [u8; SSE_S3_WRAP_AAD_V2_LEN] {
+    let mut out = [0u8; SSE_S3_WRAP_AAD_V2_LEN];
+    out[..SSE_S3_WRAP_AAD_V2_PREFIX.len()].copy_from_slice(SSE_S3_WRAP_AAD_V2_PREFIX);
+    out[SSE_S3_WRAP_AAD_V2_PREFIX.len()..].copy_from_slice(key_fp);
+    out
+}
+
+fn parse_single_key_text(trimmed: &str) -> Result<[u8; 32], String> {
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut raw = [0u8; 32];
+        for i in 0..32 {
+            raw[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                .map_err(|_| "invalid hex byte in SSE master key".to_string())?;
+        }
+        return Ok(raw);
+    }
+    let mut decoded = base64_decode(trimmed)
+        .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
+    if decoded.len() != 32 {
+        let len = decoded.len();
+        zeroize(&mut decoded);
+        return Err(format!("SSE master key decoded to {} bytes, expected 32 bytes", len));
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&decoded);
+    zeroize(&mut decoded);
+    Ok(raw)
+}
+
+#[derive(Clone)]
+struct SingleMasterKey {
+    raw: [u8; 32],
+    fp: [u8; SSE_S3_KEY_FP_LEN],
+}
+
+impl Drop for SingleMasterKey {
     fn drop(&mut self) {
         zeroize(&mut self.raw);
+        zeroize(&mut self.fp);
     }
 }
 
-impl fmt::Debug for SseMasterKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SseMasterKey").finish_non_exhaustive()
-    }
-}
-
-impl SseMasterKey {
-    pub fn from_raw(raw: [u8; 32]) -> Self {
-        Self { raw }
+impl SingleMasterKey {
+    fn from_raw(raw: [u8; 32]) -> Self {
+        let fp = sse_s3_key_fingerprint(&raw);
+        Self { raw, fp }
     }
 
-    /// Parses raw 32-byte binary key, 64-char hex string, or base64-encoded 32-byte key.
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() == 32 {
-            let mut raw = [0u8; 32];
-            raw.copy_from_slice(bytes);
-            return Ok(Self { raw });
-        }
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
-        let trimmed = text.trim();
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let mut raw = [0u8; 32];
-            for i in 0..32 {
-                raw[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
-                    .map_err(|_| "invalid hex byte in SSE master key".to_string())?;
-            }
-            return Ok(Self { raw });
-        }
-        let mut decoded = base64_decode(trimmed)
-            .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
-        if decoded.len() != 32 {
-            let len = decoded.len();
-            zeroize(&mut decoded);
-            return Err(format!("SSE master key decoded to {} bytes, expected 32 bytes", len));
-        }
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(&decoded);
-        zeroize(&mut decoded);
-        Ok(Self { raw })
-    }
-
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        let mut bytes = std::fs::read(path)
-            .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?;
-        let res = Self::parse(&bytes);
-        zeroize(&mut bytes);
-        res.map_err(|e| format!("invalid SSE master key file {}: {}", path.display(), e))
-    }
-
-    pub(crate) fn wrap_dek_with_aad(
+    fn wrap_dek_with_aad(
         &self,
         dek: &SseDek,
         wrap_nonce: [u8; 12],
@@ -220,12 +231,14 @@ impl SseMasterKey {
         Ok(out)
     }
 
-    pub(crate) fn unwrap_dek_with_aad(
+    fn unwrap_dek_with_aad(
         &self,
         wrap_nonce: [u8; 12],
         wrapped: &[u8; SSE_S3_WRAPPED_LEN],
         aad: &[u8],
     ) -> Result<SseDek, SseError> {
+        #[cfg(test)]
+        GCM_UNWRAP_CALLS.with(|c| c.set(c.get() + 1));
         let unbound = UnboundKey::new(&AES_256_GCM, &self.raw)
             .map_err(|_| SseError::CryptoFailed("invalid wrapping key"))?;
         let aead = LessSafeKey::new(unbound);
@@ -251,6 +264,197 @@ impl SseMasterKey {
         zeroize(&mut work);
         Ok(SseDek { raw })
     }
+}
+
+/// Ordered ring of 256-bit SSE-S3 master keys loaded from `--sse-master-key-file`.
+/// The first key wraps new writes; remaining keys stay active for reads during rotation.
+/// Key bytes are zeroized on drop and redacted from `Debug`.
+#[derive(Clone)]
+pub struct SseMasterKey {
+    keys: Vec<SingleMasterKey>,
+}
+
+impl fmt::Debug for SseMasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SseMasterKey")
+            .field("key_count", &self.keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SseMasterKey {
+    pub fn from_raw(raw: [u8; 32]) -> Self {
+        Self {
+            keys: vec![SingleMasterKey::from_raw(raw)],
+        }
+    }
+
+    pub fn from_keys(mut raw_keys: Vec<[u8; 32]>) -> Result<Self, String> {
+        if raw_keys.is_empty() {
+            return Err("SSE master key file must contain at least one key".to_string());
+        }
+        let mut out = Vec::with_capacity(raw_keys.len());
+        let mut first_err: Option<String> = None;
+        for raw in raw_keys.iter() {
+            if out.iter().any(|existing: &SingleMasterKey| ct_eq(&existing.raw, raw)) {
+                first_err = Some("duplicate SSE-S3 master key".to_string());
+                break;
+            }
+            out.push(SingleMasterKey::from_raw(*raw));
+        }
+        for raw in raw_keys.iter_mut() {
+            zeroize(raw);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(Self { keys: out })
+    }
+
+    /// Parses a single 256-bit key: 32 raw bytes, 64 hex characters, or 32-byte base64.
+    pub fn parse_single(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() == 32 {
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(bytes);
+            let k = Self::from_raw(raw);
+            zeroize(&mut raw);
+            return Ok(k);
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
+        let mut raw = parse_single_key_text(text.trim())?;
+        let k = Self::from_raw(raw);
+        zeroize(&mut raw);
+        Ok(k)
+    }
+
+    /// Parses either 32 raw bytes (single key) or a UTF-8 key file with one 64-hex / 32-byte-base64
+    /// key per non-empty line (`#` starts a comment). Refuses empty lists and duplicate keys.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() == 32 {
+            return Self::parse_single(bytes);
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "SSE master key must be 32 raw bytes, 64 hex characters, or 32-byte base64".to_string())?;
+        let mut raw_keys: Vec<[u8; 32]> = Vec::new();
+        for line in text.lines() {
+            let stripped = line.split('#').next().unwrap_or("").trim();
+            if stripped.is_empty() {
+                continue;
+            }
+            match parse_single_key_text(stripped) {
+                Ok(mut raw) => {
+                    if raw_keys.iter().any(|existing| ct_eq(existing, &raw)) {
+                        zeroize(&mut raw);
+                        for k in raw_keys.iter_mut() {
+                            zeroize(k);
+                        }
+                        return Err("duplicate SSE-S3 master key".to_string());
+                    }
+                    raw_keys.push(raw);
+                }
+                Err(e) => {
+                    for k in raw_keys.iter_mut() {
+                        zeroize(k);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Self::from_keys(raw_keys)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let mut bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?;
+        let res = Self::parse(&bytes);
+        zeroize(&mut bytes);
+        res.map_err(|e| format!("invalid SSE master key file {}: {}", path.display(), e))
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn key_fingerprint(&self) -> [u8; SSE_S3_KEY_FP_LEN] {
+        self.keys[0].fp
+    }
+
+    pub fn lookup_key_index(&self, key_fp: &[u8; SSE_S3_KEY_FP_LEN]) -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for (i, k) in self.keys.iter().enumerate() {
+            if ct_eq(&k.fp, key_fp) && found.is_none() {
+                found = Some(i);
+            }
+        }
+        found
+    }
+
+    pub(crate) fn wrap_dek_with_aad(
+        &self,
+        dek: &SseDek,
+        wrap_nonce: [u8; 12],
+        aad: &[u8],
+    ) -> Result<[u8; SSE_S3_WRAPPED_LEN], SseError> {
+        self.keys[0].wrap_dek_with_aad(dek, wrap_nonce, aad)
+    }
+
+    pub(crate) fn unwrap_dek_with_aad(
+        &self,
+        wrap_nonce: [u8; 12],
+        wrapped: &[u8; SSE_S3_WRAPPED_LEN],
+        aad: &[u8],
+    ) -> Result<SseDek, SseError> {
+        self.keys[0].unwrap_dek_with_aad(wrap_nonce, wrapped, aad)
+    }
+
+    pub fn wrap_dek_v2_with_nonce(
+        &self,
+        dek: &SseDek,
+        wrap_nonce: [u8; 12],
+    ) -> Result<([u8; SSE_S3_KEY_FP_LEN], [u8; SSE_S3_WRAPPED_LEN]), SseError> {
+        let fp = self.keys[0].fp;
+        let aad = sse_s3_wrap_aad_v2(&fp);
+        let wrapped = self.keys[0].wrap_dek_with_aad(dek, wrap_nonce, &aad)?;
+        Ok((fp, wrapped))
+    }
+
+    pub fn wrap_dek_v2(
+        &self,
+        dek: &SseDek,
+    ) -> Result<([u8; SSE_S3_KEY_FP_LEN], [u8; 12], [u8; SSE_S3_WRAPPED_LEN]), SseError> {
+        let wrap_nonce = random_bytes::<12>()?;
+        let (fp, wrapped) = self.wrap_dek_v2_with_nonce(dek, wrap_nonce)?;
+        Ok((fp, wrap_nonce, wrapped))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unwrap_dek_v2_with_fp(
+        &self,
+        wrap_nonce: [u8; 12],
+        wrapped: &[u8; SSE_S3_WRAPPED_LEN],
+        key_fp: &[u8; SSE_S3_KEY_FP_LEN],
+    ) -> Result<SseDek, SseError> {
+        let aad = sse_s3_wrap_aad_v2(key_fp);
+        self.keys[0].unwrap_dek_with_aad(wrap_nonce, wrapped, &aad)
+    }
+
+    pub fn unwrap_dek_v2(
+        &self,
+        key_fp: &[u8; SSE_S3_KEY_FP_LEN],
+        wrap_nonce: [u8; 12],
+        wrapped: &[u8; SSE_S3_WRAPPED_LEN],
+    ) -> Result<SseDek, SseError> {
+        let Some(idx) = self.lookup_key_index(key_fp) else {
+            return Err(SseError::CryptoFailed("no SSE-S3 master key matches fingerprint"));
+        };
+        let aad = sse_s3_wrap_aad_v2(key_fp);
+        self.keys[idx].unwrap_dek_with_aad(wrap_nonce, wrapped, &aad)
+    }
 
     pub fn wrap_dek_with_nonce(
         &self,
@@ -271,7 +475,24 @@ impl SseMasterKey {
         wrap_nonce: [u8; 12],
         wrapped: &[u8; SSE_S3_WRAPPED_LEN],
     ) -> Result<SseDek, SseError> {
-        self.unwrap_dek_with_aad(wrap_nonce, wrapped, SSE_S3_WRAP_AAD)
+        for key in &self.keys {
+            if let Ok(dek) = key.unwrap_dek_with_aad(wrap_nonce, wrapped, SSE_S3_WRAP_AAD) {
+                return Ok(dek);
+            }
+        }
+        Err(SseError::CryptoFailed("DEK unwrap failed"))
+    }
+
+    pub fn unwrap_dek_for(
+        &self,
+        key_fp: Option<[u8; SSE_S3_KEY_FP_LEN]>,
+        wrap_nonce: [u8; 12],
+        wrapped: &[u8; SSE_S3_WRAPPED_LEN],
+    ) -> Result<SseDek, SseError> {
+        match key_fp {
+            Some(fp) => self.unwrap_dek_v2(&fp, wrap_nonce, wrapped),
+            None => self.unwrap_dek(wrap_nonce, wrapped),
+        }
     }
 }
 
@@ -341,7 +562,7 @@ impl SseKmsStore {
                 {
                     first_err = Some(format!("invalid KMS key id: {:?}", kid));
                 } else {
-                    match SseMasterKey::parse(val.as_bytes()) {
+                    match SseMasterKey::parse_single(val.as_bytes()) {
                         Ok(key) => {
                             out.insert(kid, key);
                         }
@@ -539,6 +760,7 @@ pub enum SseAttr {
         plaintext_size: u64,
         wrap_nonce: [u8; 12],
         wrapped_dek: [u8; SSE_S3_WRAPPED_LEN],
+        key_fp: Option<[u8; SSE_S3_KEY_FP_LEN]>,
     },
     SseKms {
         multipart: bool,
@@ -573,7 +795,7 @@ impl SseAttr {
     ) -> Result<(Self, SseDek), SseError> {
         let dek = SseDek::from_raw(random_bytes::<32>()?);
         let nonce_prefix = random_bytes::<4>()?;
-        let (wrap_nonce, wrapped_dek) = master.wrap_dek(&dek)?;
+        let (key_fp, wrap_nonce, wrapped_dek) = master.wrap_dek_v2(&dek)?;
         Ok((
             Self::SseS3 {
                 multipart,
@@ -581,6 +803,7 @@ impl SseAttr {
                 plaintext_size,
                 wrap_nonce,
                 wrapped_dek,
+                key_fp: Some(key_fp),
             },
             dek,
         ))
@@ -668,6 +891,7 @@ impl SseAttr {
                 nonce_prefix,
                 wrap_nonce,
                 wrapped_dek,
+                key_fp,
                 ..
             } => SseAttr::SseS3 {
                 multipart: *multipart,
@@ -675,6 +899,7 @@ impl SseAttr {
                 plaintext_size,
                 wrap_nonce: *wrap_nonce,
                 wrapped_dek: *wrapped_dek,
+                key_fp: *key_fp,
             },
             SseAttr::SseKms {
                 multipart,
@@ -763,9 +988,19 @@ impl SseAttr {
                 plaintext_size,
                 wrap_nonce,
                 wrapped_dek,
+                key_fp,
             } => {
-                let mut out = Vec::with_capacity(SSE_S3_ATTR_LEN);
-                out.push(SSE_ATTR_VERSION);
+                let total = if key_fp.is_some() {
+                    SSE_S3_V2_ATTR_LEN
+                } else {
+                    SSE_S3_V1_ATTR_LEN
+                };
+                let mut out = Vec::with_capacity(total);
+                out.push(if key_fp.is_some() {
+                    SSE_ATTR_VERSION_V2
+                } else {
+                    SSE_ATTR_VERSION
+                });
                 out.push(SSE_MODE_S3);
                 out.push(SSE_CIPHER_AES256_GCM);
                 out.push(if *multipart { SSE_FLAG_MULTIPART } else { 0 });
@@ -773,7 +1008,10 @@ impl SseAttr {
                 out.extend_from_slice(&plaintext_size.to_le_bytes());
                 out.extend_from_slice(wrap_nonce);
                 out.extend_from_slice(wrapped_dek);
-                debug_assert_eq!(out.len(), SSE_S3_ATTR_LEN);
+                if let Some(fp) = key_fp {
+                    out.extend_from_slice(fp);
+                }
+                debug_assert_eq!(out.len(), total);
                 out
             }
             SseAttr::SseKms {
@@ -809,13 +1047,11 @@ impl SseAttr {
         if bytes.len() < 16 {
             return Err(SseError::Corrupt("TAG_SSE too short"));
         }
-        if bytes[0] != SSE_ATTR_VERSION {
-            return Err(SseError::Corrupt("unsupported TAG_SSE version"));
-        }
+        let version = bytes[0];
+        let mode = bytes[1];
         if bytes[2] != SSE_CIPHER_AES256_GCM {
             return Err(SseError::Corrupt("unsupported TAG_SSE cipher"));
         }
-        let mode = bytes[1];
         let flags = bytes[3];
         if flags & !SSE_FLAG_MULTIPART != 0 {
             return Err(SseError::Corrupt("unknown TAG_SSE flags"));
@@ -823,8 +1059,8 @@ impl SseAttr {
         let multipart = flags & SSE_FLAG_MULTIPART != 0;
         let nonce_prefix: [u8; 4] = bytes[4..8].try_into().unwrap();
         let plaintext_size = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        match mode {
-            SSE_MODE_C => {
+        match (mode, version) {
+            (SSE_MODE_C, SSE_ATTR_VERSION) => {
                 if bytes.len() != SSE_C_ATTR_LEN {
                     return Err(SseError::Corrupt("invalid SSE-C TAG_SSE length"));
                 }
@@ -837,8 +1073,8 @@ impl SseAttr {
                     verifier_mac: bytes[48..80].try_into().unwrap(),
                 })
             }
-            SSE_MODE_S3 => {
-                if bytes.len() != SSE_S3_ATTR_LEN {
+            (SSE_MODE_S3, SSE_ATTR_VERSION) => {
+                if bytes.len() != SSE_S3_V1_ATTR_LEN {
                     return Err(SseError::Corrupt("invalid SSE-S3 TAG_SSE length"));
                 }
                 Ok(SseAttr::SseS3 {
@@ -847,9 +1083,23 @@ impl SseAttr {
                     plaintext_size,
                     wrap_nonce: bytes[16..28].try_into().unwrap(),
                     wrapped_dek: bytes[28..76].try_into().unwrap(),
+                    key_fp: None,
                 })
             }
-            SSE_MODE_KMS => {
+            (SSE_MODE_S3, SSE_ATTR_VERSION_V2) => {
+                if bytes.len() != SSE_S3_V2_ATTR_LEN {
+                    return Err(SseError::Corrupt("invalid SSE-S3 v2 TAG_SSE length"));
+                }
+                Ok(SseAttr::SseS3 {
+                    multipart,
+                    nonce_prefix,
+                    plaintext_size,
+                    wrap_nonce: bytes[16..28].try_into().unwrap(),
+                    wrapped_dek: bytes[28..76].try_into().unwrap(),
+                    key_fp: Some(bytes[76..84].try_into().unwrap()),
+                })
+            }
+            (SSE_MODE_KMS, SSE_ATTR_VERSION) => {
                 if bytes.len() < SSE_KMS_MIN_ATTR_LEN {
                     return Err(SseError::Corrupt("invalid SSE-KMS TAG_SSE length"));
                 }
@@ -894,19 +1144,23 @@ impl SseAttr {
                     context_json,
                 })
             }
-            _ => Err(SseError::Corrupt("unsupported TAG_SSE mode")),
+            (SSE_MODE_C | SSE_MODE_S3 | SSE_MODE_KMS, _) => {
+                Err(SseError::Corrupt("unsupported TAG_SSE version"))
+            }
+            (_, _) => Err(SseError::Corrupt("unsupported TAG_SSE mode")),
         }
     }
 
     /// Extracts logical `plaintext_size` from raw `TAG_SSE` bytes during boot recovery.
     pub fn plaintext_size_from_raw(bytes: &[u8]) -> Option<u64> {
-        if bytes.len() < 16 || bytes[0] != SSE_ATTR_VERSION {
+        if bytes.len() < 16 {
             return None;
         }
-        let valid_len = match bytes[1] {
-            SSE_MODE_C => bytes.len() == SSE_C_ATTR_LEN,
-            SSE_MODE_S3 => bytes.len() == SSE_S3_ATTR_LEN,
-            SSE_MODE_KMS => {
+        let valid_len = match (bytes[1], bytes[0]) {
+            (SSE_MODE_C, SSE_ATTR_VERSION) => bytes.len() == SSE_C_ATTR_LEN,
+            (SSE_MODE_S3, SSE_ATTR_VERSION) => bytes.len() == SSE_S3_V1_ATTR_LEN,
+            (SSE_MODE_S3, SSE_ATTR_VERSION_V2) => bytes.len() == SSE_S3_V2_ATTR_LEN,
+            (SSE_MODE_KMS, SSE_ATTR_VERSION) => {
                 if bytes.len() < SSE_KMS_MIN_ATTR_LEN {
                     false
                 } else {
@@ -2070,7 +2324,7 @@ pub fn authorize_read_sse(
                 .map_err(|_| SseHeaderError::bad("InvalidArgument", "Could not derive object encryption key."))?;
             Ok(Some(dek))
         }
-        (Some(SseAttr::SseS3 { wrap_nonce, wrapped_dek, .. }), None) => {
+        (Some(SseAttr::SseS3 { wrap_nonce, wrapped_dek, key_fp, .. }), None) => {
             let master = master_key.ok_or_else(|| {
                 SseHeaderError::with_status(
                     500,
@@ -2078,7 +2332,7 @@ pub fn authorize_read_sse(
                     "Object is encrypted with SSE-S3, but no SSE-S3 master key is configured.",
                 )
             })?;
-            let dek = master.unwrap_dek(*wrap_nonce, wrapped_dek).map_err(|_| {
+            let dek = master.unwrap_dek_for(*key_fp, *wrap_nonce, wrapped_dek).map_err(|_| {
                 SseHeaderError::with_status(
                     500,
                     "InternalError",
@@ -2338,13 +2592,29 @@ mod tests {
             plaintext_size: 4096,
             wrap_nonce,
             wrapped_dek: wrapped,
+            key_fp: None,
         };
         let encoded = attr.encode();
-        assert_eq!(encoded.len(), SSE_S3_ATTR_LEN);
+        assert_eq!(encoded.len(), SSE_S3_V1_ATTR_LEN);
         assert_eq!(SseAttr::plaintext_size_from_raw(&encoded), Some(4096));
         assert_eq!(SseAttr::decode(&encoded).unwrap(), attr);
         assert!(!attr.uses_opaque_etag());
         assert_eq!(attr.response_headers(), vec![(HDR_SSE, "AES256".to_string())]);
+
+        let (fp, wn2, wrapped2) = master.wrap_dek_v2(&dek).unwrap();
+        assert_eq!(fp, master.key_fingerprint());
+        let attr_v2 = SseAttr::SseS3 {
+            multipart: false,
+            nonce_prefix: [1, 2, 3, 4],
+            plaintext_size: 4096,
+            wrap_nonce: wn2,
+            wrapped_dek: wrapped2,
+            key_fp: Some(fp),
+        };
+        let enc_v2 = attr_v2.encode();
+        assert_eq!(enc_v2.len(), SSE_S3_V2_ATTR_LEN);
+        assert_eq!(SseAttr::plaintext_size_from_raw(&enc_v2), Some(4096));
+        assert_eq!(SseAttr::decode(&enc_v2).unwrap(), attr_v2);
     }
 
     #[test]
@@ -2352,9 +2622,9 @@ mod tests {
         let raw = [0x5Au8; 32];
         let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
         let b64 = base64_encode(&raw);
-        assert_eq!(SseMasterKey::parse(&raw).unwrap().raw, raw);
-        assert_eq!(SseMasterKey::parse(format!("  {} \r\n", hex).as_bytes()).unwrap().raw, raw);
-        assert_eq!(SseMasterKey::parse(format!("{}\n", b64).as_bytes()).unwrap().raw, raw);
+        assert_eq!(SseMasterKey::parse(&raw).unwrap().keys[0].raw, raw);
+        assert_eq!(SseMasterKey::parse(format!("  {} \r\n", hex).as_bytes()).unwrap().keys[0].raw, raw);
+        assert_eq!(SseMasterKey::parse(format!("{}\n", b64).as_bytes()).unwrap().keys[0].raw, raw);
         assert!(!format!("{:?}", SseMasterKey::from_raw(raw)).contains("90"));
         assert!(SseMasterKey::parse(b"short").is_err());
 
@@ -2433,5 +2703,147 @@ mod tests {
         assert_eq!(parse_kms_context(&ctx_raw).unwrap(), r#"{"a":"first","z":"last"}"#);
         assert!(parse_kms_context("not-base64!").is_err());
         assert!(parse_kms_context(&base64_encode(br#"{"k":42}"#)).is_err());
+    }
+
+    #[test]
+    fn sse_s3_v2_parser_lengths_and_plaintext_size() {
+        let mut raw_v2 = vec![2u8, SSE_MODE_S3, SSE_CIPHER_AES256_GCM, 0, 1, 2, 3, 4];
+        raw_v2.extend_from_slice(&987654u64.to_le_bytes());
+        raw_v2.extend_from_slice(&[0xAAu8; 12]); // wrap_nonce
+        raw_v2.extend_from_slice(&[0xBBu8; 48]); // wrapped_dek
+        raw_v2.extend_from_slice(&[0xCCu8; 8]); // key_fp
+        assert_eq!(raw_v2.len(), 84);
+
+        assert_eq!(SseAttr::plaintext_size_from_raw(&raw_v2), Some(987654));
+        let decoded = SseAttr::decode(&raw_v2).expect("v2 84-byte mode-2 TAG_SSE must decode");
+        assert_eq!(decoded.encode(), raw_v2);
+        assert_eq!(decoded.plaintext_size(), 987654);
+
+        // Version 2 mode 2 lengths other than 84 must be Corrupt / None
+        for bad_len in [16usize, 76, 83, 85, 100] {
+            let mut bad = raw_v2.clone();
+            bad.resize(bad_len, 0x55);
+            assert!(
+                matches!(SseAttr::decode(&bad), Err(SseError::Corrupt(_))),
+                "v2 len {} must be Corrupt",
+                bad_len
+            );
+            assert_eq!(SseAttr::plaintext_size_from_raw(&bad), None, "v2 len {} must be None", bad_len);
+        }
+
+        // Version 1 mode 2 with 84 bytes must be Corrupt / None
+        let mut bad_v1 = raw_v2.clone();
+        bad_v1[0] = 1;
+        assert!(matches!(SseAttr::decode(&bad_v1), Err(SseError::Corrupt(_))));
+        assert_eq!(SseAttr::plaintext_size_from_raw(&bad_v1), None);
+
+        // Modes 1 and 3 stay version 1 only
+        let mut bad_ssec = vec![2u8, SSE_MODE_C, SSE_CIPHER_AES256_GCM, 0];
+        bad_ssec.resize(SSE_C_ATTR_LEN, 0);
+        assert!(matches!(SseAttr::decode(&bad_ssec), Err(SseError::Corrupt(_))));
+        assert_eq!(SseAttr::plaintext_size_from_raw(&bad_ssec), None);
+
+        let mut bad_kms = vec![2u8, SSE_MODE_KMS, SSE_CIPHER_AES256_GCM, 0];
+        bad_kms.resize(SSE_KMS_MIN_ATTR_LEN + 2, 0);
+        bad_kms[76] = 1;
+        bad_kms[78] = b'k';
+        assert!(matches!(SseAttr::decode(&bad_kms), Err(SseError::Corrupt(_))));
+        assert_eq!(SseAttr::plaintext_size_from_raw(&bad_kms), None);
+    }
+
+    #[test]
+    fn sse_master_key_multiline_comments_raw_and_duplicate_refusal() {
+        let k1 = [0x17u8; 32];
+        let k2 = [0x9Eu8; 32];
+        let k1_hex: String = k1.iter().map(|b| format!("{:02x}", b)).collect();
+        let k2_b64 = base64_encode(&k2);
+
+        // 32 raw bytes containing '\n' and '#' stays 1 key
+        let mut raw_special = [0x41u8; 32];
+        raw_special[5] = b'\n';
+        raw_special[10] = b'#';
+        assert!(SseMasterKey::parse(&raw_special).is_ok());
+
+        // Multi-line with comments and blank lines
+        let multi = format!(
+            "# active key\n\n  {}  # primary\n# retired\n{}\n\n",
+            k1_hex, k2_b64
+        );
+        let ring = SseMasterKey::parse(multi.as_bytes()).expect("multi-line key file must parse");
+        assert!(!format!("{:?}", ring).contains(&k1_hex));
+
+        // Duplicate keys (hex + hex, and hex + base64) refused
+        let dup_hex = format!("{}\n{}\n", k1_hex, k1_hex);
+        assert!(SseMasterKey::parse(dup_hex.as_bytes()).is_err());
+        let k1_b64 = base64_encode(&k1);
+        let dup_mixed = format!("{}\n# same key\n{}\n", k1_hex, k1_b64);
+        assert!(SseMasterKey::parse(dup_mixed.as_bytes()).is_err());
+
+        // Comments only / empty refused
+        assert!(SseMasterKey::parse(b"# comment only\n   \n").is_err());
+        assert!(SseMasterKey::parse(b"").is_err());
+    }
+
+    #[test]
+    fn sse_s3_v2_unknown_fingerprint_refused_without_aes_gcm() {
+        let k1 = SseMasterKey::from_raw([0x17u8; 32]);
+        let k2 = SseMasterKey::from_raw([0x9Eu8; 32]);
+        let k3 = SseMasterKey::from_raw([0x4Du8; 32]);
+        let ring = SseMasterKey::from_keys(vec![[0x9Eu8; 32], [0x17u8; 32]]).unwrap();
+
+        let dek = SseDek::from_raw([0x55u8; 32]);
+        let wn3 = [0xC1u8; 12];
+        let (fp3, wrapped3) = k3.wrap_dek_v2_with_nonce(&dek, wn3).unwrap();
+
+        assert_eq!(ring.lookup_key_index(&k2.key_fingerprint()), Some(0));
+        assert_eq!(ring.lookup_key_index(&k1.key_fingerprint()), Some(1));
+        assert_eq!(ring.lookup_key_index(&fp3), None);
+
+        let before = test_gcm_unwrap_calls();
+        assert!(ring.unwrap_dek_v2(&fp3, wn3, &wrapped3).is_err());
+        let v2_unknown_attr = SseAttr::SseS3 {
+            multipart: false,
+            nonce_prefix: [1, 2, 3, 4],
+            plaintext_size: 42,
+            wrap_nonce: wn3,
+            wrapped_dek: wrapped3,
+            key_fp: Some(fp3),
+        };
+        assert_eq!(
+            authorize_read_sse(Some(&v2_unknown_attr), None, Some(&ring), None)
+                .unwrap_err()
+                .status,
+            500
+        );
+        assert_eq!(
+            test_gcm_unwrap_calls() - before,
+            0,
+            "unknown key_fp must be refused before calling AES-GCM"
+        );
+
+        let wn1 = [0xD2u8; 12];
+        let (fp1, wrapped1) = k1.wrap_dek_v2_with_nonce(&dek, wn1).unwrap();
+        let before_ok = test_gcm_unwrap_calls();
+        let unwrapped = ring.unwrap_dek_v2(&fp1, wn1, &wrapped1).unwrap();
+        assert_eq!(unwrapped.raw, dek.raw);
+        assert_eq!(test_gcm_unwrap_calls() - before_ok, 1);
+    }
+
+    #[test]
+    fn sse_s3_v2_swapped_fingerprint_aad_rejected() {
+        let k1 = SseMasterKey::from_raw([0x17u8; 32]);
+        let dek = SseDek::from_raw([0x66u8; 32]);
+        let wn = [0xE3u8; 12];
+        let (fp1, wrapped) = k1.wrap_dek_v2_with_nonce(&dek, wn).unwrap();
+
+        let ok = k1.unwrap_dek_v2_with_fp(wn, &wrapped, &fp1).unwrap();
+        assert_eq!(ok.raw, dek.raw);
+
+        let mut swapped_fp = fp1;
+        swapped_fp[0] ^= 0x01;
+        assert!(
+            k1.unwrap_dek_v2_with_fp(wn, &wrapped, &swapped_fp).is_err(),
+            "unwrap with swapped key_fp must fail AAD authentication"
+        );
     }
 }
