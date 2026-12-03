@@ -1,6 +1,6 @@
 # Verification map
 
-This document maps the seven verification layers in AwanFS, what each layer proves, what it leaves uncovered, and the explicit boundaries for single-node deterministic simulation.
+This document maps the nine verification layers in AwanFS, what each layer proves, what it leaves uncovered, and the explicit boundaries for single-node deterministic simulation.
 
 ## Verification layers
 
@@ -14,6 +14,7 @@ This document maps the seven verification layers in AwanFS, what each layer prov
 | Performance and resource gates | Exact per-request disk writes, syncs, reads, and payload copies (`server/tests/work_count_test.rs`), plus real hardware latency, throughput, boot scan, and RSS benchmarks (`benchmarks/`) | Multi-node failover SLAs (Phase 4) and pricing or margin models | `cargo test --locked --manifest-path server/Cargo.toml --test work_count_test` and `benchmarks/` workflows (`bench-ratio.yml`, `bench-boot.yml`, `bench-metaindex.yml`, `bench-compaction-cost.yml`, `bench-scaling.yml`) |
 | Dependencies (cargo deny) | A RustSec advisory against a locked crate, a crate from an unknown registry or git source, or a license outside the list in `deny.toml` (#535) | Vulnerabilities not yet published to RustSec; the code of the dependencies themselves | [`.github/workflows/security.yml`](.github/workflows/security.yml) (`Dependencies (cargo deny)`, on PRs that change the dependency files and weekly), [`deny.toml`](deny.toml) |
 | Sanitizers (Miri and ThreadSanitizer) | Undefined behaviour in hand-written unsafe code (`bucket_config.rs`, `direct_io.rs`) under Miri (`#536`), and data races across concurrent object/volume/versioning threads (`concurrent_io_test`, `versioning_stream_race_test`) under ThreadSanitizer (`#537`) | OS kernel/filesystem faults and code paths outside the targeted unsafe/race suites | [`.github/workflows/security.yml`](.github/workflows/security.yml) (`Miri (unsafe modules)` and `TSan (race tests)`) |
+| Release SBOM and build provenance | CycloneDX JSON SBOM (`cargo-cyclonedx` `0.5.10`) for each release target binary naming linked crates (`ring`, `hyper`, `zstd-sys`), SHA-256 digest, and SLSA build-provenance attestation (`actions/attest-build-provenance`) on trusted events (`#628`) | Vulnerability triage on container base layers (image SBOMs are tracked separately) | [`.github/workflows/release.yml`](.github/workflows/release.yml) and `gh attestation verify` |
 
 The `#213` storage simulation already proved its value against real implementation bugs while all TLA+ checks were green. It uncovered `#392` (torn `.idx` tail truncation and torn multi-sector needles), `#396` (Seed 45 incomplete needle verification and mid-volume gap skipping), `#399` (Seed 209 swallowed read errors in `AlignedScanWindow`), and `#403` (Seed 3624 spurious `note_append` on pre-header write failures).
 
