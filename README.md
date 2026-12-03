@@ -8,7 +8,7 @@ Split from `awan-lang/awan-storage` on 2026-11-12, with its git history. Measure
 
 ---
 
-## Status (2026-11-13): not production-ready yet
+## Status (2026-12-03): not production-ready yet
 
 Read this before you run it anywhere that matters. Plan of record: the Phase 1-4 milestones and [`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md); decisions in [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12); on-disk format in [`FORMAT.md`](FORMAT.md).
 
@@ -18,7 +18,7 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
 - **Bodies:** a PUT or UploadPart above 4 MiB streams to disk, `aws-chunked` included (#36); bodies above 5 GiB get 400 `EntityTooLarge` before they are read. GETs above 4 MiB and multipart GETs stream via positioned reads outside the volume mapping (#155).
 - **Observability:** request logs with request IDs; OTLP/HTTP traces with `--otlp-endpoint` (#43).
 - **Versioning** per bucket (#31), **Object Lock** (GOVERNANCE/COMPLIANCE retention and legal hold, #120), **Lifecycle** expiration rules (`?lifecycle`, noncurrent versions, delete markers, multipart abort, #118), and opt-in **zstd compression** per bucket in the config file (#51).
-- **Conformance:** the ceph s3-tests suite passes 335 of 886 tests (94 skipped; main at 38660ee, 2026-11-19), checked nightly and on every pull request that changes server code; the tracker is #123. The plan to pass the rest is [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md), and [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md) gives every test its area and owner.
+- **Conformance:** the ceph s3-tests suite: 683 tests are listed in `tests/s3tests/passing.txt` and must keep passing on every pull request that changes server code (count: `grep -vcE '^\s*(#|$)' tests/s3tests/passing.txt`, 2026-12-03); the nightly run tracks the rest; the tracker is #123. The plan to pass the rest is [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md), and [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md) gives every test its area and owner.
 - **Browser form uploads** (POST object, #119): HTML forms and SDK presigned POSTs signed with SigV4, with policy conditions, `success_action_status` and redirects; a file above 4 MiB streams. SigV2-signed forms are refused (AwanFS accepts SigV4 only), so the suite's 36 POST tests run as SigV4 versions in [`server/tests/post_object_suite_test.rs`](server/tests/post_object_suite_test.rs) ([`tests/s3tests/PORTED.md`](tests/s3tests/PORTED.md)).
 - **Access & Authorization:** Bucket policies (`?policy`, `?policyStatus`), bucket and object ACLs (`?acl`, canned ACLs, `x-amz-grant-*`), Object Ownership Controls (`?ownershipControls`, defaulting to `BucketOwnerEnforced` via `--default-bucket-ownership` / `AWANFS_DEFAULT_BUCKET_OWNERSHIP`), Public Access Block (`?publicAccessBlock`), and anonymous access governed by `authorize()` (#122, #151).
 - **Not yet:** replication and erasure coding across nodes (the remaining items are in #123's area issues).
@@ -39,7 +39,7 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
 3. **4096-Byte Sector-Aligned WORM Needle Volume Storage:**
    - Sequential append-only write path eliminating filesystem inode exhaustion.
    - Castagnoli CRC32C checksum verification on every needle header for silent bitrot scrubbing.
-   - A compactor exists (`compaction.rs`) but is not wired into the server and is not yet safe to run (#14).
+   - The compactor (`compaction.rs`) runs in the background on volumes at least 20 % dead, at most `--compaction-rate` (#14, #28).
 
 4. **Staged Parallel Part Files for Multipart Uploads:**
    - Multipart parts stream in parallel to independent file handles under `.staging/<upload-id>/part_<num>.dat`.
@@ -47,7 +47,7 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
    - Parts stay in their staged files; `CompleteMultipartUpload` writes the part list to the volume as a manifest needle, so recovery rebuilds the object. `AbortMultipartUpload` removes the staged files.
 
 5. **Streaming Hardware-Accelerated MD5 & CRC32C Dual Checksum Pipeline:**
-   - `StreamingDigest` computes MD5 and CRC32C in one pass. The PUT path collects the whole body first, so the digest is not yet computed while the body streams in (#36).
+   - `StreamingDigest` computes MD5 and CRC32C in one pass; a streamed PUT computes its MD5 while the body arrives (#36, `test_streaming_put_object_computes_digests_during_ingest`).
    - Automatic CPU runtime detection (SSE4.2, AVX2, ARMv8 CRC) with a 256-entry software Castagnoli lookup table fallback, ensuring 100% bit-identical digests on hypervisors or non-AVX machines.
    - Full `Content-MD5` header verification and composite multipart ETag calculation (`"<md5>-<parts>"`).
 
@@ -219,9 +219,7 @@ python benchmarks/run_warp_benchmark.py --sizes 64KiB,1MiB,1GiB,10GiB --concurre
 
 ## 5. Standalone Binary Distribution
 
-Pre-compiled standalone binaries with SHA-256 integrity verification:
-- `dist/awanfs-x86_64-windows.exe` (Windows x86_64 Release Binary)
-- `dist/SHA256SUMS.txt` (SHA-256 Checksum Manifest)
+Release binaries are built by `.github/workflows/release.yml` for each `v*` tag, one per target, each with a `.sha256` file. No release has been published yet. `scripts/build_release_matrix.py` builds the same set locally into `dist/`.
 
 The repository can be copied or shared standalone as a complete, independent Rust project.
 
