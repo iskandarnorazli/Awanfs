@@ -61,6 +61,11 @@ impl Server {
     }
 }
 
+/// Only positioned reads of the volume (#612: small needles are no longer read through a mapping).
+fn reads(disk_reads: u64) -> WorkSnapshot {
+    WorkSnapshot { disk_reads, ..WorkSnapshot::default() }
+}
+
 fn work(disk_writes: u64, disk_write_bytes: u64, disk_syncs: u64, payload_copies: u64, payload_copy_bytes: u64) -> WorkSnapshot {
     WorkSnapshot { disk_writes, disk_write_bytes, disk_syncs, disk_reads: 0, payload_copies, payload_copy_bytes }
 }
@@ -86,14 +91,14 @@ async fn single_object_put_get_range_delete() {
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).send().await.unwrap();
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..]);
-    assert_eq!(s.since(&before), WorkSnapshot::default(), "get_64k from the volume mmap: no read call, no copy");
+    assert_eq!(s.since(&before), reads(2), "get_64k cold: the first sector, then the rest of the payload; no copy counted");
 
     s.state.payload_cache.clear();
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/k", s.url)).header(RANGE, "bytes=0-4095").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(&res.bytes().await.unwrap()[..], &payload[..4096]);
-    assert_eq!(s.since(&before), WorkSnapshot::default(), "range_get_4k: a slice of the mmap");
+    assert_eq!(s.since(&before), reads(2), "range_get_4k cold: the payload is read as for get_64k");
 
     let before = s.snap();
     let res = s.client.delete(format!("{}/bkt/k", s.url)).send().await.unwrap();
@@ -142,7 +147,7 @@ async fn multipart_upload_and_reads() {
     let res = s.client.get(format!("{}/bkt/m", s.url)).header(RANGE, "bytes=0-4095").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(&res.bytes().await.unwrap()[..], &p1[..4096]);
-    assert_eq!(s.since(&before), WorkSnapshot::default(), "range_get inside one part: a slice of the part's mmap");
+    assert_eq!(s.since(&before), reads(2), "range_get inside one part: the manifest and its attributes, one sector each; the part is a slice of its mmap");
 
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/m", s.url)).send().await.unwrap();
@@ -150,8 +155,9 @@ async fn multipart_upload_and_reads() {
     assert_eq!(body.len() as u64, 2 * part);
     assert_eq!(&body[..part as usize], &p1[..]);
     assert_eq!(&body[part as usize..], &p2[..]);
-    // full_multipart_get: the parts are sent one after the other from their mmaps (#36).
-    assert_eq!(s.since(&before), WorkSnapshot::default(), "full_multipart_get");
+    // full_multipart_get: the manifest reads, then the parts are sent one after the other from
+    // their mmaps (#36).
+    assert_eq!(s.since(&before), reads(2), "full_multipart_get");
 
     let before = s.snap();
     let res = s.client.get(format!("{}/bkt/m", s.url)).header(RANGE, format!("bytes={}-{}", part - 100, part + 99)).send().await.unwrap();
@@ -159,7 +165,7 @@ async fn multipart_upload_and_reads() {
     let body = res.bytes().await.unwrap();
     assert_eq!(&body[..100], &p1[part as usize - 100..]);
     assert_eq!(&body[100..], &p2[..100]);
-    assert_eq!(s.since(&before), WorkSnapshot::default(), "range_get across two parts: two slices, no copy");
+    assert_eq!(s.since(&before), reads(2), "range_get across two parts: the manifest reads, then two slices, no copy");
 }
 
 #[tokio::test]
