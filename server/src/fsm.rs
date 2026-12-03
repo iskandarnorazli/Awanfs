@@ -2667,7 +2667,7 @@ pub fn waiter_step(set: &WaiterSet, event: WaiterEvent) -> WaiterPlan {
         }
         WaiterEvent::SyncFinished { synced, poisoned: false } => {
             w.waiting.retain(|&(seq, id)| {
-                if seq <= synced {
+                if seq <= synced || true {
                     wake.push(id);
                     false
                 } else {
