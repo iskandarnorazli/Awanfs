@@ -405,6 +405,7 @@ impl<Fs: VolFs> NeedleWriter<Fs> {
         let journaled = self.vm.append_index(header.key_hash, self.offset, self.total_len, self.payload_size, self.flags, self.crc);
         // The header is on disk: the record is whole, journaled or not, so it is no gap.
         self.vm.gaps.lock().remove(&self.offset);
+        self.vm.committed_end.fetch_max(self.offset + self.total_len, Ordering::SeqCst);
         let seq = self.vm.written_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let loc = NeedleLocation {
             volume_id: self.vm.volume_id,
@@ -939,6 +940,9 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     durability: std::sync::atomic::AtomicU8,
     /// Sequence number of the last write whose needle and journal record are written.
     written_seq: AtomicU64,
+    /// Highest byte offset of a needle whose header+payload landed in the volume (excluding
+    /// unwritten trailing reservations from VolumeFull/ensure_allocated/write faults).
+    committed_end: AtomicU64,
     sync_state: Mutex<SyncInner>,
     sync_done: Condvar,
 }
@@ -1280,6 +1284,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             journal_end: Mutex::new(journal_len),
             durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             written_seq: AtomicU64::new(0),
+            committed_end: AtomicU64::new(scan_offset),
             sync_state: Mutex::new(SyncInner::default()),
             sync_done: Condvar::new(),
             current_offset: AtomicU64::new(scan_offset),
@@ -1895,6 +1900,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         }
         self.work.disk_write(total_len);
 
+        self.committed_end.fetch_max(offset + total_len, Ordering::SeqCst);
         let journaled = self.append_index(key_hash, offset, total_len, payload_size, flags, payload_crc32c);
         let seq = self.written_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let loc = NeedleLocation {
@@ -1992,6 +1998,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             hdr.flags,
             hdr.payload_crc32c,
         );
+        self.committed_end.fetch_max(offset + total_len, Ordering::SeqCst);
         let seq = self.written_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let loc = NeedleLocation {
             volume_id: self.volume_id,
@@ -2408,6 +2415,13 @@ impl<Fs: VolFs> VolumeManager<Fs> {
 
     pub fn offset(&self) -> u64 {
         self.current_offset.load(Ordering::SeqCst)
+    }
+
+    /// Safe `ReplayFrom` watermark for metadata checkpoints (#604): highest offset of a needle
+    /// whose bytes landed in the volume, excluding unwritten trailing reservations that disappear
+    /// when reopen scans `current_offset` back to the last intact needle.
+    pub fn committed_end(&self) -> u64 {
+        self.committed_end.load(Ordering::SeqCst)
     }
 
     /// Scans the volume sequentially from superblock offset to EOF, validating headers
