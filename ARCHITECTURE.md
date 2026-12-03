@@ -360,9 +360,12 @@ measured the cost (117.0 to 2258.9 MiB peak RSS), and #155 step two measured the
 - the tiered metadata segments of #26 are too, with hot keys in the OS page cache or a heap
   row cache inside the budget, and a heap bloom filter, so a key it rejects costs no read;
 - #126, a cache of mapping views, is closed as not planned.
-Objects up to 4 MiB and multipart parts still slice the mapping (invariant 5); their resident
-pages are within the 250 MiB ceiling the nightly run enforces. A gate on memory checks peak RSS,
-the outcome, not the mechanism.
+Objects up to 4 MiB are read with positioned reads as well since 2026-12-03 ([#612, owner
+option A](https://github.com/iskandarnorazli/Awanfs/issues/612#issuecomment-7376110021)): on Windows
+a mapping of the volume being written made every `FlushFileBuffers` scale with its mapped pages
+(about 10x slower mixed PUTs once a volume passed a few hundred MiB). The volume being written is
+not mapped for reads. Multipart parts up to 4 MiB still slice their part files' mappings
+(invariant 5). A gate on memory checks peak RSS, the outcome, not the mechanism.
 
 **Decision 57 (owner, 2026-11-15): every new volume is format 3.** Not only volumes that
 hold a needle with attributes. One rule, and attributes will be on most PUTs once user
@@ -469,7 +472,7 @@ Awan Storage is built on six non-negotiable systems engineering invariants:
 2. **Columnar Metadata Layout (`@flat`):** All object metadata is lowered automatically into contiguous primitive arrays (Struct-of-Arrays) paired with an append-only Key String Arena and an Adaptive Radix Tree (ART) prefix index.
 3. **32 GiB Sparse Virtual Volume Pre-Allocation (`FSCTL_SET_SPARSE`), no longer the default (decision 52, 2026-11-15: new volumes grow as they are written; what follows describes volumes created before it, and `AWAN_SPARSE_VOLUME=1`):** Volumes are initialized as 32 GiB virtual sparse files (`FSCTL_SET_SPARSE` on Windows NTFS, sparse holes on Linux) without allocating physical disk clusters upfront. They are mapped once at startup via `memmap2::Mmap` (`open_sparse`), completely eliminating runtime `remap()` latency stalls, page table invalidation, and reader lock serialization.
 4. **Staged Parallel Part Files for Multipart Uploads:** Parts upload to independent file handles under `.staging/<upload-id>/part_<num>.dat`, eliminating Windows kernel `FO_SYNCHRONOUS_IO` lock serialization across parallel multipart workers.
-5. **Zero-Copy Kernel Handoff & Direct Extent Slicing, for objects up to 4 MiB and multipart parts:** their GETs slice memory-mapped volume and part extents via `Bytes::from_owner(MmapOwner(mmap)).slice(...)`, bypassing heap allocations and disk read syscalls. Single-needle objects above 4 MiB are read with positioned reads instead (decisions 46 and 53, #155): pages read through the mapping stay resident and count in the RSS, outside `--memory-budget`.
+5. **Positioned reads for volume data; mapped slices only for small multipart parts:** a needle's header, its attributes block and a payload up to 4 MiB are read with positioned reads through the page cache (#612, decision 58); objects above 4 MiB stream with positioned reads (decisions 46 and 53, #155). Multipart parts up to 4 MiB slice their part files' mappings via `Bytes::from_owner(MmapOwner(mmap)).slice(...)`. Pages read through a mapping stay resident and count in the RSS, outside `--memory-budget`.
 6. **Deterministic Shard Ownership & Lock-Free MVCC Reads:** The metadata index is partitioned into $S$ cache-line-aligned shards by keyed hash. Point reads execute lock-free via optimistic epoch/seqlock pins, ensuring in-flight `GET` streams never observe torn writes during concurrent `PUT` overwrites.
 
 ---

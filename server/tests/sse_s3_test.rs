@@ -361,7 +361,9 @@ async fn sse_s3_explicit_and_default_single_part_roundtrip_etag_and_ranges() {
     assert_eq!(rg.headers().get(HDR_SSE).unwrap().to_str().unwrap(), "AES256");
     assert_eq!(rg.bytes().await.unwrap().as_ref(), &big_data[65530..=131080]);
     let delta = st.work.snapshot().since(&snap);
-    assert!(delta.disk_reads <= 4, "streamed SSE-S3 range GET read too many chunks: {}", delta.disk_reads);
+    // At most 4 chunk reads, plus one positioned read of the needle's first sector for its
+    // attributes (#612: the volume is no longer mapped, so that read is counted).
+    assert!(delta.disk_reads <= 5, "streamed SSE-S3 range GET read too many chunks: {}", delta.disk_reads);
 
     // Decision 121-B Option A: never cache plaintext in payload_cache.
     assert_eq!(st.payload_cache.len(), 0);

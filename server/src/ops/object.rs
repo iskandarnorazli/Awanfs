@@ -3001,7 +3001,11 @@ pub async fn get_or_head_object(
                         Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
                     }
                 } else {
-                    let loaded = if meta.size > VERIFY_WHILE_SENDING_MIN {
+                    // A large ranged GET streamed above (`large_payload_body`); only a HEAD reaches here
+                    // with a large object, and it sends no body, so nothing is read (#612).
+                    let loaded = if meta.size > VERIFY_WHILE_SENDING_MIN && is_head {
+                        Ok(Bytes::new())
+                    } else if meta.size > VERIFY_WHILE_SENDING_MIN {
                         state.load_payload_unverified(b_id, meta.vol_offset, meta.size as usize).map(|(b, _)| b)
                     } else {
                         state.load_payload_for_bucket_key(b_id, bucket, key, meta.vol_offset, meta.size as usize)
