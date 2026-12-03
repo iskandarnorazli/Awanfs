@@ -861,6 +861,12 @@ async fn sse_master_key_file_cli_parsing() {
     let _g = DirGuard(dir.clone());
     let key_path = dir.join("master.key");
     std::fs::write(&key_path, hex_str.as_bytes()).unwrap();
+    // The master key file must be mode 600 on Unix (#602); a loose mode is refused at startup.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let (_child, port, lines) = spawn_awanfs_cli(&dir, &["--sse-master-key-file", key_path.to_str().unwrap()]);
     assert!(lines.iter().any(|l| l.contains("SSE-S3 master key: loaded")), "startup lines: {:?}", lines);
@@ -874,6 +880,47 @@ async fn sse_master_key_file_cli_parsing() {
     assert_eq!(get.headers().get(HDR_SSE).unwrap().to_str().unwrap(), "AES256");
     assert_eq!(get.text().await.unwrap(), "cli-sse-s3");
     drop((k_hex, k_b64));
+}
+
+/// #602: like the SSE-KMS keys file (#576), the SSE-S3 master key file is refused on Unix when
+/// group or others can read it; at mode 600 it loads.
+#[cfg(unix)]
+#[test]
+fn sse_master_key_file_refused_when_readable_by_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("mkey_mode");
+    let _g = DirGuard(dir.clone());
+    let key_path = dir.join("master.key");
+    let hex_str: String = [0x5Au8; 32].iter().map(|b| format!("{:02x}", b)).collect();
+    std::fs::write(&key_path, hex_str.as_bytes()).unwrap();
+
+    for mode in [0o644u32, 0o640, 0o604] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let err = SseMasterKey::from_file(&key_path)
+            .expect_err(&format!("master key file at mode {:o} must be refused", mode));
+        assert!(err.contains(&key_path.display().to_string()), "error must name the path: {}", err);
+        assert!(err.contains("chmod 600"), "error must say chmod 600: {}", err);
+        assert!(!err.contains(&hex_str), "error must not echo the key: {}", err);
+    }
+
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let loaded = SseMasterKey::from_file(&key_path).expect("master key file at mode 600 loads");
+    let expected = SseMasterKey::parse(hex_str.as_bytes()).unwrap();
+    let dek = s3_server::sse::SseDek::from_raw([0x11u8; 32]);
+    let a = loaded.wrap_dek_with_nonce(&dek, [7u8; 12]).unwrap();
+    let b = expected.wrap_dek_with_nonce(&dek, [7u8; 12]).unwrap();
+    assert_eq!(a, b, "key loaded from the file equals the parsed key");
+}
+
+
+/// Writes a master key file at mode 600 on Unix, as the server requires (#602).
+fn write_key_file(path: &std::path::Path, contents: impl AsRef<[u8]>) {
+    std::fs::write(path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -896,7 +943,7 @@ async fn sse_s3_master_key_rotation_single_multipart_copy_and_retire() {
     let new_k2_data = pseudo_bytes(4_096, 105);
 
     // Phase 1: write single, multipart, and copy SSE-S3 objects under K1
-    std::fs::write(&key_path, format!("{}\n", hex_k1)).unwrap();
+    write_key_file(&key_path, format!("{}\n", hex_k1));
     {
         let mk = SseMasterKey::from_file(&key_path).unwrap();
         let (base, h, st) = spawn_with_master(&dir, Some(mk)).await;
@@ -970,7 +1017,7 @@ async fn sse_s3_master_key_rotation_single_multipart_copy_and_retire() {
     }
 
     // Phase 2: restart with K2\n# previous\nK1\n -> all K1 objects read; new PUT uses v2 + key_fp(K2)
-    std::fs::write(&key_path, format!("{}\n# retired key\n{}\n", hex_k2, hex_k1)).unwrap();
+    write_key_file(&key_path, format!("{}\n# retired key\n{}\n", hex_k2, hex_k1));
     {
         let mk = SseMasterKey::from_file(&key_path).unwrap();
         let (base, h, st) = spawn_with_master(&dir, Some(mk)).await;
@@ -1015,7 +1062,7 @@ async fn sse_s3_master_key_rotation_single_multipart_copy_and_retire() {
     }
 
     // Phase 3: restart with K2 alone -> K1 objects fail with 500 and no plaintext; K2 object reads
-    std::fs::write(&key_path, format!("{}\n", hex_k2)).unwrap();
+    write_key_file(&key_path, format!("{}\n", hex_k2));
     {
         let mk = SseMasterKey::from_file(&key_path).unwrap();
         let (base, h, _st) = spawn_with_master(&dir, Some(mk)).await;
@@ -1081,7 +1128,7 @@ async fn sse_master_key_file_cli_multiline_comments_and_duplicate_refused() {
     let b64_k2 = base64_encode(&[0x9Eu8; 32]);
 
     let key_path = dir.join("multi.keys");
-    std::fs::write(&key_path, format!("# primary\n{}\n\n# legacy\n{}\n", b64_k2, hex_k1)).unwrap();
+    write_key_file(&key_path, format!("# primary\n{}\n\n# legacy\n{}\n", b64_k2, hex_k1));
     let (_child, _port, lines) = spawn_awanfs_cli(&dir, &["--sse-master-key-file", key_path.to_str().unwrap()]);
     assert!(
         lines.iter().any(|l| l.contains("SSE-S3 master key: loaded")),
@@ -1091,7 +1138,7 @@ async fn sse_master_key_file_cli_multiline_comments_and_duplicate_refused() {
 
     let dup_path = dir.join("dup.keys");
     let b64_k1 = base64_encode(&[0x17u8; 32]);
-    std::fs::write(&dup_path, format!("{}\n{}\n", hex_k1, b64_k1)).unwrap();
+    write_key_file(&dup_path, format!("{}\n{}\n", hex_k1, b64_k1));
     let out = Command::new(env!("CARGO_BIN_EXE_awanfs"))
         .args(["--port", "0", "--listen", "127.0.0.1", "--allow-anonymous", "--data-dir"])
         .arg(&dir)

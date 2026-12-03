@@ -364,7 +364,24 @@ impl SseMasterKey {
         Self::from_keys(raw_keys)
     }
 
+    /// Loads the master keys from `path`. On Unix the file must not be readable or writable by
+    /// group or others (mode 600), like the SSE-KMS keys file (#576, #602).
     pub fn from_file(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{} holds the SSE-S3 master key and is readable by others (mode {:o}); chmod 600 it",
+                    path.display(),
+                    mode & 0o777
+                ));
+            }
+        }
         let mut bytes = std::fs::read(path)
             .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?;
         let res = Self::parse(&bytes);
