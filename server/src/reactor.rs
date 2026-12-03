@@ -5,6 +5,7 @@
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper::service::service_fn;
+use hyper::body::Body as _;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -120,8 +121,35 @@ impl ConnActivity {
     }
 }
 
-/// One request in flight; released when its handler finishes.
+/// One request in flight; released when its response body is finished or dropped, so a response
+/// that streams slowly (waiting on the read budget, say) never counts as idle.
 struct InFlight(Arc<ConnActivity>);
+
+/// A response body that holds its request's [`InFlight`] until the body ends (#499).
+struct InFlightBody {
+    inner: crate::s3_api::ResponseBody,
+    _in_flight: InFlight,
+}
+
+impl hyper::body::Body for InFlightBody {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 impl Drop for InFlight {
     fn drop(&mut self) {
@@ -414,8 +442,8 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                 let in_flight = activity.begin();
                                 let fut = handle_s3_request(Arc::clone(&state_clone), req);
                                 async move {
-                                    let _in_flight = in_flight;
-                                    fut.await
+                                    let resp = fut.await?;
+                                    Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
                                 }
                             });
                             let builder = auto_builder.clone();
@@ -532,6 +560,18 @@ mod tests {
         // And stays closed.
         assert_eq!(io.read(&mut buf).await.unwrap(), 0);
         drop(client);
+    }
+
+    #[test]
+    fn a_response_body_keeps_its_request_in_flight_until_dropped() {
+        let activity = Arc::new(ConnActivity::default());
+        let body = InFlightBody {
+            inner: crate::s3_api::full_body(bytes::Bytes::from_static(b"x")),
+            _in_flight: activity.begin(),
+        };
+        assert_eq!(activity.in_flight(), 1, "the handler returned, the body has not been sent");
+        drop(body);
+        assert_eq!(activity.in_flight(), 0);
     }
 
     #[test]
