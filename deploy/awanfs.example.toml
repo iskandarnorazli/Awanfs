@@ -43,3 +43,4 @@ policy = '''{"Statement": [{"Effect": "Allow", "Action": "s3:*",
 [[buckets]]
 name = "team-b-logs"
 compression = "zstd"
+compresion = "zstd"
