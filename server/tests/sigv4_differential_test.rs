@@ -392,6 +392,21 @@ fn sign_with_aws(
     (final_path, final_query, hyper_headers)
 }
 
+/// The lower-case names in `SignedHeaders` (Authorization header) or `X-Amz-SignedHeaders` (query).
+fn signed_header_names(headers: &HeaderMap, query: &str) -> Vec<String> {
+    let from_header = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|a| a.split(',').find_map(|p| p.trim().strip_prefix("SignedHeaders=").map(str::to_string)));
+    let from_query = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("X-Amz-SignedHeaders=").map(|v| v.replace("%3B", ";").replace("%3b", ";")));
+    from_header
+        .or(from_query)
+        .map(|list| list.split(';').map(|n| n.to_ascii_lowercase()).collect())
+        .unwrap_or_default()
+}
+
 fn flip_one_byte_in_body(body: &[u8]) -> Vec<u8> {
     let mut out = body.to_vec();
     if out.is_empty() {
@@ -467,6 +482,36 @@ fn differential_proptest_accepts_aws_sigv4_and_refuses_mutations() {
             authenticate(&cfg, &cache, req.method, &path, &query, &h_tampered, SIGN_EPOCH),
             Err("SignatureDoesNotMatch")
         );
+
+        // 2b. Append a second value to a signed header -> SignatureDoesNotMatch: every value of
+        // a signed header is signed, joined by ',' (#502). A server that signed only the first
+        // value would let anyone on the path add one the handler might read.
+        let mut h_added = headers.clone();
+        h_added.append("host", HeaderValue::from_static("added.s3.amazonaws.com"));
+        prop_assert_eq!(
+            authenticate(&cfg, &cache, req.method, &path, &query, &h_added, SIGN_EPOCH),
+            Err("SignatureDoesNotMatch"),
+            "a value added to a signed header was accepted"
+        );
+
+        // 2c. Drop one value of a signed header that has several -> SignatureDoesNotMatch.
+        let signed = signed_header_names(&headers, &query);
+        let repeated: Vec<HeaderName> = headers
+            .keys()
+            .filter(|n| signed.iter().any(|s| s == n.as_str()) && headers.get_all(*n).iter().count() > 1)
+            .cloned()
+            .collect();
+        for name in repeated {
+            let mut h_dropped = headers.clone();
+            let first = h_dropped.get(&name).cloned().unwrap();
+            h_dropped.insert(name.clone(), first);
+            prop_assert_eq!(
+                authenticate(&cfg, &cache, req.method, &path, &query, &h_dropped, SIGN_EPOCH),
+                Err("SignatureDoesNotMatch"),
+                "dropping a value of the signed header {} was accepted",
+                name
+            );
+        }
 
         // 3. Mutate path -> SignatureDoesNotMatch.
         let bad_path = format!("{}-x", path);
