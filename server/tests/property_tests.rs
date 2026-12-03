@@ -9,6 +9,10 @@ use s3_server::s3_api::{compute_md5, md5_to_etag_hex};
 
 static INJECT_RANGE_OFF_BY_ONE: AtomicBool = AtomicBool::new(false);
 
+fn set_range_fault(on: bool) {
+    INJECT_RANGE_OFF_BY_ONE.store(on, Ordering::Relaxed);
+}
+
 /// Helper: calculates RFC 9110 range slice on a payload
 fn calculate_range_slice(payload: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let size = payload.len();
@@ -129,4 +133,25 @@ fn test_negative_control_range_shrink_on_fault() {
 
     // Negative control: off-by-one injection must produce mismatch with standard slice
     assert_ne!(computed.unwrap(), &payload[0..=5], "Injected off-by-one must cause slice mismatch");
+}
+
+/// #620: turning the fault injection on in one test must not change what another test running
+/// in parallel computes.
+#[test]
+fn fault_injection_on_one_thread_does_not_reach_another() {
+    let on = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let checked = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (on2, checked2) = (std::sync::Arc::clone(&on), std::sync::Arc::clone(&checked));
+    let injector = std::thread::spawn(move || {
+        set_range_fault(true);
+        on2.wait();
+        checked2.wait();
+        set_range_fault(false);
+    });
+    on.wait();
+    let payload: Vec<u8> = (0..100u8).collect();
+    let got = calculate_range_slice(&payload, 10, 19).map(|s| s.to_vec());
+    checked.wait();
+    injector.join().unwrap();
+    assert_eq!(got.as_deref(), Some(&payload[10..=19]), "another thread's fault injection changed this result");
 }
