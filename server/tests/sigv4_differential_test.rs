@@ -521,8 +521,7 @@ fn differential_proptest_accepts_aws_sigv4_and_refuses_mutations() {
         );
 
         // 4. Mutate a query value -> SignatureDoesNotMatch.
-        let bad_query = if req.presigned_expires.is_some() {
-            let exp = req.presigned_expires.unwrap();
+        let bad_query = if let Some(exp) = req.presigned_expires {
             let new_exp = if exp == 1 { 2 } else { exp - 1 };
             replace_query_param(&query, "X-Amz-Expires", &new_exp.to_string())
         } else if query.is_empty() {

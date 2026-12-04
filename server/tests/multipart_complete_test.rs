@@ -58,5 +58,5 @@ async fn a_failed_complete_can_be_retried() {
     let body = c.get(format!("{}/bkt/big", url)).send().await.unwrap().bytes().await.unwrap();
     let mut whole = parts[0].clone();
     whole.extend_from_slice(&parts[1]);
-    assert!(&body[..] == &whole[..], "object bytes after the retried complete");
+    assert!(body[..] == whole[..], "object bytes after the retried complete");
 }

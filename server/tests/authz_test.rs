@@ -598,10 +598,10 @@ fn differential_100k_random_inputs_against_reference() {
             restrict_public_buckets: rng.next() & 1 == 1,
         };
         let b_policy = BucketPolicyDecision {
-            explicit_deny: (rng.next() % 8) == 0,
-            allow: (rng.next() % 3) == 0,
+            explicit_deny: rng.next().is_multiple_of(8),
+            allow: rng.next().is_multiple_of(3),
             is_public: rng.next() & 1 == 1,
-            conditions_hold: (rng.next() % 4) != 0,
+            conditions_hold: !rng.next().is_multiple_of(4),
         };
         let mut b_grants = Vec::new();
         let mut o_grants = Vec::new();

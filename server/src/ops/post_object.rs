@@ -328,6 +328,7 @@ async fn read_small_file(
     Ok(buf.freeze())
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn object_headers(
     form: &FormFields,
     size: u64,

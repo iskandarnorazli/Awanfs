@@ -539,8 +539,8 @@ impl SimState {
                     }
                 }
                 return Err(match fault {
-                    SimFault::Eio => io::Error::new(io::ErrorKind::Other, format!("simulated EIO on {:?}", op)),
-                    SimFault::NoSpace => io::Error::new(io::ErrorKind::Other, format!("simulated ENOSPC on {:?}", op)),
+                    SimFault::Eio => io::Error::other(format!("simulated EIO on {:?}", op)),
+                    SimFault::NoSpace => io::Error::other(format!("simulated ENOSPC on {:?}", op)),
                 });
             }
         }
@@ -682,7 +682,7 @@ impl SimFile {
                     apply(&mut image, &Pending::Write { offset: *offset, data: data[..torn].to_vec() });
                     if torn < data.len() {
                         stats.torn_writes += 1;
-                        if *offset % 4096 == 0 && data.len() >= 4096 && torn % 4096 != 0 {
+                        if offset.is_multiple_of(4096) && data.len() >= 4096 && !torn.is_multiple_of(4096) {
                             stats.torn_4k_blocks += 1;
                         }
                     }
@@ -783,7 +783,7 @@ impl VolFile for SimFile {
 
     fn clone_range_from(&self, src: &Self, src_offset: u64, len: u64, dest_offset: u64) -> io::Result<()> {
         let align = crate::direct_io::SECTOR_SIZE as u64;
-        if src_offset % align != 0 || dest_offset % align != 0 || len % align != 0 {
+        if !src_offset.is_multiple_of(align) || !dest_offset.is_multiple_of(align) || !len.is_multiple_of(align) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "FICLONERANGE requires 4096-byte aligned offset and length",
@@ -1054,7 +1054,7 @@ mod tests {
             for i in 1..4 {
                 assert!(!whole[i] || whole[i - 1], "seed {}: sector {} landed before sector {}", seed, i, i - 1);
             }
-            if c.len() % S != 0 {
+            if !c.len().is_multiple_of(S) {
                 torn_seen = true;
             }
         }

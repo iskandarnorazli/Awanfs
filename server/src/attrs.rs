@@ -542,6 +542,27 @@ pub fn decode_tags(bytes: &[u8]) -> Result<crate::tagging::TagSet, AttrsError> {
     Ok(crate::tagging::TagSet { tags })
 }
 
+/// Encodes the payload of a `FLAG_ATTR_UPDATE` (`0x200`) needle:
+/// `target_version_id: u64 LE || encoded Attrs block`.
+/// `target_version_id == 0` addresses an unversioned object or the `null` version.
+pub fn encode_attr_update(target_version_id: u64, attrs: &Attrs) -> Result<Vec<u8>, AttrsError> {
+    let block = attrs.encode()?;
+    let mut out = Vec::with_capacity(8 + block.len());
+    out.extend_from_slice(&target_version_id.to_le_bytes());
+    out.extend_from_slice(&block);
+    Ok(out)
+}
+
+/// Decodes the payload of a `FLAG_ATTR_UPDATE` (`0x200`) needle into `(target_version_id, Attrs)`.
+pub fn decode_attr_update(bytes: &[u8]) -> Result<(u64, Attrs), AttrsError> {
+    if bytes.len() < 8 {
+        return Err(AttrsError::Corrupt("attr update payload shorter than 8-byte version id"));
+    }
+    let target_version_id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let attrs = Attrs::decode(&bytes[8..])?;
+    Ok((target_version_id, attrs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,25 +880,4 @@ mod tests {
         bad.set(TAG_LEGAL_HOLD, &[2]);
         assert!(matches!(bad.legal_hold(), Err(AttrsError::Corrupt(_))));
     }
-}
-
-/// Encodes the payload of a `FLAG_ATTR_UPDATE` (`0x200`) needle:
-/// `target_version_id: u64 LE || encoded Attrs block`.
-/// `target_version_id == 0` addresses an unversioned object or the `null` version.
-pub fn encode_attr_update(target_version_id: u64, attrs: &Attrs) -> Result<Vec<u8>, AttrsError> {
-    let block = attrs.encode()?;
-    let mut out = Vec::with_capacity(8 + block.len());
-    out.extend_from_slice(&target_version_id.to_le_bytes());
-    out.extend_from_slice(&block);
-    Ok(out)
-}
-
-/// Decodes the payload of a `FLAG_ATTR_UPDATE` (`0x200`) needle into `(target_version_id, Attrs)`.
-pub fn decode_attr_update(bytes: &[u8]) -> Result<(u64, Attrs), AttrsError> {
-    if bytes.len() < 8 {
-        return Err(AttrsError::Corrupt("attr update payload shorter than 8-byte version id"));
-    }
-    let target_version_id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let attrs = Attrs::decode(&bytes[8..])?;
-    Ok((target_version_id, attrs))
 }

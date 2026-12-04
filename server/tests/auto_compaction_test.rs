@@ -60,14 +60,14 @@ async fn the_oldest_volume_is_compacted_only_past_the_threshold() {
 
     for k in 0..20 {
         let got = c.get(format!("{}/ac-bkt/k{}", url, k)).send().await.unwrap().bytes().await.unwrap();
-        assert!(&got[..] == &body(k, if k < 4 { 1 } else { 0 })[..], "k{}", k);
+        assert!(got[..] == body(k, if k < 4 { 1 } else { 0 })[..], "k{}", k);
     }
     handle.shutdown();
     drop(state);
     let (_s, url, _h) = start(&dir, None).await;
     for k in 0..20 {
         let got = c.get(format!("{}/ac-bkt/k{}", url, k)).send().await.unwrap().bytes().await.unwrap();
-        assert!(&got[..] == &body(k, if k < 4 { 1 } else { 0 })[..], "k{} after a restart", k);
+        assert!(got[..] == body(k, if k < 4 { 1 } else { 0 })[..], "k{} after a restart", k);
     }
 }
 
@@ -117,6 +117,6 @@ async fn deleting_half_of_100_mb_and_compacting_halves_the_footprint() {
     assert!(after < before * 55 / 100 && after >= 50 * mb as u64, "footprint {} after, {} before", after, before);
     for i in (1..100).step_by(2) {
         let got = c.get(format!("{}/fp-bkt/o{}", url, i)).send().await.unwrap().bytes().await.unwrap();
-        assert!(&got[..] == &obj(i)[..], "o{}", i);
+        assert!(got[..] == obj(i)[..], "o{}", i);
     }
 }

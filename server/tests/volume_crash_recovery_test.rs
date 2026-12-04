@@ -121,7 +121,7 @@ fn seeded_crash_tearing_idx_tail_recovers_aligned_journal_across_reopen() {
     for seed in 0..200u64 {
         let after = fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed));
         let raw_idx_len = after.open(&idx_path, FileKind::Journal, false).unwrap().len().unwrap();
-        if raw_idx_len % IDX_RECORD != 0 {
+        if !raw_idx_len.is_multiple_of(IDX_RECORD) {
             saw_torn_idx = true;
         }
         let vm = VolumeManager::open_with(&after, dir, 1, false, clock()).unwrap();
@@ -591,7 +591,7 @@ impl VolFile for FaultReadAfterFile {
     }
     fn read_aligned_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if self.kind == FileKind::Data && offset >= self.fail_from_offset.load(Ordering::SeqCst) {
-            return Err(io::Error::new(io::ErrorKind::Other, "simulated Data::Read EIO"));
+            return Err(io::Error::other("simulated Data::Read EIO"));
         }
         self.inner.read_aligned_at(offset, buf)
     }

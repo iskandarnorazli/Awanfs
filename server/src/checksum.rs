@@ -271,7 +271,7 @@ pub fn composite(alg: ChecksumAlgorithm, part_checksums: &[Vec<u8>]) -> String {
 /// Strict RFC 4648 standard base64 decoder.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
 

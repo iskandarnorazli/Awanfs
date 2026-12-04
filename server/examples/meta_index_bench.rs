@@ -800,7 +800,7 @@ fn main() {
     let gets: u64 = arg("--gets", "1000000").parse().unwrap();
     let scans: u64 = arg("--scans", "1000").parse().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(keys % PERMUTE != 0, "--keys must not be a multiple of {}", PERMUTE);
+    assert!(!keys.is_multiple_of(PERMUTE), "--keys must not be a multiple of {}", PERMUTE);
 
     match phase.as_str() {
         "writers" => {
@@ -973,10 +973,12 @@ mod redb_spill {
     }
 
     impl RedbSpill {
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn open(path: &Path) -> Result<Self, redb::Error> {
             Self::open_with_cache_size(path, SPILL_CACHE_BYTES)
         }
 
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn open_with_cache_size(path: &Path, cache_bytes: usize) -> Result<Self, redb::Error> {
             // A bounded page cache: the spill exists to keep memory bounded (#13). redb's default
             // is about 1 GiB.
@@ -994,6 +996,7 @@ mod redb_spill {
 
         /// Empties the index. The server does this at boot and rebuilds it from the volume
         /// replay, so its non-durable commits never decide what exists.
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn clear(&self) -> Result<(), redb::Error> {
             let mut write_txn = self.db.begin_write()?;
             write_txn.set_durability(Durability::None);
@@ -1007,13 +1010,14 @@ mod redb_spill {
 
         fn next_durability(&self) -> Durability {
             let n = self.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n % DURABLE_EVERY == 0 {
+            if n.is_multiple_of(DURABLE_EVERY) {
                 Durability::Immediate
             } else {
                 Durability::None
             }
         }
 
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn put(&self, bucket_id: u32, key: &[u8], meta: &ObjectMeta) -> Result<(), redb::Error> {
             let db_key = make_db_key(bucket_id, key);
             let encoded = encode_meta(meta);
@@ -1030,6 +1034,7 @@ mod redb_spill {
             Ok(())
         }
 
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn get(&self, bucket_id: u32, key: &[u8]) -> Result<Option<ObjectMeta>, redb::Error> {
             let db_key = make_db_key(bucket_id, key);
             let read_txn = self.db.begin_read()?;
@@ -1041,6 +1046,7 @@ mod redb_spill {
             }
         }
 
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn delete(&self, bucket_id: u32, key: &[u8]) -> Result<bool, redb::Error> {
             let db_key = make_db_key(bucket_id, key);
             let mut write_txn = self.db.begin_write()?;
@@ -1054,6 +1060,7 @@ mod redb_spill {
             Ok(existed)
         }
 
+        #[allow(clippy::result_large_err)] // Benchmark wrapper propagates redb::Error (160+ bytes) directly
         pub fn scan_prefix(
             &self,
             bucket_id: u32,
@@ -1088,7 +1095,7 @@ mod redb_spill {
                 }
                 let (k, v) = entry?;
                 let k_bytes = k.value();
-                if k_bytes.len() < 4 || &k_bytes[0..4] != &b_id_prefix[..] {
+                if k_bytes.len() < 4 || k_bytes[0..4] != b_id_prefix[..] {
                     // Beyond this bucket's range
                     break;
                 }

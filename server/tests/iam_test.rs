@@ -354,7 +354,7 @@ account = """#] {
     // Colons and line breaks in name, account, or id are rejected (buckets.manifest safety).
     for bad_char in [":", "\n", "\r"] {
         for field in ["name", "account", "id"] {
-            let mut toml_fields = format!("name = \"safe\"\n");
+            let mut toml_fields = "name = \"safe\"\n".to_string();
             if field == "name" {
                 toml_fields = format!("name = {:?}\n", format!("a{}b", bad_char));
             } else {

@@ -137,13 +137,15 @@ pub struct Segment {
 }
 
 /// What one response sends: its segments, in order.
+pub type CorruptHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct Job {
     pub segments: Vec<Segment>,
     pub what: String,
     pub failures: Arc<AtomicU64>,
     pub work: Arc<crate::work::WorkCounters>,
     pub body_budget: Option<Arc<crate::memory::BodyBudget>>,
-    pub on_corrupt: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub on_corrupt: Option<CorruptHook>,
 }
 
 pub struct PreadBody {
