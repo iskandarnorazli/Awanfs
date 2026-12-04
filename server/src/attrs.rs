@@ -173,12 +173,15 @@ impl Attrs {
 
     pub fn part_sizes(&self) -> Option<Vec<u64>> {
         let raw = self.get(TAG_PART_SIZES)?;
-        if raw.len() % 8 != 0 {
+        if !raw.len().is_multiple_of(8) {
             return None;
         }
         Some(
-            raw.chunks_exact(8)
-                .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
                 .collect(),
         )
     }

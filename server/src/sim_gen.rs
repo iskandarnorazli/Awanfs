@@ -1286,9 +1286,9 @@ impl<Op: Clone> GuidedCorpus<Op> {
         if entry.fault_mask == 0 {
             return score.saturating_add(1);
         }
-        for bit in 0..64 {
+        for (bit, &fp_hits) in self.fp_hits.iter().enumerate() {
             if (entry.fault_mask & (1u64 << bit)) != 0 {
-                let hits = self.fp_hits[bit].max(1);
+                let hits = fp_hits.max(1);
                 score = score.saturating_add(1_000_000 / hits);
             }
         }

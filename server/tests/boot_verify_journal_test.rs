@@ -31,7 +31,7 @@ fn scan_all<Fs: VolFs>(vm: &VolumeManager<Fs>) -> Vec<ScannedNeedle> {
 }
 
 fn journal_offsets(idx: &[u8]) -> Vec<u64> {
-    idx.chunks_exact(IDX_RECORD).map(|r| u64::from_le_bytes(r[12..20].try_into().unwrap())).collect()
+    idx.as_chunks::<IDX_RECORD>().0.iter().map(|r| u64::from_le_bytes(r[12..20].try_into().unwrap())).collect()
 }
 
 #[test]

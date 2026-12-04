@@ -642,7 +642,7 @@ fn scan_journal<F: VolFile>(journal: &F, journal_len: u64, marks: &mut Journaled
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o >= SECTOR_SIZE as u64 {
                 max_off = Some(max_off.map_or(o, |m| m.max(o)));
@@ -666,7 +666,7 @@ fn scan_journal_total_len<F: VolFile>(journal: &F, journal_len: u64, target_offs
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o == target_offset {
                 return Ok(Some(u64::from_le_bytes(r[20..28].try_into().unwrap())));
@@ -719,7 +719,7 @@ fn next_indexed_in_journal<F: VolFile>(journal: &F, journal_len: u64, after: u64
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o >= SECTOR_SIZE as u64 && o > after {
                 best = Some(best.map_or(o, |b| b.min(o)));

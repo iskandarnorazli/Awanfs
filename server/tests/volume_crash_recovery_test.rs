@@ -438,7 +438,9 @@ fn disk_sparse_volume_rejects_torn_multi_sector_needle_on_reopen() {
 
 fn idx_has_offset(idx_bytes: &[u8], target: u64) -> bool {
     idx_bytes
-        .chunks_exact(IDX_RECORD as usize)
+        .as_chunks::<{ IDX_RECORD as usize }>()
+        .0
+        .iter()
         .any(|rec| u64::from_le_bytes(rec[12..20].try_into().unwrap()) == target)
 }
 
@@ -549,7 +551,9 @@ fn torn_mid_volume_sector_zero_key_or_payload_survives_two_reopens() {
 
         let idx = fs.file(&idx_path).unwrap().contents();
         let kept_idx: Vec<u8> = idx
-            .chunks_exact(IDX_RECORD as usize)
+            .as_chunks::<{ IDX_RECORD as usize }>()
+            .0
+            .iter()
             .filter(|rec| u64::from_le_bytes(rec[12..20].try_into().unwrap()) == 61_440)
             .flatten()
             .copied()

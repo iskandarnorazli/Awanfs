@@ -92,6 +92,7 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 /// before authentication, so it is bounded three ways: the parser's limits on fields, a charge
 /// to the body budget for what it holds, and a total deadline of three idle timeouts for the
 /// whole field phase (a client trickling bytes cannot hold the connection forever).
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub async fn read_form(state: &S3ServiceState, mut c: Classified) -> Result<Classified, Response<ResponseBody>> {
     let path = c.parts.uri.path().to_string();
     let Some(declared) = content_length(&c.parts.headers) else {
@@ -287,6 +288,7 @@ impl Body for FormFileBody {
 }
 
 /// Reads the rest of a small file into memory, up to `cap` bytes.
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 async fn read_small_file(
     state: &S3ServiceState,
     form: &mut PostForm,

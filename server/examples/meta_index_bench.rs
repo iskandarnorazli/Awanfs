@@ -312,7 +312,9 @@ impl Segment {
             p += 2 + n;
         }
         let blocks = footer[fence_len as usize..]
-            .chunks_exact(64)
+            .as_chunks::<64>()
+            .0
+            .iter()
             .map(|c| {
                 let mut b = [0u64; 8];
                 for (j, w) in b.iter_mut().enumerate() {
