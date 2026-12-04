@@ -304,7 +304,7 @@ fn read_xml_fields(
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                text_buf.push_str(&t.as_ref());
+                text_buf.push_str(t.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| MALFORMED_XML)?;

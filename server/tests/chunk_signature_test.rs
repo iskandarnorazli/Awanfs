@@ -169,7 +169,7 @@ async fn a_large_signed_chunked_put_is_streamed_and_still_checked() {
     assert!(d.disk_writes > 2, "written in pieces as it arrived: {:?}", d);
     assert_eq!((d.payload_copies, d.payload_copy_bytes), (1, want.len() as u64), "one copy: no collected body, no decode buffer");
     let got = c.get(format!("http://{}/big-bkt/good", host)).send().await.unwrap().bytes().await.unwrap();
-    assert!(&got[..] == &want[..]);
+    assert!(got[..] == want[..]);
 
     let res = chunked_put(&c, &host, "/big-bkt/bad", &chunks, true).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);

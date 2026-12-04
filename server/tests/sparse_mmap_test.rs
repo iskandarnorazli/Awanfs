@@ -102,7 +102,7 @@ fn test_sparse_recovery_stops_at_unwritten_boundary() {
     // All written needles must be readable
     for (key, payload, loc) in locations {
         let data = reopened_mgr.read_needle(loc.volume_id, loc.offset, loc.payload_crc32c)
-            .expect(&format!("read {}", key));
+            .unwrap_or_else(|_| panic!("read {}", key));
         assert_eq!(data, payload);
     }
 }

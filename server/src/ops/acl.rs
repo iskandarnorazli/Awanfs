@@ -221,6 +221,7 @@ pub async fn get_object_acl(
     Ok(builder.body(full_body(Bytes::from(render_acl_xml(&acp)))).or_500())
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 pub async fn put_object_acl(
     state: Arc<S3ServiceState>,
     b_id: u32,

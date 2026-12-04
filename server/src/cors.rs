@@ -150,7 +150,7 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
                 if path.len() == 3 && path[1] == "CORSRule" {
                     if let Some(d) = draft.as_mut() {
                         if let Some(buf) = d.active_text.as_mut() {
-                            buf.push_str(&t.as_ref());
+                            buf.push_str(t.as_ref());
                         }
                     }
                 }

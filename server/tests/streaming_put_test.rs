@@ -52,7 +52,7 @@ async fn a_large_put_is_written_in_pieces_and_survives_a_restart() {
     let etag = res.headers().get("etag").unwrap().to_str().unwrap().to_string();
     let got = c.get(format!("{}/st-bkt/big", url)).send().await.unwrap();
     assert_eq!(got.headers().get("etag").unwrap().to_str().unwrap(), etag);
-    assert!(&got.bytes().await.unwrap()[..] == &data[..]);
+    assert!(got.bytes().await.unwrap()[..] == data[..]);
     handle.shutdown();
     drop(state);
 
@@ -60,7 +60,7 @@ async fn a_large_put_is_written_in_pieces_and_survives_a_restart() {
     let got = c.get(format!("{}/st-bkt/big", url)).send().await.unwrap();
     assert_eq!(got.status(), StatusCode::OK);
     assert_eq!(got.headers().get("etag").unwrap().to_str().unwrap(), etag, "same ETag (MD5) as a buffered PUT");
-    assert!(&got.bytes().await.unwrap()[..] == &data[..], "bytes after the restart");
+    assert!(got.bytes().await.unwrap()[..] == data[..], "bytes after the restart");
 }
 
 #[tokio::test]
@@ -88,7 +88,7 @@ async fn a_body_cut_short_stores_nothing_and_later_objects_survive_a_restart() {
     assert_eq!(c.get(format!("{}/st-bkt/cut", url)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
     let got = c.get(format!("{}/st-bkt/after", url)).send().await.unwrap();
     assert_eq!(got.status(), StatusCode::OK);
-    assert!(&got.bytes().await.unwrap()[..] == &after[..]);
+    assert!(got.bytes().await.unwrap()[..] == after[..]);
 }
 
 #[tokio::test]
@@ -173,5 +173,5 @@ async fn a_streamed_chunked_body_shorter_or_longer_than_declared_is_refused_and_
     assert_eq!(c.get(format!("{}/st-bkt/shorter", url)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
     let got = c.get(format!("{}/st-bkt/after", url)).send().await.unwrap();
     assert_eq!(got.status(), StatusCode::OK);
-    assert!(&got.bytes().await.unwrap()[..] == &after[..]);
+    assert!(got.bytes().await.unwrap()[..] == after[..]);
 }

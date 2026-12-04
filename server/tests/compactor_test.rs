@@ -32,7 +32,7 @@ async fn test_online_compaction_reclaims_dead_space() {
     let (base_url, handle, state) = spawn_server_with_dir(&dir).await;
 
     // 1. Create bucket
-    let res = client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    let res = client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     // 2. Put 50 objects of 64 KiB each (~3.2 MiB)
@@ -40,7 +40,7 @@ async fn test_online_compaction_reclaims_dead_space() {
     for i in 0..50 {
         let key = format!("object_{:03}.bin", i);
         let res = client
-            .put(&format!("{}/{}/{}", base_url, bucket, key))
+            .put(format!("{}/{}/{}", base_url, bucket, key))
             .body(payload.clone())
             .send()
             .await
@@ -56,7 +56,7 @@ async fn test_online_compaction_reclaims_dead_space() {
     for i in 0..30 {
         let key = format!("object_{:03}.bin", i);
         let res = client
-            .delete(&format!("{}/{}/{}", base_url, bucket, key))
+            .delete(format!("{}/{}/{}", base_url, bucket, key))
             .send()
             .await
             .unwrap();
@@ -88,7 +88,7 @@ async fn test_online_compaction_reclaims_dead_space() {
     for i in 30..50 {
         let key = format!("object_{:03}.bin", i);
         let res = client
-            .get(&format!("{}/{}/{}", base_url, bucket, key))
+            .get(format!("{}/{}/{}", base_url, bucket, key))
             .send()
             .await
             .unwrap();
@@ -101,7 +101,7 @@ async fn test_online_compaction_reclaims_dead_space() {
     for i in 0..30 {
         let key = format!("object_{:03}.bin", i);
         let res = client
-            .get(&format!("{}/{}/{}", base_url, bucket, key))
+            .get(format!("{}/{}/{}", base_url, bucket, key))
             .send()
             .await
             .unwrap();
@@ -110,7 +110,7 @@ async fn test_online_compaction_reclaims_dead_space() {
 
     // 8. Verify new writes succeed on compacted volume
     let new_res = client
-        .put(&format!("{}/{}/fresh_post_compact.bin", base_url, bucket))
+        .put(format!("{}/{}/fresh_post_compact.bin", base_url, bucket))
         .body(b"hello_from_volume_2".to_vec())
         .send()
         .await

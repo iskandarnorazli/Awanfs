@@ -26,11 +26,10 @@ jobs:
           workspaces: server
       - name: Build and test the server
         run: cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
-      # #534, option A (owner, 2026-12-03): the deny in server/src/ops/mod.rs makes any
-      # unwrap/expect in ops/ an error; the rest of the crate's warnings are #603.
-      - name: Clippy (no unwrap or expect in server/src/ops, #534)
+      # #534 and #603: full-crate clippy -D warnings across all targets (and ops/ unwrap/expect deny).
+      - name: Clippy (-D warnings across the server crate, #534, #603)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets
+        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - name: Print CRC32C implementation path
         run: cargo test --locked --manifest-path server/Cargo.toml --test streaming_digest_test test_crc32c_implementation_path -- --nocapture
       - name: Spill index at 1.2M keys, peak RSS at most 200 MB (#13, Linux)

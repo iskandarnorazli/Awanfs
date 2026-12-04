@@ -114,7 +114,7 @@ fn payload_claiming_gigabytes() -> (Vec<u8>, u64) {
     for _ in 0..BLOCKS {
         p.extend_from_slice(&1u32.to_le_bytes());
     }
-    p.extend(std::iter::repeat(0xA5u8).take(BLOCKS as usize));
+    p.extend(std::iter::repeat_n(0xA5u8, BLOCKS as usize));
     (p, logical)
 }
 

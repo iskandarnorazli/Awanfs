@@ -29,14 +29,14 @@ async fn test_s3_reactor_spill_database_end_to_end() {
 
     // 1. Create bucket
     let bucket = "spill-bucket";
-    let res = client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    let res = client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     // 2. Put objects
     for i in 0..10 {
         let key = format!("data_{:02}.txt", i);
         let res = client
-            .put(&format!("{}/{}/{}", base_url, bucket, key))
+            .put(format!("{}/{}/{}", base_url, bucket, key))
             .body(format!("payload-content-{}", i))
             .send()
             .await
@@ -53,7 +53,7 @@ async fn test_s3_reactor_spill_database_end_to_end() {
     for i in 0..10 {
         let key = format!("data_{:02}.txt", i);
         let res = client
-            .get(&format!("{}/{}/{}", base_url, bucket, key))
+            .get(format!("{}/{}/{}", base_url, bucket, key))
             .send()
             .await
             .unwrap();

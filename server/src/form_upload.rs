@@ -420,7 +420,11 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn build_multipart(boundary: &str, parts: &[(&str, Option<&str>, Option<&str>, &[u8])]) -> Vec<u8> {
+    type PartSpec<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [u8]);
+    type OwnedPartSpec = (&'static str, Option<&'static str>, Option<&'static str>, Vec<u8>);
+    type CollectedForm = (Vec<(String, String)>, Option<Option<String>>, Option<Option<String>>, Vec<u8>, bool);
+
+    fn build_multipart(boundary: &str, parts: &[PartSpec<'_>]) -> Vec<u8> {
         let mut body = Vec::new();
         for (name, filename, content_type, data) in parts {
             body.extend_from_slice(b"--");
@@ -507,7 +511,7 @@ mod tests {
         boundary: &str,
         limits: FormLimits,
         chunks: &[&[u8]],
-    ) -> Result<(Vec<(String, String)>, Option<Option<String>>, Option<Option<String>>, Vec<u8>, bool), Refusal> {
+    ) -> Result<CollectedForm, Refusal> {
         let mut parser = FormParser::new(boundary, limits);
         let bound = limits
             .max_field_bytes
@@ -599,7 +603,7 @@ mod tests {
     fn table_test_s3_post_object_bodies() {
         struct Case {
             name: &'static str,
-            parts: Vec<(&'static str, Option<&'static str>, Option<&'static str>, Vec<u8>)>,
+            parts: Vec<OwnedPartSpec>,
             expected_fields: Vec<(&'static str, &'static str)>,
             expected_filename: Option<&'static str>,
             expected_file_len: usize,
@@ -718,7 +722,7 @@ mod tests {
         ];
 
         for case in cases {
-            let borrowed_parts: Vec<(&str, Option<&str>, Option<&str>, &[u8])> = case
+            let borrowed_parts: Vec<PartSpec<'_>> = case
                 .parts
                 .iter()
                 .map(|(n, f, ct, d)| (*n, *f, *ct, d.as_slice()))
@@ -791,7 +795,7 @@ mod tests {
         for i in 0..=DEFAULT_MAX_FIELDS {
             owned.push((format!("f{i}"), b"v".to_vec()));
         }
-        let mut parts: Vec<(&str, Option<&str>, Option<&str>, &[u8])> = owned
+        let mut parts: Vec<PartSpec<'_>> = owned
             .iter()
             .map(|(k, v)| (k.as_str(), None, None, v.as_slice()))
             .collect();
@@ -864,7 +868,7 @@ mod tests {
                     unique_fields.push((k, v));
                 }
             }
-            let mut parts: Vec<(&str, Option<&str>, Option<&str>, &[u8])> = unique_fields
+            let mut parts: Vec<PartSpec<'_>> = unique_fields
                 .iter()
                 .map(|(k, v)| (k.as_str(), None, None, v.as_bytes()))
                 .collect();

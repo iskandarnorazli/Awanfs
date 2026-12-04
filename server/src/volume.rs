@@ -196,7 +196,7 @@ impl<'a, F: VolFile> AlignedScanWindow<'a, F> {
     /// Returns `Ok(None)` only at EOF/overflow; propagates underlying read I/O errors.
     fn read_at(&mut self, offset: u64, need_bytes: usize) -> Result<Option<&[u8]>, io::Error> {
         debug_assert_eq!(offset % SECTOR_SIZE as u64, 0);
-        debug_assert!(need_bytes > 0 && need_bytes % SECTOR_SIZE == 0);
+        debug_assert!(need_bytes > 0 && need_bytes.is_multiple_of(SECTOR_SIZE));
         if need_bytes > self.buf.len() {
             self.buf = AlignedBuffer::new(need_bytes);
             self.buf_len = 0;
@@ -625,7 +625,7 @@ impl Journaled {
 
     fn has(&self, offset: u64) -> bool {
         let s = offset / SECTOR_SIZE as u64;
-        offset % SECTOR_SIZE as u64 == 0 && self.0.get((s / 64) as usize).is_some_and(|w| w & (1 << (s % 64)) != 0)
+        offset.is_multiple_of(SECTOR_SIZE as u64) && self.0.get((s / 64) as usize).is_some_and(|w| w & (1 << (s % 64)) != 0)
     }
 }
 
@@ -642,7 +642,7 @@ fn scan_journal<F: VolFile>(journal: &F, journal_len: u64, marks: &mut Journaled
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o >= SECTOR_SIZE as u64 {
                 max_off = Some(max_off.map_or(o, |m| m.max(o)));
@@ -666,7 +666,7 @@ fn scan_journal_total_len<F: VolFile>(journal: &F, journal_len: u64, target_offs
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o == target_offset {
                 return Ok(Some(u64::from_le_bytes(r[20..28].try_into().unwrap())));
@@ -719,7 +719,7 @@ fn next_indexed_in_journal<F: VolFile>(journal: &F, journal_len: u64, after: u64
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o >= SECTOR_SIZE as u64 && o > after {
                 best = Some(best.map_or(o, |b| b.min(o)));
@@ -1429,7 +1429,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     fn sync_files_once(&self, flush_journal: bool) -> Result<u64, SyncFailure> {
         let fsync = |error: VolumeError| SyncFailure { error, fsync: true };
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
-            return Err(fsync(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure"))));
+            return Err(fsync(VolumeError::Io(std::io::Error::other("injected sync failure"))));
         }
         // A write's seq is taken after its record is queued, so every write up to `target` has
         // its record numbered below `limit`, and its bytes were written before this sync.
@@ -1477,7 +1477,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     }
 
     fn poisoned_error() -> VolumeError {
-        VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "an earlier sync of this volume failed; its later writes are never reported durable (#542)"))
+        VolumeError::Io(std::io::Error::other("an earlier sync of this volume failed; its later writes are never reported durable (#542)"))
     }
 
     /// Appends one record to the `.idx` journal. A record that cannot be written stays pending
@@ -1499,7 +1499,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         let n = self.journal_pushed.fetch_add(1, Ordering::SeqCst);
         pending.push((n, rec));
         if self.fail_next_index.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected index failure")));
+            return Err(VolumeError::Io(std::io::Error::other("injected index failure")));
         }
         Ok(())
     }
@@ -1584,7 +1584,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                     }
                 })
                 .await
-                .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?
+                .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
             }
             crate::fsm::DurabilityRoute::Shared => match DurableWait::new(self, seq).await {
                 GroupWaitResult::Durable => Ok(()),
@@ -1597,7 +1597,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                         r
                     })
                     .await
-                    .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?
+                    .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
                 }
             },
         }
@@ -1809,7 +1809,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
 
         let p_start = 64 + key_bytes.len() + attrs.len();
         let raw_len = p_start + payload.len();
-        let total_len = (((raw_len + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE) as u64;
+        let total_len = (raw_len.div_ceil(SECTOR_SIZE) * SECTOR_SIZE) as u64;
 
         let mut buf = self.needle_buffer(total_len as usize);
 
@@ -1856,7 +1856,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             return Err(VolumeError::VolumeFull { offset, len: total_len });
         }
         let written = if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected write failure")))
+            Err(VolumeError::Io(std::io::Error::other("injected write failure")))
         } else {
             // Write payload tail sectors before sector 0 (NeedleHeader) so a crash never leaves
             // a valid header pointing at unwritten tail sectors (matching NeedleWriter::finish).
@@ -1908,7 +1908,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         hdr: &NeedleHeader,
     ) -> Result<(NeedleLocation, bool), VolumeError> {
         let total_len = hdr.total_len();
-        if hdr.magic != NEEDLE_MAGIC || total_len == 0 || total_len % SECTOR_SIZE as u64 != 0 {
+        if hdr.magic != NEEDLE_MAGIC || total_len == 0 || !total_len.is_multiple_of(SECTOR_SIZE as u64) {
             return Err(VolumeError::CorruptIndex);
         }
         if needed_format_for_flags(hdr.flags, hdr.attrs_len > 0) > self.format {
@@ -1999,8 +1999,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         total_len: u64,
     ) -> Result<(), VolumeError> {
         if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(VolumeError::Io(io::Error::other(
                 "injected write failure",
             )));
         }
@@ -2048,7 +2047,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         // A gap until `finish` indexes it, whatever happens to the writer.
         self.gaps.lock().insert(offset, total_len);
         if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected write failure")));
+            return Err(VolumeError::Io(std::io::Error::other("injected write failure")));
         }
         // The whole needle at once: its chunks then never extend the file (#178).
         self.ensure_allocated(offset + total_len)?;

@@ -33,10 +33,10 @@ async fn test_bucket_persistence_across_restart() {
     // Phase 1: Server instance 1 - Create bucket
     {
         let (base_url, handle) = spawn_server_with_dir(&dir).await;
-        let res = client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+        let res = client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        let res = client.head(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+        let res = client.head(format!("{}/{}", base_url, bucket)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
         handle.shutdown();
@@ -47,7 +47,7 @@ async fn test_bucket_persistence_across_restart() {
         let (base_url, handle) = spawn_server_with_dir(&dir).await;
 
         // Bucket MUST still exist without re-creation
-        let res = client.head(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+        let res = client.head(format!("{}/{}", base_url, bucket)).send().await.unwrap();
         assert_eq!(
             res.status(),
             StatusCode::OK,
@@ -72,7 +72,7 @@ async fn test_needle_objects_persistence_across_restart() {
     {
         let (base_url, handle) = spawn_server_with_dir(&dir).await;
 
-        let res = client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+        let res = client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
         // Put 20 small objects
@@ -80,7 +80,7 @@ async fn test_needle_objects_persistence_across_restart() {
             let key = format!("obj_{:02}.dat", i);
             let payload: Vec<u8> = (0..(1024 * (i + 1))).map(|b| (b % 251) as u8).collect();
             let res = client
-                .put(&format!("{}/{}/{}", base_url, bucket, key))
+                .put(format!("{}/{}/{}", base_url, bucket, key))
                 .body(payload.clone())
                 .send()
                 .await
@@ -92,7 +92,7 @@ async fn test_needle_objects_persistence_across_restart() {
 
         // Put object that will be overwritten
         let res = client
-            .put(&format!("{}/{}/overwrite.txt", base_url, bucket))
+            .put(format!("{}/{}/overwrite.txt", base_url, bucket))
             .body(b"version_1_initial".to_vec())
             .send()
             .await
@@ -100,7 +100,7 @@ async fn test_needle_objects_persistence_across_restart() {
         assert_eq!(res.status(), StatusCode::OK);
 
         let res = client
-            .put(&format!("{}/{}/overwrite.txt", base_url, bucket))
+            .put(format!("{}/{}/overwrite.txt", base_url, bucket))
             .body(b"version_2_final_update".to_vec())
             .send()
             .await
@@ -109,7 +109,7 @@ async fn test_needle_objects_persistence_across_restart() {
 
         // Put object that will be deleted
         let res = client
-            .put(&format!("{}/{}/deleted.txt", base_url, bucket))
+            .put(format!("{}/{}/deleted.txt", base_url, bucket))
             .body(b"temporary_secret_to_delete".to_vec())
             .send()
             .await
@@ -117,7 +117,7 @@ async fn test_needle_objects_persistence_across_restart() {
         assert_eq!(res.status(), StatusCode::OK);
 
         let res = client
-            .delete(&format!("{}/{}/deleted.txt", base_url, bucket))
+            .delete(format!("{}/{}/deleted.txt", base_url, bucket))
             .send()
             .await
             .unwrap();
@@ -133,7 +133,7 @@ async fn test_needle_objects_persistence_across_restart() {
         // 1. Verify 20 objects
         for (key, payload, etag) in &expected_objects {
             let res = client
-                .get(&format!("{}/{}/{}", base_url, bucket, key))
+                .get(format!("{}/{}/{}", base_url, bucket, key))
                 .send()
                 .await
                 .unwrap();
@@ -154,7 +154,7 @@ async fn test_needle_objects_persistence_across_restart() {
             // Test partial Range GET (bytes=10-25)
             if payload.len() > 30 {
                 let range_res = client
-                    .get(&format!("{}/{}/{}", base_url, bucket, key))
+                    .get(format!("{}/{}/{}", base_url, bucket, key))
                     .header(RANGE, "bytes=10-25")
                     .send()
                     .await
@@ -167,7 +167,7 @@ async fn test_needle_objects_persistence_across_restart() {
 
         // 2. Verify overwritten object returns version 2
         let res = client
-            .get(&format!("{}/{}/overwrite.txt", base_url, bucket))
+            .get(format!("{}/{}/overwrite.txt", base_url, bucket))
             .send()
             .await
             .unwrap();
@@ -177,7 +177,7 @@ async fn test_needle_objects_persistence_across_restart() {
 
         // 3. Verify deleted object returns 404
         let res = client
-            .get(&format!("{}/{}/deleted.txt", base_url, bucket))
+            .get(format!("{}/{}/deleted.txt", base_url, bucket))
             .send()
             .await
             .unwrap();

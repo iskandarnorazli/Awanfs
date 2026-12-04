@@ -469,6 +469,7 @@ impl MultipartManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
     pub fn upload_part(
         &self,
         upload_id: &str,
@@ -481,7 +482,7 @@ impl MultipartManager {
         etag_hex: String,
         staged_path: Option<PathBuf>,
     ) -> Result<String, &'static str> {
-        if part_number < 1 || part_number > 10_000 {
+        if !(1..=10_000).contains(&part_number) {
             return Err("InvalidArgument");
         }
 
@@ -599,7 +600,7 @@ impl MultipartManager {
         let mut cumulative_end = 0u64;
 
         for staged in &staged_selected {
-            composite_hasher.update(&staged.raw_md5);
+            composite_hasher.update(staged.raw_md5);
             cumulative_end += staged.size;
             extents.push(PartExtent {
                 vol_offset: staged.vol_offset,

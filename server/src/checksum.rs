@@ -40,11 +40,9 @@ const CRC64_NVME_TABLES: [[u64; 256]; 8] = {
 
 #[inline]
 fn crc64_nvme_update(mut crc: u64, data: &[u8]) -> u64 {
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let lo = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        let lo = u64::from_le_bytes(chunk);
         crc ^= lo;
         crc = CRC64_NVME_TABLES[7][(crc & 0xFF) as usize]
             ^ CRC64_NVME_TABLES[6][((crc >> 8) & 0xFF) as usize]
@@ -55,7 +53,7 @@ fn crc64_nvme_update(mut crc: u64, data: &[u8]) -> u64 {
             ^ CRC64_NVME_TABLES[1][((crc >> 48) & 0xFF) as usize]
             ^ CRC64_NVME_TABLES[0][((crc >> 56) & 0xFF) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         crc = (crc >> 8) ^ CRC64_NVME_TABLES[0][((crc ^ (b as u64)) & 0xFF) as usize];
     }
     crc
@@ -271,7 +269,7 @@ pub fn composite(alg: ChecksumAlgorithm, part_checksums: &[Vec<u8>]) -> String {
 /// Strict RFC 4648 standard base64 decoder.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
 
@@ -287,7 +285,7 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     };
 
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == bytes.len();
         let a = decode_char(chunk[0])?;
         let b = decode_char(chunk[1])?;
