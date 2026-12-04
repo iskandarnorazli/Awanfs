@@ -1,6 +1,6 @@
-# AwanFS S3 server (#49). Build: docker build -t awanfs .
-# Run: docker run -p 9000:9000 -v awanfs-data:/data \
-#        -e AWANFS_ACCESS_KEY=... -e AWANFS_SECRET_KEY=... awanfs
+# AwanFS S3 server (#49, #630). Build: docker build -t awanfs .
+# Run: docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 \
+#        -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=... -e AWANFS_SECRET_KEY=... awanfs
 # The container listens on 0.0.0.0 inside its network namespace; publish the port to choose
 # who can reach it. For HTTPS, mount a certificate and set AWANFS_TLS_CERT and AWANFS_TLS_KEY.
 
@@ -8,14 +8,13 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./server/
 COPY server/src ./server/src
-COPY server/include ./server/include
-RUN cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+RUN cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml \
+ && mkdir -p /rootfs/data && chown 10001:10001 /rootfs/data
 
-FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin awanfs \
- && mkdir -p /data && chown awanfs:awanfs /data
+FROM gcr.io/distroless/cc-debian12
+COPY --from=build /rootfs /
 COPY --from=build /src/server/target/release/awanfs /usr/local/bin/awanfs
-USER awanfs
+USER 10001:10001
 VOLUME ["/data"]
 EXPOSE 9000
 ENV AWANFS_LISTEN=0.0.0.0
