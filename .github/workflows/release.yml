@@ -17,6 +17,10 @@ jobs:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -38,12 +42,37 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build
         run: cargo build --locked --release --bin awanfs --target ${{ matrix.target }} --manifest-path server/Cargo.toml
+      - name: Install cargo-cyclonedx (pinned)
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
+      - name: Generate and verify CycloneDX SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --manifest-path server/Cargo.toml --format json --describe binaries --target ${{ matrix.target }}
+          py=""
+          for candidate in python3 python; do
+            if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import json" >/dev/null 2>&1; then
+              py="$candidate"
+              break
+            fi
+          done
+          [ -n "$py" ] || { echo "python with json module not found"; exit 1; }
+          "$py" -c 'import json, sys; bom = json.load(open(sys.argv[1], encoding="utf-8")); names = {c.get("name") for c in bom.get("components", [])}; req = ("ring", "hyper", "zstd-sys"); missing = [n for n in req if n not in names]; print(f"SBOM {sys.argv[1]}: {len(names)} components, missing={missing}"); sys.exit(1 if missing else 0)' server/awanfs_bin.cdx.json
       - name: Package
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p out
-          cp "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" "out/awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}"
-          cd out && for f in *; do (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") > "$f.sha256"; done; ls -l
+          bin_name="awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}"
+          cp "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" "out/$bin_name"
+          (cd out && (sha256sum "$bin_name" 2>/dev/null || shasum -a 256 "$bin_name") > "$bin_name.sha256")
+          mv server/awanfs_bin.cdx.json "out/awanfs-${{ matrix.target }}.cdx.json"
+          ls -l out
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}
       - uses: actions/upload-artifact@v4
         with:
           name: awanfs-${{ matrix.target }}
