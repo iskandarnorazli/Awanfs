@@ -43,6 +43,7 @@ pub mod reactor;
 pub mod iam;
 pub mod request_log;
 pub mod request_xml;
+pub mod sandbox;
 pub mod tls;
 pub mod throttle;
 pub mod trace;
