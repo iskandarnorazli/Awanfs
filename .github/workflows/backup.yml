@@ -13,6 +13,8 @@ on:
       - "docs/how-to/backup.md"
       - ".github/workflows/backup.yml"
   workflow_dispatch:
+  push:
+    branches: [ "try/674-negative" ]
 
 permissions:
   contents: read
@@ -41,15 +43,19 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/btrfs.img" /mnt/b
           sudo btrfs subvolume create /mnt/b/data
           sudo chown -R "$(id -u):$(id -g)" /mnt/b/data
-      - name: Write, snapshot while writing, restore, check
+      - name: "try: #674 negative control, cp -r of the live directory instead of a snapshot (20 runs)"
         run: |
-          set -euo pipefail
-          for run in 1 2 3; do
-            sudo btrfs subvolume delete /mnt/b/snap 2>/dev/null || true
-            rm -rf /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null || true
-            python3 scripts/backup_snapshot_check.py --binary server/target/debug/awanfs \
+          set -uo pipefail
+          failed=0
+          for run in $(seq 1 20); do
+            rm -rf /mnt/b/copy /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null
+            if ! python3 scripts/backup_snapshot_check.py --binary server/target/debug/awanfs \
               --data-dir /mnt/b/data --seed "$run" \
-              --backup-cmd 'sudo btrfs subvolume snapshot -r /mnt/b/data /mnt/b/snap' \
-              --restore-cmd "sudo cp -a /mnt/b/snap {restore} && sudo chown -R $(id -u):$(id -g) {restore}" \
-              --restore-dir "$RUNNER_TEMP/restored"
+              --backup-cmd 'cp -r /mnt/b/data /mnt/b/copy' \
+              --restore-cmd 'cp -a /mnt/b/copy {restore}' \
+              --restore-dir "$RUNNER_TEMP/restored"; then
+              failed=$((failed + 1))
+            fi
           done
+          echo "cp -r of a live directory: $failed of 20 runs inconsistent"
+          [ "$failed" -eq 0 ]
