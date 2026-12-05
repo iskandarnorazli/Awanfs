@@ -79,6 +79,7 @@ at sizes up to 1 MiB ([owner, 2026-11-26](https://github.com/iskandarnorazli/Awa
 
 ## Traps this repository has hit
 
+- **A PR that raises `FORMAT_VERSION` commits the previous format's fixture** in `tests/fixtures/data-dirs/` in the same PR, made by `server/tests/upgrade_fixtures.rs` (#653); `upgrade_compat_test` checks every format loads.
 - **Bucket names are 3 to 63 characters.** Tests with a two-character bucket fail for the wrong reason (it happened twice).
 - **A spawned server's stderr is never a pipe nobody reads.** It writes a line per request; a full pipe stops it (#135). Send it to a file. Kill a child before reading its stderr.
 - **A measurement file starts with the command that produced it**, and its numbers are that command's output. A number nobody measured is written "not measured". Benchmark jobs write to their own paths, never over a file in `measurements/` (`scripts/check_workflow_outputs.py`).
