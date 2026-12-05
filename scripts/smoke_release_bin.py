@@ -185,8 +185,8 @@ class Server:
 
 
 def corrupt(data):
-    """The bytes the GET is compared with. Unchanged; a negative control flips one byte here."""
-    return data
+    """try: #652 negative control, one byte flipped."""
+    return bytes([data[0] ^ 1]) + data[1:]
 
 
 def smoke(binary, version):
