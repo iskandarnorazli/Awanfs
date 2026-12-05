@@ -137,7 +137,13 @@ async fn format_3(dir: &Path) -> Value {
 
     // Plain objects: small, large, zero bytes, metadata, SSE-S3.
     for (key, payload) in [("small.txt", body(100, 11)), ("large.bin", body(300_000, 12)), ("empty", Vec::new())] {
-        ok(&c.put(format!("{}/plain-bkt/{}", u, key)).body(payload).send().await.unwrap());
+        ok(&c
+            .put(format!("{}/plain-bkt/{}", u, key))
+            .header("content-length", payload.len())
+            .body(payload)
+            .send()
+            .await
+            .unwrap());
     }
     ok(&c
         .put(format!("{}/plain-bkt/with-metadata.txt", u))
