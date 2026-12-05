@@ -8,6 +8,7 @@ bin=$1
 arch=$2
 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
 version=${4:-$("$bin" --version | sed -n 's/^awanfs \([0-9][0-9.]*\).*/\1/p')}
 [ -n "$version" ] || { echo "build.sh: $bin --version printed no version" >&2; exit 1; }
 mkdir -p "$out"
@@ -29,7 +30,7 @@ bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 cfg="$out_abs/nfpm.yaml"
 sed -e "s#\${PKG_ARCH}#$arch#g" -e "s#\${PKG_VERSION}#$version#g" \
     -e "s#\${PKG_BIN}#$bin_abs#g" -e "s#\${PKG_UNIT}#$out_abs/awanfs.service#g" \
-    -e "s#src: ../deploy/#src: $here/../deploy/#" -e "s#: scripts/#: $here/scripts/#" \
+    -e "s#src: ../deploy/#src: $root/deploy/#" -e "s#: scripts/#: $here/scripts/#" \
     "$here/nfpm.yaml" >"$cfg"
 nfpm package --config "$cfg" --packager deb --target "$out_abs/awanfs_${version}_${arch}.deb"
 nfpm package --config "$cfg" --packager rpm --target "$out_abs/awanfs-${version}.${rpm_arch}.rpm"
