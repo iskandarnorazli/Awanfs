@@ -30,6 +30,7 @@ fn config() -> String {
         r#"
 [[users]]
 name = "writer"
+account = "app"
 access_key = "AKWRITER"
 secret_key = "writer-secret"
 client_cert_uri = "{}"
@@ -37,6 +38,7 @@ policy = '{{"Statement": {{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}
 
 [[users]]
 name = "reader"
+account = "app"
 access_key = "AKREADER"
 secret_key = "reader-secret"
 client_cert_uri = "{}"
@@ -44,6 +46,7 @@ policy = '''{{"Statement": [{{"Effect": "Allow", "Action": ["s3:GetObject", "s3:
 
 [[users]]
 name = "plain"
+account = "app"
 access_key = "AKPLAIN"
 secret_key = "plain-secret"
 policy = '{{"Statement": {{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}}}}'

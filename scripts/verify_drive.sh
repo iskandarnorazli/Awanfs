@@ -597,6 +597,7 @@ j_mtls() { local m_dir m_port m_url m_cfg m_pid="" ok=0 mf;
   cat >"$m_cfg" <<'TOML' &&
 [[users]]
 name = "writer"
+account = "app"
 access_key = "AKMTLSWRITER"
 secret_key = "SKMTLSWRITER"
 client_cert_uri = "spiffe://awanfs.test/ns/app/sa/writer"
@@ -604,6 +605,7 @@ policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
 
 [[users]]
 name = "reader"
+account = "app"
 access_key = "AKMTLSREADER"
 secret_key = "SKMTLSREADER"
 client_cert_uri = "spiffe://awanfs.test/ns/app/sa/reader"
