@@ -204,8 +204,21 @@ pub fn format_iso8601_basic(epoch: u64) -> Option<String> {
 /// A SigV4 request time from an HTTP `Date` header, for a request without `x-amz-date`
 /// (#457): the timestamp the string to sign uses, and its epoch seconds.
 pub fn sigv4_time_from_http_date(raw: &str) -> Option<(String, u64)> {
-    let epoch = crate::precondition::parse_http_date(raw)?;
+    let epoch = match crate::precondition::parse_http_date(raw) {
+        Some(epoch) => epoch,
+        None => crate::precondition::parse_http_date(&utc_zone_as_gmt(raw)?)?,
+    };
     Some((format_iso8601_basic(epoch)?, epoch))
+}
+
+/// `raw` with a trailing RFC 2822 UTC zone (`-0000`, `+0000`, `UT`, `UTC`) spelled `GMT`, or `None`
+/// when it ends in anything else. botocore writes `Date` with `email.utils.formatdate`, which gives
+/// `-0000` (#645). Only the SigV4 date reader accepts these; conditional headers stay RFC 9110.
+fn utc_zone_as_gmt(raw: &str) -> Option<String> {
+    let s = raw.trim_end();
+    let (head, zone) = s.rsplit_once(' ')?;
+    let utc = zone == "-0000" || zone == "+0000" || zone.eq_ignore_ascii_case("UT") || zone.eq_ignore_ascii_case("UTC");
+    utc.then(|| format!("{} GMT", head))
 }
 
 /// Borrowing variant of [`sigv4_request_time`]: returns `Cow::Borrowed` when `x-amz-date`

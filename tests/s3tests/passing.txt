@@ -9,6 +9,7 @@ test_headers::test_bucket_create_bad_expect_mismatch
 test_headers::test_bucket_create_contentlength_none
 test_headers::test_bucket_put_bad_canned_acl
 test_headers::test_object_acl_create_contentlength_none
+test_headers::test_object_create_amz_date_and_no_date
 test_headers::test_object_create_bad_contentlength_empty
 test_headers::test_object_create_bad_contentlength_negative
 test_headers::test_object_create_bad_contenttype_empty
@@ -21,6 +22,7 @@ test_headers::test_object_create_bad_md5_bad
 test_headers::test_object_create_bad_md5_empty
 test_headers::test_object_create_bad_md5_invalid_short
 test_headers::test_object_create_bad_md5_none
+test_headers::test_object_create_date_and_amz_date
 test_s3::test_100_continue
 test_s3::test_100_continue_error_retry
 test_s3::test_abort_multipart_upload
