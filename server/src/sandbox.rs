@@ -106,7 +106,7 @@ fn rule_dir(file: &Path) -> PathBuf {
 #[cfg(target_os = "linux")]
 pub fn apply(plan: &Plan) -> Result<(), String> {
     std::fs::create_dir_all(&plan.data_dir).map_err(|e| format!("{}: {}", plan.data_dir.display(), e))?;
-    decide(landlock_files(plan)?)?;
+    let _ = landlock_files; // try: #632 negative control, no Landlock
     seccomp_denylist()
 }
 
