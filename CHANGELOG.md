@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Linux ARM64 release binaries, `aarch64-unknown-linux-gnu` and a static
+  `aarch64-unknown-linux-musl`, built and run on ARM64 (#651).
 - `docs/s3-compatibility.md`: every S3 operation and behaviour with its status, ceph
   results and release, generated from `features.toml` (#667).
 - Release numbers and this changelog: a PR check for changelog lines, a workflow that
