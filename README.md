@@ -1,5 +1,7 @@
 # AwanFS (`awanfs`)
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/iskandarnorazli/Awanfs/badge)](https://scorecard.dev/viewer/?uri=github.com/iskandarnorazli/Awanfs)
+
 Split from `awan-lang/awan-storage` on 2026-11-12, with its git history. Measurement files keep the commands they were produced with, which use the old `benchmarks/s3_warp/` path.
 
 Pure-Rust single-node S3-compatible object storage daemon using 4096-byte sector-aligned WORM needle volumes (up to 32 GiB), a 64-byte columnar Struct-of-Arrays (`ObjectMeta`) index, and staged parallel multipart uploads. Measured at `52.1` to `53.8 MiB` peak RSS on `4 KiB` workloads at 64 connections (`measurements/2026-11-27-edge-footprint.md`, run `45902220481`).
@@ -49,6 +51,7 @@ Full table and defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) a
 - **Network & TLS:** `--listen` (`AWANFS_LISTEN`), `--cert` (`AWANFS_TLS_CERT`), `--key` (`AWANFS_TLS_KEY`), `--http-port`, `--admin-listen` (`AWANFS_ADMIN_LISTEN`: health, metrics and scrub on their own plain-HTTP address, off the S3 ports), `--worker-threads` (`AWANFS_WORKER_THREADS`), `--max-connections` (`AWANFS_MAX_CONNECTIONS`), `--body-idle-timeout`.
 - **Auth, Policy & Encryption:** `AWANFS_ACCESS_KEY`, `AWANFS_SECRET_KEY`, `--config` (`AWANFS_CONFIG`), `--allow-anonymous` (`AWANFS_ALLOW_ANONYMOUS`), `--profile` (`AWANFS_PROFILE`), `--default-bucket-ownership` (`AWANFS_DEFAULT_BUCKET_OWNERSHIP`), `--allow-ssec-over-http` (`AWANFS_ALLOW_SSEC_OVER_HTTP`), `--sse-master-key-file` (`AWANFS_SSE_MASTER_KEY_FILE`), `--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`).
 - **Durability, Storage & Memory:** `--durability` (`AWANFS_DURABILITY`), `--verify-payloads-at-boot` (`AWANFS_VERIFY_PAYLOADS_AT_BOOT`), `--compaction-rate` (`AWANFS_COMPACTION_RATE_MB`), `--auto-compaction` (`AWANFS_AUTO_COMPACTION`), `--reclaim-within <30d|12h|15m|90s>` (`AWANFS_RECLAIM_WITHIN`: deleted and overwritten bytes leave the volume files within the duration plus one compaction pass, for erasure requests; dead bytes found at a restart count as due, so the first pass after a restart compacts them; key names in tombstones go with the tombstone's own volume), `--scrub-mib-per-sec` (`AWANFS_SCRUB_MIB_PER_SEC`), `--memory-budget` (`AWANFS_MEMORY_BUDGET`), `--region` (`AWANFS_REGION`), `--allow-small-parts`, `--lifecycle-day-seconds`.
+- **Admin endpoints:** `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`, described in [`docs/admin-openapi.yaml`](docs/admin-openapi.yaml).
 - **Observability & CLI:** `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`), `--help` (`-h`), `--version` (`-V`: `awanfs <version> (<commit>, format <n>, <target>)`; the same facts are the first startup line and the `awanfs_build_info` metric).
 
 ## License
