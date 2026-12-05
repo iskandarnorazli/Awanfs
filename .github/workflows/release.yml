@@ -86,10 +86,54 @@ jobs:
           name: awanfs-${{ matrix.target }}
           path: out/*
 
+  source:
+    # A source tarball with every Rust dependency vendored, for distribution packagers (#671):
+    # it builds with `cargo build --locked --offline --release --manifest-path server/Cargo.toml`.
+    # Checked here by building it in a container with no network.
+    name: Source tarball (vendored)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make the tarball
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", open("server/Cargo.toml").read(), re.M).group(1))')
+          name="awanfs-$version-src"
+          echo "name=$name" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/src" out
+          git archive --format=tar --prefix="$name/" HEAD | tar -x -C "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src/$name"
+          echo "${GITHUB_SHA:0:12}" > COMMIT
+          mkdir -p .cargo
+          cargo vendor --locked --manifest-path server/Cargo.toml server/vendor > .cargo/config.toml
+          cat .cargo/config.toml
+          cd "$RUNNER_TEMP/src"
+          tar -czf "$GITHUB_WORKSPACE/out/$name.tar.gz" "$name"
+          cd "$GITHUB_WORKSPACE/out"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          sha256sum -c "$name.tar.gz.sha256"
+          ls -l
+      - name: Build it offline (no network)
+        run: |
+          set -euo pipefail
+          docker run --rm --network none -v "$GITHUB_WORKSPACE/out:/in:ro" rust:1-bookworm bash -euo pipefail -c "
+            cd /tmp && tar -xzf /in/$name.tar.gz && cd $name
+            AWANFS_GIT_COMMIT=\$(cat COMMIT) cargo build --locked --offline --release --manifest-path server/Cargo.toml
+            ./server/target/release/awanfs --version | tee /tmp/version.txt
+            grep -q \"^awanfs .* (\$(cat COMMIT), format \" /tmp/version.txt
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awanfs-source
+          path: out/*
+
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, source]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

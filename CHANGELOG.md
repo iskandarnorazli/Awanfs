@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- A source tarball with every Rust dependency vendored, `awanfs-<version>-src.tar.gz`, that
+  builds offline, and `PACKAGING.md` for distribution packagers (#671).
 - Release numbers and this changelog: a PR check for changelog lines, a workflow that
   prepares a release PR, and a release check that the tag, `server/Cargo.toml` and this file
   agree (#650).

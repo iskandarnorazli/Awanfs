@@ -38,6 +38,7 @@ Listens on `127.0.0.1:9000` with `group` durability by default. See [`docs/quick
 ## Documentation
 
 - [`docs/quickstart.md`](docs/quickstart.md): building from source, release binaries, AWS CLI verification, supported operations, and test suites.
+- [`PACKAGING.md`](PACKAGING.md): for distribution packagers, the vendored source tarball each release publishes (`awanfs-<version>-src.tar.gz`, builds offline), what the binary needs at run time, and the systemd unit.
 - [`docs/configuration.md`](docs/configuration.md): flags, environment variables, durability modes, TLS, IAM policies ([`deploy/awanfs.example.toml`](deploy/awanfs.example.toml)), and memory budget.
 - [`docs/operations.md`](docs/operations.md): Docker, `systemd`, shutdown, health/metrics/logging/OTLP traces, SSE key rotation, and storage modules.
 - [`docs/benchmarks.md`](docs/benchmarks.md): nightly MinIO ratio, edge footprint, 16-core comparison, and running benchmarks locally ([`benchmarks/README.md`](benchmarks/README.md)).
