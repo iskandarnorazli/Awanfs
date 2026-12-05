@@ -1,8 +1,13 @@
 #!/bin/sh
 # Install test for a .deb or .rpm (#655), in a clean container on this machine's architecture:
 #
-#   packaging/test_install.sh debian:12 dist/awanfs_0.1.0_amd64.deb
-#   packaging/test_install.sh fedora:40 dist/awanfs-0.1.0.x86_64.rpm
+#   packaging/test_install.sh debian:12 dist/awanfs_0.1.0_amd64.deb [UPGRADE.deb]
+#   packaging/test_install.sh fedora:40 dist/awanfs-0.1.0.x86_64.rpm [UPGRADE.rpm]
+#
+# UPGRADE is a later package release whose shipped config differs (build.sh with PKG_RELEASE=2):
+# after it is installed over the first, the edited config and the object must still be there.
+# (Installing the same package over itself cannot tell `noreplace` from a plain config file:
+# dpkg and rpm keep an edited config whenever the shipped one did not change.)
 #
 # It installs the package, then checks:
 # - the awanfs user, /usr/bin/awanfs and the packaged config are there;
@@ -17,10 +22,14 @@ pkg=$2
 here=$(cd "$(dirname "$0")" && pwd)
 name="awanfs-pkg-test-$$"
 port=9000
-pkgdir=$(cd "$(dirname "$pkg")" && pwd)
+upgrade=${3:-}
 file=$(basename "$pkg")
+pkgdir=$(mktemp -d)
+cp "$pkg" "$pkgdir/"
+[ -z "$upgrade" ] || cp "$upgrade" "$pkgdir/"
+up_file=$(basename "${upgrade:-none}")
 
-cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$pkgdir"; }
 trap cleanup EXIT INT TERM
 
 docker run -d --init --name "$name" --network host -v "$pkgdir:/pkgs:ro" "$image" sleep 3600 >/dev/null
@@ -30,10 +39,12 @@ case "$file" in
     *.deb)
         install_cmd="apt-get update -q >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -q /pkgs/$file"
         reinstall_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y -q --reinstall -o Dpkg::Options::=--force-confold /pkgs/$file"
+        upgrade_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold /pkgs/$up_file"
         ;;
     *.rpm)
         install_cmd="dnf install -y -q /pkgs/$file"
         reinstall_cmd="dnf reinstall -y -q /pkgs/$file"
+        upgrade_cmd="dnf upgrade -y -q /pkgs/$up_file"
         ;;
     *) echo "test_install.sh: a .deb or an .rpm" >&2; exit 1 ;;
 esac
@@ -93,4 +104,16 @@ start
 [ "$(s3 GET /team-a-data/packaged.bin)" = 200 ] && cmp /tmp/object.bin /tmp/s3.out
 echo "object kept after the reinstall: OK"
 stop
+
+if [ -n "$upgrade" ]; then
+    echo "== upgrade to $up_file, whose shipped config differs"
+    ctr "$upgrade_cmd"
+    ctr "grep -q '^# edited by test_install.sh$' /etc/awanfs/awanfs.toml" || { echo "the upgrade replaced the edited config"; exit 1; }
+    ctr "ls /etc/awanfs/"
+    echo "edited config kept across the upgrade"
+    start
+    [ "$(s3 GET /team-a-data/packaged.bin)" = 200 ] && cmp /tmp/object.bin /tmp/s3.out
+    echo "object kept after the upgrade: OK"
+    stop
+fi
 echo "install test passed: $file in $image"

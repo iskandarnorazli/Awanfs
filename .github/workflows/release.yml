@@ -180,6 +180,10 @@ jobs:
           sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-gnu amd64 dist
           # The arm64 binary does not run here; same commit, same version.
           sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-gnu arm64 dist "$version"
+          # Release 2 of the same version, with a shipped config that differs: for the upgrade
+          # test only, never published.
+          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-gnu amd64 upgrade
+          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-gnu arm64 upgrade "$version"
           for f in dist/*.deb; do echo "== dpkg-deb -I $f"; dpkg-deb -I "$f"; done
           for f in dist/*.rpm; do echo "== rpm -qpi $f"; rpm -qpi "$f"; rpm -qpc "$f"; done
           (cd dist && sha256sum -c ./*.sha256)
@@ -187,6 +191,10 @@ jobs:
         with:
           name: awanfs-packages
           path: dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-upgrade-test
+          path: upgrade/*
 
   packages-test:
     # Each package installs in a clean container, serves a PUT and a GET as the awanfs user, and
@@ -205,17 +213,23 @@ jobs:
           - { os: ubuntu-latest,    arch: amd64, image: "fedora:40", glob: "awanfs-*.x86_64.rpm" }
           - { os: ubuntu-24.04-arm, arch: arm64, image: "debian:12", glob: "awanfs_*_arm64.deb" }
           - { os: ubuntu-24.04-arm, arch: arm64, image: "fedora:40", glob: "awanfs-*.aarch64.rpm" }
+          # The release job attaches dist/ only; the release-2 packages stay in this test.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: awanfs-packages
           path: dist
-      - name: Install, serve, reinstall
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-upgrade-test
+          path: upgrade
+      - name: Install, serve, reinstall, upgrade
         run: |
           set -euo pipefail
           pkg=$(ls dist/${{ matrix.glob }})
-          sh packaging/test_install.sh "${{ matrix.image }}" "$pkg"
+          up=$(ls upgrade/${{ matrix.glob }})
+          sh packaging/test_install.sh "${{ matrix.image }}" "$pkg" "$up"
 
   release:
     name: GitHub release
