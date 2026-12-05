@@ -138,8 +138,9 @@ def tail(path, n=40):
 
 
 class Server:
-    def __init__(self, binary, data_dir, port, log):
+    def __init__(self, binary, data_dir, port, log, extra_args=()):
         self.binary, self.data_dir, self.port, self.log = binary, data_dir, port, log
+        self.extra_args = list(extra_args)
         self.proc = None
 
     def start(self):
@@ -148,7 +149,7 @@ class Server:
             env.pop(k, None)
         err = open(self.log, "ab")
         self.proc = subprocess.Popen(
-            [self.binary, "--port", str(self.port), "--data-dir", self.data_dir],
+            [self.binary, "--port", str(self.port), "--data-dir", self.data_dir, *self.extra_args],
             stdin=subprocess.DEVNULL,
             stdout=err,
             stderr=err,

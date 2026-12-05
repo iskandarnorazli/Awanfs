@@ -1,0 +1,57 @@
+name: Backup by filesystem snapshot
+
+# #674 (owner decision: option A). A btrfs snapshot of a running server's data directory, taken
+# while clients write, restores to a server that has every object acknowledged before the
+# snapshot and nothing half-present. docs/how-to/backup.md describes the procedure.
+
+on:
+  pull_request:
+    paths:
+      - "server/**"
+      - "scripts/backup_snapshot_check.py"
+      - "scripts/smoke_release_bin.py"
+      - "docs/how-to/backup.md"
+      - ".github/workflows/backup.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    name: Backup and restore (btrfs snapshot)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Build
+        run: cargo build --locked --bin awanfs --manifest-path server/Cargo.toml
+      - name: Verdict self-tests
+        run: python3 scripts/test_backup_snapshot_check.py
+      - name: A btrfs filesystem on a loop device
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -y -q btrfs-progs
+          truncate -s 4G "$RUNNER_TEMP/btrfs.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs.img"
+          sudo mkdir -p /mnt/b
+          sudo mount -o loop "$RUNNER_TEMP/btrfs.img" /mnt/b
+          sudo btrfs subvolume create /mnt/b/data
+          sudo chown -R "$(id -u):$(id -g)" /mnt/b/data
+      - name: Write, snapshot while writing, restore, check
+        run: |
+          set -euo pipefail
+          for run in 1 2 3; do
+            sudo btrfs subvolume delete /mnt/b/snap 2>/dev/null || true
+            rm -rf /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null || true
+            # Runs 2 and 3 also delete, and compaction rewrites volumes during the snapshot.
+            more=""; [ "$run" -gt 1 ] && more="--deletes --reclaim-within 2s"
+            python3 scripts/backup_snapshot_check.py --binary server/target/debug/awanfs \
+              --data-dir /mnt/b/data --seed "$run" $more \
+              --backup-cmd 'sudo btrfs subvolume snapshot -r /mnt/b/data /mnt/b/snap' \
+              --restore-cmd "sudo cp -a /mnt/b/snap {restore} && sudo chown -R $(id -u):$(id -g) {restore}" \
+              --restore-dir "$RUNNER_TEMP/restored"
+          done
