@@ -1,5 +1,5 @@
-# nFPM config for the .deb and .rpm packages (#655). Built by packaging/build.sh, which sets
-# the environment variables below; see that script for the command.
+# nFPM config for the .deb and .rpm packages (#655). packaging/build.sh fills in the ${PKG_*}
+# placeholders and the paths, then runs nfpm; see that script for the command.
 name: awanfs
 arch: ${PKG_ARCH}
 platform: linux

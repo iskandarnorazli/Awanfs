@@ -25,11 +25,15 @@ case "$arch" in
 esac
 out_abs=$(cd "$out" && pwd)
 bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
-cd "$here"
-PKG_ARCH=$arch PKG_VERSION=$version PKG_BIN=$bin_abs PKG_UNIT=$out_abs/awanfs.service \
-    nfpm package --config nfpm.yaml --packager deb --target "$out_abs/awanfs_${version}_${arch}.deb"
-PKG_ARCH=$arch PKG_VERSION=$version PKG_BIN=$bin_abs PKG_UNIT=$out_abs/awanfs.service \
-    nfpm package --config nfpm.yaml --packager rpm --target "$out_abs/awanfs-${version}.${rpm_arch}.rpm"
+# nFPM does not expand variables in `src`, so the config is filled in here.
+cfg="$out_abs/nfpm.yaml"
+sed -e "s#\${PKG_ARCH}#$arch#g" -e "s#\${PKG_VERSION}#$version#g" \
+    -e "s#\${PKG_BIN}#$bin_abs#g" -e "s#\${PKG_UNIT}#$out_abs/awanfs.service#g" \
+    -e "s#src: ../deploy/#src: $here/../deploy/#" -e "s#: scripts/#: $here/scripts/#" \
+    "$here/nfpm.yaml" >"$cfg"
+nfpm package --config "$cfg" --packager deb --target "$out_abs/awanfs_${version}_${arch}.deb"
+nfpm package --config "$cfg" --packager rpm --target "$out_abs/awanfs-${version}.${rpm_arch}.rpm"
+rm -f "$cfg"
 rm -f "$unit"
 cd "$out_abs"
 for f in "awanfs_${version}_${arch}.deb" "awanfs-${version}.${rpm_arch}.rpm"; do
