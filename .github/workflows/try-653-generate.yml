@@ -3,7 +3,7 @@ on:
   push:
     branches: [ "try/653-generate" ]
 permissions:
-  contents: read
+  contents: write
 jobs:
   generate:
     runs-on: ubuntu-latest
@@ -19,8 +19,11 @@ jobs:
         run: du -sb tests/fixtures/data-dirs; find tests/fixtures/data-dirs -type f -exec ls -l {} \;
       - name: The compat test on the fresh fixtures
         run: cargo test --locked --manifest-path server/Cargo.toml --test upgrade_compat_test
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: data-dirs
-          path: tests/fixtures/data-dirs
+      - name: Push the fixtures to try/653-fixtures
+        run: |
+          git config user.name "Iskandar Norazli"
+          git config user.email "111472977+iskandarnorazli@users.noreply.github.com"
+          git checkout -b try/653-fixtures
+          git add tests/fixtures/data-dirs
+          git commit -m "try: #653 generated fixtures (run ${GITHUB_RUN_ID}); not for merge"
+          git push origin try/653-fixtures
