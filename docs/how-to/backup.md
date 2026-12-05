@@ -15,10 +15,11 @@ three times per pull request that touches the server:
 The check passes only when every object acknowledged before the snapshot has its bytes, and
 every other object is either absent or whole.
 
-**Do not copy the directory with `cp`, `rsync` or `tar` while the server runs.** Such a copy
-reads files at different moments, so the volume, its journal and the manifests can disagree.
-Stop the server first (`systemctl stop awanfs`; it syncs every volume and exits 0), or take a
-snapshot.
+**Do not rely on `cp`, `rsync` or `tar` of the directory while the server runs.** Such a copy
+reads files at different moments, so nothing guarantees that the volumes, the journal and the
+manifests in it agree. (In CI, 40 runs of `cp -r` under writes, 20 of them with deletes and
+compaction, happened to restore consistently; that is not a guarantee.) Stop the server first
+(`systemctl stop awanfs`; it syncs every volume and exits 0), or take a snapshot.
 
 What a backup holds: the objects, versions, bucket settings and the meta index. It does not
 hold the files outside the data directory: the config file (`--config`), the TLS certificate
