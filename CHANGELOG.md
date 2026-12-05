@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- `docs/how-to/backup.md`: back up a running server with a filesystem snapshot; CI snapshots
+  btrfs under writes and checks the restore (#674).
 - Linux ARM64 release binaries, `aarch64-unknown-linux-gnu` and a static
   `aarch64-unknown-linux-musl`, built and run on ARM64 (#651).
 - A source tarball with every Rust dependency vendored, `awanfs-<version>-src.tar.gz`, that
