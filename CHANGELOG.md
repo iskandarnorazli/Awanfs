@@ -16,6 +16,8 @@ A release's date is the day its tag is pushed.
 - Release numbers and this changelog: a PR check for changelog lines, a workflow that
   prepares a release PR, and a release check that the tag, `server/Cargo.toml` and this file
   agree (#650).
+- `awanfs init-config` prints a starting config with random keys; `awanfs check-config` reports
+  what the server would refuse at startup, without starting it (#659).
 
 ## [0.1.0]
 
