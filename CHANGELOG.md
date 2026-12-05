@@ -44,6 +44,8 @@ numbered release to upgrade from.
   request log, an S3 access log, OpenTelemetry trace export, a memory budget with admission
   control, `--profile production`, a systemd unit and a container image (#30, #41-#46,
   #127, #358, #631).
+- Project: the admin endpoints described in `docs/admin-openapi.yaml` (#661), issue forms
+  and a contributor guide (#672), an OpenSSF Scorecard run with its badge (#662).
 
 ### Security
 - Secret keys are wiped from memory when dropped, kept out of debug output, and the SSE
