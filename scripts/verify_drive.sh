@@ -141,6 +141,16 @@ j_cors() { S3 create-bucket --bucket verify-cors && echo "cors" >"$EVID/co.bin" 
   curl -si -X OPTIONS -H "Origin: https://example.com" -H "Access-Control-Request-Method: GET" "$URL/verify-cors/c" | grep -qi "Access-Control-Allow-Origin: https://example.com" &&
   curl -si -H "Origin: https://example.com" "$URL/verify-cors/c" | grep -qi "Access-Control-Allow-Origin: https://example.com" &&
   S3 delete-bucket-cors --bucket verify-cors; }
+# #153: the logging setting is stored and checked against the target's policy (no delivery yet).
+j_logging() { S3 create-bucket --bucket verify-log-src && S3 create-bucket --bucket verify-log-dst &&
+  ! S3 put-bucket-logging --bucket verify-log-src --bucket-logging-status '{"LoggingEnabled":{"TargetBucket":"verify-log-dst","TargetPrefix":"log/"}}' 2>"$EVID/logging-denied.err" &&
+  grep -q AccessDenied "$EVID/logging-denied.err" &&
+  S3 put-bucket-policy --bucket verify-log-dst --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"logging.s3.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::verify-log-dst/log/","Condition":{"ArnLike":{"aws:SourceArn":"arn:aws:s3:::verify-log-src"},"StringEquals":{"aws:SourceAccount":"root"}}}]}' &&
+  S3 put-bucket-logging --bucket verify-log-src --bucket-logging-status '{"LoggingEnabled":{"TargetBucket":"verify-log-dst","TargetPrefix":"log/"}}' &&
+  S3 get-bucket-logging --bucket verify-log-src --query LoggingEnabled.TargetBucket --output text | grep -qx verify-log-dst &&
+  S3 put-bucket-logging --bucket verify-log-src --bucket-logging-status '{}' &&
+  S3 get-bucket-logging --bucket verify-log-src --output json >"$EVID/logging-off.json" &&
+  ! grep -q LoggingEnabled "$EVID/logging-off.json"; }
 j_checksums() { local cs; echo "checksum-data" >"$EVID/ck.bin" &&
   cs=$(S3 put-object --bucket verify-bkt --key ck --body "$EVID/ck.bin" --checksum-algorithm SHA256 --query ChecksumSHA256 --output text) &&
   [ -n "$cs" ] && [ "$cs" != None ] &&
@@ -637,7 +647,7 @@ masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption mtls)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging mtls)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1

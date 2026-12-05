@@ -48,8 +48,13 @@ Options:
       --client-cert <MODE>         optional (default) or required: whether clients must present one
                                    (or AWANFS_CLIENT_CERT; needs --client-ca)
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
+      --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address;
+                                   the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
+      --reclaim-within <DUR>       Deleted and overwritten bytes leave the volume files within DUR (30d, 12h,
+                                   15m, 90s) plus one pass; after a restart, dead bytes count as due
+                                   (or AWANFS_RECLAIM_WITHIN; default: off)
       --scrub-mib-per-sec <MIB/S>  Background needle scrub rate in MiB/s, 0 = off (default: 10, or AWANFS_SCRUB_MIB_PER_SEC)
       --otlp-endpoint <URL>        OpenTelemetry OTLP/HTTP trace endpoint (or OTEL_EXPORTER_OTLP_ENDPOINT)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
@@ -125,6 +130,7 @@ async fn serve(
     let mut client_ca: Option<PathBuf> = std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut client_cert_mode: Option<String> = std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty());
     let mut http_port: Option<u16> = None;
+    let mut admin_listen: Option<String> = std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty());
     let mut compaction_mb: Option<u64> = std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok());
     let mut scrub_mib_per_sec: u64 = std::env::var("AWANFS_SCRUB_MIB_PER_SEC")
         .ok()
@@ -132,6 +138,7 @@ async fn serve(
         .unwrap_or(s3_server::scrub::DEFAULT_SCRUB_MIB_PER_SEC);
     let mut otlp: Option<String> = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty());
     let mut auto_compaction = std::env::var("AWANFS_AUTO_COMPACTION").ok().as_deref() != Some("off");
+    let mut reclaim_within: Option<String> = std::env::var("AWANFS_RECLAIM_WITHIN").ok().filter(|s| !s.is_empty());
     let mut durability = std::env::var("AWANFS_DURABILITY").unwrap_or_else(|_| "group".to_string());
     let mut memory_budget: Option<String> = None;
     let mut lifecycle_day_seconds: u64 = 86_400;
@@ -191,6 +198,8 @@ async fn serve(
             client_cert_mode = args.next();
         } else if arg == "--http-port" {
             http_port = args.next().and_then(|p| p.parse().ok());
+        } else if arg == "--admin-listen" {
+            admin_listen = Some(args.next().unwrap_or_default());
         } else if arg == "--compaction-rate" {
             compaction_mb = args.next().and_then(|v| v.parse::<u64>().ok());
         } else if arg == "--scrub-mib-per-sec" {
@@ -209,6 +218,8 @@ async fn serve(
             otlp = args.next();
         } else if arg == "--auto-compaction" {
             auto_compaction = args.next().as_deref() != Some("off");
+        } else if arg == "--reclaim-within" {
+            reclaim_within = args.next();
         } else if arg == "--access-log" {
             access_log = args.next();
         } else if arg == "--config" {
@@ -360,6 +371,18 @@ async fn serve(
         }
     };
     let addr: SocketAddr = format!("{}:{}", listen, port).parse()?;
+    // #631: the admin endpoints on their own plain-HTTP address.
+    let admin_addr: Option<SocketAddr> = match admin_listen.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse() {
+            Ok(a) => Some(a),
+            Err(_) => {
+                eprintln!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw);
+                std::process::exit(2);
+            }
+        },
+    };
+    let s3_role = if admin_addr.is_some() { s3_server::reactor::ListenerRole::S3Only } else { s3_server::reactor::ListenerRole::All };
     let sse_master_key = match sse_master_key_file {
         Some(ref path) => match s3_server::sse::SseMasterKey::from_file(path) {
             Ok(k) => Some(Arc::new(k)),
@@ -518,8 +541,22 @@ async fn serve(
     state.is_https = https;
     let state = Arc::new(state);
     let state_for_stop = Arc::clone(&state);
-    // Automatic compaction (owner decision 15): on unless --auto-compaction off.
-    if auto_compaction {
+    // Automatic compaction (owner decision 15): on unless --auto-compaction off. With
+    // --reclaim-within (#361) it also runs, more often, to bound how long dead bytes stay; then
+    // it runs even with --auto-compaction off, compacting only for the bound.
+    let reclaim = reclaim_within.as_deref().map(|v| {
+        s3_server::compaction::parse_reclaim_within(v).unwrap_or_else(|e| {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        })
+    });
+    if let Some(within) = reclaim {
+        state.set_reclaim_within(within);
+        let every = s3_server::compaction::reclaim_pass_period(within);
+        let threshold = if auto_compaction { 0.20 } else { f64::INFINITY };
+        state.start_auto_compaction(every, threshold, 1 << 30);
+        eprintln!("reclaim: dead bytes leave the volume files within {:?} plus one pass ({:?})", within, every);
+    } else if auto_compaction {
         state.start_auto_compaction(std::time::Duration::from_secs(600), 0.20, 1 << 30);
     }
     state.start_multipart_cleanup(std::time::Duration::from_secs(600), 7 * lifecycle_day_seconds * 1000);
@@ -575,6 +612,7 @@ async fn serve(
             tls,
             max_connections,
             allow_ssec_over_http,
+            role: s3_role,
         },
     )
     .await?;
@@ -587,13 +625,28 @@ async fn serve(
                     tls: None,
                     max_connections,
                     allow_ssec_over_http,
+                    role: s3_role,
                 },
             )
             .await?,
         ),
         _ => None,
     };
+    let admin = match admin_addr {
+        Some(a) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                a,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig { role: s3_server::reactor::ListenerRole::AdminOnly, ..Default::default() },
+            )
+            .await?,
+        ),
+        None => None,
+    };
     println!("S3 Storage Server listening on {}://{} (profile {})", if https { "https" } else { "http" }, handle.local_addr, profile.as_str());
+    if let Some(ref a) = admin {
+        println!("Admin endpoints on http://{}", a.local_addr);
+    }
 
     wait_for_stop_signal().await;
     eprintln!("stop signal received: finishing requests in flight");
@@ -605,6 +658,10 @@ async fn serve(
     let finished = handle.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
     if !finished {
         eprintln!("some connections were still open after 30 s");
+    }
+    // The admin listener closes last, so probes see "shutting down" while S3 drains (#631).
+    if let Some(a) = admin {
+        let _ = a.shutdown_gracefully(std::time::Duration::from_secs(5)).await;
     }
     if !state_for_stop.scheduler.shutdown(std::time::Duration::from_secs(10)).await {
         eprintln!("some background tasks did not finish within 10 s");
