@@ -1,5 +1,7 @@
 # AwanFS (`awanfs`)
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/iskandarnorazli/Awanfs/badge)](https://scorecard.dev/viewer/?uri=github.com/iskandarnorazli/Awanfs)
+
 Split from `awan-lang/awan-storage` on 2026-11-12, with its git history. Measurement files keep the commands they were produced with, which use the old `benchmarks/s3_warp/` path.
 
 Pure-Rust single-node S3-compatible object storage daemon using 4096-byte sector-aligned WORM needle volumes (up to 32 GiB), a 64-byte columnar Struct-of-Arrays (`ObjectMeta`) index, and staged parallel multipart uploads. Measured at `52.1` to `53.8 MiB` peak RSS on `4 KiB` workloads at 64 connections (`measurements/2026-11-27-edge-footprint.md`, run `45902220481`).
