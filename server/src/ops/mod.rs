@@ -1044,11 +1044,9 @@ fn with_client_cert(
     path: &str,
 ) -> Result<Principal, Response<ResponseBody>> {
     let Some(cert) = ext.get::<crate::tls::ClientCert>() else { return Ok(signed) };
-    let mapped = iam.and_then(|i| i.user_by_cert_uris(&cert.uris)).map(|u| Principal::User {
-        account: u.account.clone(),
-        name: u.name.clone(),
-        id: u.id.clone(),
-    });
+    // try: #360 negative control, every verified certificate is root.
+    let _ = (iam, &cert.uris);
+    let mapped = Some(Principal::Root);
     match (mapped, signed) {
         (Some(user), Principal::Anonymous) => Ok(user),
         (Some(user), signed) if user == signed => Ok(user),
