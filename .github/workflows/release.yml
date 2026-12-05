@@ -108,7 +108,8 @@ jobs:
           cd "$RUNNER_TEMP/src/$name"
           echo "${GITHUB_SHA:0:12}" > COMMIT
           mkdir -p .cargo
-          cargo vendor --locked --manifest-path server/Cargo.toml server/vendor > .cargo/config.toml
+          # try: #671 negative control, cargo vendor skipped.
+          : > .cargo/config.toml
           cat .cargo/config.toml
           cd "$RUNNER_TEMP/src"
           tar -czf "$GITHUB_WORKSPACE/out/$name.tar.gz" "$name"
