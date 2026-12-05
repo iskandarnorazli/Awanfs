@@ -12,6 +12,7 @@ Agents (and anyone working from the issue queue) also follow [`AGENTS.md`](AGENT
 - **Windows and Linux.** CI runs both; a red job on either is a regression.
 - **On-disk format** changes follow `FORMAT.md`: a newer format is refused, older ones are read as they are.
 - **Evidence in the commit message:** the tests added, the commands run and their results.
+- **A `CHANGELOG.md` line** under `[Unreleased]`, naming the issue (`(#123)`), for any change a user can see (`server/src/`, `server/Cargo.toml`, `Dockerfile`, `deploy/`, a flag in `features.toml`), or the `no-changelog` label for tests, refactors and CI-only work. Checked on the PR by `scripts/check_changelog.py` (#650).
 
 ## Running the tests
 

@@ -105,6 +105,13 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
           python3 scripts/check_ratchet_log.py "origin/${{ github.base_ref }}"
+      - name: Changelog and release-version self-tests (#650)
+        run: python3 scripts/test_check_changelog.py
+      - name: A user-visible change adds a CHANGELOG.md line, or carries no-changelog (#650)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 scripts/check_changelog.py "origin/${{ github.base_ref }}"
       - name: promtool check rules
         run: |
           v=3.5.0
