@@ -48,11 +48,11 @@ jobs:
           set -uo pipefail
           failed=0
           for run in $(seq 1 20); do
-            rm -rf /mnt/b/copy /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null
+            rm -rf "$RUNNER_TEMP/copy" /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null
             if ! python3 scripts/backup_snapshot_check.py --binary server/target/debug/awanfs \
               --data-dir /mnt/b/data --seed "$run" \
-              --backup-cmd 'cp -r /mnt/b/data /mnt/b/copy' \
-              --restore-cmd 'cp -a /mnt/b/copy {restore}' \
+              --backup-cmd "cp -r /mnt/b/data $RUNNER_TEMP/copy || true" \
+              --restore-cmd "cp -a $RUNNER_TEMP/copy {restore}" \
               --restore-dir "$RUNNER_TEMP/restored"; then
               failed=$((failed + 1))
             fi
