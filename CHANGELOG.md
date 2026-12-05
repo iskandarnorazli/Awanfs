@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- `install.sh` (Linux, macOS) and `install.ps1` (Windows): install the release binary for the
+  machine, checked against its `.sha256`; `--systemd` sets up the service on Linux (#668).
 - Linux ARM64 release binaries, `aarch64-unknown-linux-gnu` and a static
   `aarch64-unknown-linux-musl`, built and run on ARM64 (#651).
 - A source tarball with every Rust dependency vendored, `awanfs-<version>-src.tar.gz`, that
