@@ -5,6 +5,7 @@ pub mod acl;
 pub mod aws_chunked;
 pub mod body_timeout;
 pub mod bucket_config;
+pub mod bucket_logging;
 pub mod cache;
 pub mod clock;
 pub mod checksum;

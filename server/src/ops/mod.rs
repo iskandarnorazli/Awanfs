@@ -10,6 +10,7 @@ pub mod cors;
 pub mod encryption;
 pub mod lifecycle;
 pub mod lock;
+pub mod logging;
 pub mod multipart;
 pub mod object;
 pub mod policy;
@@ -136,6 +137,8 @@ pub enum Operation {
     GetBucketEncryption,
     PutBucketEncryption,
     DeleteBucketEncryption,
+    GetBucketLogging,
+    PutBucketLogging,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,6 +656,22 @@ pub const OPS: &[OpSpec] = &[
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
+    OpSpec {
+        op: Operation::GetBucketLogging,
+        name: "GetBucketLogging",
+        iam_action: Some("s3:GetBucketLogging"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::PutBucketLogging,
+        name: "PutBucketLogging",
+        iam_action: Some("s3:PutBucketLogging"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
 ];
 
 // `OPS` is a static table with one row per `Operation` variant, so the lookup cannot miss;
@@ -690,6 +709,7 @@ const BUILT_SUBRESOURCES: &[&str] = &[
     "ownershipControls",
     "publicAccessBlock",
     "encryption",
+    "logging",
 ];
 
 const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
@@ -705,7 +725,6 @@ const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
     "select",
     "restore",
     "torrent",
-    "logging",
 
     "parts",
 ];
@@ -788,6 +807,8 @@ pub fn classify(
             (&Method::GET, ["encryption"]) => Ok(Operation::GetBucketEncryption),
             (&Method::PUT, ["encryption"]) => Ok(Operation::PutBucketEncryption),
             (&Method::DELETE, ["encryption"]) => Ok(Operation::DeleteBucketEncryption),
+            (&Method::GET, ["logging"]) => Ok(Operation::GetBucketLogging),
+            (&Method::PUT, ["logging"]) => Ok(Operation::PutBucketLogging),
             (&Method::OPTIONS, []) => Ok(Operation::CorsPreflight),
             (&Method::GET, ["location"]) => Ok(Operation::GetBucketLocation),
             (&Method::GET, ["uploads"]) => Ok(Operation::ListMultipartUploads),
@@ -1614,6 +1635,8 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         source_ip: src_ip_owned.as_deref(),
         referer: hdr("referer"),
         now_epoch_secs: state.clock.now_ns() / 1_000_000_000,
+        source_arn: None,
+        source_account: None,
     };
 
     let default_own = state.default_bucket_ownership;
@@ -2304,6 +2327,10 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::GetBucketEncryption => encryption::get_bucket_encryption(state, bucket_id!(), bucket).await,
         Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, bucket_id!(), bucket, &path, c.body).await,
         Operation::DeleteBucketEncryption => encryption::delete_bucket_encryption(state, bucket_id!(), bucket).await,
+        Operation::GetBucketLogging => logging::get_bucket_logging(state, bucket_id!()).await,
+        Operation::PutBucketLogging => {
+            logging::put_bucket_logging(state, bucket_id!(), bucket, &bucket_owner, principal.account(), &path, c.body).await
+        }
     }
 }
 
@@ -2374,6 +2401,8 @@ mod tests {
             (Operation::DeletePublicAccessBlock, Method::DELETE, Some("bkt"), None, "publicAccessBlock", None),
             (Operation::GetBucketEncryption, Method::GET, Some("bkt"), None, "encryption", None),
             (Operation::PutBucketEncryption, Method::PUT, Some("bkt"), None, "encryption", None),
+            (Operation::GetBucketLogging, Method::GET, Some("bkt"), None, "logging", None),
+            (Operation::PutBucketLogging, Method::PUT, Some("bkt"), None, "logging", None),
             (Operation::DeleteBucketEncryption, Method::DELETE, Some("bkt"), None, "encryption", None),
         ]
     }

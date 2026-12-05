@@ -595,6 +595,8 @@ test_s3::test_post_object_upload_size_limit_exceeded
 test_s3::test_put_bucket_acl_grant_group_read
 test_s3::test_put_bucket_encryption_kms
 test_s3::test_put_bucket_encryption_s3
+test_s3::test_put_bucket_logging_permissions
+test_s3::test_put_bucket_logging_policy_wildcard
 test_s3::test_put_bucket_ownership_bucket_owner_enforced
 test_s3::test_put_bucket_ownership_bucket_owner_preferred
 test_s3::test_put_bucket_ownership_object_writer
@@ -631,6 +633,7 @@ test_s3::test_ranged_request_invalid_range
 test_s3::test_ranged_request_response_code
 test_s3::test_ranged_request_return_trailing_bytes_response_code
 test_s3::test_ranged_request_skip_leading_bytes_response_code
+test_s3::test_rm_bucket_logging
 test_s3::test_set_bucket_tagging
 test_s3::test_set_cors
 test_s3::test_set_get_del_bucket_policy

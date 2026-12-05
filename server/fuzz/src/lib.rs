@@ -421,6 +421,8 @@ fn canonical_operation_cases() -> &'static [(
         (Operation::DeleteBucketCors, Method::DELETE, Some("bkt"), None, "cors", None),
         (Operation::GetBucketTagging, Method::GET, Some("bkt"), None, "tagging", None),
         (Operation::PutBucketTagging, Method::PUT, Some("bkt"), None, "tagging", None),
+        (Operation::GetBucketLogging, Method::GET, Some("bkt"), None, "logging", None),
+        (Operation::PutBucketLogging, Method::PUT, Some("bkt"), None, "logging", None),
         (Operation::DeleteBucketTagging, Method::DELETE, Some("bkt"), None, "tagging", None),
         (Operation::CorsPreflight, Method::OPTIONS, Some("bkt"), None, "", None),
         (Operation::ListMultipartUploads, Method::GET, Some("bkt"), None, "uploads", None),
