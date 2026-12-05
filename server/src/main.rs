@@ -76,11 +76,18 @@ Options:
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
+  -V, --version                    Print the version, commit, format and target, and exit
   -h, --help                       Print this help message and exit"
     );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // --version / -V (#649): before any other flag is read, and before anything is opened.
+    if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
+        println!("{}", s3_server::build_info::version_line());
+        return Ok(());
+    }
+    println!("{}", s3_server::build_info::version_line());
     let allocator = fix_mmap_threshold();
     // The runtime is built here, not by #[tokio::main], so its worker count can follow the
     // process affinity on Windows and --worker-threads (#456).
