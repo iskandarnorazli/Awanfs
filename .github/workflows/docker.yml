@@ -26,7 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: docker build -t awanfs:test .
+        run: docker build --build-arg AWANFS_GIT_COMMIT=${{ github.sha }} -t awanfs:test .
+      - name: Version
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /usr/local/bin/awanfs awanfs:test --version | tee /tmp/version.txt
+          grep -q "^awanfs .* (${GITHUB_SHA:0:12}, format " /tmp/version.txt
       - name: Smoke test
         run: |
           set -euo pipefail
@@ -86,11 +91,11 @@ jobs:
           aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket compose-bkt --key k --body /tmp/c.txt
           scraped=0
           for i in $(seq 1 60); do
-            n=$(curl -sf 'http://127.0.0.1:9090/api/v1/query?query=count(%7B__name__%3D~%22awanfs_.%2B%22%2Cjob%3D%22awanfs%22%7D)' | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(r[0]["value"][1] if r else 0)' || echo 0)
-            if [ "${n%%.*}" -gt 0 ]; then scraped=1; echo "Prometheus scrapes $n awanfs_ series"; break; fi
+            n=$(curl -sf 'http://127.0.0.1:9090/api/v1/query?query=count(awanfs_build_info%7Bjob%3D%22awanfs%22%7D)' | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(r[0]["value"][1] if r else 0)' || echo 0)
+            if [ "${n%%.*}" -gt 0 ]; then scraped=1; echo "Prometheus scrapes awanfs_build_info ($n series)"; break; fi
             sleep 2
           done
-          [ "$scraped" = 1 ] || { echo "Prometheus scraped no awanfs_ series"; curl -s http://127.0.0.1:9090/api/v1/targets; exit 1; }
+          [ "$scraped" = 1 ] || { echo "Prometheus scraped no awanfs_build_info"; curl -s http://127.0.0.1:9090/api/v1/targets; exit 1; }
           curl -sf http://127.0.0.1:9090/api/v1/rules | python3 -c 'import json,sys; g=json.load(sys.stdin)["data"]["groups"]; n=sum(len(x["rules"]) for x in g); print(f"Prometheus loaded {n} alert rules"); sys.exit(0 if n else 1)'
           found=0
           for i in $(seq 1 60); do
