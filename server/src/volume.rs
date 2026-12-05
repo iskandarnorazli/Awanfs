@@ -32,7 +32,8 @@ pub const FORMAT_VERSION: u32 = 3;
 /// The format a superblock records (0 = written before the field, i.e. format 1).
 pub fn superblock_format(super_buf: &[u8]) -> u32 {
     match u32::from_le_bytes(super_buf[20..24].try_into().unwrap()) {
-        0 => 1,
+        // try: #653 negative control, 0 (format 1) read as a newer version.
+        0 => u32::MAX,
         v => v,
     }
 }
