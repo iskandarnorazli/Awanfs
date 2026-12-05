@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Linux ARM64 release binaries, `aarch64-unknown-linux-gnu` and a static
+  `aarch64-unknown-linux-musl`, built and run on ARM64 (#651).
 - A source tarball with every Rust dependency vendored, `awanfs-<version>-src.tar.gz`, that
   builds offline, and `PACKAGING.md` for distribution packagers (#671).
 - Release numbers and this changelog: a PR check for changelog lines, a workflow that

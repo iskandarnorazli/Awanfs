@@ -29,6 +29,9 @@ jobs:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu,  bin: awanfs }
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-musl, bin: awanfs }
           - { os: macos-latest,   target: aarch64-apple-darwin,      bin: awanfs }
+          # Linux ARM64 (#651): built natively on the ARM64 runner CI tests on, no cross-compiling.
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu,  bin: awanfs }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, bin: awanfs }
     steps:
       - uses: actions/checkout@v4
       - name: Add target
@@ -50,6 +53,12 @@ jobs:
           set -euo pipefail
           "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" --version | tee version.txt
           grep -q "^awanfs .* (${GITHUB_SHA:0:12}, format .*, ${{ matrix.target }})$" version.txt
+      - name: Static (musl)
+        if: contains(matrix.target, 'musl')
+        run: |
+          set -euo pipefail
+          file "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" | tee file.txt
+          grep -Eq "statically linked|static-pie linked" file.txt
       - name: Install cargo-cyclonedx (pinned)
         run: cargo install cargo-cyclonedx --version 0.5.10 --locked
       - name: Generate and verify CycloneDX SBOM
@@ -74,6 +83,7 @@ jobs:
           bin_name="awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}"
           cp "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" "out/$bin_name"
           (cd out && (sha256sum "$bin_name" 2>/dev/null || shasum -a 256 "$bin_name") > "$bin_name.sha256")
+          (cd out && (sha256sum -c "$bin_name.sha256" 2>/dev/null || shasum -a 256 -c "$bin_name.sha256"))
           mv server/awanfs_bin.cdx.json "out/awanfs-${{ matrix.target }}.cdx.json"
           ls -l out
       - name: Attest build provenance
