@@ -8,7 +8,6 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./server/
 COPY server/src ./server/src
-COPY server/include ./server/include
 # The commit `awanfs --version` names (#649); docker.yml passes github.sha.
 ARG AWANFS_GIT_COMMIT=unknown
 ENV AWANFS_GIT_COMMIT=${AWANFS_GIT_COMMIT}
