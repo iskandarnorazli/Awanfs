@@ -30,6 +30,8 @@ jobs:
         run: python3 scripts/check_release_version.py --prepare "$VERSION" --date "$(date -u +%Y-%m-%d)"
       - name: Update Cargo.lock for the new package version only
         run: cargo update --workspace --offline --manifest-path server/Cargo.toml || cargo update --workspace --manifest-path server/Cargo.toml
+      - name: Re-render docs/s3-compatibility.md (its Since column reads CHANGELOG.md, #667)
+        run: python3 scripts/render_s3_compat.py
       - name: The prepared tree passes the release check
         env:
           VERSION: ${{ inputs.version }}
@@ -44,7 +46,7 @@ jobs:
           git config user.name "Iskandar Norazli"
           git config user.email "111472977+iskandarnorazli@users.noreply.github.com"
           git checkout -b "$branch"
-          git commit -m "Release $VERSION: CHANGELOG.md and server/Cargo.toml (#650)" -- CHANGELOG.md server/Cargo.toml server/Cargo.lock
+          git commit -m "Release $VERSION: CHANGELOG.md and server/Cargo.toml (#650)" -- CHANGELOG.md server/Cargo.toml server/Cargo.lock docs/s3-compatibility.md
           git push origin "$branch"
           gh pr create --base main --head "$branch" --label no-changelog \
             --title "Release $VERSION" \

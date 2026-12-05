@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- `docs/s3-compatibility.md`: every S3 operation and behaviour with its status, ceph
+  results and release, generated from `features.toml` (#667).
 - Release numbers and this changelog: a PR check for changelog lines, a workflow that
   prepares a release PR, and a release check that the tag, `server/Cargo.toml` and this file
   agree (#650).
