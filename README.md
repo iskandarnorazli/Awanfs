@@ -16,6 +16,18 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
 
 ## 30-Second Start
 
+Install the release binary for your machine, checked against its `.sha256` (#668):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex
+```
+
+`install.sh` takes `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (Linux, glibc instead of the static musl build), `--force` and `--systemd` (Linux, as root: the unit, the `awanfs` user and `/etc/awanfs/awanfs.env` with new keys); `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR` and `AWANFS_INSTALL_FORCE=1`. No release is published yet: until the first one, build from source:
+
 ```bash
 cargo build --locked --release --manifest-path server/Cargo.toml
 AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
