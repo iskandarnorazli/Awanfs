@@ -2,7 +2,7 @@
 //! `awanfs --version`, the first startup line and the `awanfs_build_info` gauge print the same.
 
 /// The crate version (`server/Cargo.toml`).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = "9.9.9"; // try: #649 negative control, hard-coded
 
 /// The git commit: 12 hex digits, with `-dirty` when the tree had changes, or `unknown`.
 /// `build.rs` sets it; a build without it (a Docker context without `build.rs`) falls back to
