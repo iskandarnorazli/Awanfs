@@ -125,7 +125,7 @@ mod linux {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        let line = |k: &str| text.lines().find(|l| l.starts_with(k)).map(str::to_string).unwrap_or_else(|| format!("{} missing in:\n{}\n{}", k, text, String::from_utf8_lossy(&out.stderr)));
+        let line = |k: &str| text.lines().find_map(|l| l.find(k).map(|i| l[i..].to_string())).unwrap_or_else(|| format!("{} missing in:\n{}\n{}", k, text, String::from_utf8_lossy(&out.stderr)));
         assert_eq!(line("passwd:"), format!("passwd: errno {}", libc::EACCES));
         assert_eq!(line("execve:"), format!("execve: errno {}", libc::EPERM));
         assert_eq!(line("unshare:"), format!("unshare: errno {}", libc::EPERM));

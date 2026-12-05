@@ -222,6 +222,7 @@ mod tests {
         assert!(e.contains("--otlp-endpoint"), "{}", e);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rules_for_files_go_on_their_directories() {
         assert_eq!(rule_dir(Path::new("/etc/awanfs/cert.pem")), PathBuf::from("/etc/awanfs"));
