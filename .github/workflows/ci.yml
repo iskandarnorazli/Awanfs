@@ -80,6 +80,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Dashboard is valid JSON
         run: python3 -m json.tool deploy/grafana/awanfs-dashboard.json > /dev/null
+      - name: Every Dockerfile COPY/ADD source exists (#683)
+        run: python3 scripts/test_check_dockerfile_sources.py && python3 scripts/check_dockerfile_sources.py
       - name: No benchmark job writes over a committed measurement
         run: python3 scripts/check_workflow_outputs.py
       - name: State machines (STATE_MACHINES.md and step results)
