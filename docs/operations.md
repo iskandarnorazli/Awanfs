@@ -53,6 +53,10 @@ AWANFS_SECRET_KEY=s3secret
 
 Ctrl-C or SIGTERM (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.
 
+## Backup and Restore
+
+Take a filesystem snapshot of the data directory while the server runs (btrfs, LVM, ZFS, a cloud disk, or Volume Shadow Copy on Windows); never `cp` or `rsync` it while the server writes. [`how-to/backup.md`](how-to/backup.md) has the commands; CI tests the btrfs procedure (#674).
+
 ## Health, Metrics, Logs, and Traces
 
 - Health probes and scrub report, without authentication: `GET /_awanfs/health/live` (200 while the process serves), `GET /_awanfs/health/ready` (200, or 503 with the reason), and `GET /_awanfs/scrub` (JSON report of the latest background scrub pass counts and any bad needles). `_` cannot appear in a bucket name, so these paths never shadow a bucket. Every admin endpoint, its answers and the scrub report's fields are in [`admin-openapi.yaml`](admin-openapi.yaml) (OpenAPI 3.1, checked against the router by a test, #661).
