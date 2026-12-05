@@ -44,7 +44,7 @@ BUCKET = "backup-check"
 @dataclass
 class Write:
     key: str
-    sha: str
+    sha: Optional[str]  # None: a DELETE
     sent: float
     acked: Optional[float]
 
@@ -54,7 +54,12 @@ def _acked_before(wr: Write, t: float) -> bool:
 
 
 def must_be_present(writes: List[Write], t: float) -> Set[str]:
-    return {wr.key for wr in writes if _acked_before(wr, t)}
+    """Keys whose last write acknowledged before `t` put bytes (not a DELETE)."""
+    last: Dict[str, Write] = {}
+    for wr in writes:
+        if _acked_before(wr, t) and (wr.key not in last or wr.acked > last[wr.key].acked):
+            last[wr.key] = wr
+    return {k for k, wr in last.items() if wr.sha is not None}
 
 
 def verdict(writes: List[Write], t: float, restored: Dict[str, str]) -> List[str]:
@@ -72,7 +77,7 @@ def verdict(writes: List[Write], t: float, restored: Dict[str, str]) -> List[str
             allowed.add(last.sha)
         got = restored.get(key)
         if got is None:
-            if last is not None:
+            if last is not None and last.sha is not None and None not in allowed:
                 problems.append(f"{key}: acknowledged before the backup, missing")
         elif got not in allowed:
             problems.append(f"{key}: restored bytes sha256 {got} are none of the writes allowed ({len(allowed)})")
@@ -89,6 +94,14 @@ def put(port: int, key: str, data: bytes) -> bool:
     return status == 200
 
 
+def delete(port: int, key: str) -> bool:
+    try:
+        status, _ = smoke.s3("DELETE", port, f"/{BUCKET}/{key}")
+    except OSError:
+        return False
+    return status == 204
+
+
 def get_sha(port: int, key: str) -> Optional[str]:
     status, body = smoke.s3("GET", port, f"/{BUCKET}/{key}")
     if status == 404:
@@ -98,12 +111,22 @@ def get_sha(port: int, key: str) -> Optional[str]:
     return hashlib.sha256(body).hexdigest()
 
 
-def writer(port: int, tid: int, stop: threading.Event, out: List[Write], lock: threading.Lock, seed: int):
+def writer(port: int, tid: int, stop: threading.Event, out: List[Write], lock: threading.Lock, seed: int, deletes: bool):
     rng = random.Random(seed * 1000 + tid)
     i = 0
     while not stop.is_set():
         # A few keys per writer are overwritten again and again; the rest are new.
         key = f"w{tid}-k{rng.randrange(8)}" if rng.random() < 0.4 else f"w{tid}-n{i}"
+        if deletes and rng.random() < 0.3 and i > 0:
+            # Deletes leave dead bytes, so compaction (with --reclaim-within) rewrites volumes.
+            key = f"w{tid}-n{rng.randrange(i)}" if rng.random() < 0.5 else f"w{tid}-k{rng.randrange(8)}"
+            wr = Write(key, None, time.monotonic(), None)
+            with lock:
+                out.append(wr)
+            if delete(port, key):
+                wr.acked = time.monotonic()
+            i += 1
+            continue
         data = os.urandom(rng.choice([1024, 4096, 65536, 200_000]))
         wr = Write(key, hashlib.sha256(data).hexdigest(), time.monotonic(), None)
         with lock:
@@ -118,7 +141,10 @@ def run(args) -> int:
     writes: List[Write] = []
     lock = threading.Lock()
     stop = threading.Event()
-    server = smoke.Server(os.path.abspath(args.binary), args.data_dir, smoke.free_port(), os.path.join(work, "server.log"))
+    extra = ["--reclaim-within", args.reclaim_within] if args.reclaim_within else []
+    server = smoke.Server(
+        os.path.abspath(args.binary), args.data_dir, smoke.free_port(), os.path.join(work, "server.log"), extra
+    )
     restored_server = None
     try:
         server.start()
@@ -126,7 +152,7 @@ def run(args) -> int:
         if status != 200:
             raise smoke.SmokeError(f"CreateBucket: {status} {body[:200]!r}")
         threads = [
-            threading.Thread(target=writer, args=(server.port, tid, stop, writes, lock, args.seed), daemon=True)
+            threading.Thread(target=writer, args=(server.port, tid, stop, writes, lock, args.seed, args.deletes), daemon=True)
             for tid in range(args.writers)
         ]
         for th in threads:
@@ -186,6 +212,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=float, default=8.0, help="how long the writers run, around the backup")
     ap.add_argument("--writers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--deletes", action="store_true", help="writers also DELETE keys (30%% of operations)")
+    ap.add_argument("--reclaim-within", default="", help="pass --reclaim-within to the server, so compaction rewrites volumes during the run")
     args = ap.parse_args(argv)
     try:
         return run(args)

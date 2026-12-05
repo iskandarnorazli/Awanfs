@@ -47,8 +47,10 @@ jobs:
           for run in 1 2 3; do
             sudo btrfs subvolume delete /mnt/b/snap 2>/dev/null || true
             rm -rf /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null || true
+            # Runs 2 and 3 also delete, and compaction rewrites volumes during the snapshot.
+            more=""; [ "$run" -gt 1 ] && more="--deletes --reclaim-within 2s"
             python3 scripts/backup_snapshot_check.py --binary server/target/debug/awanfs \
-              --data-dir /mnt/b/data --seed "$run" \
+              --data-dir /mnt/b/data --seed "$run" $more \
               --backup-cmd 'sudo btrfs subvolume snapshot -r /mnt/b/data /mnt/b/snap' \
               --restore-cmd "sudo cp -a /mnt/b/snap {restore} && sudo chown -R $(id -u):$(id -g) {restore}" \
               --restore-dir "$RUNNER_TEMP/restored"

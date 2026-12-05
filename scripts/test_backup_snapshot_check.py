@@ -52,6 +52,19 @@ class Verdict(unittest.TestCase):
     def test_an_object_nobody_wrote_is_a_failure(self):
         self.assertIn("ghost: restored, never written", b.verdict([], self.T, {"ghost": "x"}))
 
+    def test_a_delete_acknowledged_before_the_backup_must_be_absent(self):
+        writes = [w("a", "s1", 1, 2), w("a", None, 3, 4)]
+        self.assertEqual(b.verdict(writes, self.T, {}), [])
+        self.assertTrue(b.verdict(writes, self.T, {"a": "s1"}))
+
+    def test_a_delete_in_flight_may_or_may_not_have_happened(self):
+        writes = [w("a", "s1", 1, 2), w("a", None, 9, 12)]
+        self.assertEqual(b.verdict(writes, self.T, {}), [])
+        self.assertEqual(b.verdict(writes, self.T, {"a": "s1"}), [])
+
+    def test_a_deleted_key_is_not_required(self):
+        self.assertEqual(b.must_be_present([w("a", "s1", 1, 2), w("a", None, 3, 4)], self.T), set())
+
     def test_the_count_of_checked_objects(self):
         writes = [w("a", "s1", 1, 2), w("b", "s3", 9, None)]
         self.assertEqual(b.must_be_present(writes, self.T), {"a"})
