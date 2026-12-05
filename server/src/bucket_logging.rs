@@ -49,18 +49,14 @@ pub fn parse_bucket_logging_status(xml: &str) -> Result<Option<LoggingEnabled>, 
 
     loop {
         let (name, is_empty) = match reader.read_event() {
-            Ok(Event::Start(e)) => (String::from_utf8_lossy(e.local_name().as_ref()).into_owned(), false),
-            Ok(Event::Empty(e)) => (String::from_utf8_lossy(e.local_name().as_ref()).into_owned(), true),
+            Ok(Event::Start(e)) => (e.local_name().as_ref().to_string(), false),
+            Ok(Event::Empty(e)) => (e.local_name().as_ref().to_string(), true),
             Ok(Event::Text(t)) => {
                 text.push_str(&t.as_ref());
                 continue;
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text, &e).map_err(|()| "invalid entity")?;
-                continue;
-            }
-            Ok(Event::CData(c)) => {
-                text.push_str(std::str::from_utf8(&c).map_err(|_| "invalid text")?);
                 continue;
             }
             Ok(Event::End(_)) => {
