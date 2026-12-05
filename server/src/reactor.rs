@@ -436,16 +436,23 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http };
                             let activity = Arc::new(ConnActivity::default());
                             let stream = IdleIo::new(stream, Arc::clone(&activity), state.header_idle_timeout());
-                            let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
-                                req.extensions_mut().insert(conn_info);
-                                let in_flight = activity.begin();
-                                let fut = handle_s3_request(Arc::clone(&state_clone), req);
-                                async move {
-                                    let resp = fut.await?;
-                                    Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
-                                }
-                            });
+                            // The service is made once the connection's client certificate, if
+                            // any, is known (#360): a verified one rides on every request.
+                            let make_service = move |client_cert: Option<crate::tls::ClientCert>| {
+                                service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                    req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
+                                    req.extensions_mut().insert(conn_info);
+                                    if let Some(cc) = &client_cert {
+                                        req.extensions_mut().insert(cc.clone());
+                                    }
+                                    let in_flight = activity.begin();
+                                    let fut = handle_s3_request(Arc::clone(&state_clone), req);
+                                    async move {
+                                        let resp = fut.await?;
+                                        Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
+                                    }
+                                })
+                            };
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
                             let acceptor = acceptor.clone();
@@ -457,10 +464,13 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                         // TLS port) closes just that connection.
                                         let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
                                         let Ok(Ok(tls_stream)) = handshake.await else { return };
+                                        let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
+                                        let service = make_service(client_cert);
                                         let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }
                                     None => {
+                                        let service = make_service(None);
                                         let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }

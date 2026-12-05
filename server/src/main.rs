@@ -43,6 +43,10 @@ Options:
       --durability <MODE>          group (default), fast, or strict (or AWANFS_DURABILITY)
       --cert <PATH>                TLS certificate PEM path (or AWANFS_TLS_CERT)
       --key <PATH>                 TLS private key PEM path (or AWANFS_TLS_KEY)
+      --client-ca <PATH>           PEM CAs that sign client certificates; a verified certificate's URI SAN
+                                   authenticates as the user whose client_cert_uri matches (or AWANFS_CLIENT_CA)
+      --client-cert <MODE>         optional (default) or required: whether clients must present one
+                                   (or AWANFS_CLIENT_CERT; needs --client-ca)
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
@@ -118,6 +122,8 @@ async fn serve(
     let mut config_path: Option<PathBuf> = None;
     let mut tls_cert: Option<PathBuf> = std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut tls_key: Option<PathBuf> = std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut client_ca: Option<PathBuf> = std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut client_cert_mode: Option<String> = std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty());
     let mut http_port: Option<u16> = None;
     let mut compaction_mb: Option<u64> = std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok());
     let mut scrub_mib_per_sec: u64 = std::env::var("AWANFS_SCRUB_MIB_PER_SEC")
@@ -179,6 +185,10 @@ async fn serve(
             tls_cert = args.next().map(PathBuf::from);
         } else if arg == "--key" {
             tls_key = args.next().map(PathBuf::from);
+        } else if arg == "--client-ca" {
+            client_ca = args.next().map(PathBuf::from);
+        } else if arg == "--client-cert" {
+            client_cert_mode = args.next();
         } else if arg == "--http-port" {
             http_port = args.next().and_then(|p| p.parse().ok());
         } else if arg == "--compaction-rate" {
@@ -460,11 +470,38 @@ async fn serve(
     }
     // TLS (#30, owner decision 18): with --cert and --key the port serves HTTPS only; plain
     // HTTP needs --http-port.
+    // Client certificates (#360): --client-ca verifies them and maps their URI SANs to users;
+    // both flags need TLS, and --client-cert means nothing without --client-ca.
+    let client_mode: s3_server::tls::ClientCertMode = match client_cert_mode.as_deref() {
+        None => s3_server::tls::ClientCertMode::Optional,
+        Some(m) => m.parse().unwrap_or_else(|e: String| {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }),
+    };
+    if client_cert_mode.is_some() && client_ca.is_none() {
+        eprintln!("--client-cert needs --client-ca");
+        std::process::exit(2);
+    }
+    if client_ca.is_some() && tls_cert.is_none() {
+        eprintln!("--client-ca needs TLS (--cert and --key)");
+        std::process::exit(2);
+    }
+    let client_verifier = client_ca.as_ref().map(|p| match s3_server::tls::ReloadingClientCa::open(p, client_mode) {
+        Ok(ca) => {
+            s3_server::tls::watch_reloadable(Arc::clone(&ca), std::time::Duration::from_secs(60));
+            ca
+        }
+        Err(e) => {
+            eprintln!("cannot load the client CA: {}", e);
+            std::process::exit(2);
+        }
+    });
     let tls = match (&tls_cert, &tls_key) {
         (Some(c), Some(k)) => match s3_server::tls::ReloadingCert::open(c, k) {
             Ok(rc) => {
                 rc.watch(std::time::Duration::from_secs(60));
-                Some(s3_server::tls::server_config(rc))
+                Some(s3_server::tls::server_config_with_clients(rc, client_verifier))
             }
             Err(e) => {
                 eprintln!("cannot load the TLS certificate: {}", e);
