@@ -209,3 +209,93 @@ jobs:
           name: drive-evidence
           path: verification/evidence/
 
+
+  install-scripts:
+    # install.sh and install.ps1 (#668) against a local server laid out like a GitHub release:
+    # the right asset is installed, it runs, serves a PUT and a GET, and a corrupted download
+    # installs nothing.
+    name: Install script (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Build
+        run: cargo build --locked --bin awanfs --manifest-path server/Cargo.toml
+      - name: shellcheck
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          shellcheck -s sh install.sh
+          echo "shellcheck -s sh install.sh: no warnings"
+      - name: install.sh, a good download and a corrupted one
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=""; [ "$RUNNER_OS" = Linux ] && flags="--gnu"
+          echo "default asset here: $(sh install.sh --print-target)"
+          asset=$(sh install.sh $flags --print-target)
+          srv="$RUNNER_TEMP/release"; mkdir -p "$srv/latest/download"
+          cp server/target/debug/awanfs "$srv/latest/download/$asset"
+          (cd "$srv/latest/download" && (sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset") > "$asset.sha256")
+          (cd "$srv" && python3 -m http.server 8765 >"$RUNNER_TEMP/http.log" 2>&1 &)
+          sleep 2
+          export AWANFS_INSTALL_BASE_URL=http://127.0.0.1:8765
+          sh install.sh $flags --prefix "$RUNNER_TEMP/inst"
+          "$RUNNER_TEMP/inst/bin/awanfs" --version
+          cmp server/target/debug/awanfs "$RUNNER_TEMP/inst/bin/awanfs"
+          mkdir -p "$RUNNER_TEMP/smoke"
+          cp "$RUNNER_TEMP/inst/bin/awanfs" "$RUNNER_TEMP/smoke/$asset"
+          (cd "$RUNNER_TEMP/smoke" && (sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset") > "$asset.sha256")
+          python3 scripts/smoke_release_bin.py "$RUNNER_TEMP/smoke/$asset"
+          printf 'x' >> "$srv/latest/download/$asset"
+          if sh install.sh $flags --prefix "$RUNNER_TEMP/inst2"; then
+            echo "a corrupted download was installed"; exit 1
+          fi
+          [ ! -e "$RUNNER_TEMP/inst2/bin/awanfs" ] || { echo "a corrupted download left a file"; exit 1; }
+          echo "corrupted download: refused, nothing installed"
+      - name: install.ps1, a good download and a corrupted one (PowerShell 7 and 5.1)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path install.ps1
+          $issues | Format-Table -AutoSize | Out-String | Write-Output
+          if ($issues) { throw "Invoke-ScriptAnalyzer install.ps1: $($issues.Count) findings" }
+          Write-Output "Invoke-ScriptAnalyzer install.ps1: no warnings"
+          $asset = 'awanfs-x86_64-pc-windows-msvc.exe'
+          $srv = Join-Path $env:RUNNER_TEMP 'release'
+          $dl = Join-Path $srv 'latest\download'
+          New-Item -ItemType Directory -Force -Path $dl | Out-Null
+          Copy-Item server\target\debug\awanfs.exe (Join-Path $dl $asset)
+          "$((Get-FileHash -Algorithm SHA256 (Join-Path $dl $asset)).Hash.ToLower())  $asset" | Set-Content -NoNewline (Join-Path $dl "$asset.sha256")
+          Start-Process python -ArgumentList '-m', 'http.server', '8765' -WorkingDirectory $srv -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'http.log')
+          Start-Sleep 3
+          $env:AWANFS_INSTALL_BASE_URL = 'http://127.0.0.1:8765'
+          foreach ($shell in 'pwsh', 'powershell') {
+            $env:AWANFS_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "inst-$shell"
+            & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 under $shell exited $LASTEXITCODE" }
+            $exe = Join-Path $env:AWANFS_INSTALL_DIR 'awanfs.exe'
+            & $exe --version
+            if ((Get-FileHash $exe).Hash -ne (Get-FileHash server\target\debug\awanfs.exe).Hash) { throw "$shell installed other bytes" }
+          }
+          $smoke = Join-Path $env:RUNNER_TEMP 'smoke'
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          Copy-Item $exe (Join-Path $smoke $asset)
+          "$((Get-FileHash -Algorithm SHA256 (Join-Path $smoke $asset)).Hash.ToLower())  $asset" | Set-Content -NoNewline (Join-Path $smoke "$asset.sha256")
+          python scripts/smoke_release_bin.py (Join-Path $smoke $asset)
+          if ($LASTEXITCODE -ne 0) { throw "smoke test exited $LASTEXITCODE" }
+          Add-Content -NoNewline -Path (Join-Path $dl $asset) -Value 'x'
+          $env:AWANFS_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'inst-corrupt'
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1
+          if ($LASTEXITCODE -eq 0) { throw 'a corrupted download was installed' }
+          if (Test-Path (Join-Path $env:AWANFS_INSTALL_DIR 'awanfs.exe')) { throw 'a corrupted download left a file' }
+          Write-Output 'corrupted download: refused, nothing installed'
