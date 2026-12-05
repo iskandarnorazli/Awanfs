@@ -227,7 +227,7 @@ mod linux {
         sighup(&s);
         let reloaded = format!("users reloaded from {}", cfg.display());
         assert!(
-            poll(|| { let t = s.stderr(); Box::pin(async move { t.contains(&reloaded) }) }).await,
+            poll(|| { let (t, r) = (s.stderr(), reloaded.clone()); Box::pin(async move { t.contains(&r) }) }).await,
             "the renamed config was not reloaded; server stderr:\n{}",
             s.stderr()
         );
