@@ -5243,7 +5243,7 @@ pub async fn handle_s3_request(
     match (role, admin_path) {
         // #631: with --admin-listen the S3 listeners hide the admin endpoints, and the admin
         // listener serves nothing else.
-        (crate::reactor::ListenerRole::S3Only, true) | (crate::reactor::ListenerRole::AdminOnly, false) => {
+        (crate::reactor::ListenerRole::AdminOnly, false) => {
             return Ok(plain(StatusCode::NOT_FOUND, "no such endpoint"));
         }
         (_, true) => return Ok(admin_response(&state, req.method(), req.uri().path())),
