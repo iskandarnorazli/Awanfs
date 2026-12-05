@@ -44,6 +44,8 @@ Options:
       --cert <PATH>                TLS certificate PEM path (or AWANFS_TLS_CERT)
       --key <PATH>                 TLS private key PEM path (or AWANFS_TLS_KEY)
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
+      --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address;
+                                   the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
       --scrub-mib-per-sec <MIB/S>  Background needle scrub rate in MiB/s, 0 = off (default: 10, or AWANFS_SCRUB_MIB_PER_SEC)
@@ -119,6 +121,7 @@ async fn serve(
     let mut tls_cert: Option<PathBuf> = std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut tls_key: Option<PathBuf> = std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut http_port: Option<u16> = None;
+    let mut admin_listen: Option<String> = std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty());
     let mut compaction_mb: Option<u64> = std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok());
     let mut scrub_mib_per_sec: u64 = std::env::var("AWANFS_SCRUB_MIB_PER_SEC")
         .ok()
@@ -181,6 +184,8 @@ async fn serve(
             tls_key = args.next().map(PathBuf::from);
         } else if arg == "--http-port" {
             http_port = args.next().and_then(|p| p.parse().ok());
+        } else if arg == "--admin-listen" {
+            admin_listen = Some(args.next().unwrap_or_default());
         } else if arg == "--compaction-rate" {
             compaction_mb = args.next().and_then(|v| v.parse::<u64>().ok());
         } else if arg == "--scrub-mib-per-sec" {
@@ -350,6 +355,18 @@ async fn serve(
         }
     };
     let addr: SocketAddr = format!("{}:{}", listen, port).parse()?;
+    // #631: the admin endpoints on their own plain-HTTP address.
+    let admin_addr: Option<SocketAddr> = match admin_listen.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse() {
+            Ok(a) => Some(a),
+            Err(_) => {
+                eprintln!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw);
+                std::process::exit(2);
+            }
+        },
+    };
+    let s3_role = if admin_addr.is_some() { s3_server::reactor::ListenerRole::S3Only } else { s3_server::reactor::ListenerRole::All };
     let sse_master_key = match sse_master_key_file {
         Some(ref path) => match s3_server::sse::SseMasterKey::from_file(path) {
             Ok(k) => Some(Arc::new(k)),
@@ -538,6 +555,7 @@ async fn serve(
             tls,
             max_connections,
             allow_ssec_over_http,
+            role: s3_role,
         },
     )
     .await?;
@@ -550,13 +568,28 @@ async fn serve(
                     tls: None,
                     max_connections,
                     allow_ssec_over_http,
+                    role: s3_role,
                 },
             )
             .await?,
         ),
         _ => None,
     };
+    let admin = match admin_addr {
+        Some(a) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                a,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig { role: s3_server::reactor::ListenerRole::AdminOnly, ..Default::default() },
+            )
+            .await?,
+        ),
+        None => None,
+    };
     println!("S3 Storage Server listening on {}://{} (profile {})", if https { "https" } else { "http" }, handle.local_addr, profile.as_str());
+    if let Some(ref a) = admin {
+        println!("Admin endpoints on http://{}", a.local_addr);
+    }
 
     wait_for_stop_signal().await;
     eprintln!("stop signal received: finishing requests in flight");
@@ -568,6 +601,10 @@ async fn serve(
     let finished = handle.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
     if !finished {
         eprintln!("some connections were still open after 30 s");
+    }
+    // The admin listener closes last, so probes see "shutting down" while S3 drains (#631).
+    if let Some(a) = admin {
+        let _ = a.shutdown_gracefully(std::time::Duration::from_secs(5)).await;
     }
     if !state_for_stop.scheduler.shutdown(std::time::Duration::from_secs(10)).await {
         eprintln!("some background tasks did not finish within 10 s");

@@ -296,11 +296,24 @@ impl ServerHandle {
     }
 }
 
+/// Which requests a listener answers (#631).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListenerRole {
+    /// S3 and the `/_awanfs/` admin endpoints, as without `--admin-listen`.
+    #[default]
+    All,
+    /// S3 only: `/_awanfs/` paths answer 404 (the S3 listeners when `--admin-listen` is set).
+    S3Only,
+    /// The `/_awanfs/` admin endpoints only: anything else answers 404 (`--admin-listen`).
+    AdminOnly,
+}
+
 /// Connection transport metadata attached to every request (#543).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConnectionInfo {
     pub tls: bool,
     pub allow_ssec_over_http: bool,
+    pub role: ListenerRole,
 }
 
 /// Options for starting the S3 HTTP/HTTPS reactor (#543).
@@ -309,6 +322,7 @@ pub struct ReactorConfig {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub max_connections: usize,
     pub allow_ssec_over_http: bool,
+    pub role: ListenerRole,
 }
 
 pub async fn start_s3_reactor(
@@ -341,6 +355,7 @@ pub async fn start_s3_reactor_with_max_connections(
             tls,
             max_connections,
             allow_ssec_over_http: false,
+            role: ListenerRole::All,
         },
     )
     .await
@@ -379,6 +394,7 @@ pub async fn start_s3_reactor_with_listener_and_max_connections<L: AcceptListene
             tls,
             max_connections,
             allow_ssec_over_http: false,
+            role: ListenerRole::All,
         },
     )
     .await
@@ -394,6 +410,7 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
         tls,
         max_connections,
         allow_ssec_over_http,
+        role,
     } = config;
     let is_tls = tls.is_some();
     let local_addr = listener.local_addr()?;
@@ -433,7 +450,7 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             last_logged = None;
                             let _ = stream.set_nodelay(true);
                             let state_clone = Arc::clone(&state);
-                            let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http };
+                            let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http, role };
                             let activity = Arc::new(ConnActivity::default());
                             let stream = IdleIo::new(stream, Arc::clone(&activity), state.header_idle_timeout());
                             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {

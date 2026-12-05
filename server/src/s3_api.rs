@@ -5238,8 +5238,16 @@ pub async fn handle_s3_request(
     state: Arc<S3ServiceState>,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    if req.uri().path().starts_with(ADMIN_PREFIX) {
-        return Ok(admin_response(&state, req.method(), req.uri().path()));
+    let role = req.extensions().get::<crate::reactor::ConnectionInfo>().map(|c| c.role).unwrap_or_default();
+    let admin_path = req.uri().path().starts_with(ADMIN_PREFIX);
+    match (role, admin_path) {
+        // #631: with --admin-listen the S3 listeners hide the admin endpoints, and the admin
+        // listener serves nothing else.
+        (crate::reactor::ListenerRole::S3Only, true) | (crate::reactor::ListenerRole::AdminOnly, false) => {
+            return Ok(plain(StatusCode::NOT_FOUND, "no such endpoint"));
+        }
+        (_, true) => return Ok(admin_response(&state, req.method(), req.uri().path())),
+        (_, false) => {}
     }
     let started = std::time::Instant::now();
     let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
