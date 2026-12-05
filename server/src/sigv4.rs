@@ -44,6 +44,13 @@ pub fn set_fault_tamper_sigv4(tamper: bool) {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey(String, String, String, String);
 
+/// The secret key is wiped when an entry leaves the cache or the cache is dropped (#642).
+impl Drop for CacheKey {
+    fn drop(&mut self) {
+        crate::sse::zeroize_string(&mut self.0);
+    }
+}
+
 impl std::fmt::Debug for CacheKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("CacheKey").field(&"<redacted>").field(&self.1).field(&self.2).field(&self.3).finish()
@@ -120,8 +127,13 @@ impl SigV4KeyCache {
             let mut key_buf = Vec::with_capacity(4 + secret_key.len());
             key_buf.extend_from_slice(b"AWS4");
             key_buf.extend_from_slice(secret_key.as_bytes());
-            HmacSha256::new_from_slice(&key_buf).expect("HMAC can take key of any size")
+            let mac = HmacSha256::new_from_slice(&key_buf).expect("HMAC can take key of any size");
+            // The heap copy holds the secret; wipe it before it is freed (#642).
+            crate::sse::zeroize(&mut key_buf);
+            mac
         };
+        // The stack copy too; the allocator test cannot see it, so this one is untested (#642).
+        crate::sse::zeroize(&mut stack_key);
         k_date.update(date_yyyymmdd.as_bytes());
         let k_date_res = k_date.finalize().into_bytes();
 
