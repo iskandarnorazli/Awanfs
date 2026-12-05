@@ -179,12 +179,19 @@ ceph = ["test_s3::test_cors_origin_response", "test_s3::test_cors_origin_wildcar
 
 [[feature]]
 id = "bucket-logging"
-name = "Bucket server access logging"
-status = "planned"
+name = "Bucket server access logging (the setting and its checks; no log delivery yet)"
+status = "partial"
 issue = "#153"
 area = "bucket-logging"
 design_section = "8.4"
 operations = ["PutBucketLogging", "GetBucketLogging"]
+server_tests = [
+  "server/tests/bucket_logging_test.rs::logging_is_set_checked_read_back_and_removed",
+  "server/tests/bucket_logging_test.rs::every_wrong_part_of_the_target_policy_is_access_denied",
+  "server/tests/bucket_logging_test.rs::a_logging_service_statement_grants_no_client_request",
+  "server/tests/bucket_logging_test.rs::only_the_owner_sets_logging_and_another_account_may_log_here_when_allowed",
+  "server/tests/bucket_logging_test.rs::the_setting_and_its_removal_survive_a_restart",
+]
 ceph = [
   "mark:bucket_logging",
   "mark:bucket_logging_cleanup",
@@ -1903,6 +1910,12 @@ server_tests = [
   "server/tests/compaction_inflight_test.rs::an_abandoned_streamed_put_does_not_hold_compaction_back",
   "server/tests/compaction_inflight_test.rs::an_object_after_an_abandoned_put_in_the_same_volume_survives_compaction",
   "server/tests/compaction_inflight_test.rs::a_delete_marker_written_but_not_yet_recorded_survives_compaction",
+  "server/tests/compaction_inflight_test.rs::the_reclaim_trigger_waits_for_a_streamed_put_still_writing_into_the_volume",
+  "server/tests/reclaim_test.rs::a_deleted_needle_leaves_the_disk_after_the_bound_and_not_before",
+  "server/tests/reclaim_test.rs::an_overwritten_version_leaves_the_disk_too",
+  "server/tests/reclaim_test.rs::the_reclaim_copy_keeps_to_the_compaction_rate",
+  "server/tests/reclaim_test.rs::a_restart_does_not_reset_the_bound",
+  "server/tests/reclaim_test.rs::without_the_flag_nothing_changes",
   "server/tests/auto_compaction_test.rs::the_oldest_volume_is_compacted_only_past_the_threshold",
   "server/tests/auto_compaction_test.rs::a_lone_volume_is_sealed_and_compacted_only_above_the_minimum_size",
   "server/tests/auto_compaction_test.rs::deleting_half_of_100_mb_and_compacting_halves_the_footprint",
@@ -2301,6 +2314,22 @@ derives = ["--profile production refuses it"]
 test = ["server/tests/tls_test.rs::https_put_and_get_with_a_trusted_certificate_and_refused_otherwise"]
 
 [[setting]]
+id = "admin-listen"
+flags = ["--admin-listen"]
+env = ["AWANFS_ADMIN_LISTEN"]
+default = "none: /_awanfs/ is served on the S3 ports"
+feature = "health"
+what = "serves /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address; the S3 ports answer /_awanfs/ with 404"
+derives = []
+test = [
+  "server/tests/admin_listen_test.rs::public_port_hides_admin_paths_when_admin_listen_is_set",
+  "server/tests/admin_listen_test.rs::admin_port_does_not_serve_s3",
+  "server/tests/admin_listen_test.rs::admin_port_answers_every_admin_path",
+  "server/tests/admin_listen_test.rs::the_binary_prints_the_admin_address",
+  "server/tests/admin_listen_test.rs::a_bad_admin_listen_stops_the_binary",
+]
+
+[[setting]]
 id = "compaction-rate"
 flags = ["--compaction-rate"]
 env = ["AWANFS_COMPACTION_RATE_MB"]
@@ -2317,6 +2346,16 @@ default = "on"
 feature = "compaction"
 what = "background compaction every 10 minutes of volumes with at least 20% dead bytes and 1 GiB"
 test = ["server/tests/compaction_settings_test.rs::compaction_defaults_are_auto_on_and_50_mb_per_sec", "server/tests/compaction_settings_test.rs::auto_compaction_flag_and_env_toggle_background_task"]
+
+[[setting]]
+id = "reclaim-within"
+flags = ["--reclaim-within"]
+env = ["AWANFS_RECLAIM_WITHIN"]
+default = "off"
+feature = "compaction"
+what = "deleted and overwritten bytes leave the volume files within the duration (30d, 12h, 15m, 90s) plus one pass"
+derives = ["auto-compaction runs every tenth of the duration (1 s to 10 min), also with --auto-compaction off", "dead bytes found at start count as due"]
+test = ["server/tests/reclaim_test.rs::a_deleted_needle_leaves_the_disk_after_the_bound_and_not_before", "server/tests/reclaim_test.rs::a_restart_does_not_reset_the_bound"]
 
 [[setting]]
 id = "scrub-rate"
