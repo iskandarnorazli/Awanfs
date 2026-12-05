@@ -1,0 +1,93 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AwanFS admin endpoints",
+    "version": "1",
+    "description": "The server's own endpoints under /_awanfs/ (#661). They answer GET and HEAD (anything else: 405 \"GET or HEAD\"), need no authentication, and are served on the S3 ports, or only on --admin-listen when it is set (#631). An unknown path under /_awanfs/ answers 404 \"no such endpoint\". server/tests/admin_openapi_test.rs checks this file against the router's table and the JSON it returns. Written in JSON, which is valid YAML, so the test reads it without a YAML parser."
+  },
+  "paths": {
+    "/_awanfs/health/live": {
+      "get": {
+        "summary": "Liveness: 200 while the process serves requests.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The text \"live\". The header x-awanfs-profile names the startup profile.",
+            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
+            "content": {"text/plain": {"schema": {"type": "string", "const": "live\n"}}}
+          }
+        }
+      }
+    },
+    "/_awanfs/health/ready": {
+      "get": {
+        "summary": "Readiness: 200 when the server can take writes, else 503 with the reason.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The text \"ready\".",
+            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
+            "content": {"text/plain": {"schema": {"type": "string", "const": "ready\n"}}}
+          },
+          "503": {
+            "description": "\"not ready: <reason>\", for example while recovering or when no volume is open.",
+            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
+            "content": {"text/plain": {"schema": {"type": "string", "pattern": "^not ready: "}}}
+          }
+        }
+      }
+    },
+    "/_awanfs/metrics": {
+      "get": {
+        "summary": "Prometheus metrics in the text exposition format 0.0.4.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Every awanfs_* metric, with # HELP and # TYPE lines.",
+            "content": {"text/plain; version=0.0.4; charset=utf-8": {"schema": {"type": "string"}}}
+          }
+        }
+      }
+    },
+    "/_awanfs/scrub": {
+      "get": {
+        "summary": "The latest background scrub pass (#155).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Counts of the last finished pass and the needles found bad.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScrubReport"}}}
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ScrubReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pass", "checked", "good", "bad", "duration_seconds", "bad_needles"],
+        "properties": {
+          "pass": {"type": "integer", "minimum": 0, "description": "Number of the last finished pass; 0 before the first."},
+          "checked": {"type": "integer", "minimum": 0},
+          "good": {"type": "integer", "minimum": 0},
+          "bad": {"type": "integer", "minimum": 0},
+          "duration_seconds": {"type": "number", "minimum": 0},
+          "bad_needles": {"type": "array", "items": {"$ref": "#/components/schemas/BadNeedle"}}
+        }
+      },
+      "BadNeedle": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "volume_id", "offset", "error"],
+        "properties": {
+          "key": {"type": "string"},
+          "volume_id": {"type": "integer", "minimum": 0},
+          "offset": {"type": "integer", "minimum": 0},
+          "error": {"type": "string"}
+        }
+      }
+    }
+  }
+}
