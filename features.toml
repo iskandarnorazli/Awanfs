@@ -2297,6 +2297,22 @@ derives = ["--profile production refuses it"]
 test = ["server/tests/tls_test.rs::https_put_and_get_with_a_trusted_certificate_and_refused_otherwise"]
 
 [[setting]]
+id = "admin-listen"
+flags = ["--admin-listen"]
+env = ["AWANFS_ADMIN_LISTEN"]
+default = "none: /_awanfs/ is served on the S3 ports"
+feature = "health"
+what = "serves /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address; the S3 ports answer /_awanfs/ with 404"
+derives = []
+test = [
+  "server/tests/admin_listen_test.rs::public_port_hides_admin_paths_when_admin_listen_is_set",
+  "server/tests/admin_listen_test.rs::admin_port_does_not_serve_s3",
+  "server/tests/admin_listen_test.rs::admin_port_answers_every_admin_path",
+  "server/tests/admin_listen_test.rs::the_binary_prints_the_admin_address",
+  "server/tests/admin_listen_test.rs::a_bad_admin_listen_stops_the_binary",
+]
+
+[[setting]]
 id = "compaction-rate"
 flags = ["--compaction-rate"]
 env = ["AWANFS_COMPACTION_RATE_MB"]
