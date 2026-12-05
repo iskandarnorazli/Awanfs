@@ -179,12 +179,19 @@ ceph = ["test_s3::test_cors_origin_response", "test_s3::test_cors_origin_wildcar
 
 [[feature]]
 id = "bucket-logging"
-name = "Bucket server access logging"
-status = "planned"
+name = "Bucket server access logging (the setting and its checks; no log delivery yet)"
+status = "partial"
 issue = "#153"
 area = "bucket-logging"
 design_section = "8.4"
 operations = ["PutBucketLogging", "GetBucketLogging"]
+server_tests = [
+  "server/tests/bucket_logging_test.rs::logging_is_set_checked_read_back_and_removed",
+  "server/tests/bucket_logging_test.rs::every_wrong_part_of_the_target_policy_is_access_denied",
+  "server/tests/bucket_logging_test.rs::a_logging_service_statement_grants_no_client_request",
+  "server/tests/bucket_logging_test.rs::only_the_owner_sets_logging_and_another_account_may_log_here_when_allowed",
+  "server/tests/bucket_logging_test.rs::the_setting_and_its_removal_survive_a_restart",
+]
 ceph = [
   "mark:bucket_logging",
   "mark:bucket_logging_cleanup",
