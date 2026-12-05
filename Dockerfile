@@ -8,6 +8,7 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./server/
 COPY server/src ./server/src
+COPY server/include ./server/include
 RUN cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
 
 FROM debian:bookworm-slim
