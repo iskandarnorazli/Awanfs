@@ -7,5 +7,7 @@ Test-only certificates for mtls_test.rs (#360). Never use these keys outside tes
 - `server_usage`: the writer URI with extended key usage serverAuth only.
 - `writer_ca2`: the writer URI from `ca2.pem`.
 
-Generated with: `python3 gen.py .` (Python `cryptography`). The server certificate is
-`../tls/cert.pem`.
+- `server_ca.pem`, `server`: the server's CA and its certificate (localhost, 127.0.0.1,
+  serverAuth). rustls refuses `../tls/cert.pem` (a self-signed CA) as a server certificate.
+
+Generated with: `python3 gen.py .` (Python `cryptography`).

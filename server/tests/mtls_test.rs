@@ -83,7 +83,7 @@ async fn server(ca_file: &Path, mode: ClientCertMode) -> Server {
     let mut st = S3ServiceState::new();
     st.auth = AuthConfig { credentials: None, allow_anonymous: false };
     *st.iam.write() = Some(iam);
-    let rc = ReloadingCert::open(&tls_fixture("cert.pem"), &tls_fixture("key.pem")).unwrap();
+    let rc = ReloadingCert::open(&fixture("server.pem"), &fixture("server.key")).unwrap();
     let ca = ReloadingClientCa::open(ca_file, mode).unwrap();
     let cfg = server_config_with_clients(rc, Some(Arc::clone(&ca)));
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -93,7 +93,7 @@ async fn server(ca_file: &Path, mode: ClientCertMode) -> Server {
 
 fn client_config(identity: Option<&str>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from_pem_file(tls_fixture("cert.pem")).unwrap()).unwrap();
+    roots.add(CertificateDer::from_pem_file(fixture("server_ca.pem")).unwrap()).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let b = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -258,7 +258,7 @@ fn a_client_cert_uri_names_one_user() {
 fn the_uri_san_is_read_from_the_certificate() {
     let der = CertificateDer::from_pem_file(fixture("writer.pem")).unwrap();
     assert_eq!(s3_server::tls::cert_uris(der.as_ref()), vec![WRITER.to_string()]);
-    let server_der = CertificateDer::from_pem_file(tls_fixture("cert.pem")).unwrap();
+    let server_der = CertificateDer::from_pem_file(fixture("server.pem")).unwrap();
     assert!(s3_server::tls::cert_uris(server_der.as_ref()).is_empty(), "DNS and IP SANs are not URIs");
     assert!(s3_server::tls::cert_uris(b"not der").is_empty());
 }
