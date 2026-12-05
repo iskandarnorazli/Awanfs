@@ -23,7 +23,7 @@ function Get-AwanfsVersion([string]$Exe) {
     return $null
 }
 
-function Install-Awanfs {
+function Install-AwanfsBinary {
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'install.ps1: only 64-bit Windows has a release binary' }
     $arch = $env:PROCESSOR_ARCHITECTURE
     if ($arch -ne 'AMD64') { throw "install.ps1: no release binary for $arch Windows; build from source (docs/quickstart.md)" }
@@ -79,4 +79,4 @@ function Install-Awanfs {
     }
 }
 
-Install-Awanfs
+Install-AwanfsBinary
