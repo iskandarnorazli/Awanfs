@@ -146,6 +146,12 @@ async fn upgrade(name: &str) {
     copy_dir(&fixture.join("data"), &data);
     let before = snapshot(&data);
     assert!(before.keys().any(|k| k.ends_with(".dat")), "{}: the fixture has no volume", name);
+    let has_sse = expected["objects"].as_array().unwrap().iter().any(|o| o.get("sse").is_some());
+    assert!(
+        !has_sse || fixture.join("master.key").is_file(),
+        "{}: SSE objects and no master.key (is it committed? `git add -f`)",
+        name
+    );
 
     let c = reqwest::Client::new();
     let (url, h, st) = start(&data, &fixture).await;
