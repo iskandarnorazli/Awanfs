@@ -91,6 +91,13 @@ pub struct User {
     statements: Vec<Statement>,
 }
 
+/// The secret key is wiped when a user is dropped, as `AuthConfig`'s is (#501, #642).
+impl Drop for User {
+    fn drop(&mut self) {
+        crate::sse::zeroize_string(&mut self.secret);
+    }
+}
+
 impl std::fmt::Debug for User {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("User")
