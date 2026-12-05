@@ -860,8 +860,11 @@ impl BucketPolicy {
         let any_service = format!("{}*", SERVICE_PRINCIPAL_PREFIX);
         self.evaluate_with(
             |st| {
+                // Only an explicit `{"Service": ...}` entry names a service: `"*"` and
+                // `{"AWS": "*"}` cover clients, not the logging service (ceph
+                // test_put_bucket_logging_permissions, "missing service principal").
                 let matched = match &st.principal {
-                    PrincipalSpec::Any => true,
+                    PrincipalSpec::Any => false,
                     PrincipalSpec::Matches(list) => list.iter().any(|p| *p == tagged || *p == any_service),
                 };
                 matched != st.not_principal
@@ -997,9 +1000,18 @@ mod tests {
         // A wrong service name in the policy never allows the logging service.
         let kaboom = logging_policy("logging.s3.amazonaws.comkaboom");
         assert!(!kaboom.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok).allow);
-        // `"Principal": "*"` covers services; an explicit deny wins.
+        // `"Principal": "*"` and `{"AWS": "*"}` do not name a service.
+        for star in [r#""*""#, r#"{"AWS":"*"}"#] {
+            let p = parse_bucket_policy(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{},"Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/*"}}]}}"#,
+                star
+            ))
+            .unwrap();
+            assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok).allow, "{}", star);
+        }
+        // A service wildcard allows; an explicit deny of the named service wins.
         let star_and_deny = parse_bucket_policy(
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/*"},
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"*"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/*"},
                              {"Effect":"Deny","Principal":{"Service":"logging.s3.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/log/"}]}"#,
         )
         .unwrap();
