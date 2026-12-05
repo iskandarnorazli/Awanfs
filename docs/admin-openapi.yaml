@@ -13,8 +13,25 @@
         "responses": {
           "200": {
             "description": "The text \"live\". The header x-awanfs-profile names the startup profile.",
-            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
-            "content": {"text/plain": {"schema": {"type": "string", "const": "live\n"}}}
+            "headers": {
+              "x-awanfs-profile": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "production"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "const": "live\n"
+                }
+              }
+            }
           }
         }
       }
@@ -26,13 +43,47 @@
         "responses": {
           "200": {
             "description": "The text \"ready\".",
-            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
-            "content": {"text/plain": {"schema": {"type": "string", "const": "ready\n"}}}
+            "headers": {
+              "x-awanfs-profile": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "production"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "const": "ready\n"
+                }
+              }
+            }
           },
           "503": {
             "description": "\"not ready: <reason>\", for example while recovering or when no volume is open.",
-            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
-            "content": {"text/plain": {"schema": {"type": "string", "pattern": "^not ready: "}}}
+            "headers": {
+              "x-awanfs-profile": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "production"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "pattern": "^not ready: "
+                }
+              }
+            }
           }
         }
       }
@@ -44,19 +95,13 @@
         "responses": {
           "200": {
             "description": "Every awanfs_* metric, with # HELP and # TYPE lines.",
-            "content": {"text/plain; version=0.0.4; charset=utf-8": {"schema": {"type": "string"}}}
-          }
-        }
-      }
-    },
-    "/_awanfs/scrub": {
-      "get": {
-        "summary": "The latest background scrub pass (#155).",
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "Counts of the last finished pass and the needles found bad.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScrubReport"}}}
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -67,25 +112,68 @@
       "ScrubReport": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["pass", "checked", "good", "bad", "duration_seconds", "bad_needles"],
+        "required": [
+          "pass",
+          "checked",
+          "good",
+          "bad",
+          "duration_seconds",
+          "bad_needles"
+        ],
         "properties": {
-          "pass": {"type": "integer", "minimum": 0, "description": "Number of the last finished pass; 0 before the first."},
-          "checked": {"type": "integer", "minimum": 0},
-          "good": {"type": "integer", "minimum": 0},
-          "bad": {"type": "integer", "minimum": 0},
-          "duration_seconds": {"type": "number", "minimum": 0},
-          "bad_needles": {"type": "array", "items": {"$ref": "#/components/schemas/BadNeedle"}}
+          "pass": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of the last finished pass; 0 before the first."
+          },
+          "checked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "good": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bad": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duration_seconds": {
+            "type": "number",
+            "minimum": 0
+          },
+          "bad_needles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BadNeedle"
+            }
+          }
         }
       },
       "BadNeedle": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["key", "volume_id", "offset", "error"],
+        "required": [
+          "key",
+          "volume_id",
+          "offset",
+          "error"
+        ],
         "properties": {
-          "key": {"type": "string"},
-          "volume_id": {"type": "integer", "minimum": 0},
-          "offset": {"type": "integer", "minimum": 0},
-          "error": {"type": "string"}
+          "key": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "error": {
+            "type": "string"
+          }
         }
       }
     }
