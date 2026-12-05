@@ -46,6 +46,9 @@ Options:
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
+      --reclaim-within <DUR>       Deleted and overwritten bytes leave the volume files within DUR (30d, 12h,
+                                   15m, 90s) plus one pass; after a restart, dead bytes count as due
+                                   (or AWANFS_RECLAIM_WITHIN; default: off)
       --scrub-mib-per-sec <MIB/S>  Background needle scrub rate in MiB/s, 0 = off (default: 10, or AWANFS_SCRUB_MIB_PER_SEC)
       --otlp-endpoint <URL>        OpenTelemetry OTLP/HTTP trace endpoint (or OTEL_EXPORTER_OTLP_ENDPOINT)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
@@ -126,6 +129,7 @@ async fn serve(
         .unwrap_or(s3_server::scrub::DEFAULT_SCRUB_MIB_PER_SEC);
     let mut otlp: Option<String> = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty());
     let mut auto_compaction = std::env::var("AWANFS_AUTO_COMPACTION").ok().as_deref() != Some("off");
+    let mut reclaim_within: Option<String> = std::env::var("AWANFS_RECLAIM_WITHIN").ok().filter(|s| !s.is_empty());
     let mut durability = std::env::var("AWANFS_DURABILITY").unwrap_or_else(|_| "group".to_string());
     let mut memory_budget: Option<String> = None;
     let mut lifecycle_day_seconds: u64 = 86_400;
@@ -199,6 +203,8 @@ async fn serve(
             otlp = args.next();
         } else if arg == "--auto-compaction" {
             auto_compaction = args.next().as_deref() != Some("off");
+        } else if arg == "--reclaim-within" {
+            reclaim_within = args.next();
         } else if arg == "--access-log" {
             access_log = args.next();
         } else if arg == "--config" {
@@ -481,8 +487,22 @@ async fn serve(
     state.is_https = https;
     let state = Arc::new(state);
     let state_for_stop = Arc::clone(&state);
-    // Automatic compaction (owner decision 15): on unless --auto-compaction off.
-    if auto_compaction {
+    // Automatic compaction (owner decision 15): on unless --auto-compaction off. With
+    // --reclaim-within (#361) it also runs, more often, to bound how long dead bytes stay; then
+    // it runs even with --auto-compaction off, compacting only for the bound.
+    let reclaim = reclaim_within.as_deref().map(|v| {
+        s3_server::compaction::parse_reclaim_within(v).unwrap_or_else(|e| {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        })
+    });
+    if let Some(within) = reclaim {
+        state.set_reclaim_within(within);
+        let every = s3_server::compaction::reclaim_pass_period(within);
+        let threshold = if auto_compaction { 0.20 } else { f64::INFINITY };
+        state.start_auto_compaction(every, threshold, 1 << 30);
+        eprintln!("reclaim: dead bytes leave the volume files within {:?} plus one pass ({:?})", within, every);
+    } else if auto_compaction {
         state.start_auto_compaction(std::time::Duration::from_secs(600), 0.20, 1 << 30);
     }
     state.start_multipart_cleanup(std::time::Duration::from_secs(600), 7 * lifecycle_day_seconds * 1000);

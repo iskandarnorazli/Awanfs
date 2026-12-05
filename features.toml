@@ -1903,6 +1903,12 @@ server_tests = [
   "server/tests/compaction_inflight_test.rs::an_abandoned_streamed_put_does_not_hold_compaction_back",
   "server/tests/compaction_inflight_test.rs::an_object_after_an_abandoned_put_in_the_same_volume_survives_compaction",
   "server/tests/compaction_inflight_test.rs::a_delete_marker_written_but_not_yet_recorded_survives_compaction",
+  "server/tests/compaction_inflight_test.rs::the_reclaim_trigger_waits_for_a_streamed_put_still_writing_into_the_volume",
+  "server/tests/reclaim_test.rs::a_deleted_needle_leaves_the_disk_after_the_bound_and_not_before",
+  "server/tests/reclaim_test.rs::an_overwritten_version_leaves_the_disk_too",
+  "server/tests/reclaim_test.rs::the_reclaim_copy_keeps_to_the_compaction_rate",
+  "server/tests/reclaim_test.rs::a_restart_does_not_reset_the_bound",
+  "server/tests/reclaim_test.rs::without_the_flag_nothing_changes",
   "server/tests/auto_compaction_test.rs::the_oldest_volume_is_compacted_only_past_the_threshold",
   "server/tests/auto_compaction_test.rs::a_lone_volume_is_sealed_and_compacted_only_above_the_minimum_size",
   "server/tests/auto_compaction_test.rs::deleting_half_of_100_mb_and_compacting_halves_the_footprint",
@@ -2307,6 +2313,16 @@ default = "on"
 feature = "compaction"
 what = "background compaction every 10 minutes of volumes with at least 20% dead bytes and 1 GiB"
 test = ["server/tests/compaction_settings_test.rs::compaction_defaults_are_auto_on_and_50_mb_per_sec", "server/tests/compaction_settings_test.rs::auto_compaction_flag_and_env_toggle_background_task"]
+
+[[setting]]
+id = "reclaim-within"
+flags = ["--reclaim-within"]
+env = ["AWANFS_RECLAIM_WITHIN"]
+default = "off"
+feature = "compaction"
+what = "deleted and overwritten bytes leave the volume files within the duration (30d, 12h, 15m, 90s) plus one pass"
+derives = ["auto-compaction runs every tenth of the duration (1 s to 10 min), also with --auto-compaction off", "dead bytes found at start count as due"]
+test = ["server/tests/reclaim_test.rs::a_deleted_needle_leaves_the_disk_after_the_bound_and_not_before", "server/tests/reclaim_test.rs::a_restart_does_not_reset_the_bound"]
 
 [[setting]]
 id = "scrub-rate"
