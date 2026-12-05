@@ -20,6 +20,8 @@ A release's date is the day its tag is pushed.
   agree (#650).
 - `deploy/compose/`: AwanFS with Prometheus and Grafana in one `docker compose up`, the
   dashboard and alert rules provisioned (#656).
+- `awanfs init-config` prints a starting config with random keys; `awanfs check-config` reports
+  what the server would refuse at startup, without starting it (#659).
 
 ## [0.1.0]
 

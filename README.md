@@ -54,6 +54,7 @@ Full table and defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) a
 - **Metrics stack:** `docker compose -f deploy/compose/docker-compose.yml up -d` starts AwanFS with Prometheus and Grafana, the dashboard and alert rules loaded ([`deploy/compose/README.md`](deploy/compose/README.md)).
 - **Admin endpoints:** `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`, described in [`docs/admin-openapi.yaml`](docs/admin-openapi.yaml).
 - **Observability & CLI:** `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`), `--help` (`-h`), `--version` (`-V`: `awanfs <version> (<commit>, format <n>, <target>)`; the same facts are the first startup line and the `awanfs_build_info` metric).
+- **Config subcommands:** `awanfs init-config [--profile production] > awanfs.toml` prints a starting config: one administrator whose keys come from the OS random source (a 32-byte secret, base64), and every setting at its default as comments. `awanfs check-config --config awanfs.toml [--profile production] [flags...]` reports every problem the server would refuse at startup (`error: <setting>: <reason>`), exits 0 when it would start and 2 when it would not, and opens no data directory and no port (#659).
 
 ## License
 
