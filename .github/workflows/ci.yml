@@ -299,3 +299,5 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw 'a corrupted download was installed' }
           if (Test-Path (Join-Path $env:AWANFS_INSTALL_DIR 'awanfs.exe')) { throw 'a corrupted download left a file' }
           Write-Output 'corrupted download: refused, nothing installed'
+          # The refused install above left LASTEXITCODE at 1, which the step would report.
+          exit 0
