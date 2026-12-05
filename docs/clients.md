@@ -1,6 +1,6 @@
 # Clients, SDKs, and Migration
 
-You can switch supported S3 tools (`aws` CLI, `boto3`, and S3 clients speaking the implemented subset in [`API_SPECIFICATION.md`](../API_SPECIFICATION.md)) by pointing `endpoint_url` at `http://127.0.0.1:9000` (path-style by default) and supplying matching SigV4 credentials. Features outside that subset return `501 NotImplemented` or are tracked in [`FEATURES.md`](../FEATURES.md) and [`features.toml`](../features.toml).
+You can switch supported S3 tools (`aws` CLI, `boto3`, and S3 clients speaking the implemented subset in [`API_SPECIFICATION.md`](../API_SPECIFICATION.md)) by pointing `endpoint_url` at `http://127.0.0.1:9000` (path-style by default) and supplying matching SigV4 credentials. Features outside that subset return `501 NotImplemented` or are tracked in [`FEATURES.md`](../FEATURES.md) and [`features.toml`](../features.toml). [`s3-compatibility.md`](s3-compatibility.md) lists each operation's status.
 
 Start `awanfs` with matching credentials (`AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret`) before running any of the examples below. Among client SDKs, **`boto3`** (via [`server/tests/test_boto3_compat.py`](../server/tests/test_boto3_compat.py) and `ceph/s3-tests`), **`aws` CLI**, **`reqwest`**, and **`warp put`** are continuously tested in CI; examples for JS/Go/Rust/Polars/DuckDB are standard S3 path-style configurations not run in CI.
 
