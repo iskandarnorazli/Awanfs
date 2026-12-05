@@ -13,9 +13,13 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Linux ARM64 release binaries, `aarch64-unknown-linux-gnu` and a static
+  `aarch64-unknown-linux-musl`, built and run on ARM64 (#651).
 - Release numbers and this changelog: a PR check for changelog lines, a workflow that
   prepares a release PR, and a release check that the tag, `server/Cargo.toml` and this file
   agree (#650).
+- `deploy/compose/`: AwanFS with Prometheus and Grafana in one `docker compose up`, the
+  dashboard and alert rules provisioned (#656).
 - `awanfs init-config` prints a starting config with random keys; `awanfs check-config` reports
   what the server would refuse at startup, without starting it (#659).
 
