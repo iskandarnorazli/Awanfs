@@ -19,8 +19,6 @@ body:
       label: awanfs --version
       description: The full line `awanfs --version` prints.
       placeholder: awanfs 0.1.0 (0123456789ab, format 3, x86_64-unknown-linux-gnu)
-    validations:
-      required: true
   - type: dropdown
     id: install
     attributes:
