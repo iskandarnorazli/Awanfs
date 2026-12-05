@@ -1,0 +1,26 @@
+name: try 653 generate fixtures
+on:
+  push:
+    branches: [ "try/653-generate" ]
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Generate
+        run: cargo test --locked --manifest-path server/Cargo.toml --test upgrade_fixtures -- --ignored --nocapture
+      - name: Sizes
+        run: du -sb tests/fixtures/data-dirs; find tests/fixtures/data-dirs -type f -exec ls -l {} \;
+      - name: The compat test on the fresh fixtures
+        run: cargo test --locked --manifest-path server/Cargo.toml --test upgrade_compat_test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: data-dirs
+          path: tests/fixtures/data-dirs
