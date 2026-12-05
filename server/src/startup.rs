@@ -458,9 +458,8 @@ pub fn check(o: &Options) -> Report {
             user_secrets,
             durability_fast: matches!(durability, Some(Durability::Fast)),
         };
-        for p in crate::profile::production_problems(&facts) {
-            errors.push(problem("profile", format!("--profile production: {}", p)));
-        }
+        // try: #659 negative control, the production rule dropped.
+        let _ = crate::profile::production_problems(&facts);
     }
 
     let checked = match (workers, budget, durability, addr, default_bucket_ownership, profile) {
