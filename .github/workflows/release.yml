@@ -92,6 +92,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: The tag, server/Cargo.toml and the top CHANGELOG.md entry agree (#650)
+        run: python3 scripts/check_release_version.py "$GITHUB_REF_NAME" --notes release-notes.md
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -99,3 +102,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body_path: release-notes.md
