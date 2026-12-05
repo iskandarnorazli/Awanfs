@@ -34,7 +34,15 @@ AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
   ./server/target/release/awanfs --port 9000 --data-dir ./s3_data
 ```
 
-Listens on `127.0.0.1:9000` with `group` durability by default. See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
+Listens on `127.0.0.1:9000` with `group` durability by default.
+
+Debian, Ubuntu and Fedora packages (from a release's assets; #655) install `/usr/bin/awanfs`, the systemd unit, an `awanfs` user, `/var/lib/awanfs` and a commented `/etc/awanfs/awanfs.toml`. Replace that config's example users and secrets before you start the service; it is not started for you:
+
+```bash
+sudo apt install ./awanfs_0.1.0_amd64.deb        # or ..._arm64.deb
+sudo dnf install ./awanfs-0.1.0.x86_64.rpm       # or ...aarch64.rpm
+sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
+``` See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
 
 ## Measured Highlights
 
