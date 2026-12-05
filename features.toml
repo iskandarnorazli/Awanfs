@@ -2236,6 +2236,15 @@ server_tests = ["server/tests/static_website_test.rs::bucket_website_put_get_and
 # `untested` names why no test pins a setting yet.
 
 [[setting]]
+id = "version"
+flags = ["--version", "-V"]
+env = []
+default = "off"
+feature = "server"
+what = "print awanfs <version> (<commit>, format <n>, <target>) and exit 0 before reading any other flag or opening anything"
+test = ["server/tests/version_test.rs::version_prints_one_line_and_opens_nothing"]
+
+[[setting]]
 id = "port"
 flags = ["--port", "-p"]
 env = ["S3_PORT", "AWAN_S3_PORT"]

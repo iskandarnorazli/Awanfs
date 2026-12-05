@@ -41,7 +41,15 @@ jobs:
           workspaces: server
           key: ${{ matrix.target }}
       - name: Build
+        env:
+          AWANFS_GIT_COMMIT: ${{ github.sha }}
         run: cargo build --locked --release --bin awanfs --target ${{ matrix.target }} --manifest-path server/Cargo.toml
+      - name: Version
+        shell: bash
+        run: |
+          set -euo pipefail
+          "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" --version | tee version.txt
+          grep -q "^awanfs .* (${GITHUB_SHA:0:12}, format .*, ${{ matrix.target }})$" version.txt
       - name: Install cargo-cyclonedx (pinned)
         run: cargo install cargo-cyclonedx --version 0.5.10 --locked
       - name: Generate and verify CycloneDX SBOM
