@@ -1,0 +1,88 @@
+{
+  "bucket_tagging": {
+    "plain-bkt": {
+      "team": "fixtures"
+    }
+  },
+  "format": 3,
+  "objects": [
+    {
+      "bucket": "plain-bkt",
+      "etag": "\"dfa9a9bb895c6dcc58670585b6d5bf34\"",
+      "key": "small.txt",
+      "sha256": "4e2cf29ca432e5936677e7cb5ddeae68aa299724220f37ee6a9154dcc1a9eb25",
+      "size": 100
+    },
+    {
+      "bucket": "plain-bkt",
+      "etag": "\"21dd3a31620c59162b4d9d66bf41ff24\"",
+      "key": "large.bin",
+      "sha256": "47a6a0b4ebf8176cd8182c52af2a29b9b5ad6d8c26ce7081b5c6763ea4963dff",
+      "size": 300000
+    },
+    {
+      "bucket": "plain-bkt",
+      "etag": "\"d41d8cd98f00b204e9800998ecf8427e\"",
+      "key": "empty",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    {
+      "bucket": "plain-bkt",
+      "content_type": "text/plain",
+      "etag": "\"bce03689cb694c2da2fd2bc50ae1a950\"",
+      "key": "with-metadata.txt",
+      "meta_owner": "fixtures",
+      "sha256": "afde8208ad3e4197503429f8ba3b7f26851142f12d599db339aaece236ceb344",
+      "size": 900
+    },
+    {
+      "bucket": "plain-bkt",
+      "etag": "\"cc7ac894a3157b79bafcaa0b3b1e6541\"",
+      "key": "secret.txt",
+      "sha256": "9bcb4c787675739b031a6d7cf53840dea999aa973996616ca96cbf6da6ca3dd1",
+      "size": 4000,
+      "sse": "AES256"
+    },
+    {
+      "bucket": "plain-bkt",
+      "etag": "\"409e11f3d5051249e7c41a17afa707d6-3\"",
+      "key": "mpu.bin",
+      "sha256": "9e4faec4281949ff150406b0c57efc310b1b22bd92de8aafc67e7cab166d4339",
+      "size": 132072
+    },
+    {
+      "bucket": "versioned-bkt",
+      "etag": "\"256fb6e2a40e4fe0cb663711531bbad5\"",
+      "key": "doc",
+      "sha256": "0d6d33da424489f67400e5814b8ca252d385bdbc3a3dea85e57eb65d9565dd52",
+      "size": 2031,
+      "version_id": "18ee5d57fb189672"
+    },
+    {
+      "bucket": "versioned-bkt",
+      "etag": "\"9431770eabeaa48ac33d848f81c0251e\"",
+      "key": "doc",
+      "sha256": "d237eff011a84eab352329df7c8dad1d9efec87969eb7c0cfddbea6aee930128",
+      "size": 2032,
+      "version_id": "18ee5d57fb28dda2"
+    },
+    {
+      "bucket": "versioned-bkt",
+      "deleted": true,
+      "key": "doc",
+      "marker_version_id": "18ee5d57fb370f34"
+    },
+    {
+      "bucket": "versioned-bkt",
+      "etag": "\"776cbca9333e2f5dbbf5e465bf95bc54\"",
+      "key": "kept",
+      "sha256": "1364da2197d592204d8c313d1c424bbec259437a358d4ecc784c5c9d3ebe4dfa",
+      "size": 700
+    }
+  ],
+  "versioning": {
+    "versioned-bkt": "Enabled"
+  },
+  "written_by": "awanfs 0.1.0 (74de853ee2aa, format 3, x86_64-unknown-linux-gnu) through its S3 API"
+}
