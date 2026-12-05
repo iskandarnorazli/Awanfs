@@ -5168,6 +5168,7 @@ fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Respon
 pub fn render_metrics(state: &S3ServiceState) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(8192);
+    out.push_str(&crate::build_info::metric());
     let _ = writeln!(out, "# HELP awanfs_profile The startup profile (#358).\n# TYPE awanfs_profile gauge\nawanfs_profile{{profile=\"{}\"}} 1", crate::profile::active().as_str());
     state.metrics.render(&mut out);
     state.bucket_config_metrics.render(&mut out);
