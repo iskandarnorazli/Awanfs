@@ -1,0 +1,15 @@
+name: try lock 360 (not for merge)
+on:
+  push:
+    branches: [ "try/lock-360" ]
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo metadata --manifest-path server/Cargo.toml --format-version 1 > /dev/null
+      - run: git diff --stat; git diff server/Cargo.lock | head -200
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: server/Cargo.lock
