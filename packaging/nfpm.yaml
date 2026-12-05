@@ -1,0 +1,44 @@
+# nFPM config for the .deb and .rpm packages (#655). Built by packaging/build.sh, which sets
+# the environment variables below; see that script for the command.
+name: awanfs
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: Iskandar Norazli <111472977+iskandarnorazli@users.noreply.github.com>
+description: |
+  AwanFS, an S3-compatible object store for one node.
+vendor: AwanFS
+homepage: https://github.com/iskandarnorazli/Awanfs
+license: See the repository
+contents:
+  - src: ${PKG_BIN}
+    dst: /usr/bin/awanfs
+    file_info:
+      mode: 0755
+  # deploy/systemd/awanfs.service with the package's paths (build.sh writes it).
+  - src: ${PKG_UNIT}
+    dst: /usr/lib/systemd/system/awanfs.service
+    file_info:
+      mode: 0644
+  # A commented starting config; an edited copy is kept on upgrade and reinstall.
+  - src: ../deploy/awanfs.example.toml
+    dst: /etc/awanfs/awanfs.toml
+    type: config|noreplace
+    file_info:
+      mode: 0600
+  - dst: /var/lib/awanfs
+    type: dir
+    file_info:
+      mode: 0700
+overrides:
+  # useradd, for the awanfs user.
+  deb:
+    depends: [passwd]
+  rpm:
+    depends: [shadow-utils]
+scripts:
+  postinstall: scripts/postinstall.sh
+  preremove: scripts/preremove.sh

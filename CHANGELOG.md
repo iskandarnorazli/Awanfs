@@ -13,6 +13,8 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- `.deb` and `.rpm` packages for amd64 and arm64: the binary, the systemd unit, an `awanfs`
+  user and a config kept across upgrades (#655).
 - Linux ARM64 release binaries, `aarch64-unknown-linux-gnu` and a static
   `aarch64-unknown-linux-musl`, built and run on ARM64 (#651).
 - A source tarball with every Rust dependency vendored, `awanfs-<version>-src.tar.gz`, that
