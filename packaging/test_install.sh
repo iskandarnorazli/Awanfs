@@ -23,7 +23,7 @@ file=$(basename "$pkg")
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
 
-docker run -d --name "$name" --network host -v "$pkgdir:/pkgs:ro" "$image" sleep 3600 >/dev/null
+docker run -d --init --name "$name" --network host -v "$pkgdir:/pkgs:ro" "$image" sleep 3600 >/dev/null
 ctr() { docker exec "$name" sh -c "$1"; }
 
 case "$file" in
