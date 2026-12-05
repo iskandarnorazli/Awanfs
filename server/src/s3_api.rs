@@ -2610,7 +2610,7 @@ impl S3ServiceState {
     /// volume back (the dead bytes stay due for the next pass).
     pub async fn reclaim_once(&self) -> Result<Option<CompactionReport>, VolumeError> {
         let within = self.reclaim_within_ns.load(Ordering::Relaxed);
-        if within == 0 || self.data_dir.is_none() {
+        if true || within == 0 || self.data_dir.is_none() { // try: #361 negative control, no reclaim
             return Ok(None);
         }
         if !self.reclaim_booted.swap(true, Ordering::AcqRel) {
