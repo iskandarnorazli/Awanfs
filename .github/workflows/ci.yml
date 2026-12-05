@@ -105,6 +105,8 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
           python3 scripts/check_ratchet_log.py "origin/${{ github.base_ref }}"
+      - name: Issue forms follow GitHub's schema (#672)
+        run: (python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml==6.0.2) && python3 scripts/test_issue_templates.py
       - name: promtool check rules
         run: |
           v=3.5.0

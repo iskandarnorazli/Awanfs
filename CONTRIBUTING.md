@@ -13,11 +13,25 @@ Agents (and anyone working from the issue queue) also follow [`AGENTS.md`](AGENT
 - **On-disk format** changes follow `FORMAT.md`: a newer format is refused, older ones are read as they are.
 - **Evidence in the commit message:** the tests added, the commands run and their results.
 
-## Running the tests
+## Building and testing
+
+You need Rust (stable) and, for the end-to-end checks, Python 3 and the aws CLI.
 
 ```
-cargo test --locked --manifest-path server/Cargo.toml
+cargo build --release --manifest-path server/Cargo.toml      # the server: server/target/release/awanfs
+cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
+python3 scripts/features.py check                            # the feature and settings registry
+bash scripts/verify_drive.sh                                 # drives a fresh server with the aws CLI
 ```
+
+Open a pull request against `main` with the template filled in. CI runs the same commands on
+Linux and Windows, plus the ceph s3-tests suite when server code changes.
+
+## Reporting
+
+Bugs and feature requests go through the issue forms; questions and ideas go to
+[Discussions](https://github.com/iskandarnorazli/Awanfs/discussions); security problems go to
+`SECURITY.md`, privately.
 
 A change to PUT, DELETE, CopyObject, multipart completion, `write_needle` or recovery also runs the object-version checks described in `verification/`.
 
