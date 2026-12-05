@@ -8,4 +8,4 @@ scrape_configs:
   - job_name: awanfs
     metrics_path: /_awanfs/metrics
     static_configs:
-      - targets: ["awanfs:9000"]
+      - targets: ["awanfs:9999"]  # try: #656 negative control, wrong port
