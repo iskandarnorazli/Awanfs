@@ -589,8 +589,8 @@ j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" 
     same "$EVID/ssec.bin" "$EVID/ssekms-def.out"
   ); }
 
-j_mtls() { local m_dir m_port m_url m_cfg m_pid="" ok=0 tlsf mf;
-  m_dir="$(mktemp -d)" && tlsf="$ROOT/server/tests/fixtures/tls" && mf="$ROOT/server/tests/fixtures/mtls" &&
+j_mtls() { local m_dir m_port m_url m_cfg m_pid="" ok=0 mf;
+  m_dir="$(mktemp -d)" && mf="$ROOT/server/tests/fixtures/mtls" &&
   m_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
   m_url="https://localhost:$m_port" &&
   m_cfg="$m_dir/users.toml" &&
@@ -612,20 +612,20 @@ TOML
   chmod 600 "$m_cfg" &&
   (
     trap '[ -n "${m_pid:-}" ] && kill "$m_pid" 2>/dev/null; wait "${m_pid:-}" 2>/dev/null; rm -rf "$m_dir"' EXIT
-    "$BIN" --port "$m_port" --data-dir "$m_dir/data" --config "$m_cfg" --cert "$tlsf/cert.pem" --key "$tlsf/key.pem" --client-ca "$mf/ca.pem" >>"$EVID/mtls-server.log" 2>&1 & m_pid=$!
-    for _ in $(seq 1 100); do if curl -sf --cacert "$tlsf/cert.pem" "$m_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
+    "$BIN" --port "$m_port" --data-dir "$m_dir/data" --config "$m_cfg" --cert "$mf/server.pem" --key "$mf/server.key" --client-ca "$mf/ca.pem" >>"$EVID/mtls-server.log" 2>&1 & m_pid=$!
+    for _ in $(seq 1 100); do if curl -sf --cacert "$mf/server_ca.pem" "$m_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
     [ "$ok" -eq 1 ] &&
     echo "sent with a client certificate" >"$EVID/mtls.bin" &&
-    W() { curl -s --cacert "$tlsf/cert.pem" --cert "$mf/writer.pem" --key "$mf/writer.key" "$@"; } &&
-    R() { curl -s --cacert "$tlsf/cert.pem" --cert "$mf/reader.pem" --key "$mf/reader.key" "$@"; } &&
+    W() { curl -s --cacert "$mf/server_ca.pem" --cert "$mf/writer.pem" --key "$mf/writer.key" "$@"; } &&
+    R() { curl -s --cacert "$mf/server_ca.pem" --cert "$mf/reader.pem" --key "$mf/reader.key" "$@"; } &&
     [ "$(W -o /dev/null -w '%{http_code}' -X PUT "$m_url/verify-mtls")" = 200 ] &&
     [ "$(W -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$EVID/mtls.bin" "$m_url/verify-mtls/k")" = 200 ] &&
     W -o "$EVID/mtls.out" "$m_url/verify-mtls/k" && same "$EVID/mtls.bin" "$EVID/mtls.out" &&
     R -o "$EVID/mtls-r.out" "$m_url/verify-mtls/k" && same "$EVID/mtls.bin" "$EVID/mtls-r.out" &&
     [ "$(R -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$EVID/mtls.bin" "$m_url/verify-mtls/r")" = 403 ] &&
-    [ "$(curl -s --cacert "$tlsf/cert.pem" -o /dev/null -w '%{http_code}' "$m_url/verify-mtls/k")" = 403 ] &&
-    ! curl -s --cacert "$tlsf/cert.pem" --cert "$mf/expired.pem" --key "$mf/expired.key" -o /dev/null "$m_url/verify-mtls/k" &&
-    ! curl -s --cacert "$tlsf/cert.pem" --cert "$mf/writer_ca2.pem" --key "$mf/writer_ca2.key" -o /dev/null "$m_url/verify-mtls/k" &&
+    [ "$(curl -s --cacert "$mf/server_ca.pem" -o /dev/null -w '%{http_code}' "$m_url/verify-mtls/k")" = 403 ] &&
+    ! curl -s --cacert "$mf/server_ca.pem" --cert "$mf/expired.pem" --key "$mf/expired.key" -o /dev/null "$m_url/verify-mtls/k" &&
+    ! curl -s --cacert "$mf/server_ca.pem" --cert "$mf/writer_ca2.pem" --key "$mf/writer_ca2.key" -o /dev/null "$m_url/verify-mtls/k" &&
     echo "mapped certificate 200, read-only certificate PUT 403, no certificate 403, expired and other-CA certificates refused"
   ); }
 
