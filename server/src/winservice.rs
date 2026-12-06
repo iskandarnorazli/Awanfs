@@ -45,7 +45,7 @@ const SERVICE_ACCOUNT: &str = r"NT SERVICE\awanfs";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 const LOG_FILE_NAME: &str = "awanfs-service.log";
 const STOP_WAIT_HINT: Duration = Duration::from_secs(35);
-const START_WAIT_HINT: Duration = Duration::from_secs(30);
+const START_WAIT_HINT: Duration = Duration::from_secs(60);
 
 const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--config", "AWANFS_CONFIG"),
