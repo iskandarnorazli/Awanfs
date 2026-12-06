@@ -12,6 +12,7 @@
 - [Configuration](configuration.md)
 - [Operations & Deployment](operations.md)
 - [Migrate from MinIO](migrate-from-minio.md)
+- [Migrate from Garage, SeaweedFS & RustFS](migrate-from-s3-stores.md)
 - [S3 Compatibility](s3-compatibility.md)
 - [Client Compatibility](client-compatibility.md)
 - [Ecosystem Compatibility](ecosystem-compatibility.md)
