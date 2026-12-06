@@ -69,6 +69,26 @@ Service lifecycle events, listening addresses, errors, and `"clean shutdown"` ar
 
 On Linux and macOS, `awanfs service ...` prints `awanfs service is only supported on Windows` and exits `2`.
 
+## Self-Update
+
+Standalone binaries installed via `install.sh`, `install.ps1`, or release tarballs can check for and install updates over HTTPS (`#714`):
+
+```bash
+awanfs update --check
+awanfs update
+awanfs update --version v0.2.0
+```
+
+`awanfs update` performs these checks before replacing the running binary:
+
+1. **Package and container guards:** Unless `--force` is passed, `awanfs update` refuses to overwrite binaries owned by `.deb` (`dpkg -S`), `.rpm` (`rpm -qf`), `/usr/bin/awanfs`, or running inside a container (`/.dockerenv`, `/run/.containerenv`, `container`, or container cgroups), printing the matching `apt`, `dnf`, or `docker pull` command instead.
+2. **TLS and SHA-256 verification:** Downloads the release binary for the binary's compiled target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, or `aarch64-apple-darwin`) and its `.sha256` file over HTTPS using system root CAs (`rustls-native-certs`). Refuses HTTP URLs and HTTP redirects, and aborts with the original binary untouched on any checksum mismatch.
+3. **Optional Ed25519 signature verification:** When `AWANFS_UPDATE_PUBKEY` is set (64 hex chars, base64, or a file path), `awanfs update` also downloads `<asset>.sig` and verifies the Ed25519 signature over the downloaded binary before installing.
+4. **Smoke check and atomic swap:** Runs `<new-bin> --version` on the staging file before swapping. On Unix it sets mode `0755` and atomically renames over the target executable; on Windows it moves the current executable to `<exe>.old`, moves the verified binary into place, and cleans `.old` best-effort.
+5. **No automatic daemon restart:** `awanfs update` never restarts a running service or daemon automatically; after replacing the binary, restart the service manually (`sudo systemctl restart awanfs` on Linux, or `awanfs service stop` followed by `awanfs service start` on Windows).
+
+Optional environment overrides: `AWANFS_UPDATE_BASE_URL` (override release base URL for private mirrors), `AWANFS_UPDATE_CA_FILE` (PEM root CA file for TLS), and `AWANFS_UPDATE_PUBKEY` (require Ed25519 `.sig` verification).
+
 ## Stopping
 
 Ctrl-C, SIGTERM, or Windows SCM `Stop` / `Shutdown` (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.

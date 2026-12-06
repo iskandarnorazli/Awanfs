@@ -2,6 +2,7 @@
 //! S3 Storage Server binary entry point
 
 mod admin_cli;
+mod update;
 #[cfg(windows)]
 mod winservice;
 
@@ -43,12 +44,15 @@ awanfs — AwanFS S3-compatible object storage server
 Usage: awanfs [OPTIONS]
        awanfs status [--url <URL>] [--json]
        awanfs inspect-volume <DATA_DIR> [--json]
+       awanfs update [--check] [--version <vX.Y.Z>] [--force]
        awanfs service <install|uninstall|start|stop|status> [OPTIONS]
 
 Subcommands:
   status [--url <URL>] [--json]    Print a one-screen summary from /_awanfs/ endpoints (default URL: http://127.0.0.1:9000)
   inspect-volume <DATA_DIR> [--json]
                                    Inspect a stopped server's data directory strictly read-only
+  update [--check] [--version <vX.Y.Z>] [--force]
+                                   Self-update standalone binary from GitHub Releases (SHA-256 verified)
   service <install|uninstall|start|stop|status> [OPTIONS]
                                    Manage the Windows service (Windows only; install forwards server options)
 
@@ -189,6 +193,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         if sub == "inspect-volume" {
             std::process::exit(admin_cli::run_inspect_volume(&argv[1..]));
+        }
+        if sub == "update" {
+            std::process::exit(update::run(&argv[1..]));
         }
         if sub == "service" {
             #[cfg(windows)]
