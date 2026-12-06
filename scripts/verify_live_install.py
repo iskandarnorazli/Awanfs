@@ -1324,8 +1324,11 @@ def is_ghcr_unpublished_error(text: str) -> bool:
         "name unknown",
         "404 not found",
         "requested access to the resource is denied",
+        "error from registry: denied",
     )
-    return any(m in lower for m in markers)
+    if any(m in lower for m in markers):
+        return True
+    return bool(re.search(r":\s*denied\b", lower))
 
 
 def verify_ghcr_channel(
@@ -1334,6 +1337,8 @@ def verify_ghcr_channel(
     image: str,
     work_dir: str,
     require_published: bool = False,
+    repo: str = DEFAULT_REPO,
+    release_tag: Optional[str] = None,
 ) -> ChannelResult:
     ok_docker, reason = _docker_os_type()
     if not ok_docker:
@@ -1359,6 +1364,52 @@ def verify_ghcr_channel(
     if pull_res.returncode != 0:
         err_text = (pull_res.stderr or pull_res.stdout).strip()
         if is_ghcr_unpublished_error(err_text) and not require_published:
+            if "denied" in err_text.lower() and "manifest unknown" not in err_text.lower() and "404" not in err_text.lower():
+                try:
+                    rel = fetch_github_release(repo, release_tag)
+                    return ChannelResult(
+                        channel="ghcr",
+                        platform=plat,
+                        arch=arch,
+                        status="failed",
+                        install_duration_s=install_s,
+                        total_duration_s=time.monotonic() - t_total,
+                        command_count=len(results),
+                        errors_before_success=count_errors_before_success(results),
+                        notes=f"GitHub release {rel['tag_name']} exists, but docker pull {image} returned denied: {err_text}",
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 404:
+                        return ChannelResult(
+                            channel="ghcr",
+                            platform=plat,
+                            arch=arch,
+                            status="not measured: GHCR image not published yet (registry denied; no GitHub release yet)",
+                            notes=err_text,
+                        )
+                    return ChannelResult(
+                        channel="ghcr",
+                        platform=plat,
+                        arch=arch,
+                        status="failed",
+                        install_duration_s=install_s,
+                        total_duration_s=time.monotonic() - t_total,
+                        command_count=len(results),
+                        errors_before_success=count_errors_before_success(results),
+                        notes=f"docker pull {image} returned denied and GitHub API returned HTTP {exc.code}: {err_text}",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return ChannelResult(
+                        channel="ghcr",
+                        platform=plat,
+                        arch=arch,
+                        status="failed",
+                        install_duration_s=install_s,
+                        total_duration_s=time.monotonic() - t_total,
+                        command_count=len(results),
+                        errors_before_success=count_errors_before_success(results),
+                        notes=f"docker pull {image} returned denied and GitHub release check failed ({exc}): {err_text}",
+                    )
             return ChannelResult(
                 channel="ghcr",
                 platform=plat,
@@ -1605,6 +1656,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     image=args.image,
                     work_dir=args.work_dir,
                     require_published=args.require_published,
+                    repo=args.repo,
+                    release_tag=args.release_tag,
                 )
             )
 

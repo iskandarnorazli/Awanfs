@@ -269,8 +269,49 @@ class ChecksumAndHttpFailureTests(unittest.TestCase):
 
     def test_ghcr_unpublished_vs_unexpected_failure(self):
         self.assertTrue(vli.is_ghcr_unpublished_error("Error response from daemon: manifest for ghcr.io/iskandarnorazli/awanfs:latest not found: manifest unknown"))
+        self.assertTrue(vli.is_ghcr_unpublished_error("Error response from daemon: error from registry: denied\ndenied"))
+        self.assertTrue(vli.is_ghcr_unpublished_error('Error response from daemon: Head "https://ghcr.io/v2/iskandarnorazli/awanfs/manifests/latest": denied'))
         self.assertFalse(vli.is_ghcr_unpublished_error("Get https://ghcr.io/v2/: net/http: TLS handshake timeout"))
         self.assertFalse(vli.is_ghcr_unpublished_error("checksum mismatch on layer sha256:deadbeef"))
+
+    def test_ghcr_denied_unmeasured_before_release_and_fails_after_release(self):
+        denied_res = vli.CommandResult(
+            "docker pull ghcr.io/iskandarnorazli/awanfs:latest",
+            1,
+            "",
+            'Error response from daemon: Head "https://ghcr.io/v2/iskandarnorazli/awanfs/manifests/latest": denied',
+        )
+        with urllib.error.HTTPError(
+            "https://api.github.com/repos/iskandarnorazli/Awanfs/releases/latest",
+            404,
+            "Not Found",
+            hdrs={},
+            fp=io.BytesIO(b'{"message":"Not Found"}'),
+        ) as err_404:
+            with mock.patch("verify_live_install._docker_os_type", return_value=(True, "linux")), mock.patch(
+                "verify_live_install.run_cmd", return_value=denied_res
+            ), mock.patch("verify_live_install.fetch_github_release", side_effect=err_404):
+                res = vli.verify_ghcr_channel(
+                    plat="linux",
+                    arch="x86_64",
+                    image="ghcr.io/iskandarnorazli/awanfs:latest",
+                    work_dir=tempfile.gettempdir(),
+                    repo="iskandarnorazli/Awanfs",
+                )
+                self.assertEqual(res.status, "not measured: GHCR image not published yet (registry denied; no GitHub release yet)")
+
+        with mock.patch("verify_live_install._docker_os_type", return_value=(True, "linux")), mock.patch(
+            "verify_live_install.run_cmd", return_value=denied_res
+        ), mock.patch("verify_live_install.fetch_github_release", return_value={"tag_name": "v0.1.0", "version": "0.1.0", "assets": {}}):
+            res_after = vli.verify_ghcr_channel(
+                plat="linux",
+                arch="x86_64",
+                image="ghcr.io/iskandarnorazli/awanfs:latest",
+                work_dir=tempfile.gettempdir(),
+                repo="iskandarnorazli/Awanfs",
+            )
+            self.assertEqual(res_after.status, "failed")
+            self.assertIn("v0.1.0", res_after.notes)
 
     def test_tamper_checksum_flag_forces_rejection_and_nonzero_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
