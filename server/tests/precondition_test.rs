@@ -414,3 +414,13 @@ async fn versioned_get_and_head_respect_preconditions() {
         .unwrap();
     assert_eq!(hv_304.status(), StatusCode::NOT_MODIFIED);
 }
+
+/// #645: only the SigV4 date reader accepts RFC 2822 UTC offsets; conditional headers
+/// (`If-Modified-Since`, `If-Unmodified-Since`) keep the RFC 9110 forms (owner decision, option 1).
+#[test]
+fn conditional_header_dates_stay_rfc_9110_only() {
+    assert!(parse_http_date("Fri, 24 May 2013 00:00:00 GMT").is_some());
+    for zone in ["-0000", "+0000", "UT", "UTC"] {
+        assert_eq!(parse_http_date(&format!("Fri, 24 May 2013 00:00:00 {}", zone)), None, "{}", zone);
+    }
+}

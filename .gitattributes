@@ -1,0 +1,2 @@
+# Data-directory fixtures are stored bytes: never convert line endings (#653).
+tests/fixtures/data-dirs/** -text

@@ -2,7 +2,7 @@
 //! compressed payload whose header claims gigabytes does not reserve them.
 
 use s3_server::iam::Iam;
-use s3_server::{compress, upload_id_is_path_safe, AuthConfig, MultipartManager};
+use s3_server::{compress, upload_id_is_path_safe, AuthConfig, MultipartManager, SigV4KeyCache};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +12,10 @@ struct LargestAllocation;
 thread_local! {
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    /// #642: while set, every freed block is scanned for these bytes before it goes back to
+    /// the system allocator; `SECRET_FREED` counts the blocks that still held them.
+    static SECRET_SCAN: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
+    static SECRET_FREED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Refuses (null) any allocation above this while watching, so a regression fails the test
@@ -29,6 +33,14 @@ unsafe impl GlobalAlloc for LargestAllocation {
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if let Ok(Some(secret)) = SECRET_SCAN.try_with(|s| s.get()) {
+            // SAFETY: the block is still allocated and `layout.size()` bytes long; it is read
+            // before it is handed back.
+            let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
+            if block.windows(secret.len()).any(|w| w == secret) {
+                let _ = SECRET_FREED.try_with(|c| c.set(c.get() + 1));
+            }
+        }
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -51,6 +63,57 @@ fn largest_allocation<R>(f: impl FnOnce() -> R) -> (usize, R) {
     let r = f();
     WATCHING.with(|w| w.set(false));
     (LARGEST.with(|l| l.get()), r)
+}
+
+/// How many heap blocks freed while `f` runs still held `secret`.
+fn freed_blocks_holding<R>(secret: &'static [u8], f: impl FnOnce() -> R) -> usize {
+    SECRET_FREED.with(|c| c.set(0));
+    SECRET_SCAN.with(|s| s.set(Some(secret)));
+    let r = f();
+    SECRET_SCAN.with(|s| s.set(None));
+    drop(r);
+    SECRET_FREED.with(|c| c.get())
+}
+
+/// #642: an IAM user's secret key is wiped when the user (and so the IAM table) is dropped,
+/// as `AuthConfig`'s is (#501).
+#[test]
+fn iam_user_secret_is_wiped_on_drop() {
+    const SECRET: &[u8] = b"iam-user-secret-642-WIPE-ME-000000";
+    let text = format!(
+        "[[users]]\nname = \"alice\"\naccess_key = \"AKALICE642\"\nsecret_key = \"{}\"\n\
+         policy = '{{\"Statement\": {{\"Effect\": \"Allow\", \"Action\": \"s3:*\", \"Resource\": \"*\"}}}}'\n",
+        std::str::from_utf8(SECRET).unwrap()
+    );
+    let iam = Iam::parse(&text).unwrap();
+    assert_eq!(iam.users().next().unwrap().secret.as_bytes(), SECRET);
+    let freed = freed_blocks_holding(SECRET, move || drop(iam));
+    drop(text);
+    assert_eq!(freed, 0, "a freed block still held the IAM user's secret");
+}
+
+/// #642: the SigV4 signing-key cache wipes the secret it keys on when the cache is dropped, and
+/// the heap copy made for a secret too long for the stack buffer is wiped before it is freed.
+#[test]
+fn sigv4_key_cache_secret_is_wiped_on_drop() {
+    const SHORT: &[u8] = b"sigv4-cache-secret-642-WIPE-ME-0000";
+    let freed = freed_blocks_holding(SHORT, || {
+        let cache = SigV4KeyCache::new();
+        cache.get_or_derive(std::str::from_utf8(SHORT).unwrap(), "20261205", "us-east-1", "s3");
+        drop(cache);
+    });
+    assert_eq!(freed, 0, "a freed block still held the cached secret");
+
+    // 200 bytes: longer than the 124 the stack buffer takes, so the "AWS4"-prefixed key is built
+    // on the heap.
+    const LONG: &[u8] = b"sigv4-long-secret-642-WIPE-ME-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    assert!(LONG.len() > 124);
+    let freed = freed_blocks_holding(LONG, || {
+        let cache = SigV4KeyCache::new();
+        cache.get_or_derive(std::str::from_utf8(LONG).unwrap(), "20261205", "us-east-1", "s3");
+        drop(cache);
+    });
+    assert_eq!(freed, 0, "a freed block still held the long secret");
 }
 
 #[test]

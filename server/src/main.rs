@@ -43,9 +43,18 @@ Options:
       --durability <MODE>          group (default), fast, or strict (or AWANFS_DURABILITY)
       --cert <PATH>                TLS certificate PEM path (or AWANFS_TLS_CERT)
       --key <PATH>                 TLS private key PEM path (or AWANFS_TLS_KEY)
+      --client-ca <PATH>           PEM CAs that sign client certificates; a verified certificate's URI SAN
+                                   authenticates as the user whose client_cert_uri matches (or AWANFS_CLIENT_CA)
+      --client-cert <MODE>         optional (default) or required: whether clients must present one
+                                   (or AWANFS_CLIENT_CERT; needs --client-ca)
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
+      --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address;
+                                   the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
+      --reclaim-within <DUR>       Deleted and overwritten bytes leave the volume files within DUR (30d, 12h,
+                                   15m, 90s) plus one pass; after a restart, dead bytes count as due
+                                   (or AWANFS_RECLAIM_WITHIN; default: off)
       --scrub-mib-per-sec <MIB/S>  Background needle scrub rate in MiB/s, 0 = off (default: 10, or AWANFS_SCRUB_MIB_PER_SEC)
       --otlp-endpoint <URL>        OpenTelemetry OTLP/HTTP trace endpoint (or OTEL_EXPORTER_OTLP_ENDPOINT)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
@@ -56,6 +65,9 @@ Options:
       --body-idle-timeout <DUR>    Idle timeout between request body frames (default: 20s)
       --region <NAME>              Server region (default: us-east-1, or AWANFS_REGION)
       --allow-anonymous            Allow unsigned requests (or AWANFS_ALLOW_ANONYMOUS=1)
+      --sandbox                    Linux only: Landlock file rules (data dir read-write, config/cert/key
+                                   directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount,
+                                   namespaces); needs --data-dir; refused with --otlp-endpoint (or AWANFS_SANDBOX=1)
       --profile <NAME>             default, or production: refuse to start with anonymous access, no TLS,
                                    plain HTTP next to TLS, a published or short secret key, or
                                    --durability fast (or AWANFS_PROFILE)
@@ -71,11 +83,18 @@ Options:
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
+  -V, --version                    Print the version, commit, format and target, and exit
   -h, --help                       Print this help message and exit"
     );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // --version / -V (#649): before any other flag is read, and before anything is opened.
+    if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
+        println!("{}", s3_server::build_info::version_line());
+        return Ok(());
+    }
+    println!("{}", s3_server::build_info::version_line());
     let allocator = fix_mmap_threshold();
     // The runtime is built here, not by #[tokio::main], so its worker count can follow the
     // process affinity on Windows and --worker-threads (#456).
@@ -92,6 +111,21 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::process::exit(2);
         }
     };
+    // --sandbox (#632): Landlock and seccomp go on before the runtime starts any thread, so every
+    // thread inherits them. It never starts unsandboxed when asked for.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if s3_server::sandbox::requested(&argv, std::env::var("AWANFS_SANDBOX").ok().as_deref()) {
+        if !cfg!(target_os = "linux") {
+            eprintln!("{}", s3_server::sandbox::OFF_LINUX);
+            std::process::exit(2);
+        }
+        let applied = s3_server::sandbox::plan(&argv, |k| std::env::var(k).ok()).and_then(|p| s3_server::sandbox::apply(&p));
+        if let Err(e) = applied {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }
+        eprintln!("sandbox: Landlock file rules and the seccomp denylist are on");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()?;
     runtime.block_on(serve(allocator, workers, source))
 }
@@ -118,7 +152,10 @@ async fn serve(
     let mut config_path: Option<PathBuf> = None;
     let mut tls_cert: Option<PathBuf> = std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut tls_key: Option<PathBuf> = std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut client_ca: Option<PathBuf> = std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut client_cert_mode: Option<String> = std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty());
     let mut http_port: Option<u16> = None;
+    let mut admin_listen: Option<String> = std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty());
     let mut compaction_mb: Option<u64> = std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok());
     let mut scrub_mib_per_sec: u64 = std::env::var("AWANFS_SCRUB_MIB_PER_SEC")
         .ok()
@@ -126,6 +163,7 @@ async fn serve(
         .unwrap_or(s3_server::scrub::DEFAULT_SCRUB_MIB_PER_SEC);
     let mut otlp: Option<String> = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty());
     let mut auto_compaction = std::env::var("AWANFS_AUTO_COMPACTION").ok().as_deref() != Some("off");
+    let mut reclaim_within: Option<String> = std::env::var("AWANFS_RECLAIM_WITHIN").ok().filter(|s| !s.is_empty());
     let mut durability = std::env::var("AWANFS_DURABILITY").unwrap_or_else(|_| "group".to_string());
     let mut memory_budget: Option<String> = None;
     let mut lifecycle_day_seconds: u64 = 86_400;
@@ -179,8 +217,14 @@ async fn serve(
             tls_cert = args.next().map(PathBuf::from);
         } else if arg == "--key" {
             tls_key = args.next().map(PathBuf::from);
+        } else if arg == "--client-ca" {
+            client_ca = args.next().map(PathBuf::from);
+        } else if arg == "--client-cert" {
+            client_cert_mode = args.next();
         } else if arg == "--http-port" {
             http_port = args.next().and_then(|p| p.parse().ok());
+        } else if arg == "--admin-listen" {
+            admin_listen = Some(args.next().unwrap_or_default());
         } else if arg == "--compaction-rate" {
             compaction_mb = args.next().and_then(|v| v.parse::<u64>().ok());
         } else if arg == "--scrub-mib-per-sec" {
@@ -199,6 +243,8 @@ async fn serve(
             otlp = args.next();
         } else if arg == "--auto-compaction" {
             auto_compaction = args.next().as_deref() != Some("off");
+        } else if arg == "--reclaim-within" {
+            reclaim_within = args.next();
         } else if arg == "--access-log" {
             access_log = args.next();
         } else if arg == "--config" {
@@ -227,6 +273,8 @@ async fn serve(
             }
         } else if arg == "--allow-anonymous" {
             allow_anonymous = true;
+        } else if arg == "--sandbox" {
+            // Applied in main() before the runtime (#632).
         } else if arg == "--profile" {
             if let Some(p) = args.next() {
                 profile_name = p;
@@ -350,6 +398,18 @@ async fn serve(
         }
     };
     let addr: SocketAddr = format!("{}:{}", listen, port).parse()?;
+    // #631: the admin endpoints on their own plain-HTTP address.
+    let admin_addr: Option<SocketAddr> = match admin_listen.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse() {
+            Ok(a) => Some(a),
+            Err(_) => {
+                eprintln!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw);
+                std::process::exit(2);
+            }
+        },
+    };
+    let s3_role = if admin_addr.is_some() { s3_server::reactor::ListenerRole::S3Only } else { s3_server::reactor::ListenerRole::All };
     let sse_master_key = match sse_master_key_file {
         Some(ref path) => match s3_server::sse::SseMasterKey::from_file(path) {
             Ok(k) => Some(Arc::new(k)),
@@ -460,11 +520,38 @@ async fn serve(
     }
     // TLS (#30, owner decision 18): with --cert and --key the port serves HTTPS only; plain
     // HTTP needs --http-port.
+    // Client certificates (#360): --client-ca verifies them and maps their URI SANs to users;
+    // both flags need TLS, and --client-cert means nothing without --client-ca.
+    let client_mode: s3_server::tls::ClientCertMode = match client_cert_mode.as_deref() {
+        None => s3_server::tls::ClientCertMode::Optional,
+        Some(m) => m.parse().unwrap_or_else(|e: String| {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }),
+    };
+    if client_cert_mode.is_some() && client_ca.is_none() {
+        eprintln!("--client-cert needs --client-ca");
+        std::process::exit(2);
+    }
+    if client_ca.is_some() && tls_cert.is_none() {
+        eprintln!("--client-ca needs TLS (--cert and --key)");
+        std::process::exit(2);
+    }
+    let client_verifier = client_ca.as_ref().map(|p| match s3_server::tls::ReloadingClientCa::open(p, client_mode) {
+        Ok(ca) => {
+            s3_server::tls::watch_reloadable(Arc::clone(&ca), std::time::Duration::from_secs(60));
+            ca
+        }
+        Err(e) => {
+            eprintln!("cannot load the client CA: {}", e);
+            std::process::exit(2);
+        }
+    });
     let tls = match (&tls_cert, &tls_key) {
         (Some(c), Some(k)) => match s3_server::tls::ReloadingCert::open(c, k) {
             Ok(rc) => {
                 rc.watch(std::time::Duration::from_secs(60));
-                Some(s3_server::tls::server_config(rc))
+                Some(s3_server::tls::server_config_with_clients(rc, client_verifier))
             }
             Err(e) => {
                 eprintln!("cannot load the TLS certificate: {}", e);
@@ -481,8 +568,22 @@ async fn serve(
     state.is_https = https;
     let state = Arc::new(state);
     let state_for_stop = Arc::clone(&state);
-    // Automatic compaction (owner decision 15): on unless --auto-compaction off.
-    if auto_compaction {
+    // Automatic compaction (owner decision 15): on unless --auto-compaction off. With
+    // --reclaim-within (#361) it also runs, more often, to bound how long dead bytes stay; then
+    // it runs even with --auto-compaction off, compacting only for the bound.
+    let reclaim = reclaim_within.as_deref().map(|v| {
+        s3_server::compaction::parse_reclaim_within(v).unwrap_or_else(|e| {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        })
+    });
+    if let Some(within) = reclaim {
+        state.set_reclaim_within(within);
+        let every = s3_server::compaction::reclaim_pass_period(within);
+        let threshold = if auto_compaction { 0.20 } else { f64::INFINITY };
+        state.start_auto_compaction(every, threshold, 1 << 30);
+        eprintln!("reclaim: dead bytes leave the volume files within {:?} plus one pass ({:?})", within, every);
+    } else if auto_compaction {
         state.start_auto_compaction(std::time::Duration::from_secs(600), 0.20, 1 << 30);
     }
     state.start_multipart_cleanup(std::time::Duration::from_secs(600), 7 * lifecycle_day_seconds * 1000);
@@ -538,6 +639,7 @@ async fn serve(
             tls,
             max_connections,
             allow_ssec_over_http,
+            role: s3_role,
         },
     )
     .await?;
@@ -550,13 +652,28 @@ async fn serve(
                     tls: None,
                     max_connections,
                     allow_ssec_over_http,
+                    role: s3_role,
                 },
             )
             .await?,
         ),
         _ => None,
     };
+    let admin = match admin_addr {
+        Some(a) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                a,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig { role: s3_server::reactor::ListenerRole::AdminOnly, ..Default::default() },
+            )
+            .await?,
+        ),
+        None => None,
+    };
     println!("S3 Storage Server listening on {}://{} (profile {})", if https { "https" } else { "http" }, handle.local_addr, profile.as_str());
+    if let Some(ref a) = admin {
+        println!("Admin endpoints on http://{}", a.local_addr);
+    }
 
     wait_for_stop_signal().await;
     eprintln!("stop signal received: finishing requests in flight");
@@ -568,6 +685,10 @@ async fn serve(
     let finished = handle.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
     if !finished {
         eprintln!("some connections were still open after 30 s");
+    }
+    // The admin listener closes last, so probes see "shutting down" while S3 drains (#631).
+    if let Some(a) = admin {
+        let _ = a.shutdown_gracefully(std::time::Duration::from_secs(5)).await;
     }
     if !state_for_stop.scheduler.shutdown(std::time::Duration::from_secs(10)).await {
         eprintln!("some background tasks did not finish within 10 s");

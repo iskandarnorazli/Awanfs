@@ -42,9 +42,16 @@ parking_lot = "0.12"
 reed-solomon-erasure = "6.0"
 lru = "0.19"
 memmap2 = "0.9"
+# #360: the SPIFFE URI SAN of a verified client certificate (owner decision, rule 3 A).
+x509-parser = { version = "0.18", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# --sandbox (#632): Landlock file rules and a seccomp denylist, Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
 
 # Assembly MD5 for the ETag (#454). md5-asm builds GNU-style assembly, so MSVC and non-x86
 # targets keep the portable code.

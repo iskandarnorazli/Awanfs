@@ -44,6 +44,13 @@ pub fn set_fault_tamper_sigv4(tamper: bool) {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey(String, String, String, String);
 
+/// The secret key is wiped when an entry leaves the cache or the cache is dropped (#642).
+impl Drop for CacheKey {
+    fn drop(&mut self) {
+        crate::sse::zeroize_string(&mut self.0);
+    }
+}
+
 impl std::fmt::Debug for CacheKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("CacheKey").field(&"<redacted>").field(&self.1).field(&self.2).field(&self.3).finish()
@@ -120,8 +127,13 @@ impl SigV4KeyCache {
             let mut key_buf = Vec::with_capacity(4 + secret_key.len());
             key_buf.extend_from_slice(b"AWS4");
             key_buf.extend_from_slice(secret_key.as_bytes());
-            HmacSha256::new_from_slice(&key_buf).expect("HMAC can take key of any size")
+            let mac = HmacSha256::new_from_slice(&key_buf).expect("HMAC can take key of any size");
+            // The heap copy holds the secret; wipe it before it is freed (#642).
+            crate::sse::zeroize(&mut key_buf);
+            mac
         };
+        // The stack copy too; the allocator test cannot see it, so this one is untested (#642).
+        crate::sse::zeroize(&mut stack_key);
         k_date.update(date_yyyymmdd.as_bytes());
         let k_date_res = k_date.finalize().into_bytes();
 
@@ -204,8 +216,21 @@ pub fn format_iso8601_basic(epoch: u64) -> Option<String> {
 /// A SigV4 request time from an HTTP `Date` header, for a request without `x-amz-date`
 /// (#457): the timestamp the string to sign uses, and its epoch seconds.
 pub fn sigv4_time_from_http_date(raw: &str) -> Option<(String, u64)> {
-    let epoch = crate::precondition::parse_http_date(raw)?;
+    let epoch = match crate::precondition::parse_http_date(raw) {
+        Some(epoch) => epoch,
+        None => crate::precondition::parse_http_date(&utc_zone_as_gmt(raw)?)?,
+    };
     Some((format_iso8601_basic(epoch)?, epoch))
+}
+
+/// `raw` with a trailing RFC 2822 UTC zone (`-0000`, `+0000`, `UT`, `UTC`) spelled `GMT`, or `None`
+/// when it ends in anything else. botocore writes `Date` with `email.utils.formatdate`, which gives
+/// `-0000` (#645). Only the SigV4 date reader accepts these; conditional headers stay RFC 9110.
+fn utc_zone_as_gmt(raw: &str) -> Option<String> {
+    let s = raw.trim_end();
+    let (head, zone) = s.rsplit_once(' ')?;
+    let utc = zone == "-0000" || zone == "+0000" || zone.eq_ignore_ascii_case("UT") || zone.eq_ignore_ascii_case("UTC");
+    utc.then(|| format!("{} GMT", head))
 }
 
 /// Borrowing variant of [`sigv4_request_time`]: returns `Cow::Borrowed` when `x-amz-date`

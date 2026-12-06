@@ -1,0 +1,53 @@
+# AwanFS with Prometheus and Grafana (#656): docker compose -f deploy/compose/docker-compose.yml up -d
+# Prometheus scrapes /_awanfs/metrics and loads deploy/prometheus/alerts.yml; Grafana starts with
+# the Prometheus datasource and deploy/grafana/awanfs-dashboard.json. Settings come from .env
+# (copy .env.example). AwanFS listens on 9000, Prometheus on 9090, Grafana on 3000.
+name: awanfs
+
+services:
+  awanfs:
+    image: ${AWANFS_IMAGE:-ghcr.io/iskandarnorazli/awanfs}:${AWANFS_TAG:-latest}
+    environment:
+      AWANFS_ACCESS_KEY: ${AWANFS_ACCESS_KEY:?set AWANFS_ACCESS_KEY in .env}
+      AWANFS_SECRET_KEY: ${AWANFS_SECRET_KEY:?set AWANFS_SECRET_KEY in .env}
+    ports:
+      - "${AWANFS_PORT:-9000}:9000"
+    volumes:
+      - awanfs-data:/data
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    depends_on: [awanfs]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/awanfs-dashboard.json:/var/lib/grafana/dashboards/awanfs-dashboard.json:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+volumes:
+  awanfs-data:
+  prometheus-data:
+  grafana-data:

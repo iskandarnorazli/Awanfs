@@ -82,7 +82,16 @@ pub const KNOWN_CONDITION_KEYS: &[&str] = &[
     "aws:referer",
     "aws:currenttime",
     "aws:epochtime",
+    "aws:sourcearn",
+    "aws:sourceaccount",
 ];
+
+/// A `"Principal": {"Service": ...}` entry is kept as this prefix plus the service name (#153).
+/// It never matches a request a client sends; only [`BucketPolicy::evaluate_service`] reads it.
+pub const SERVICE_PRINCIPAL_PREFIX: &str = "service:";
+
+/// The service principal S3 server access logging writes as (#153).
+pub const LOGGING_SERVICE: &str = "logging.s3.amazonaws.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -186,6 +195,10 @@ pub struct PolicyRequestContext<'a> {
     pub source_ip: Option<&'a str>,
     pub referer: Option<&'a str>,
     pub now_epoch_secs: u64,
+    /// `aws:SourceArn` and `aws:SourceAccount`: set only when a service acts for a resource
+    /// (the logging check, #153); absent for every client request.
+    pub source_arn: Option<&'a str>,
+    pub source_account: Option<&'a str>,
 }
 
 pub fn is_supported_condition_key(key: &str) -> bool {
@@ -284,6 +297,14 @@ fn parse_principal_spec(v: &Value) -> Result<PrincipalSpec, Refusal> {
             }
             let mut items = Vec::new();
             for (k, val) in map {
+                if k == "Service" {
+                    // Kept, never matched by a client request (#153). Ceph's suite stores
+                    // policies naming any service and expects them accepted.
+                    for entry in value_as_strings(val)? {
+                        items.push(format!("{}{}", SERVICE_PRINCIPAL_PREFIX, entry));
+                    }
+                    continue;
+                }
                 if k != "AWS" && k != "CanonicalUser" {
                     return Err(malformed("Unsupported Principal provider"));
                 }
@@ -589,6 +610,9 @@ fn compute_is_public(statements: &[PolicyStatement]) -> bool {
 }
 
 fn principal_pattern_matches(pattern: &str, principal: &Principal) -> bool {
+    if pattern.starts_with(SERVICE_PRINCIPAL_PREFIX) {
+        return false;
+    }
     if pattern == "*" {
         return true;
     }
@@ -685,6 +709,8 @@ fn context_values<'a>(key_lower: &str, ctx: &'a PolicyRequestContext<'a>) -> Vec
         "aws:securetransport" => vec![if ctx.secure_transport { "true" } else { "false" }],
         "aws:sourceip" => ctx.source_ip.into_iter().collect(),
         "aws:referer" => ctx.referer.into_iter().collect(),
+        "aws:sourcearn" => ctx.source_arn.into_iter().collect(),
+        "aws:sourceaccount" => ctx.source_account.into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -817,10 +843,49 @@ impl BucketPolicy {
         resource_arn: &str,
         ctx: &PolicyRequestContext<'_>,
     ) -> BucketPolicyDecision {
+        self.evaluate_with(|st| statement_matches_principal(st, principal), actions, resource_arn, ctx)
+    }
+
+    /// The decision for `service` (for example [`LOGGING_SERVICE`]) acting on `resource_arn`
+    /// (#153). A statement applies when its principal is `*` or names the service; `ctx` carries
+    /// `aws:SourceArn` and `aws:SourceAccount`.
+    pub fn evaluate_service(
+        &self,
+        service: &str,
+        actions: &[&str],
+        resource_arn: &str,
+        ctx: &PolicyRequestContext<'_>,
+    ) -> BucketPolicyDecision {
+        let tagged = format!("{}{}", SERVICE_PRINCIPAL_PREFIX, service);
+        let any_service = format!("{}*", SERVICE_PRINCIPAL_PREFIX);
+        self.evaluate_with(
+            |st| {
+                // Only an explicit `{"Service": ...}` entry names a service: `"*"` and
+                // `{"AWS": "*"}` cover clients, not the logging service (ceph
+                // test_put_bucket_logging_permissions, "missing service principal").
+                let matched = match &st.principal {
+                    PrincipalSpec::Any => false,
+                    PrincipalSpec::Matches(list) => list.iter().any(|p| *p == tagged || *p == any_service),
+                };
+                matched != st.not_principal
+            },
+            actions,
+            resource_arn,
+            ctx,
+        )
+    }
+
+    fn evaluate_with(
+        &self,
+        principal_matches: impl Fn(&PolicyStatement) -> bool,
+        actions: &[&str],
+        resource_arn: &str,
+        ctx: &PolicyRequestContext<'_>,
+    ) -> BucketPolicyDecision {
         let mut explicit_deny = false;
         let mut allow = false;
         for st in &self.statements {
-            if !statement_matches_principal(st, principal) {
+            if !principal_matches(st) {
                 continue;
             }
             if !statement_matches_action(st, actions) {
@@ -881,5 +946,77 @@ mod tests {
         assert!(is_supported_condition_key("s3:ExistingObjectTag/security"));
         assert!(is_supported_condition_key("s3:RequestObjectTag/env"));
         assert!(!is_supported_condition_key("aws:UnknownKey"));
+    }
+
+    fn logging_policy(service: &str) -> BucketPolicy {
+        parse_bucket_policy(&format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"{}"}},"Action":["s3:PutObject"],"Resource":"arn:aws:s3:::logs/log/","Condition":{{"ArnLike":{{"aws:SourceArn":"arn:aws:s3:::src"}},"StringEquals":{{"aws:SourceAccount":"root"}}}}}}]}}"#,
+            service
+        ))
+        .unwrap()
+    }
+
+    /// #153: a Service principal is stored (any service: ceph stores wrong names and expects the
+    /// later logging check to fail, not the policy PUT), never matches a client, and makes no
+    /// policy public.
+    #[test]
+    fn a_service_principal_is_kept_and_matches_no_client() {
+        for service in [LOGGING_SERVICE, "logging.s3.amazonaws.comkaboom", "ec2.amazonaws.com", "*"] {
+            let p = logging_policy(service);
+            assert!(!p.is_public, "{}", service);
+            let ctx = PolicyRequestContext { source_arn: Some("arn:aws:s3:::src"), source_account: Some("root"), ..Default::default() };
+            for who in [
+                Principal::Root,
+                Principal::Anonymous,
+                Principal::User { account: "alt".into(), name: "alt".into(), id: "alt".into() },
+            ] {
+                let d = p.evaluate(&who, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ctx);
+                assert!(!d.allow && !d.explicit_deny, "{}: {:?}", service, who);
+            }
+        }
+        // A pattern that looks like a service never matches an account named like one.
+        let tricky = Principal::User { account: "service:logging.s3.amazonaws.com".into(), name: "x".into(), id: "service:logging.s3.amazonaws.com".into() };
+        let p = logging_policy(LOGGING_SERVICE);
+        assert!(!p.evaluate(&tricky, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &PolicyRequestContext::default()).allow);
+        // Other providers are still refused.
+        assert!(parse_bucket_policy(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"x"},"Action":"s3:GetObject","Resource":"*"}]}"#).is_err());
+    }
+
+    /// #153: the logging service is allowed only with the right action, resource, source ARN and
+    /// source account, and an explicit deny wins.
+    #[test]
+    fn evaluate_service_checks_every_part() {
+        let p = logging_policy(LOGGING_SERVICE);
+        let ok = PolicyRequestContext { source_arn: Some("arn:aws:s3:::src"), source_account: Some("root"), ..Default::default() };
+        assert!(p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok).allow);
+        assert!(!p.evaluate_service("ec2.amazonaws.com", &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok).allow);
+        assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:GetObject"], "arn:aws:s3:::logs/log/", &ok).allow);
+        assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/other/", &ok).allow);
+        let wrong_src = PolicyRequestContext { source_arn: Some("arn:aws:s3:::kaboom"), source_account: Some("root"), ..Default::default() };
+        assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &wrong_src).allow);
+        let wrong_acct = PolicyRequestContext { source_arn: Some("arn:aws:s3:::src"), source_account: Some("alt"), ..Default::default() };
+        assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &wrong_acct).allow);
+        assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &PolicyRequestContext::default()).allow);
+        // A wrong service name in the policy never allows the logging service.
+        let kaboom = logging_policy("logging.s3.amazonaws.comkaboom");
+        assert!(!kaboom.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok).allow);
+        // `"Principal": "*"` and `{"AWS": "*"}` do not name a service.
+        for star in [r#""*""#, r#"{"AWS":"*"}"#] {
+            let p = parse_bucket_policy(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{},"Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/*"}}]}}"#,
+                star
+            ))
+            .unwrap();
+            assert!(!p.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok).allow, "{}", star);
+        }
+        // A service wildcard allows; an explicit deny of the named service wins.
+        let star_and_deny = parse_bucket_policy(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"*"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/*"},
+                             {"Effect":"Deny","Principal":{"Service":"logging.s3.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::logs/log/"}]}"#,
+        )
+        .unwrap();
+        let d = star_and_deny.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &ok);
+        assert!(d.explicit_deny && !d.allow);
+        assert!(star_and_deny.evaluate_service(LOGGING_SERVICE, &["s3:PutObject"], "arn:aws:s3:::logs/x/", &ok).allow);
     }
 }

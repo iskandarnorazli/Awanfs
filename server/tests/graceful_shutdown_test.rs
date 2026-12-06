@@ -126,3 +126,44 @@ async fn the_binary_stops_cleanly_on_sigterm() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// #631: with `--admin-listen`, SIGTERM still stops the binary cleanly, and the admin listener
+/// stays up while the S3 listener drains (readiness says "shutting down" there), then closes too.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_binary_with_an_admin_listener_stops_cleanly_on_sigterm() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let dir = temp_dir("sigterm_admin");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
+        .args(["--port", &port.to_string(), "--data-dir", dir.to_str().unwrap(), "--allow-anonymous", "--admin-listen", "127.0.0.1:0"])
+        .env("AWANFS_LOG", "off")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(a) = line.strip_prefix("Admin endpoints on http://") {
+                let _ = tx.send(a.trim().to_string());
+            }
+        }
+    });
+    let admin = rx.recv_timeout(Duration::from_secs(60)).expect("admin address line");
+    let c = reqwest::Client::new();
+    let s3 = format!("http://127.0.0.1:{}", port);
+    for _ in 0..200 {
+        if c.get(format!("http://{}/_awanfs/health/ready", admin)).send().await.map(|r| r.status() == StatusCode::OK).unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(c.put(format!("{}/gs-admin-bkt", s3)).send().await.unwrap().status(), StatusCode::OK);
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "clean exit on SIGTERM");
+    assert!(c.get(format!("http://{}/_awanfs/health/live", admin)).send().await.is_err(), "admin listener closed after exit");
+}
