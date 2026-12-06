@@ -50,7 +50,7 @@ async fn a_part_with_a_copy_source_is_refused_and_stores_nothing() {
     let etag = res.headers().get("etag").map(|v| v.to_str().unwrap().to_string());
     let body = res.text().await.unwrap();
     assert_eq!(between(&body, "<Code>", "</Code>"), Some("NoSuchKey"), "{}", body);
-    assert!(etag.as_deref().map_or(true, |e| !e.contains(EMPTY_MD5)), "no empty-part ETag handed back: {:?}", etag);
+    assert!(etag.as_deref().is_none_or(|e| !e.contains(EMPTY_MD5)), "no empty-part ETag handed back: {:?}", etag);
 
     // Nothing was stored for that part number.
     let parts = c.get(format!("{}/bkt/dst?uploadId={}", base, id)).send().await.unwrap().text().await.unwrap();

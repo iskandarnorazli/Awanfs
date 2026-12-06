@@ -945,6 +945,7 @@ pub struct Validated {
     pub authorized: Authorized,
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classified, Response<ResponseBody>> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
@@ -1004,6 +1005,7 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
     })
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
     let now_sec = state.clock.now_ns() / 1_000_000_000;
     let iam = state.iam.read().as_ref().map(|r| r.current());
@@ -1058,6 +1060,7 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
 /// owner decision rule 2 A). Without a certificate `signed` stands. With one, it must name a
 /// user (`client_cert_uri`); an unsigned request becomes that user, and a signed one stands only
 /// when the signature names the same user. Anything else is `403 AccessDenied`.
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn with_client_cert(
     ext: &hyper::http::Extensions,
     iam: Option<&crate::iam::Iam>,
@@ -1087,6 +1090,7 @@ fn with_client_cert(
 /// The authenticate stage for a form: the form's own signature stands in for the
 /// Authorization header. A signed form's policy is checked here too, once its signature is
 /// known to be good, so nothing the policy refuses reaches storage.
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
     let path = c.parts.uri.path().to_string();
     let iam = state.iam.read().as_ref().map(|r| r.current());
@@ -1234,6 +1238,7 @@ fn bucket_not_found_response(op: Operation, bucket: &str) -> Response<ResponseBo
         .or_500()
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolved, Response<ResponseBody>> {
     let s = spec(a.classified.op);
     if !s.requires_existing_bucket {
@@ -1531,6 +1536,7 @@ fn access_denied_response(path: &str) -> Response<ResponseBody> {
         .or_500()
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Response<ResponseBody>> {
     let c = &r.auth.classified;
     if c.op == Operation::CorsPreflight {
@@ -2106,6 +2112,7 @@ fn has_ssec_header(headers: &HeaderMap, form: Option<&post_object::PostForm>) ->
     form.is_some_and(|f| SSEC_HEADERS.iter().any(|name| f.fields.has(name)))
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
     let c = &a.resolved.auth.classified;
     if has_ssec_header(&c.parts.headers, c.form.as_deref()) {
@@ -2371,7 +2378,9 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn table_cases() -> Vec<(Operation, Method, Option<&'static str>, Option<&'static str>, &'static str, Option<&'static str>)> {
+    type TableCase = (Operation, Method, Option<&'static str>, Option<&'static str>, &'static str, Option<&'static str>);
+
+    fn table_cases() -> Vec<TableCase> {
         vec![
             (Operation::ListBuckets, Method::GET, None, None, "", None),
             (Operation::CreateBucket, Method::PUT, Some("bkt"), None, "", None),

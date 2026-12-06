@@ -403,6 +403,7 @@ fn parse_version_entries(xml: &str) -> Vec<VersionEntry> {
     out
 }
 
+#[allow(clippy::too_many_arguments)] // Test HTTP listing helper across query parameters
 async fn list_versions_page(
     c: &reqwest::Client,
     url: &str,
@@ -629,6 +630,7 @@ async fn list_parts_page(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Test HTTP listing helper across query parameters
 async fn list_uploads_page(
     c: &reqwest::Client,
     url: &str,
@@ -747,6 +749,7 @@ async fn set_bucket_versioning(c: &reqwest::Client, a: &Server, b: &Server, buck
     assert_eq!(ga, gb, "GET ?versioning mismatch");
 }
 
+#[allow(clippy::too_many_arguments)] // Test helper driving cross-server multipart upload
 async fn run_multipart_upload(
     c: &reqwest::Client,
     a: &Server,

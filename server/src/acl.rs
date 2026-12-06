@@ -376,7 +376,7 @@ fn parse_acl_xml_mode(xml: &str, iam: Option<&Iam>, strict_users: bool) -> Resul
                 seen_root = true;
             }
             Ok(Event::Text(e)) => {
-                text_buf.push_str(&e.as_ref());
+                text_buf.push_str(e.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| bad())?;
@@ -588,7 +588,7 @@ pub fn parse_ownership_xml(xml: &str) -> Result<BucketOwnership, Refusal> {
                 }
             }
             Ok(Event::Text(e)) if in_val => {
-                text_buf.push_str(&e.as_ref());
+                text_buf.push_str(e.as_ref());
             }
             Ok(Event::GeneralRef(e)) if in_val => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| bad())?;
@@ -668,7 +668,7 @@ pub fn parse_pab_xml(xml: &str) -> Result<PublicAccessBlock, Refusal> {
                 seen_root = true;
             }
             Ok(Event::Text(e)) => {
-                text_buf.push_str(&e.as_ref());
+                text_buf.push_str(e.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| bad())?;

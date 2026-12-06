@@ -36,7 +36,7 @@ async fn check(c: &reqwest::Client, url: &str, expect: &HashMap<usize, Option<us
             None => assert_eq!(res.status(), StatusCode::NOT_FOUND, "k{} is deleted ({})", k, when),
             Some(ver) => {
                 assert_eq!(res.status(), StatusCode::OK, "k{} ({})", k, when);
-                assert!(&res.bytes().await.unwrap()[..] == &body(k, ver)[..], "k{} version {} ({})", k, ver, when);
+                assert!(res.bytes().await.unwrap()[..] == body(k, ver)[..], "k{} version {} ({})", k, ver, when);
             }
         }
     }
@@ -203,10 +203,10 @@ async fn a_put_during_the_copy_of_its_key_wins() {
 
     state.payload_cache.clear();
     let got = c.get(format!("{}/cs-bkt/k0", url)).send().await.unwrap().bytes().await.unwrap();
-    assert!(&got[..] == &body(0, 7)[..], "live: the PUT's version, not the compacted copy");
+    assert!(got[..] == body(0, 7)[..], "live: the PUT's version, not the compacted copy");
     handle.shutdown();
     drop(state);
     let (_s, url, _h) = start(&dir, 64 * 1024).await;
     let got = c.get(format!("{}/cs-bkt/k0", url)).send().await.unwrap().bytes().await.unwrap();
-    assert!(&got[..] == &body(0, 7)[..], "after the restart: the PUT's version");
+    assert!(got[..] == body(0, 7)[..], "after the restart: the PUT's version");
 }

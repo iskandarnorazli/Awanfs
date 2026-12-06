@@ -31,6 +31,7 @@ fn xml_error(status: StatusCode, code: &str, msg: &str, resource: &str) -> Respo
         .or_500()
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn resolve_target(
     state: &S3ServiceState,
     b_id: u32,
@@ -222,13 +223,10 @@ pub async fn get_bucket_tagging(
         Some(p) => {
             let mut tag_set = match p.parsed.as_ref().and_then(|a| a.downcast_ref::<TagSet>()) {
                 Some(ts) => ts.clone(),
-                None => match std::str::from_utf8(&p.raw)
+                None => std::str::from_utf8(&p.raw)
                     .ok()
                     .and_then(|s| parse_tagging_xml(s, Scope::Bucket).ok())
-                {
-                    Some(ts) => ts,
-                    None => TagSet::default(),
-                },
+                    .unwrap_or_default(),
             };
             tag_set.tags.sort_by(|a, b| a.key.cmp(&b.key));
             let xml = tagging_xml(&tag_set);
@@ -374,6 +372,7 @@ async fn update_object_tags(
     }
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub(crate) fn parse_tagging_header_from(
     headers: &hyper::HeaderMap,
     key: &str,

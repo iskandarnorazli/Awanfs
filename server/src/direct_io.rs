@@ -25,7 +25,7 @@ impl AlignedBuffer {
         let len = if min_capacity == 0 {
             SECTOR_SIZE
         } else {
-            ((min_capacity + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE
+            min_capacity.div_ceil(SECTOR_SIZE) * SECTOR_SIZE
         };
 
         let layout = Layout::from_size_align(len, SECTOR_SIZE)
@@ -141,7 +141,7 @@ impl AlignedFile {
     /// Opens or creates a file for reading and writing through the page cache, never with
     /// direct I/O: for small unaligned writes such as a volume's journal.
     pub fn open_buffered(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).create(true).open(path)?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         Ok(Self { file, direct_io_active: false })
     }
 
@@ -292,7 +292,7 @@ impl AlignedFile {
     /// `io::ErrorKind::Unsupported` outside Linux or `InvalidInput` on unaligned arguments.
     pub fn clone_range_from(&self, src: &AlignedFile, src_offset: u64, len: u64, dest_offset: u64) -> io::Result<()> {
         let align = SECTOR_SIZE as u64;
-        if src_offset % align != 0 || dest_offset % align != 0 || len % align != 0 {
+        if !src_offset.is_multiple_of(align) || !dest_offset.is_multiple_of(align) || !len.is_multiple_of(align) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "FICLONERANGE requires 4096-byte aligned offset and length",
@@ -428,8 +428,11 @@ mod tests {
             assert_eq!(buf.len(), expected_len);
             assert!(!buf.is_empty());
             assert_eq!((buf.as_ptr() as usize) % SECTOR_SIZE, 0);
-            assert_eq!(buf.as_ptr(), (&*buf).as_ptr());
-            assert_eq!(buf.as_mut_ptr(), (&mut *buf).as_mut_ptr());
+            let slice: &[u8] = &buf;
+            assert_eq!(buf.as_ptr(), slice.as_ptr());
+            let ptr = buf.as_mut_ptr();
+            let slice_mut: &mut [u8] = &mut buf;
+            assert_eq!(ptr, slice_mut.as_mut_ptr());
 
             let len = buf.len();
             if len <= 8192 {

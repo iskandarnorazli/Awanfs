@@ -172,6 +172,7 @@ pub async fn list_multipart_uploads(
         .or_500())
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 pub async fn create_multipart_upload(
     state: Arc<S3ServiceState>,
     b_id: u32,
@@ -841,6 +842,7 @@ pub async fn upload_part(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 pub async fn complete_multipart_upload(
     state: Arc<S3ServiceState>,
     b_id: u32,
@@ -1267,6 +1269,7 @@ pub async fn abort_multipart_upload(
     }
 }
 
+#[allow(clippy::result_unit_err)] // Public parser signature asserted with Err(()) by existing tests and fuzzers
 pub fn parse_copy_source_range(raw: &str) -> Result<(u64, u64), ()> {
     let rest = raw.trim().strip_prefix("bytes=").ok_or(())?;
     if rest.contains(',') {

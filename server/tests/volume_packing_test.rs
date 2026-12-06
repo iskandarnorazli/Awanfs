@@ -126,7 +126,7 @@ fn test_crash_recovery_torn_needle_truncation() {
     // All 1,000 objects must read back bit-identically
     for (key, payload, loc) in &written_keys {
         let data = restarted_mgr.read_needle(loc.volume_id, loc.offset, loc.payload_crc32c)
-            .expect(&format!("read recovered key {}", key));
+            .unwrap_or_else(|_| panic!("read recovered key {}", key));
         assert_eq!(&data, payload);
     }
 
@@ -187,10 +187,10 @@ async fn test_s3_reactor_persists_needles_and_recovers_after_cache_eviction() {
     let client = reqwest::Client::new();
 
     // 1. Create bucket and PUT object
-    client.put(&format!("{}/vol-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/vol-bucket", base_url)).send().await.unwrap();
     let payload = b"Persistent 4096B-aligned WORM Needle payload via S3 PUT!";
     let put_res = client
-        .put(&format!("{}/vol-bucket/needle-obj.bin", base_url))
+        .put(format!("{}/vol-bucket/needle-obj.bin", base_url))
         .body(payload.to_vec())
         .send()
         .await
@@ -201,13 +201,13 @@ async fn test_s3_reactor_persists_needles_and_recovers_after_cache_eviction() {
     let vol_file = dir.join("volume_0001.dat");
     assert!(vol_file.exists(), "volume_0001.dat must exist on disk");
     let file_len = fs::metadata(&vol_file).unwrap().len();
-    assert!(file_len >= 8192 && file_len % SECTOR_SIZE as u64 == 0);
+    assert!(file_len >= 8192 && file_len.is_multiple_of(SECTOR_SIZE as u64));
 
     // 3. Evict in-memory payload_cache to force GET to read and CRC32C-verify from disk needle
     state.payload_cache.clear();
 
     let get_res = client
-        .get(&format!("{}/vol-bucket/needle-obj.bin", base_url))
+        .get(format!("{}/vol-bucket/needle-obj.bin", base_url))
         .send()
         .await
         .unwrap();

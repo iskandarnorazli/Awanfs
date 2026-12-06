@@ -25,7 +25,7 @@ fn free_port() -> u16 {
 
 async fn start(dir: &Path) -> (Child, String) {
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
         .args(["--port", &port.to_string(), "--data-dir", dir.to_str().unwrap(), "--allow-anonymous"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -40,6 +40,8 @@ async fn start(dir: &Path) -> (Child, String) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let _ = child.kill();
+    let _ = child.wait();
     panic!("awanfs did not start on port {}", port);
 }
 
@@ -73,7 +75,7 @@ async fn objects_survive_a_killed_server_process() {
         assert_eq!(res.headers().get(ETAG).unwrap().to_str().unwrap(), etag, "ETag of {}", key);
         let body = res.bytes().await.unwrap();
         assert_eq!(body.len(), data.len(), "length of {}", key);
-        assert!(&body[..] == &data[..], "bytes of {}", key);
+        assert!(body[..] == data[..], "bytes of {}", key);
     }
     child.kill().ok();
     child.wait().ok();

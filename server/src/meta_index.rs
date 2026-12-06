@@ -564,6 +564,7 @@ impl StorageEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
     pub fn put_object(
         &mut self,
         bucket_id: u32,
@@ -579,6 +580,7 @@ impl StorageEngine {
         self.put_object_with_hash_at(bucket_id, key, key_hash, vol_offset, size, etag_hi, etag_lo, part_count, flags, wall_clock_ms())
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
     pub fn put_object_at(
         &mut self,
         bucket_id: u32,
@@ -595,6 +597,7 @@ impl StorageEngine {
         self.put_object_with_hash_at(bucket_id, key, key_hash, vol_offset, size, etag_hi, etag_lo, part_count, flags, created_at_ms)
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
     pub fn put_object_with_hash(
         &mut self,
         bucket_id: u32,
@@ -610,6 +613,7 @@ impl StorageEngine {
         self.put_object_with_hash_at(bucket_id, key, key_hash, vol_offset, size, etag_hi, etag_lo, part_count, flags, wall_clock_ms())
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
     pub fn put_object_with_hash_at(
         &mut self,
         bucket_id: u32,

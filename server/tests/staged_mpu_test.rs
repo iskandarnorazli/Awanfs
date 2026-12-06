@@ -28,11 +28,11 @@ async fn test_16_parallel_workers_staged_multipart_upload() {
     // 1. Create Bucket
     let bucket = "mpu-parallel-bucket";
     let key = "1gb-staged-object.bin";
-    client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
 
     // 2. Initiate Multipart Upload
     let init_res = client
-        .post(&format!("{}/{}/{}?uploads", base_url, bucket, key))
+        .post(format!("{}/{}/{}?uploads", base_url, bucket, key))
         .send()
         .await
         .unwrap();
@@ -66,7 +66,7 @@ async fn test_16_parallel_workers_staged_multipart_upload() {
 
         tasks.push(tokio::spawn(async move {
             let res = client_c
-                .put(&format!(
+                .put(format!(
                     "{}/{}/{}?partNumber={}&uploadId={}",
                     base_c, bucket, key, part_num, upload_id_c
                 ))
@@ -112,7 +112,7 @@ async fn test_16_parallel_workers_staged_multipart_upload() {
     complete_xml.push_str("</CompleteMultipartUpload>");
 
     let comp_res = client
-        .post(&format!("{}/{}/{}?uploadId={}", base_url, bucket, key, upload_id))
+        .post(format!("{}/{}/{}?uploadId={}", base_url, bucket, key, upload_id))
         .body(complete_xml)
         .send()
         .await
@@ -121,7 +121,7 @@ async fn test_16_parallel_workers_staged_multipart_upload() {
 
     // 5. Verify bit-identical GET
     let get_res = client
-        .get(&format!("{}/{}/{}", base_url, bucket, key))
+        .get(format!("{}/{}/{}", base_url, bucket, key))
         .send()
         .await
         .unwrap();
@@ -154,10 +154,10 @@ async fn test_negative_control_abort_cleans_staged_parts() {
 
     let bucket = "mpu-abort-bucket";
     let key = "aborted-obj.bin";
-    client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
 
     let init_res = client
-        .post(&format!("{}/{}/{}?uploads", base_url, bucket, key))
+        .post(format!("{}/{}/{}?uploads", base_url, bucket, key))
         .send()
         .await
         .unwrap();
@@ -177,7 +177,7 @@ async fn test_negative_control_abort_cleans_staged_parts() {
     // Upload 2 parts
     for part_num in 1..=2 {
         let res = client
-            .put(&format!(
+            .put(format!(
                 "{}/{}/{}?partNumber={}&uploadId={}",
                 base_url, bucket, key, part_num, upload_id
             ))
@@ -194,7 +194,7 @@ async fn test_negative_control_abort_cleans_staged_parts() {
 
     // Abort Multipart Upload
     let abort_res = client
-        .delete(&format!("{}/{}/{}?uploadId={}", base_url, bucket, key, upload_id))
+        .delete(format!("{}/{}/{}?uploadId={}", base_url, bucket, key, upload_id))
         .send()
         .await
         .unwrap();

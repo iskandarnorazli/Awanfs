@@ -529,7 +529,7 @@ async fn sse_kms_plaintext_and_keys_never_on_disk_tampered_context_or_missing_ke
         found_dat = true;
         let raw = std::fs::read(p).unwrap();
         assert!(!raw.windows(secret.len()).any(|w| w == secret));
-        assert!(!raw.windows(32).any(|w| w == &[0x31u8; 32]));
+        assert!(!raw.windows(32).any(|w| w == [0x31u8; 32]));
     }
     assert!(found_dat);
 
