@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- End-to-end live install DX smoke verification across `crates.io`, GitHub Releases (`install.sh`, `install.ps1`, `.deb`, `.rpm`), and GHCR container image (`scripts/verify_live_install.py`, `scripts/test_verify_live_install.py`, `.github/workflows/verify-live-install.yml`) (#730).
 - Multi-store single-node S3 benchmark harness (`benchmarks/multistore_bench.py`, `.github/workflows/bench-multistore.yml`) comparing AwanFS, MinIO, RustFS, Garage, SeaweedFS, HS5, and VersityGW at their defaults across 4 KiB to 1 GiB PUT and GET workloads, concurrencies, and core counts with Markdown and structured JSON export (#727).
 - Native Windows service mode (`awanfs service install|uninstall|start|stop|status`): registers `awanfs` as `NT SERVICE\awanfs` with boot auto-start, crash restart recovery, directory/file ACLs, graceful SCM stop/shutdown handling, file logging under `%ProgramData%\awanfs\logs\awanfs-service.log`, and Windows Event Log reporting (#664).
 - Developer-experience benchmark (`benchmarks/dx_first_object.py`, `.github/workflows/bench-dx.yml`) measuring time to first 1 KiB object and errors before success across install paths for AwanFS, Garage, RustFS, and SeaweedFS (#673).
