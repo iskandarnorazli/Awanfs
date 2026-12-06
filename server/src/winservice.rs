@@ -101,7 +101,6 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_MAX_CONNECTIONS",
     "AWANFS_PER_BUCKET_METRICS",
     "AWANFS_DEFAULT_BUCKET_OWNERSHIP",
-    "AWANFS_SERVICE_LOG_DIR",
 ];
 
 static SERVICE_ARGS: OnceLock<Vec<String>> = OnceLock::new();
@@ -159,11 +158,6 @@ fn print_service_help_to_stderr() {
 }
 
 fn service_log_dir() -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("AWANFS_SERVICE_LOG_DIR") {
-        if !override_dir.is_empty() {
-            return PathBuf::from(override_dir);
-        }
-    }
     let program_data = std::env::var_os("ProgramData")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

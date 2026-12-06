@@ -167,12 +167,16 @@ jobs:
             & $exe service uninstall
             if ($LASTEXITCODE -ne 0) { throw "awanfs service uninstall failed with exit code $LASTEXITCODE" }
             & sc.exe query awanfs 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { throw "Service still exists in SCM after uninstall" }
+            $queryExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($queryExit -eq 0) { throw "Service still exists in SCM after uninstall" }
             if (-not (Test-Path $dataDir)) { throw "Data directory $dataDir was deleted by uninstall" }
             $volFiles = Get-ChildItem -Path $dataDir -Filter "volume_*"
             if (-not $volFiles) { throw "Expected volume files to remain in $dataDir after uninstall" }
           } finally {
-            & $exe service uninstall 2>$null | Out-Null
+            if (Get-Service -Name awanfs -ErrorAction SilentlyContinue) {
+              & $exe service uninstall 2>$null | Out-Null
+            }
             Remove-Item -Path $dataDir -Recurse -Force -ErrorAction SilentlyContinue
           }
       - name: Run Rust ignored SCM lifecycle test
