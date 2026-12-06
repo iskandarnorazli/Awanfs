@@ -666,6 +666,14 @@ pub struct S3ServiceState {
     pub data_dir: Option<PathBuf>,
     pub total_volume_bytes: Arc<AtomicU64>,
     pub tombstone_bytes: Arc<AtomicU64>,
+    /// `--reclaim-within` in ns; 0 = off (#361).
+    pub reclaim_within_ns: Arc<AtomicU64>,
+    /// When the oldest dead byte not yet compacted away became dead (clock ns); 0 = none.
+    pub reclaim_dirty_since_ns: Arc<AtomicU64>,
+    /// Dead bytes counted since the last reclaim (deletions, overwrites, the boot scan).
+    pub reclaim_pending_bytes: Arc<AtomicU64>,
+    /// Whether the volumes were scanned for dead bytes after this start (#361).
+    reclaim_booted: Arc<std::sync::atomic::AtomicBool>,
     /// Bytes per second compaction may copy; 0 = no limit (#28). The binary sets 50 MB/s.
     pub compaction_rate: Arc<AtomicU64>,
     pub active_volume_id: Arc<AtomicU32>,
@@ -1035,6 +1043,10 @@ impl S3ServiceState {
             data_dir: None,
             total_volume_bytes: Arc::new(AtomicU64::new(initial_bytes)),
             tombstone_bytes: Arc::new(AtomicU64::new(0)),
+            reclaim_within_ns: Arc::new(AtomicU64::new(0)),
+            reclaim_dirty_since_ns: Arc::new(AtomicU64::new(0)),
+            reclaim_pending_bytes: Arc::new(AtomicU64::new(0)),
+            reclaim_booted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             compaction_rate: Arc::new(AtomicU64::new(0)),
             active_volume_id: Arc::new(AtomicU32::new(1)),
             engine: Arc::new(RwLock::new(AwanStorageEngine::new(100_000, 4_194_304, 65536))),
@@ -1556,6 +1568,10 @@ impl S3ServiceState {
             data_dir: Some(dir.to_path_buf()),
             total_volume_bytes: Arc::new(AtomicU64::new(initial_bytes)),
             tombstone_bytes: Arc::new(AtomicU64::new(0)),
+            reclaim_within_ns: Arc::new(AtomicU64::new(0)),
+            reclaim_dirty_since_ns: Arc::new(AtomicU64::new(0)),
+            reclaim_pending_bytes: Arc::new(AtomicU64::new(0)),
+            reclaim_booted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             compaction_rate: Arc::new(AtomicU64::new(0)),
             active_volume_id: Arc::new(AtomicU32::new(active_id)),
             engine: Arc::new(RwLock::new(engine)),
@@ -1806,7 +1822,7 @@ impl S3ServiceState {
         let (tomb_g, late) = match self.write_to_active_at(b_id, key, &[], AWAN_FLAG_TOMBSTONE, 0, 0, Some(tomb_ts)) {
             Ok((vm, loc, g)) => {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
-                self.tombstone_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                self.add_dead_bytes(loc.total_len);
                 let l = self
                     .make_durable(&vm, loc.seq)
                     .await
@@ -1816,7 +1832,7 @@ impl S3ServiceState {
             }
             Err(VolumeError::AfterRecord { loc, cause, .. }) => {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
-                self.tombstone_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                self.add_dead_bytes(loc.total_len);
                 (
                     global_offset(loc.volume_id, loc.offset),
                     Some(format!("could not record the delete: {}", cause)),
@@ -1875,7 +1891,7 @@ impl S3ServiceState {
             if off > 0 {
                 self.payload_cache.remove(b_id, off);
                 let dead_bytes = self.needle_total_len(off, old_flags, key.len(), sz);
-                self.tombstone_bytes.fetch_add(dead_bytes, Ordering::Relaxed);
+                self.add_dead_bytes(dead_bytes);
             }
         }
         match late {
@@ -1905,7 +1921,7 @@ impl S3ServiceState {
         let late = match self.write_to_active(b_id, key, &id.to_le_bytes(), flags, 0, 0) {
             Ok((vm, loc, _)) => {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
-                self.tombstone_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                self.add_dead_bytes(loc.total_len);
                 self.make_durable(&vm, loc.seq)
                     .await
                     .err()
@@ -1913,7 +1929,7 @@ impl S3ServiceState {
             }
             Err(VolumeError::AfterRecord { loc, cause, .. }) => {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
-                self.tombstone_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                self.add_dead_bytes(loc.total_len);
                 Some(format!("could not record the delete: {}", cause))
             }
             Err(e) => return Err(DeleteError::Internal(format!("could not record the delete: {:?}", e))),
@@ -2158,7 +2174,7 @@ impl S3ServiceState {
             if v.vol_offset > 0 {
                 self.payload_cache.remove(b_id, v.vol_offset);
                 let dead_bytes = self.needle_total_len(v.vol_offset, v.flags, key.len(), v.size);
-                self.tombstone_bytes.fetch_add(dead_bytes, Ordering::Relaxed);
+                self.add_dead_bytes(dead_bytes);
             }
         }
         if let crate::versions::Event::Remove(id) = ev {
@@ -2542,6 +2558,9 @@ impl S3ServiceState {
         if self.data_dir.is_none() {
             return Ok(None);
         }
+        if let Some(r) = self.reclaim_once().await? {
+            return Ok(Some(r));
+        }
         let active = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
         let oldest = match self.volumes.read().keys().next().copied() {
             Some(id) => id,
@@ -2555,6 +2574,103 @@ impl S3ServiceState {
             return Ok(None);
         }
         Ok(Some(self.perform_online_compaction().await?))
+    }
+
+    /// Counts `bytes` as dead (a deleted or overwritten needle, a tombstone) and, with
+    /// `--reclaim-within`, starts the reclaim clock if it is not running (#361).
+    fn add_dead_bytes(&self, bytes: u64) {
+        self.tombstone_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.reclaim_pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if self.reclaim_within_ns.load(Ordering::Relaxed) != 0 {
+            let now = self.clock.now_ns().max(1);
+            let _ = self.reclaim_dirty_since_ns.compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    /// `--reclaim-within` (#361): no dead byte stays in a volume file longer than `within`
+    /// plus one auto-compaction pass. Zero turns it off.
+    pub fn set_reclaim_within(&self, within: std::time::Duration) {
+        self.reclaim_within_ns.store(within.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    }
+
+    /// Seconds since the oldest dead byte not yet reclaimed became dead; 0 when none.
+    pub fn oldest_pending_reclaim_seconds(&self) -> u64 {
+        match self.reclaim_dirty_since_ns.load(Ordering::Relaxed) {
+            0 => 0,
+            since => self.clock.now_ns().saturating_sub(since) / 1_000_000_000,
+        }
+    }
+
+    /// One reclaim step (#361). When the oldest unreclaimed dead byte is older than
+    /// `--reclaim-within`, compacts the oldest volumes, in order, up to the youngest one that
+    /// holds a dead needle (a tombstone may only be dropped from the oldest volume, so a
+    /// younger volume is never compacted alone). After a start, the age of dead bytes is not
+    /// known (no stored bytes record it): any dead byte found by the first scan counts as due.
+    /// `Ok(None)` when nothing was due; a report with `busy` when a write in flight held a
+    /// volume back (the dead bytes stay due for the next pass).
+    pub async fn reclaim_once(&self) -> Result<Option<CompactionReport>, VolumeError> {
+        let within = self.reclaim_within_ns.load(Ordering::Relaxed);
+        if within == 0 || self.data_dir.is_none() {
+            return Ok(None);
+        }
+        if !self.reclaim_booted.swap(true, Ordering::AcqRel) {
+            let mut dead_total = 0;
+            for id in self.volume_ids() {
+                dead_total += self.volume_usage(id)?.0;
+            }
+            if dead_total > 0 {
+                self.reclaim_pending_bytes.store(dead_total, Ordering::Relaxed);
+                self.reclaim_dirty_since_ns.store(1, Ordering::Release);
+            }
+        }
+        let since = self.reclaim_dirty_since_ns.load(Ordering::Acquire);
+        if since == 0 || self.clock.now_ns().saturating_sub(since) < within {
+            return Ok(None);
+        }
+        // Take the due set: deletions from here on start a new clock.
+        self.reclaim_dirty_since_ns.store(0, Ordering::Release);
+        let pending = self.reclaim_pending_bytes.swap(0, Ordering::AcqRel);
+        let keep_due = || {
+            let _ = self.reclaim_dirty_since_ns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(if cur == 0 { since } else { cur.min(since) }));
+            self.reclaim_pending_bytes.fetch_add(pending, Ordering::Relaxed);
+        };
+        let mut youngest_dirty = None;
+        for id in self.volume_ids() {
+            match self.volume_usage(id) {
+                Ok((dead, _)) if dead > 0 => youngest_dirty = Some(id),
+                Ok(_) => {}
+                Err(e) => {
+                    keep_due();
+                    return Err(e);
+                }
+            }
+        }
+        let Some(last) = youngest_dirty else { return Ok(None) };
+        let mut total = CompactionReport::default();
+        loop {
+            let Some(oldest) = self.volume_ids().first().copied() else { break };
+            if oldest > last {
+                break;
+            }
+            let r = match self.perform_online_compaction().await {
+                Ok(r) => r,
+                Err(e) => {
+                    keep_due();
+                    return Err(e);
+                }
+            };
+            total.live_needles_copied += r.live_needles_copied;
+            total.live_needles_cloned += r.live_needles_cloned;
+            total.dead_needles_reclaimed += r.dead_needles_reclaimed;
+            total.bytes_copied += r.bytes_copied;
+            total.volume_removed |= r.volume_removed;
+            if r.busy || self.volume_ids().first().copied() == Some(oldest) {
+                total.busy = true;
+                keep_due();
+                break;
+            }
+        }
+        Ok(Some(total))
     }
 
     /// Runs `auto_compact_once` every `every` while the state is alive. The binary starts this
@@ -2741,6 +2857,7 @@ impl S3ServiceState {
                     report.new_locations.insert(key, loc);
                     drop(_guard);
                     tokio::task::yield_now().await;
+                    report.bytes_copied += copied;
                     throttle.spend(copied).await;
                     continue;
                 }
@@ -2782,6 +2899,7 @@ impl S3ServiceState {
                 // Cloned needles pay metadata cost only; read+write fallback paces full payload bytes.
                 tokio::task::yield_now().await;
                 let paced = if cloned { crate::direct_io::SECTOR_SIZE as u64 } else { size };
+                report.bytes_copied += paced;
                 throttle.spend(paced).await;
             }
 
@@ -3454,7 +3572,7 @@ impl S3ServiceState {
         };
         self.streams.note_append(b_id, key, g);
         self.total_volume_bytes.fetch_add(from.total_len, Ordering::Relaxed);
-        self.tombstone_bytes.fetch_add(from.total_len, Ordering::Relaxed);
+        self.add_dead_bytes(from.total_len);
         self.stream_relocations.fetch_add(1, Ordering::SeqCst);
         match late {
             Some(e) => Err(e),
@@ -3617,7 +3735,7 @@ impl S3ServiceState {
             }
         }
         if bytes > 0 {
-            self.tombstone_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.add_dead_bytes(bytes);
         }
     }
 
@@ -3664,7 +3782,7 @@ impl S3ServiceState {
             if prev_off > 0 && prev_off != new_offset {
                 self.payload_cache.remove(b_id, prev_off);
                 let dead_bytes = self.needle_total_len(prev_off, old_flags, key.len(), prev_sz);
-                self.tombstone_bytes.fetch_add(dead_bytes, Ordering::Relaxed);
+                self.add_dead_bytes(dead_bytes);
             }
         }
     }
@@ -5018,23 +5136,44 @@ impl S3ServiceState {
     }
 }
 
+/// One endpoint under `/_awanfs/` (#661).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminRoute {
+    Live,
+    Ready,
+    Metrics,
+    Scrub,
+}
+
+/// Every endpoint under `/_awanfs/`: the router serves exactly these, and
+/// `docs/admin-openapi.yaml` is checked against this table (#661).
+pub const ADMIN_ROUTES: &[(&str, AdminRoute)] = &[
+    ("/_awanfs/health/live", AdminRoute::Live),
+    ("/_awanfs/health/ready", AdminRoute::Ready),
+    ("/_awanfs/metrics", AdminRoute::Metrics),
+    ("/_awanfs/scrub", AdminRoute::Scrub),
+];
+
 /// `/_awanfs/health/live` and `/_awanfs/health/ready`, answered without authentication.
 fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Response<ResponseBody> {
     if method != Method::GET && method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD");
     }
-    match path {
-        "/_awanfs/health/live" => with_profile(plain(StatusCode::OK, "live")),
-        "/_awanfs/health/ready" => with_profile(match state.readiness() {
+    let Some(&(_, route)) = ADMIN_ROUTES.iter().find(|(p, _)| *p == path) else {
+        return plain(StatusCode::NOT_FOUND, "no such endpoint");
+    };
+    match route {
+        AdminRoute::Live => with_profile(plain(StatusCode::OK, "live")),
+        AdminRoute::Ready => with_profile(match state.readiness() {
             None => plain(StatusCode::OK, "ready"),
             Some(reason) => plain(StatusCode::SERVICE_UNAVAILABLE, &format!("not ready: {}", reason)),
         }),
-        "/_awanfs/metrics" => Response::builder()
+        AdminRoute::Metrics => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
             .body(full_body(Bytes::from(render_metrics(state))))
             .unwrap(),
-        "/_awanfs/scrub" => {
+        AdminRoute::Scrub => {
             let body = serde_json::to_string_pretty(&state.scrub.report()).unwrap_or_else(|_| "{}".to_string());
             Response::builder()
                 .status(StatusCode::OK)
@@ -5042,7 +5181,6 @@ fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Respon
                 .body(full_body(Bytes::from(body)))
                 .unwrap()
         }
-        _ => plain(StatusCode::NOT_FOUND, "no such endpoint"),
     }
 }
 
@@ -5050,6 +5188,7 @@ fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Respon
 pub fn render_metrics(state: &S3ServiceState) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(8192);
+    out.push_str(&crate::build_info::metric());
     let _ = writeln!(out, "# HELP awanfs_profile The startup profile (#358).\n# TYPE awanfs_profile gauge\nawanfs_profile{{profile=\"{}\"}} 1", crate::profile::active().as_str());
     state.metrics.render(&mut out);
     state.bucket_config_metrics.render(&mut out);
@@ -5132,6 +5271,8 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
         ("awanfs_volume_used_bytes", "gauge", "Bytes written into all open volumes, including dead needles.", used),
         ("awanfs_volume_free_span_bytes", "gauge", "Span left in the active volume before it rolls over.", free),
         ("awanfs_volumes_open", "gauge", "Open volumes.", state.volumes.read().len() as u64),
+        ("awanfs_bytes_pending_reclaim", "gauge", "Dead bytes (deleted, overwritten, tombstones) counted since the last reclaim (#361).", state.reclaim_pending_bytes.load(Ordering::Relaxed)),
+        ("awanfs_oldest_pending_reclaim_seconds", "gauge", "Age of the oldest dead byte not yet reclaimed, with --reclaim-within; 0 when none (#361).", state.oldest_pending_reclaim_seconds()),
         ("awanfs_active_volume_id", "gauge", "Id of the volume new writes go to.", active_id as u64),
         ("awanfs_payload_cache_hits_total", "counter", "Payload cache lookups that hit.", hits),
         ("awanfs_payload_cache_misses_total", "counter", "Payload cache lookups that missed.", misses),
@@ -5238,8 +5379,16 @@ pub async fn handle_s3_request(
     state: Arc<S3ServiceState>,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    if req.uri().path().starts_with(ADMIN_PREFIX) {
-        return Ok(admin_response(&state, req.method(), req.uri().path()));
+    let role = req.extensions().get::<crate::reactor::ConnectionInfo>().map(|c| c.role).unwrap_or_default();
+    let admin_path = req.uri().path().starts_with(ADMIN_PREFIX);
+    match (role, admin_path) {
+        // #631: with --admin-listen the S3 listeners hide the admin endpoints, and the admin
+        // listener serves nothing else.
+        (crate::reactor::ListenerRole::S3Only, true) | (crate::reactor::ListenerRole::AdminOnly, false) => {
+            return Ok(plain(StatusCode::NOT_FOUND, "no such endpoint"));
+        }
+        (_, true) => return Ok(admin_response(&state, req.method(), req.uri().path())),
+        (_, false) => {}
     }
     let started = std::time::Instant::now();
     let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());

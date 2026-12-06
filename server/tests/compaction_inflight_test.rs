@@ -259,3 +259,41 @@ async fn a_delete_marker_written_but_not_yet_recorded_survives_compaction() {
     let listing = c.get(format!("{}/cbkt?versions", url)).send().await.unwrap().text().await.unwrap();
     assert_eq!(markers(listing.clone()), 1, "the delete marker is still there after a restart: {}", listing);
 }
+
+/// #361: the reclaim trigger (`--reclaim-within`) waits for a streamed PUT still writing into
+/// the volume it would compact, exactly as the ratio trigger does.
+#[tokio::test]
+async fn the_reclaim_trigger_waits_for_a_streamed_put_still_writing_into_the_volume() {
+    let dir = temp_dir("reclaim");
+    let c = reqwest::Client::new();
+    let clock = Arc::new(s3_server::clock::ManualClock::new(1_000_000_000_000));
+    let state = Arc::new(S3ServiceState::with_data_dir_and_clock(&dir, Arc::clone(&clock) as _));
+    state.set_volume_span(SPAN);
+    state.set_reclaim_within(Duration::from_secs(60));
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let handle = start_s3_reactor(addr, Arc::clone(&state)).await.unwrap();
+    let url = format!("http://{}", handle.local_addr);
+    assert_eq!(c.put(format!("{}/cbkt", url)).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(c.put(format!("{}/cbkt/gone", url)).body(pattern(1000, 3)).send().await.unwrap().status(), StatusCode::OK);
+    assert!(state.reclaim_once().await.unwrap().is_none());
+    assert_eq!(c.delete(format!("{}/cbkt/gone", url)).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let big = pattern(6 * MIB, 1);
+    let stalled = begin_stalled(&state, &url, "/cbkt/big", &big).await;
+    assert_eq!(c.put(format!("{}/cbkt/small", url)).body(pattern(3 * MIB, 2)).send().await.unwrap().status(), StatusCode::OK);
+    assert!(state.volume_ids().len() >= 2, "{:?}", state.volume_ids());
+
+    clock.advance(61_000_000_000);
+    let report = state.reclaim_once().await.unwrap().expect("due");
+    assert!(report.busy, "a volume with a write in flight is not compacted: {:?}", report);
+    assert!(state.volume_ids().contains(&1), "volume 1 is still there: {:?}", state.volume_ids());
+
+    assert_eq!(stalled.finish().await, 200);
+    let report = state.reclaim_once().await.unwrap().expect("still due after a busy pass");
+    assert!(!report.busy, "{:?}", report);
+    assert!(!state.volume_ids().contains(&1), "{:?}", state.volume_ids());
+    let (status, got) = body_of(&c, &format!("{}/cbkt/big", url)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(got == big, "the acknowledged object survives the reclaim");
+    assert_eq!(c.get(format!("{}/cbkt/gone", url)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    handle.shutdown();
+}

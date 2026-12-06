@@ -29,19 +29,36 @@ jobs:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu,  bin: awanfs }
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-musl, bin: awanfs }
           - { os: macos-latest,   target: aarch64-apple-darwin,      bin: awanfs }
+          # Linux ARM64 (#651): built natively on the ARM64 runner CI tests on, no cross-compiling.
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu,  bin: awanfs }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, bin: awanfs }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Add target
         run: rustup target add ${{ matrix.target }}
       - name: musl tools
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
           key: ${{ matrix.target }}
       - name: Build
+        env:
+          AWANFS_GIT_COMMIT: ${{ github.sha }}
         run: cargo build --locked --release --bin awanfs --target ${{ matrix.target }} --manifest-path server/Cargo.toml
+      - name: Version
+        shell: bash
+        run: |
+          set -euo pipefail
+          "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" --version | tee version.txt
+          grep -q "^awanfs .* (${GITHUB_SHA:0:12}, format .*, ${{ matrix.target }})$" version.txt
+      - name: Static (musl)
+        if: contains(matrix.target, 'musl')
+        run: |
+          set -euo pipefail
+          file "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" | tee file.txt
+          grep -Eq "statically linked|static-pie linked" file.txt
       - name: Install cargo-cyclonedx (pinned)
         run: cargo install cargo-cyclonedx --version 0.5.10 --locked
       - name: Generate and verify CycloneDX SBOM
@@ -66,28 +83,168 @@ jobs:
           bin_name="awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}"
           cp "server/target/${{ matrix.target }}/release/${{ matrix.bin }}" "out/$bin_name"
           (cd out && (sha256sum "$bin_name" 2>/dev/null || shasum -a 256 "$bin_name") > "$bin_name.sha256")
+          (cd out && (sha256sum -c "$bin_name.sha256" 2>/dev/null || shasum -a 256 -c "$bin_name.sha256"))
           mv server/awanfs_bin.cdx.json "out/awanfs-${{ matrix.target }}.cdx.json"
           ls -l out
+      - name: Smoke test
+        # The exact file that will be published: checksum, --version, start, PUT 1 MiB, restart,
+        # GET and compare (#652). A failure here publishes nothing: the release job needs this job.
+        shell: bash
+        run: |
+          set -euo pipefail
+          py=python3; command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1 || py=python
+          "$py" scripts/test_smoke_release_bin.py
+          "$py" scripts/smoke_release_bin.py "out/awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}"
       - name: Attest build provenance
         if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: awanfs-${{ matrix.target }}
           path: out/*
 
+  source:
+    # A source tarball with every Rust dependency vendored, for distribution packagers (#671):
+    # it builds with `cargo build --locked --offline --release --manifest-path server/Cargo.toml`.
+    # Checked here by building it in a container with no network.
+    name: Source tarball (vendored)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Make the tarball
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", open("server/Cargo.toml").read(), re.M).group(1))')
+          name="awanfs-$version-src"
+          echo "name=$name" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/src" out
+          git archive --format=tar --prefix="$name/" HEAD | tar -x -C "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src/$name"
+          echo "${GITHUB_SHA:0:12}" > COMMIT
+          mkdir -p .cargo
+          cargo vendor --locked --manifest-path server/Cargo.toml server/vendor > .cargo/config.toml
+          cat .cargo/config.toml
+          cd "$RUNNER_TEMP/src"
+          tar -czf "$GITHUB_WORKSPACE/out/$name.tar.gz" "$name"
+          cd "$GITHUB_WORKSPACE/out"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          sha256sum -c "$name.tar.gz.sha256"
+          ls -l
+      - name: Build it offline (no network)
+        run: |
+          set -euo pipefail
+          docker run --rm --network none -v "$GITHUB_WORKSPACE/out:/in:ro" rust:1-bookworm bash -euo pipefail -c "
+            cd /tmp && tar -xzf /in/$name.tar.gz && cd $name
+            AWANFS_GIT_COMMIT=\$(cat COMMIT) cargo build --locked --offline --release --manifest-path server/Cargo.toml
+            ./server/target/release/awanfs --version | tee /tmp/version.txt
+            grep -q \"^awanfs .* (\$(cat COMMIT), format \" /tmp/version.txt
+          "
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: awanfs-source
+          path: out/*
+
+  packages:
+    # .deb and .rpm for amd64 and arm64 (#655), from the gnu binaries the build jobs made and
+    # smoke-tested. nFPM config: packaging/nfpm.yaml; build: packaging/build.sh.
+    name: Packages (.deb, .rpm)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: awanfs-*-unknown-linux-gnu
+          path: bins
+          merge-multiple: true
+      - name: nfpm and rpm
+        run: |
+          set -euo pipefail
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.46.3
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -y -q rpm
+      - name: Build the packages
+        run: |
+          set -euo pipefail
+          chmod +x bins/awanfs-x86_64-unknown-linux-gnu bins/awanfs-aarch64-unknown-linux-gnu
+          version=$(bins/awanfs-x86_64-unknown-linux-gnu --version | sed -n 's/^awanfs \([0-9][0-9.]*\).*/\1/p')
+          echo "version from --version: $version"
+          sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-gnu amd64 dist
+          # The arm64 binary does not run here; same commit, same version.
+          sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-gnu arm64 dist "$version"
+          # Release 2 of the same version, with a shipped config that differs: for the upgrade
+          # test only, never published.
+          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-gnu amd64 upgrade
+          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-gnu arm64 upgrade "$version"
+          for f in dist/*.deb; do echo "== dpkg-deb -I $f"; dpkg-deb -I "$f"; done
+          for f in dist/*.rpm; do echo "== rpm -qpi $f"; rpm -qpi "$f"; rpm -qpc "$f"; done
+          (cd dist && sha256sum -c ./*.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: awanfs-packages
+          path: dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-upgrade-test
+          path: upgrade/*
+
+  packages-test:
+    # Each package installs in a clean container, serves a PUT and a GET as the awanfs user, and
+    # keeps an edited config and its data when installed over itself (packaging/test_install.sh).
+    name: Package install (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: packages
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    arch: amd64, image: "debian:12", glob: "awanfs_*_amd64.deb" }
+          - { os: ubuntu-latest,    arch: amd64, image: "fedora:40", glob: "awanfs-*.x86_64.rpm" }
+          - { os: ubuntu-24.04-arm, arch: arm64, image: "debian:12", glob: "awanfs_*_arm64.deb" }
+          - { os: ubuntu-24.04-arm, arch: arm64, image: "fedora:40", glob: "awanfs-*.aarch64.rpm" }
+          # The release job attaches dist/ only; the release-2 packages stay in this test.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: awanfs-packages
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-upgrade-test
+          path: upgrade
+      - name: Install, serve, reinstall, upgrade
+        run: |
+          set -euo pipefail
+          pkg=$(ls dist/${{ matrix.glob }})
+          up=$(ls upgrade/${{ matrix.glob }})
+          sh packaging/test_install.sh "${{ matrix.image }}" "$pkg" "$up"
+
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, source, packages, packages-test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The tag, server/Cargo.toml and the top CHANGELOG.md entry agree (#650)
+        run: python3 scripts/check_release_version.py "$GITHUB_REF_NAME" --notes release-notes.md
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
+          body_path: release-notes.md

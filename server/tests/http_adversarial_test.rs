@@ -1209,8 +1209,10 @@ async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usi
     let mut raw = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
     let mut half_closed = false;
+    let mut aborted_empty = false;
     loop {
-        match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut tmp)).await {
+        let wait = if half_closed { IO_TIMEOUT } else { Duration::from_millis(300) };
+        match tokio::time::timeout(wait, stream.read(&mut tmp)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 raw.extend_from_slice(&tmp[..n]);
@@ -1219,6 +1221,10 @@ async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usi
                 }
             }
             Ok(Err(e)) if is_early_close_write_err(&e) && !raw.is_empty() => break,
+            Ok(Err(e)) if case.allow_protocol_error && is_early_close_write_err(&e) && raw.is_empty() => {
+                aborted_empty = true;
+                break;
+            }
             Ok(Err(e)) => panic!("h2 read error on case {}: {}", idx, e),
             Err(_) => {
                 if !half_closed {
@@ -1232,6 +1238,10 @@ async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usi
     }
 
     assert_no_panics("http2");
+    if aborted_empty {
+        assert_health_live(addr, &format!("h2_aborted_empty:{}", idx)).await;
+        return;
+    }
     assert!(
         !contains_subslice(&raw, SECRET_MARKER),
         "cross-tenant leak detected in HTTP/2 case {}",

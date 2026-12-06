@@ -354,3 +354,31 @@ fn non_utf8_authorization_and_partial_presigned_query_are_rejected() {
         Ok(())
     );
 }
+
+/// #645: botocore sends `Date` as RFC 2822 with a UTC offset (`email.utils.formatdate`, so
+/// `-0000`) and drops `X-Amz-Date`. The SigV4 date reader accepts the UTC spellings.
+#[test]
+fn a_date_header_with_a_utc_offset_is_read_as_utc() {
+    for zone in ["-0000", "+0000", "UT", "UTC", "ut", "GMT"] {
+        let date = format!("Fri, 24 May 2013 00:00:00 {}", zone);
+        let sig = sign_get(SK, DATE_SIGNED, &format!("date:{}", date), "20130524T000000Z");
+        let h = date_get_headers(Some(&date), None, DATE_SIGNED, &sig);
+        assert_eq!(authenticate(&keys(SK), &SigV4KeyCache::new(), "GET", "/bucket/k", "", &h, now()), Ok(()), "{}", zone);
+        // The value as sent is what is signed: the same instant spelled differently does not verify.
+        let other = if zone == "GMT" { "Fri, 24 May 2013 00:00:00 -0000" } else { HTTP_DATE };
+        let h = date_get_headers(Some(other), None, DATE_SIGNED, &sig);
+        assert_eq!(authenticate(&keys(SK), &SigV4KeyCache::new(), "GET", "/bucket/k", "", &h, now()), Err("SignatureDoesNotMatch"), "{}", zone);
+    }
+}
+
+/// #645, owner decision option 1: UTC forms only. Any other offset is not read, so the request is
+/// malformed as before.
+#[test]
+fn a_date_header_with_another_offset_is_still_malformed() {
+    for zone in ["+0800", "-0500", "EST", "+00", "0000"] {
+        let date = format!("Fri, 24 May 2013 00:00:00 {}", zone);
+        let sig = sign_get(SK, DATE_SIGNED, &format!("date:{}", date), "20130524T000000Z");
+        let h = date_get_headers(Some(&date), None, DATE_SIGNED, &sig);
+        assert_eq!(authenticate(&keys(SK), &SigV4KeyCache::new(), "GET", "/bucket/k", "", &h, now()), Err("AuthorizationHeaderMalformed"), "{}", zone);
+    }
+}
