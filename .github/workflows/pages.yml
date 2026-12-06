@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "docs/**"
+      - "site/**"
       - "book.toml"
       - "README.md"
       - "ARCHITECTURE.md"
@@ -15,6 +16,7 @@ on:
     branches: [ "main", "try/*" ]
     paths:
       - "docs/**"
+      - "site/**"
       - "book.toml"
       - "README.md"
       - "ARCHITECTURE.md"
@@ -47,134 +49,17 @@ jobs:
           /tmp/mdbook-bin/mdbook --version
       - name: Build mdBook site
         run: mdbook build
-      - name: Resolve repository links and check internal links
+      - name: Assemble site, polish HTML, resolve repo links, and check all internal links & assets
         run: |
           set -euo pipefail
           python3 scripts/check_doc_links.py README.md docs
-          python3 - <<'PY'
-          import glob, html as html_lib, os, posixpath, re, subprocess, sys
-
-          book = "book"
-          repo_url = "https://github.com/iskandarnorazli/Awanfs"
-
-          tracked_files = set(
-              subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          )
-          tracked_dirs = set()
-          for f in tracked_files:
-              cur = posixpath.dirname(f)
-              while cur:
-                  tracked_dirs.add(cur)
-                  cur = posixpath.dirname(cur)
-
-          book_files = set()
-          for root, _, files in os.walk(book):
-              for f in files:
-                  book_files.add(os.path.relpath(os.path.join(root, f), book).replace("\\", "/"))
-
-          href_attr_re = re.compile(r'href="([^"]+)"')
-          main_re = re.compile(r'(<main>.*?</main>)', re.DOTALL)
-
-          def split_suffix(target):
-              for i, ch in enumerate(target):
-                  if ch in ("#", "?"):
-                      return target[:i], target[i:]
-              return target, ""
-
-          def resolve_repo_url(raw_path, suffix, rel_dir):
-              if raw_path.startswith("../"):
-                  repo_cand = raw_path[3:]
-                  if repo_cand.rstrip("/") in ("README.html", "readme.html"):
-                      return f"index.html{suffix}"
-              elif raw_path.startswith("/Awanfs/"):
-                  repo_cand = raw_path[len("/Awanfs/"):]
-              else:
-                  repo_cand = posixpath.normpath(posixpath.join(rel_dir, raw_path))
-              cand = repo_cand[2:] if repo_cand.startswith("./") else repo_cand
-              cand = cand.rstrip("/")
-              if not cand:
-                  return None
-              if cand in tracked_files:
-                  return f"{repo_url}/blob/main/{cand}{suffix}"
-              if cand.endswith(".html"):
-                  md_cand = cand[:-5] + ".md"
-                  if md_cand in tracked_files:
-                      return f"{repo_url}/blob/main/{md_cand}{suffix}"
-              if cand in tracked_dirs:
-                  return f"{repo_url}/tree/main/{cand}{suffix}"
-              return None
-
-          rewritten = [0]
-          checked = 0
-          broken = []
-          for page in sorted(glob.glob(os.path.join(book, "**", "*.html"), recursive=True)):
-              name = os.path.relpath(page, book).replace("\\", "/")
-              if name == "404.html":
-                  continue
-              rel_dir = posixpath.dirname(name)
-              txt = open(page, encoding="utf-8", errors="replace").read()
-
-              def rewrite_main(match):
-                  block = match.group(1)
-
-                  def repl_href(hm):
-                      target = html_lib.unescape(hm.group(1))
-                      if target.startswith(("http://", "https://", "mailto:", "#")):
-                          return hm.group(0)
-                      raw_path, suffix = split_suffix(target)
-                      if not raw_path:
-                          return hm.group(0)
-                      if not raw_path.startswith("../"):
-                          if raw_path.startswith("/Awanfs/"):
-                              cand = raw_path[len("/Awanfs/"):]
-                          elif raw_path.startswith("/"):
-                              cand = raw_path.lstrip("/")
-                          else:
-                              cand = posixpath.normpath(posixpath.join(rel_dir, raw_path))
-                          if cand in book_files:
-                              return hm.group(0)
-                      new_url = resolve_repo_url(raw_path, suffix, rel_dir)
-                      if new_url:
-                          rewritten[0] += 1
-                          return f'href="{html_lib.escape(new_url, quote=True)}"'
-                      return hm.group(0)
-
-                  return href_attr_re.sub(repl_href, block)
-
-              new_txt = main_re.sub(rewrite_main, txt)
-              if new_txt != txt:
-                  open(page, "w", encoding="utf-8", newline="\n").write(new_txt)
-
-              m = main_re.search(new_txt)
-              body = m.group(1) if m else new_txt
-              for raw_target in href_attr_re.findall(body):
-                  target = html_lib.unescape(raw_target)
-                  if target.startswith(("http://", "https://", "mailto:", "#")):
-                      continue
-                  raw_path, _ = split_suffix(target)
-                  if not raw_path:
-                      continue
-                  checked += 1
-                  if raw_path.startswith("/Awanfs/"):
-                      cand = raw_path[len("/Awanfs/"):]
-                  elif raw_path.startswith("/"):
-                      cand = raw_path.lstrip("/")
-                  else:
-                      cand = posixpath.normpath(posixpath.join(rel_dir, raw_path))
-                  if cand not in book_files:
-                      broken.append((name, target, cand))
-
-          print(f"Rewrote {rewritten[0]} repository hrefs; checked {checked} internal HTML links across book/: {len(broken)} broken internal links")
-          for item in broken:
-              print(f"BROKEN: {item[0]} -> {item[1]} (resolved: {item[2]})")
-          sys.exit(1 if broken else 0)
-          PY
+          python3 scripts/build_site.py
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
         if: github.ref == 'refs/heads/main'
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.ref == 'refs/heads/main'
         with:
-          path: book
+          path: site-dist
 
   deploy:
     name: Deploy GitHub Pages
