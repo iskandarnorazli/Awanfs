@@ -2,7 +2,7 @@
   <a href="https://iskandarnorazli.github.io/Awanfs/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-      <img src="docs/assets/banner-light.svg" alt="AwanFS — Pure-Rust S3-Compatible Object Storage Daemon" width="100%">
+      <img src="docs/assets/banner-light.svg" alt="AwanFS - Pure-Rust S3-Compatible Object Storage Daemon" width="100%">
     </picture>
   </a>
 </p>
@@ -15,20 +15,35 @@
   <a href="https://github.com/iskandarnorazli/Awanfs/actions/workflows/ci.yml"><img src="https://github.com/iskandarnorazli/Awanfs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://iskandarnorazli.github.io/Awanfs/"><img src="https://img.shields.io/badge/Website-AwanFS_Docs-0ea5e9?style=flat" alt="Website & Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-6366f1?style=flat" alt="Apache-2.0"></a>
-  <a href="tests/s3tests/passing.txt"><img src="https://img.shields.io/badge/Ceph_s3--tests-683_passing-10b981?style=flat" alt="683 Ceph s3-tests"></a>
+  <a href="tests/s3tests/passing.txt"><img src="https://img.shields.io/badge/Ceph_s3--tests-688_passing-10b981?style=flat" alt="688 Ceph s3-tests"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-Hardened_%26_Sandboxed-f97316?style=flat" alt="Security"></a>
 </p>
 
 <p align="center">
   <a href="https://iskandarnorazli.github.io/Awanfs/">Website</a> ·
+  <a href="https://iskandarnorazli.github.io/Awanfs/docs/">Docs Book</a> ·
   <a href="docs/quickstart.md">Quickstart</a> ·
-  <a href="docs/benchmarks.md">Benchmarks</a> ·
   <a href="docs/s3-compatibility.md">S3 Compatibility</a> ·
-  <a href="ARCHITECTURE.md">Architecture</a> ·
-  <a href="docs/operations.md">Operations</a>
+  <a href="docs/client-compatibility.md">Client Matrix</a> ·
+  <a href="docs/migrate-from-minio.md">Migrate from MinIO</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
+  <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
 ---
+
+## Single-Node Maturity & Compatibility
+
+AwanFS targets **single-node S3 deployments** (Phases 1-3 storage and operations core, plus Phase 5 packaging and DX). Multi-node clustering, replication, and erasure coding are planned for **Phase 4** ([`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md), `#52`).
+
+| Area | Status Today | Details |
+| :--- | :--- | :--- |
+| **Storage & Durability** | Single-node core implemented | 4096-byte sector-aligned format-3 WORM needle volumes (`32 GiB` rollover, auto-compaction, `--reclaim-within`, scrub), 64-byte columnar `ObjectMeta` index with leveled spill segments, and `--durability group\|fast\|strict` (`group` default, syncing every PUT before HTTP 200). |
+| **S3 API Conformance** | `688` Ceph `s3-tests` passing on PRs | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) tracks 51 features from `features.toml` (`29` supported, `9` partial, `4` not supported, `9` out of scope); [`tests/s3tests/passing.txt`](tests/s3tests/passing.txt), [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md), [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md). `PutBucketLogging` / `GetBucketLogging` stores and checks configuration without delivering access-log objects yet. |
+| **Clients & SDKs** | `109 / 110` matrix tasks passing | [`docs/client-compatibility.md`](docs/client-compatibility.md) verifies 10 clients/SDKs (`aws-cli`, `boto3`, `rclone`, `s3cmd`, `mc`, Go, JS, Java, .NET, Rust; `s3cmd` presigned SigV2 out of scope) plus MinIO Mint (`522 / 656` passing); [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) covers 9 data/backup adapters (`9 / 9`). |
+| **Security & Operations** | Hardened single-node runtime | SigV4 header/query/`aws-chunked` auth, TOML IAM policies (`--config`, `#53`), TLS/mTLS, SSE-S3/KMS/C, Linux `--sandbox` (Landlock + seccomp), Distroless UID `10001` container, native Windows Service, Prometheus/Grafana, and OTLP traces. |
+| **Migration** | CI-verified over S3 API | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md) and [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) (Garage, SeaweedFS, RustFS). |
+| **Clustering (Phase 4)** | Planned (`#52`) | Cross-node replication and multi-drive erasure coding are not implemented yet. |
 
 ## Measured Benchmarks
 
@@ -50,7 +65,7 @@ Both AwanFS (`group` durability, default) and MinIO sync every PUT before return
 
 - **ARM edge footprint (`128 MiB` and `256 MiB` budgets):** `4 KiB` PUT/GET at 64 connections measured `52.1` to `53.8 MiB` peak RSS (`10,070` to `10,609` PUT ops/s, `14,079` to `14,109` GET ops/s) in [`measurements/2026-11-27-edge-footprint.md`](measurements/2026-11-27-edge-footprint.md) (run `45902220481`).
 - **4-CPU Linux ratio to MinIO (both syncing every PUT):** `1.08x` to `3.15x` throughput across 64 KiB and 1 MiB workloads in [`measurements/ratio_2026-11-13.md`](measurements/ratio_2026-11-13.md) (run `43400978818`).
-- **16-core laptop Cold GET (`warm page cache`, 3-run spread):** measured on `LAPTOP-6RBIQUM5` (31.4 GB RAM, [`measurements/2026-11-18-market-claims.md`](measurements/2026-11-18-market-claims.md), run `44312933524`) with `--cold-set-mib 32` (`32 MiB` dataset) and `--memory-budget 16MiB` (6 MiB payload cache), so misses read from warm page cache (`>31.4 GB` cold disk reads: `not measured`). MinIO `warp` against AwanFS was `not measured` in run `44312933524` (pending rerun after #260). Full tables and unmeasured items are in [`docs/benchmarks.md`](docs/benchmarks.md).
+- **16-core laptop Cold GET (`warm page cache`, 3-run spread):** measured on `LAPTOP-6RBIQUM5` (31.4 GB RAM, [`measurements/2026-11-18-market-claims.md`](measurements/2026-11-18-market-claims.md), run `44312933524`) with `--cold-set-mib 32` (`32 MiB` dataset) and `--memory-budget 16MiB` (6 MiB payload cache), so misses read from warm page cache (`>31.4 GB` cold disk reads: `not measured`). MinIO `warp` against AwanFS was `not measured` in run `44312933524` (pending rerun after #260). Full tables and unmeasured items are in [`docs/benchmarks.md`](docs/benchmarks.md) (older pre-split reports keep `benchmarks/s3_warp/` commands).
 
 | Workload (http client) | AwanFS `group` (default, durable) | AwanFS `strict` (per-write sync) | AwanFS `fast` (NO-SYNC) | MinIO (4-dir erasure) | RustFS (`1.0.5`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -66,13 +81,7 @@ Both AwanFS (`group` durability, default) and MinIO sync every PUT before return
   </picture>
 </p>
 
-## Status (2026-12-03): not production-ready yet
-
-Read this before you run it anywhere that matters. Plan of record: the Phase 1-4 milestones and [`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md); decisions in [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12); on-disk format in [`FORMAT.md`](FORMAT.md). Split from `awan-lang/awan-storage` on 2026-11-12, with its git history (older measurement files keep pre-split `benchmarks/s3_warp/` commands).
-
-- **Implemented core:** SigV4 root and TOML IAM policy users (`--config`, #53), `group`/`fast`/`strict` durability (#29), 32 GiB rolling volumes with background compaction (#14, #37), streaming PUT/GET above 4 MiB (#36, #155), bucket versioning (#31), Object Lock (#120), Lifecycle (#118), per-bucket `zstd` compression (#51), SigV4 POST object ([`server/tests/post_object_suite_test.rs`](server/tests/post_object_suite_test.rs), [`tests/s3tests/PORTED.md`](tests/s3tests/PORTED.md)), bucket policies, ACLs, Object Ownership Controls, and Public Access Block (#122, #151). Bucket logging (`PutBucketLogging`, `GetBucketLogging`, #153) stores and checks the setting, including the target bucket's policy for the `logging.s3.amazonaws.com` service, but this version writes no access-log objects yet.
-- **Conformance:** 683 ceph s3-tests listed in [`tests/s3tests/passing.txt`](tests/s3tests/passing.txt) must keep passing on server PRs (`grep -vcE '^\s*(#|$)' tests/s3tests/passing.txt`, 2026-12-03); nightly runs track the rest (#123, [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md), [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md)).
-- **Not yet:** replication and erasure coding across nodes (remaining items in #123's area issues).
+See [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12) for numbered design decisions, [`FORMAT.md`](FORMAT.md) for on-disk needle/journal layouts, [`STATE_MACHINES.md`](STATE_MACHINES.md) for pure transition functions, and [`VERIFICATION.md`](VERIFICATION.md) for TLA+ models and test suites.
 
 ## 30-Second Start
 
@@ -134,16 +143,19 @@ See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, 
 
 ## Documentation
 
-Rendered website and docs: <https://iskandarnorazli.github.io/Awanfs/> (documentation book at <https://iskandarnorazli.github.io/Awanfs/docs/>).
+**Live website & documentation book:** <https://iskandarnorazli.github.io/Awanfs/> ([book index](https://iskandarnorazli.github.io/Awanfs/docs/))
 
-- [`docs/quickstart.md`](docs/quickstart.md): building from source, release binaries, AWS CLI verification, supported operations, and test suites. Each release has six binaries, each with a `.sha256`: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl` (static) and `aarch64-apple-darwin` (#651).
-- [`PACKAGING.md`](PACKAGING.md): for distribution packagers, the vendored source tarball each release publishes (`awanfs-<version>-src.tar.gz`, builds offline), what the binary needs at run time, and the systemd unit.
-- [`docs/configuration.md`](docs/configuration.md): flags, environment variables, durability modes, TLS, IAM policies ([`deploy/awanfs.example.toml`](deploy/awanfs.example.toml)), and memory budget.
-- [`docs/operations.md`](docs/operations.md): Docker and systemd (multi-arch container image `ghcr.io/iskandarnorazli/awanfs` for `linux/amd64` and `linux/arm64`), shutdown, health/metrics/logging/OTLP traces, SSE key rotation, and storage modules.
-- [`docs/benchmarks.md`](docs/benchmarks.md): nightly MinIO ratio, edge footprint, 16-core comparison, and running benchmarks locally ([`benchmarks/README.md`](benchmarks/README.md)).
-- [`docs/s3-compatibility.md`](docs/s3-compatibility.md): every S3 operation and behaviour with its status (supported, partial and what is missing, not supported, out of scope with its decision), its ceph tests and the release that added it; generated from `features.toml`.
-- [`docs/clients.md`](docs/clients.md): `boto3`, Polars, DuckDB, JS, Go, Rust, `aws` CLI, `s5cmd`, and `rclone` migration.
-- [`FEATURES.md`](FEATURES.md), [`API_SPECIFICATION.md`](API_SPECIFICATION.md), and [`TUTORIAL_AND_MIGRATION_GUIDE.md`](TUTORIAL_AND_MIGRATION_GUIDE.md).
+| Topic | Guide | Summary |
+| :--- | :--- | :--- |
+| **Get Started** | [`docs/quickstart.md`](docs/quickstart.md) | Source builds, 6 release targets with `.sha256` (`x86_64`/`aarch64` Linux gnu & musl, Windows, macOS, `#651`), AWS CLI checks, and test suites. |
+| **Clients & SDKs** | [`docs/clients.md`](docs/clients.md) | Recipes for `boto3`, Polars, DuckDB, JS, Go, Rust, `aws` CLI, `s5cmd`, and `rclone`. |
+| **Configuration** | [`docs/configuration.md`](docs/configuration.md) | Flags, environment variables, durability modes, TLS, IAM policies ([`deploy/awanfs.example.toml`](deploy/awanfs.example.toml)), and memory budget. |
+| **Operations** | [`docs/operations.md`](docs/operations.md) | Multi-arch container image (`ghcr.io/iskandarnorazli/awanfs`), systemd, Windows Service, health/metrics/logging/OTLP, and SSE key rotation. |
+| **S3 Compatibility** | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) | Feature-by-feature S3 API & server matrix generated from `features.toml` with Ceph test counts. |
+| **Client & Ecosystem** | [`docs/client-compatibility.md`](docs/client-compatibility.md), [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) | Automated compatibility matrices across 10 S3 clients/SDKs, MinIO Mint, and 9 data/backup adapters. |
+| **Migration** | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md), [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) | CI-verified migration guides from MinIO, Garage, SeaweedFS, and RustFS. |
+| **Benchmarks** | [`docs/benchmarks.md`](docs/benchmarks.md) | Nightly MinIO ratio, ARM edge footprint, 16-core comparison, and local benchmarking ([`benchmarks/README.md`](benchmarks/README.md)). |
+| **Packaging & Specs** | [`PACKAGING.md`](PACKAGING.md), [`FEATURES.md`](FEATURES.md), [`API_SPECIFICATION.md`](API_SPECIFICATION.md), [`TUTORIAL_AND_MIGRATION_GUIDE.md`](TUTORIAL_AND_MIGRATION_GUIDE.md) | Offline vendored tarball (`awanfs-<version>-src.tar.gz`), full feature/setting spec, and API reference. |
 
 ## Settings Index
 
