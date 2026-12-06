@@ -92,7 +92,7 @@ def main() -> int:
                 raise RuntimeError("tagged object read mismatch")
 
         def presigned_get() -> None:
-            url = rc("backend", "link", f"awanfs:{bucket}/single.txt", "-o", "expire=300s").stdout.strip()
+            url = rc("link", "--expire", "5m", f"awanfs:{bucket}/single.txt").stdout.strip()
             common.fetch_presigned_get(url)
 
         def versioned_delete() -> None:
@@ -104,9 +104,9 @@ def main() -> int:
             rc("copyto", str(v1_f), f"awanfs:{bucket}/ver.txt")
             rc("copyto", str(v2_f), f"awanfs:{bucket}/ver.txt")
             rc("deletefile", f"awanfs:{bucket}/ver.txt")
-            proc = rc("cat", f"awanfs:{bucket}/ver.txt", check=False)
+            proc = rc("lsjson", "--stat", f"awanfs:{bucket}/ver.txt", check=False)
             if proc.returncode == 0:
-                raise RuntimeError("rclone cat after delete marker unexpectedly succeeded")
+                raise RuntimeError("rclone lsjson --stat after delete marker unexpectedly succeeded")
             versions = json.loads(rc("lsjson", "--s3-versions", f"awanfs:{bucket}").stdout)
             ver_names = [v["Name"] for v in versions if v["Name"].startswith("ver")]
             if not ver_names:
