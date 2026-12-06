@@ -107,9 +107,12 @@ def main() -> int:
             rc("copyto", str(v1_f), f"awanfs:{bucket}/ver.txt")
             rc("copyto", str(v2_f), f"awanfs:{bucket}/ver.txt")
             rc("deletefile", f"awanfs:{bucket}/ver.txt")
-            proc = rc("copyto", f"awanfs:{bucket}/ver.txt", str(tmp_path / "gone.txt"), check=False)
-            if proc.returncode == 0:
+            proc = rc("copyto", "--error-on-no-transfer", f"awanfs:{bucket}/ver.txt", str(tmp_path / "gone.txt"), check=False)
+            if proc.returncode == 0 or (tmp_path / "gone.txt").exists():
                 raise RuntimeError("rclone copyto after delete marker unexpectedly succeeded")
+            live = rc("lsf", f"awanfs:{bucket}").stdout.splitlines()
+            if "ver.txt" in live:
+                raise RuntimeError(f"ver.txt still present in live listing after delete marker: {live}")
             versions = json.loads(rc("lsjson", "--s3-versions", f"awanfs:{bucket}").stdout)
             ver_names = [v["Name"] for v in versions if v["Name"].startswith("ver")]
             if len(ver_names) < 2:
