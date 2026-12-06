@@ -1,0 +1,121 @@
+name: Docs site (mdBook)
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - "book.toml"
+      - "README.md"
+      - "ARCHITECTURE.md"
+      - "FORMAT.md"
+      - "VERIFICATION.md"
+      - "STATE_MACHINES.md"
+      - ".github/workflows/pages.yml"
+  push:
+    branches: [ "main", "try/*" ]
+    paths:
+      - "docs/**"
+      - "book.toml"
+      - "README.md"
+      - "ARCHITECTURE.md"
+      - "FORMAT.md"
+      - "VERIFICATION.md"
+      - "STATE_MACHINES.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Docs site (mdBook)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install pinned mdBook (v0.5.4)
+        run: |
+          set -euo pipefail
+          url="https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz"
+          sha="3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
+          curl -fsSL "$url" -o /tmp/mdbook.tar.gz
+          echo "${sha}  /tmp/mdbook.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/mdbook-bin
+          tar -xzf /tmp/mdbook.tar.gz -C /tmp/mdbook-bin
+          echo "/tmp/mdbook-bin" >> "$GITHUB_PATH"
+          /tmp/mdbook-bin/mdbook --version
+      - name: Build mdBook site
+        run: mdbook build
+      - name: Check internal and documentation links
+        run: |
+          set -euo pipefail
+          python3 scripts/check_doc_links.py README.md docs
+          python3 - <<'PY'
+          import glob, os, re, sys
+
+          book = "book"
+          book_files = set()
+          for root, _, files in os.walk(book):
+              for f in files:
+                  book_files.add(os.path.relpath(os.path.join(root, f), book))
+
+          href_re = re.compile(r'href="([^"]+)"')
+          broken = []
+          checked = 0
+          for html in sorted(glob.glob(os.path.join(book, "**", "*.html"), recursive=True)):
+              name = os.path.relpath(html, book)
+              if name == "404.html":
+                  continue
+              txt = open(html, encoding="utf-8", errors="replace").read()
+              m = re.search(r"<main>(.*?)</main>", txt, re.DOTALL)
+              body = m.group(1) if m else txt
+              for target in href_re.findall(body):
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  path = target.split("#", 1)[0].split("?", 1)[0]
+                  if not path:
+                      continue
+                  if path.startswith("../"):
+                      # Repo-root relative links inside docs/*.md are validated against the git tree
+                      # by scripts/check_doc_links.py above (with .md rather than .html).
+                      continue
+                  checked += 1
+                  rel_dir = os.path.dirname(name)
+                  if path.startswith("/Awanfs/"):
+                      cand = path[len("/Awanfs/"):]
+                  elif path.startswith("/"):
+                      cand = path.lstrip("/")
+                  else:
+                      cand = os.path.normpath(os.path.join(rel_dir, path))
+                  if cand not in book_files:
+                      broken.append((name, target, cand))
+
+          print(f"Checked {checked} internal HTML links across book/: {len(broken)} broken internal links")
+          for item in broken:
+              print(f"BROKEN: {item[0]} -> {item[1]} (resolved: {item[2]})")
+          sys.exit(1 if broken else 0)
+          PY
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        if: github.ref == 'refs/heads/main'
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: book
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: github.ref == 'refs/heads/main'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
