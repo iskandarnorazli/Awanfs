@@ -2,6 +2,15 @@
 
 Measurement files keep the commands they were produced with; older reports use the pre-split `benchmarks/s3_warp/` path.
 
+## Interactive Multi-Store Scaling Explorer
+
+Explore committed measurements across AwanFS, MinIO, RustFS, Garage, SeaweedFS, HS5, and VersityGW from [`measurements/multistore-s3.json`](../measurements/multistore-s3.json) ([`measurements/2026-12-06-multistore-s3.md`](../measurements/2026-12-06-multistore-s3.md), run `47664674400`, `798/1008` measured cells, `210` unmeasured cells), [`measurements/2026-11-14-ci-full-matrix.md`](../measurements/2026-11-14-ci-full-matrix.md) (run `43537255399`), [`measurements/ratio_2026-11-13.md`](../measurements/ratio_2026-11-13.md) (run `43400978818`), and [`measurements/2026-12-03-558-hot-path-allocs.md`](../measurements/2026-12-03-558-hot-path-allocs.md) (run `46988022593`). Unmeasured combinations explicitly display `not measured` (#727).
+
+<link rel="stylesheet" href="assets/bench-charts.css">
+<div data-awanfs-bench-explorer></div>
+<script src="assets/bench-data.js"></script>
+<script src="assets/bench-charts.js"></script>
+
 ## Nightly Ratio to MinIO (Both Servers Sync Every PUT)
 
 GitHub-hosted `ubuntu-latest`, 4 CPUs, 2026-11-13: 5 runs per server in alternating order, medians of 3 s phases ([`measurements/ratio_2026-11-13.md`](../measurements/ratio_2026-11-13.md), run `43400978818`, command inside).
