@@ -206,7 +206,7 @@ var tasks = new (string Name, Func<Task> Fn)[]
         await client.PutBucketVersioningAsync(new PutBucketVersioningRequest
         {
             BucketName = bucket,
-            VersioningConfig = new S3VersioningConfig { Status = VersionStatus.Enabled }
+            VersioningConfig = new S3BucketVersioningConfig { Status = VersionStatus.Enabled }
         });
         var p1 = await client.PutObjectAsync(new PutObjectRequest { BucketName = bucket, Key = "ver.txt", ContentBody = "v1" });
         var p2 = await client.PutObjectAsync(new PutObjectRequest { BucketName = bucket, Key = "ver.txt", ContentBody = "v2" });
