@@ -59,6 +59,7 @@ enable = true
 "/benchmarks/README.html" = "https://github.com/iskandarnorazli/Awanfs/blob/main/benchmarks/README.md"
 "/deploy/awanfs.example.toml" = "https://github.com/iskandarnorazli/Awanfs/blob/main/deploy/awanfs.example.toml"
 "/deploy/compose/README.html" = "https://github.com/iskandarnorazli/Awanfs/blob/main/deploy/compose/README.md"
+"/deploy/helm/awanfs/index.html" = "https://github.com/iskandarnorazli/Awanfs/tree/main/deploy/helm/awanfs"
 "/measurements/2026-11-18-market-claims.html" = "https://github.com/iskandarnorazli/Awanfs/blob/main/measurements/2026-11-18-market-claims.md"
 "/measurements/2026-11-27-edge-footprint.html" = "https://github.com/iskandarnorazli/Awanfs/blob/main/measurements/2026-11-27-edge-footprint.md"
 "/measurements/ratio_2026-11-13.html" = "https://github.com/iskandarnorazli/Awanfs/blob/main/measurements/ratio_2026-11-13.md"
