@@ -11,6 +11,7 @@ CONNECTOR = "django-storages"
 FLAGS = [
     "endpoint_url",
     "addressing_style='path'",
+    "signature_version='s3v4'",
     "use_ssl=False",
 ]
 
@@ -45,6 +46,7 @@ def main() -> int:
                             "region_name": cfg["region"],
                             "endpoint_url": cfg["endpoint"],
                             "addressing_style": "path",
+                            "signature_version": "s3v4",
                             "use_ssl": False,
                             "verify": False,
                         },
