@@ -12,6 +12,7 @@
 - [Configuration](configuration.md)
 - [Operations & Deployment](operations.md)
 - [S3 Compatibility](s3-compatibility.md)
+- [Client Compatibility](client-compatibility.md)
 - [Benchmarks](benchmarks.md)
 
 # Architecture & Verification
