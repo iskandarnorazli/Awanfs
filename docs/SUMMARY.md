@@ -14,6 +14,7 @@
 - [Migrate from MinIO](migrate-from-minio.md)
 - [S3 Compatibility](s3-compatibility.md)
 - [Client Compatibility](client-compatibility.md)
+- [Ecosystem Compatibility](ecosystem-compatibility.md)
 - [Benchmarks](benchmarks.md)
 
 # Architecture & Verification
