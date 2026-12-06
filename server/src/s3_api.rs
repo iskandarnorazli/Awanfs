@@ -2639,7 +2639,19 @@ impl S3ServiceState {
         self.reclaim_dirty_since_ns.store(0, Ordering::Release);
         let pending = self.reclaim_pending_bytes.swap(0, Ordering::AcqRel);
         let keep_due = || {
-            let _ = self.reclaim_dirty_since_ns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(if cur == 0 { since } else { cur.min(since) }));
+            let mut cur = self.reclaim_dirty_since_ns.load(Ordering::Acquire);
+            loop {
+                let next = if cur == 0 { since } else { cur.min(since) };
+                match self.reclaim_dirty_since_ns.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
             self.reclaim_pending_bytes.fetch_add(pending, Ordering::Relaxed);
         };
         let mut youngest_dirty = None;
