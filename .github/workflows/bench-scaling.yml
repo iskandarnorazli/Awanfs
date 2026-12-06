@@ -77,8 +77,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
       - name: Build awanfs (--release)
@@ -97,7 +97,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/build_b"
           cp "$RUNNER_TEMP/build_b_target/release/$bin$exe" "$RUNNER_TEMP/build_b/awanfs$exe"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: tools
         with:
           path: |
@@ -107,7 +107,7 @@ jobs:
             .tmp/seaweedfs
             .tmp/warp
           key: bench-tools-${{ runner.os }}-${{ env.MINIO_RELEASE }}-mc-${{ env.MC_RELEASE }}-rustfs-${{ env.RUSTFS_TAG }}-garage-${{ env.GARAGE_TAG }}-seaweedfs-${{ env.SEAWEEDFS_TAG }}-warp-v1
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.tools.outputs.cache-hit != 'true'
         with:
           go-version: stable
@@ -157,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python benchmarks/fetch_seaweedfs.py --tag "$SEAWEEDFS_TAG"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install Python benchmark dependencies
@@ -241,7 +241,7 @@ jobs:
             echo "This run produced no core scaling report." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: core-scaling-${{ matrix.os }}
@@ -254,7 +254,7 @@ jobs:
     runs-on: [ self-hosted, bench ]
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build awanfs (--release)
         run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
       - name: Fetch RustFS if missing
@@ -417,7 +417,7 @@ jobs:
               open(out, "a", encoding="utf-8").write(text + "\n")
           else:
               open(out, "a", encoding="utf-8").write("This run produced no core scaling report.\n")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: core-scaling-selfhosted

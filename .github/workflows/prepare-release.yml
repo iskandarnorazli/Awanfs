@@ -1,0 +1,55 @@
+name: Prepare release
+
+# #650: opens a pull request that moves CHANGELOG.md's [Unreleased] entries under
+# ## [x.y.z] - <today> and sets server/Cargo.toml and Cargo.lock to x.y.z, and nothing else.
+# After it merges, the owner pushes the tag vx.y.z; release.yml then checks that the tag,
+# Cargo.toml and CHANGELOG.md agree before publishing. This workflow never pushes a tag or main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, x.y.z (no leading v)"
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Move [Unreleased] under the version and set Cargo.toml
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 scripts/check_release_version.py --prepare "$VERSION" --date "$(date -u +%Y-%m-%d)"
+      - name: Update Cargo.lock for the new package version only
+        run: cargo update --workspace --offline --manifest-path server/Cargo.toml || cargo update --workspace --manifest-path server/Cargo.toml
+      - name: Re-render docs/s3-compatibility.md (its Since column reads CHANGELOG.md, #667)
+        run: python3 scripts/render_s3_compat.py
+      - name: The prepared tree passes the release check
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 scripts/check_release_version.py "v$VERSION"
+      - name: Open the release pull request
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="release/v$VERSION"
+          git config user.name "Iskandar Norazli"
+          git config user.email "111472977+iskandarnorazli@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -m "Release $VERSION: CHANGELOG.md and server/Cargo.toml (#650)" -- CHANGELOG.md server/Cargo.toml server/Cargo.lock docs/s3-compatibility.md
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --label no-changelog \
+            --title "Release $VERSION" \
+            --body "Moves CHANGELOG.md's [Unreleased] entries under $VERSION and sets server/Cargo.toml. After this merges, the owner pushes the tag v$VERSION (release.yml checks the tag, Cargo.toml and CHANGELOG.md agree)."

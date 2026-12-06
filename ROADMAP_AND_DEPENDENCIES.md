@@ -1,6 +1,6 @@
 # AwanFS roadmap and dependencies
 
-Plan of record since 2026-11-12. The GitHub milestones Phase 1-4 hold the issues, and GitHub's "blocked by" links record the order inside them. The decisions behind the plan are in [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12). The earlier plan, written while this code lived in awan-lang, is in git history.
+Plan of record since 2026-11-12. The GitHub milestones Phase 1-5 hold the issues, and GitHub's "blocked by" links record the order inside them. The decisions behind the plan are in [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12). The earlier plan, written while this code lived in awan-lang, is in git history.
 
 ## Phases
 
@@ -10,11 +10,14 @@ Plan of record since 2026-11-12. The GitHub milestones Phase 1-4 hold the issues
 | 2. Production operations | What an operator needs to run it | #41 logs and request IDs, #42 `/metrics`, #43 tracing, #44 health, #45 Grafana and alerts, #46 access log, #47 s3-tests, #48 fuzzing, #49 packaging, #30 TLS, #53 IAM, #123 S3 conformance (#111-#122) |
 | 3. Scale and efficiency | Grow past one disk's worth of metadata and data without losing speed | #50 format version, #26 tiered metadata segments and Bloom filter (replacing redb: decision 59, go after #207's measurement at 10M keys), #51 compression, #28 compaction throttle, #104 copy-on-write cloning, #31 versioning, #322 a partitioned store across cores and disks (decision 69) |
 | 4. Multi-node (future) | High availability across machines | #52 clustering design, #27 multi-drive erasure coding, #15 erasure and heartbeat code |
+| 5. Distribution and developer experience (now, before 4) | People can install AwanFS, trust what they install, and get started from the docs; the first experience is measured before and after each change | #673 first-object measurement; #649 `--version`, #650 release numbers and changelog; #651 ARM64 binaries, #652 release smoke test, #653 upgrade test, #627 pinned actions, #628 SBOM and provenance; #630 and #654 container image; #668 install script, #664 Windows service, #655 packages, #656 Compose, #657 Helm, #658 Homebrew, #671 source tarball, #675 crates.io; #666 docs examples run in CI, #667 S3 compatibility reference, #669 docs set, #540 and #623 docs site, #665 migration from MinIO, #670 client compatibility, #674 backup; #659 to #662 operator tools and Scorecard; #672 repository basics |
 
 Since 2026-11-14 the conformance work has its own milestones, "Conformance 0: foundations" to
 "Conformance 4: beyond S3 (decide first)"; their order and reasons are in
 [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md) section 10, and the tracker is #123. Who may
 take which issue is in [`AGENTS.md`](AGENTS.md).
+
+Phase 5 was added on 2026-12-04 (owner): distribution work was filed under Phase 2 and moved to its own milestone. It runs before Phase 4.
 
 ## Status (2026-11-13)
 

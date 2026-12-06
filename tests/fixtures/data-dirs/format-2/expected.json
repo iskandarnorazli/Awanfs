@@ -1,0 +1,27 @@
+{
+  "format": 2,
+  "objects": [
+    {
+      "bucket": "old-bkt",
+      "etag": "\"541d53ee0877793cec109920ff023803\"",
+      "key": "small.txt",
+      "sha256": "a6454cb407c640a91186f467d0c3a1c26135ad4fbee3563b9265a6c263ee46f2",
+      "size": 100
+    },
+    {
+      "bucket": "old-bkt",
+      "etag": "\"7be2978c3d5e75b261c949799933e072\"",
+      "key": "medium.bin",
+      "sha256": "ba19bd194f90a9bbfb4f8c9b5ec2edf13d219114f592277bde7ad0d43c883df3",
+      "size": 70000
+    },
+    {
+      "bucket": "old-bkt",
+      "etag": "\"d044053d8fd9476f35d183eaa761e8db\"",
+      "key": "dir/nested.txt",
+      "sha256": "c61d07c8c7b334ff646043cbea29ccc15f7a2807af2089202cb5f504931d51f2",
+      "size": 5000
+    }
+  ],
+  "written_by": "byte_built (FORMAT.md)"
+}

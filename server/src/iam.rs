@@ -19,6 +19,10 @@
 //! ignoring them would grant more than written. The file is reloaded when it changes (checked
 //! every 60 s) and on SIGHUP (Unix); a reload that fails keeps the users already loaded.
 //!
+//! A user may also name a client certificate (#360): `client_cert_uri = "spiffe://..."`. A
+//! certificate verified against `--client-ca` whose URI SAN equals it exactly authenticates as
+//! that user; a URI names at most one user.
+//!
 //! The same file holds per-bucket settings (#51): `[[buckets]]` with `name` and
 //! `compression = "zstd"` or `"none"` (the default).
 
@@ -61,6 +65,9 @@ struct UserEntry {
     email: Option<String>,
     #[serde(default)]
     account: Option<String>,
+    /// A client certificate's URI SAN (a SPIFFE ID) that authenticates as this user (#360).
+    #[serde(default)]
+    client_cert_uri: Option<String>,
 }
 
 /// Account identifier for the root key and legacy unowned resources.
@@ -88,7 +95,16 @@ pub struct User {
     pub email: Option<String>,
     pub account: String,
     pub secret: String,
+    /// The client certificate URI SAN mapped to this user, if any (#360).
+    pub client_cert_uri: Option<String>,
     statements: Vec<Statement>,
+}
+
+/// The secret key is wiped when a user is dropped, as `AuthConfig`'s is (#501, #642).
+impl Drop for User {
+    fn drop(&mut self) {
+        crate::sse::zeroize_string(&mut self.secret);
+    }
 }
 
 impl std::fmt::Debug for User {
@@ -100,6 +116,7 @@ impl std::fmt::Debug for User {
             .field("email", &self.email)
             .field("account", &self.account)
             .field("secret", &"<redacted>")
+            .field("client_cert_uri", &self.client_cert_uri)
             .field("statements", &self.statements.len())
             .finish()
     }
@@ -218,6 +235,8 @@ fn parse_policy(text: &str) -> Result<Vec<Statement>, String> {
 pub struct Iam {
     users: HashMap<String, User>,
     by_name: HashMap<String, String>,
+    /// Client certificate URI SAN to access key (#360); a URI names at most one user.
+    by_cert_uri: HashMap<String, String>,
     compressed: std::collections::HashSet<String>,
 }
 
@@ -238,6 +257,7 @@ impl Iam {
         let file: ConfigFile = toml::from_str(text).map_err(|e| format!("config: {}", e))?;
         let mut users = HashMap::new();
         let mut by_name = HashMap::new();
+        let mut by_cert_uri = HashMap::new();
         for u in file.users {
             if u.name.is_empty() {
                 return Err("user with empty name".to_string());
@@ -261,6 +281,14 @@ impl Iam {
             let display_name = u.display_name.filter(|s| !s.is_empty()).unwrap_or_else(|| u.name.clone());
             let email = u.email.filter(|s| !s.is_empty());
             let statements = parse_policy(&u.policy).map_err(|e| format!("user {}: {}", u.name, e))?;
+            if let Some(uri) = &u.client_cert_uri {
+                if uri.is_empty() || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(format!("user {}: client_cert_uri must be a URI without spaces", u.name));
+                }
+                if by_cert_uri.insert(uri.clone(), u.access_key.clone()).is_some() {
+                    return Err(format!("client_cert_uri {} is used by two users", uri));
+                }
+            }
             if by_name.insert(u.name.clone(), u.access_key.clone()).is_some() {
                 return Err(format!("user name {} is used twice", u.name));
             }
@@ -274,6 +302,7 @@ impl Iam {
                         email,
                         account,
                         secret: u.secret_key,
+                        client_cert_uri: u.client_cert_uri,
                         statements,
                     },
                 )
@@ -292,7 +321,7 @@ impl Iam {
                 Some(other) => return Err(format!("bucket {}: compression must be \"zstd\" or \"none\", not {:?}", b.name, other)),
             }
         }
-        Ok(Iam { users, by_name, compressed })
+        Ok(Iam { users, by_name, by_cert_uri, compressed })
     }
 
     /// Reads a config file; on Unix it must not be readable or writable by group or others.
@@ -311,6 +340,22 @@ impl Iam {
 
     pub fn user(&self, access_key: &str) -> Option<&User> {
         self.users.get(access_key)
+    }
+
+    /// The user a verified client certificate names (#360): the one whose `client_cert_uri`
+    /// equals one of the certificate's URI SANs exactly. URIs naming two different users
+    /// name nobody.
+    pub fn user_by_cert_uris(&self, uris: &[String]) -> Option<&User> {
+        let mut found: Option<&String> = None;
+        for uri in uris {
+            if let Some(ak) = self.by_cert_uri.get(uri) {
+                match found {
+                    Some(prev) if prev != ak => return None,
+                    _ => found = Some(ak),
+                }
+            }
+        }
+        found.and_then(|ak| self.users.get(ak))
     }
 
     pub fn user_by_name(&self, name: &str) -> Option<&User> {
