@@ -97,7 +97,7 @@ def main() -> int:
 
         def versioned_delete() -> None:
             rc("backend", "versioning", f"awanfs:{bucket}", "Enabled")
-            status = rc("backend", "versioning", f"awanfs:{bucket}").stdout.strip()
+            status = json.loads(rc("backend", "versioning", f"awanfs:{bucket}").stdout)
             if status != "Enabled":
                 raise RuntimeError(f"expected versioning Enabled, got {status!r}")
             v1_f = tmp_path / "v1.txt"
