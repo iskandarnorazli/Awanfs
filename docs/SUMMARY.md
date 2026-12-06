@@ -11,6 +11,7 @@
 
 - [Configuration](configuration.md)
 - [Operations & Deployment](operations.md)
+- [Migrate from MinIO](migrate-from-minio.md)
 - [S3 Compatibility](s3-compatibility.md)
 - [Client Compatibility](client-compatibility.md)
 - [Benchmarks](benchmarks.md)
