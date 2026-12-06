@@ -42,7 +42,9 @@ Debian, Ubuntu and Fedora packages (from a release's assets; #655) install `/usr
 sudo apt install ./awanfs_0.1.0_amd64.deb        # or ..._arm64.deb
 sudo dnf install ./awanfs-0.1.0.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
-``` See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
+```
+
+See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
 
 ## Measured Highlights
 
@@ -56,6 +58,8 @@ sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 | **1 MiB Cold GET (`16MiB` budget, >6 MiB cache, `32 MiB` dataset, warm page cache)** | 1404.6 (1370.9..1448.4) MiB/s | 1473.9 (1429.8..1486.3) MiB/s | 1473.2 (1434.7..1477.7) MiB/s | 815.7 (813.8..824.7) MiB/s | 731.8 (701.0..737.9) MiB/s |
 
 ## Documentation
+
+Rendered site: <https://iskandarnorazli.github.io/Awanfs/>.
 
 - [`docs/quickstart.md`](docs/quickstart.md): building from source, release binaries, AWS CLI verification, supported operations, and test suites. Each release has six binaries, each with a `.sha256`: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl` (static) and `aarch64-apple-darwin` (#651).
 - [`PACKAGING.md`](PACKAGING.md): for distribution packagers, the vendored source tarball each release publishes (`awanfs-<version>-src.tar.gz`, builds offline), what the binary needs at run time, and the systemd unit.
