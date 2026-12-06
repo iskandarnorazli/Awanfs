@@ -1,6 +1,8 @@
 //! awan-storage/server/src/main.rs
 //! S3 Storage Server binary entry point
 
+mod admin_cli;
+
 use s3_server::{AuthConfig, Durability, S3ServiceState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -35,6 +37,13 @@ fn print_help() {
 awanfs — AwanFS S3-compatible object storage server
 
 Usage: awanfs [OPTIONS]
+       awanfs status [--url <URL>] [--json]
+       awanfs inspect-volume <DATA_DIR> [--json]
+
+Subcommands:
+  status [--url <URL>] [--json]    Print a one-screen summary from /_awanfs/ endpoints (default URL: http://127.0.0.1:9000)
+  inspect-volume <DATA_DIR> [--json]
+                                   Inspect a stopped server's data directory strictly read-only
 
 Options:
   -p, --port <PORT>                Listen port (default: 9000, or S3_PORT / AWAN_S3_PORT)
@@ -89,8 +98,17 @@ Options:
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(sub) = argv.first().map(String::as_str) {
+        if sub == "status" {
+            std::process::exit(admin_cli::run_status(&argv[1..]));
+        }
+        if sub == "inspect-volume" {
+            std::process::exit(admin_cli::run_inspect_volume(&argv[1..]));
+        }
+    }
     // --version / -V (#649): before any other flag is read, and before anything is opened.
-    if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
+    if argv.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("{}", s3_server::build_info::version_line());
         return Ok(());
     }
@@ -100,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // process affinity on Windows and --worker-threads (#456).
     let available = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (workers, source) = match s3_server::workers::pick_worker_threads(
-        s3_server::workers::worker_threads_flag(std::env::args().skip(1)).as_deref(),
+        s3_server::workers::worker_threads_flag(argv.iter().cloned()).as_deref(),
         std::env::var("AWANFS_WORKER_THREADS").ok().as_deref(),
         s3_server::workers::affinity_cores(),
         available,
@@ -113,7 +131,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     // --sandbox (#632): Landlock and seccomp go on before the runtime starts any thread, so every
     // thread inherits them. It never starts unsandboxed when asked for.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     if s3_server::sandbox::requested(&argv, std::env::var("AWANFS_SANDBOX").ok().as_deref()) {
         if !cfg!(target_os = "linux") {
             eprintln!("{}", s3_server::sandbox::OFF_LINUX);
@@ -431,6 +448,44 @@ async fn serve(
         None => None,
     };
     s3_server::volume::set_verify_payloads_at_boot(verify_payloads_at_boot);
+    let data_dir_lock = match data_dir {
+        Some(ref dir) => {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!("cannot create {}: {}", dir.display(), e);
+                std::process::exit(2);
+            }
+            let lock_path = dir.join(".awanfs.lock");
+            let lock_file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("cannot open {}: {}", lock_path.display(), e);
+                    std::process::exit(2);
+                }
+            };
+            match lock_file.try_lock() {
+                Ok(()) => Some((lock_path, lock_file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    eprintln!(
+                        "cannot lock {}: another awanfs process is running on {}",
+                        lock_path.display(),
+                        dir.display()
+                    );
+                    std::process::exit(2);
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    eprintln!("cannot lock {}: {}", lock_path.display(), e);
+                    std::process::exit(2);
+                }
+            }
+        }
+        None => None,
+    };
     let mut state = match data_dir {
         Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
             Ok(s) => s,
@@ -696,6 +751,10 @@ async fn serve(
     if let Err(e) = state_for_stop.sync_all_volumes() {
         eprintln!("final sync failed: {:?}", e);
         std::process::exit(1);
+    }
+    if let Some((lock_path, lock_file)) = data_dir_lock {
+        drop(lock_file);
+        let _ = std::fs::remove_file(lock_path);
     }
     eprintln!("stopped");
     Ok(())
