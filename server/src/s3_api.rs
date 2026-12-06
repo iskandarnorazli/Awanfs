@@ -5366,6 +5366,12 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
         "# HELP awanfs_scrub_pass_duration_seconds Duration of the last completed background scrub pass in seconds.\n# TYPE awanfs_scrub_pass_duration_seconds gauge\nawanfs_scrub_pass_duration_seconds {:.6}",
         state.scrub.last_pass_duration_seconds()
     );
+    let uptime_seconds = state.clock.now_ns().saturating_sub(state.started_at_ns) as f64 / 1_000_000_000.0;
+    let _ = writeln!(
+        out,
+        "# HELP awanfs_uptime_seconds Seconds since the server started.\n# TYPE awanfs_uptime_seconds gauge\nawanfs_uptime_seconds {:.3}",
+        uptime_seconds
+    );
     out
 }
 
