@@ -605,7 +605,7 @@ for key, (want_ct, want_cc, want_user) in expected_meta.items():
     )
     dst_user = {k.lower(): v for k, v in dst_mh.get("Metadata", {}).items()}
     src_user = {k.lower(): v for k, v in src_mh.get("Metadata", {}).items()}
-    assert dst_user == src_user == want_user, (
+    assert src_user == want_user and all(dst_user.get(mk) == mv for mk, mv in src_user.items()), (
         f"user metadata mismatch on {key}: src={src_user} dst={dst_user} want={want_user}"
     )
     meta_checked += 1

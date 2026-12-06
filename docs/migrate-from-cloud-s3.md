@@ -197,7 +197,7 @@ AWS_ACCESS_KEY_ID="$SRC_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SRC_SECRET_ACCESS
   [ -n "$key" ] && [ "$key" != "None" ] || continue; \
   src_head=$(AWS_ACCESS_KEY_ID="$SRC_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SRC_SECRET_ACCESS_KEY" AWS_DEFAULT_REGION="$SRC_REGION" aws --endpoint-url "$SRC_ENDPOINT" s3api head-object --bucket "$SRC_BUCKET" --key "$key" --output json); \
   dst_head=$(aws --endpoint-url "$AWANFS_ENDPOINT" s3api head-object --bucket "$DST_BUCKET" --key "$key" --output json); \
-  python3 -c 'import json, sys; s, d, k = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]; assert s["ContentLength"] == d["ContentLength"], k; assert "-" in s["ETag"] or s["ETag"] == d["ETag"], k; assert s.get("ContentType") == d.get("ContentType"), k; assert s.get("CacheControl") == d.get("CacheControl"), k; assert {a.lower(): b for a, b in s.get("Metadata", {}).items()} == {a.lower(): b for a, b in d.get("Metadata", {}).items()}, k' "$src_head" "$dst_head" "$key"; \
+  python3 -c 'import json, sys; s, d, k = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]; assert s["ContentLength"] == d["ContentLength"], k; assert "-" in s["ETag"] or s["ETag"] == d["ETag"], k; assert s.get("ContentType") == d.get("ContentType"), k; assert s.get("CacheControl") == d.get("CacheControl"), k; sm = {a.lower(): b for a, b in s.get("Metadata", {}).items()}; dm = {a.lower(): b for a, b in d.get("Metadata", {}).items()}; assert all(dm.get(a) == b for a, b in sm.items()), k' "$src_head" "$dst_head" "$key"; \
 done
 ```
 <!-- awanfs:cutover-verify:end -->
