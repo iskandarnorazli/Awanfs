@@ -58,6 +58,8 @@ jobs:
           exe=""
           if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
           python -u scripts/verify_live_install.py \
+            --channels install-script \
+            --tamper-checksum \
             --allow-mock-release \
             --awanfs-bin "server/target/debug/awanfs${exe}" \
             --work-dir "${{ runner.temp }}/live-install-work" \
