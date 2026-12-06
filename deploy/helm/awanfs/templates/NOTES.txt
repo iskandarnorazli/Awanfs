@@ -1,0 +1,11 @@
+AwanFS ({{ include "awanfs.fullname" . }}) is installed as a single-node StatefulSet.
+
+1. Forward port 9000 locally:
+   kubectl port-forward svc/{{ include "awanfs.fullname" . }} 9000:{{ .Values.service.port }}
+
+2. Check readiness:
+   curl -sf {{ ternary "https" "http" .Values.tls.enabled }}://127.0.0.1:9000/_awanfs/health/ready
+{{- if and (not .Values.auth.existingSecret) (or (not .Values.auth.accessKey) (not .Values.auth.secretKey)) }}
+
+WARNING: auth.existingSecret and auth.accessKey/secretKey are unset. Provide non-empty S3 credentials via a Kubernetes Secret before serving real workloads.
+{{- end }}

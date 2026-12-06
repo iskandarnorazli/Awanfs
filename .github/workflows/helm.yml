@@ -1,0 +1,106 @@
+name: Helm chart
+
+on:
+  pull_request:
+    paths:
+      - "deploy/helm/**"
+      - "Dockerfile"
+      - ".github/workflows/helm.yml"
+  push:
+    branches: [ "main", "try/*" ]
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/helm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helm:
+    name: Helm chart (lint, template, kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Lint and render templates
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/awanfs
+          helm template awanfs deploy/helm/awanfs > /tmp/default.yaml
+          grep -q "runAsUser: 10001" /tmp/default.yaml
+          grep -q "readOnlyRootFilesystem: true" /tmp/default.yaml
+          grep -q "/_awanfs/health/live" /tmp/default.yaml
+          grep -q "/_awanfs/health/ready" /tmp/default.yaml
+          helm template awanfs deploy/helm/awanfs \
+            --set tls.enabled=true \
+            --set tls.existingSecret=awanfs-tls \
+            --set serviceMonitor.enabled=true > /tmp/tls-mon.yaml
+          grep -q "kind: ServiceMonitor" /tmp/tls-mon.yaml
+          grep -q "AWANFS_TLS_CERT" /tmp/tls-mon.yaml
+          grep -q "scheme: HTTPS" /tmp/tls-mon.yaml
+          set +e
+          err=$(helm template awanfs deploy/helm/awanfs --set replicas=2 2>&1)
+          rc=$?
+          set -e
+          echo "$err"
+          [ "$rc" -ne 0 ] || { echo "ERROR: expected replicas=2 to fail"; exit 1; }
+          echo "$err" | grep -q "single-node"
+      - name: Build container image
+        run: |
+          set -euo pipefail
+          docker build --build-arg AWANFS_GIT_COMMIT="${{ github.sha }}" -t awanfs:helm-test .
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: awanfs-helm
+      - name: Load image into kind
+        run: kind load docker-image awanfs:helm-test --name awanfs-helm
+      - name: Install chart, PUT/GET, delete pod, verify PVC survival
+        run: |
+          set -euo pipefail
+          kubectl create secret generic awanfs-creds \
+            --from-literal=access-key=helmkey \
+            --from-literal=secret-key=helmsecret
+          helm install awanfs deploy/helm/awanfs \
+            --set image.repository=awanfs \
+            --set image.tag=helm-test \
+            --set image.pullPolicy=Never \
+            --set auth.existingSecret=awanfs-creds
+          kubectl wait --for=condition=Ready pod/awanfs-0 --timeout=120s
+
+          pf_pid=""
+          cleanup() {
+            if [ -n "$pf_pid" ]; then kill "$pf_pid" 2>/dev/null || true; fi
+            kubectl logs awanfs-0 --tail=30 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          kubectl port-forward svc/awanfs 19000:9000 >/tmp/pf1.log 2>&1 &
+          pf_pid=$!
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:19000/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:19000/_awanfs/health/ready
+
+          export AWS_ACCESS_KEY_ID=helmkey
+          export AWS_SECRET_ACCESS_KEY=helmsecret
+          export AWS_DEFAULT_REGION=us-east-1
+          aws --endpoint-url http://127.0.0.1:19000 s3api create-bucket --bucket helm-bkt
+          echo "hello from helm kind pvc" > /tmp/helm-in.txt
+          aws --endpoint-url http://127.0.0.1:19000 s3api put-object --bucket helm-bkt --key k --body /tmp/helm-in.txt
+          aws --endpoint-url http://127.0.0.1:19000 s3api get-object --bucket helm-bkt --key k /tmp/helm-out1.txt
+          cmp /tmp/helm-in.txt /tmp/helm-out1.txt
+
+          kill "$pf_pid" 2>/dev/null || true
+          wait "$pf_pid" 2>/dev/null || true
+          pf_pid=""
+
+          kubectl delete pod awanfs-0
+          kubectl wait --for=condition=Ready pod/awanfs-0 --timeout=120s
+
+          kubectl port-forward svc/awanfs 19000:9000 >/tmp/pf2.log 2>&1 &
+          pf_pid=$!
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:19000/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:19000/_awanfs/health/ready
+          aws --endpoint-url http://127.0.0.1:19000 s3api get-object --bucket helm-bkt --key k /tmp/helm-out2.txt
+          cmp /tmp/helm-in.txt /tmp/helm-out2.txt
+          echo "PVC data survived pod deletion and restart"
