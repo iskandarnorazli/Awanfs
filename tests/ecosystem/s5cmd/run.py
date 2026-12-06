@@ -60,7 +60,7 @@ def main() -> int:
             s5("sync", f"{sync_src}/", f"s3://{bucket}/synced/")
             sync_dst = tmp_path / "sync_dst"
             sync_dst.mkdir()
-            s5("sync", f"s3://{bucket}/synced/", f"{sync_dst}/")
+            s5("sync", f"s3://{bucket}/synced/*", f"{sync_dst}/")
             if (sync_dst / "a.txt").read_bytes() != b"alpha":
                 raise RuntimeError("s5cmd sync a.txt mismatch")
             if (sync_dst / "sub" / "b.txt").read_bytes() != b"beta":

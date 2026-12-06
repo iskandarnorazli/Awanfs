@@ -28,6 +28,7 @@ def main() -> int:
         import django
         from django.conf import settings
         from django.core.files.base import ContentFile
+        from django.core.files.storage import default_storage
         from storages.backends.s3 import S3Storage
 
         common.ensure_bucket(cfg)
@@ -52,7 +53,9 @@ def main() -> int:
             )
             django.setup()
 
-        storage = S3Storage()
+        storage = default_storage
+        if not isinstance(storage, S3Storage):
+            raise RuntimeError(f"expected S3Storage, got {type(storage)!r}")
         payload = b"hello-from-django-storages-on-awanfs"
         saved = storage.save("django/hello.txt", ContentFile(payload))
         if not storage.exists(saved):
