@@ -69,7 +69,7 @@ impl ErasureCodec {
         }
 
         // Shard size must round up so that data_shards * shard_size >= payload.len()
-        let shard_size = (payload.len() + self.data_shards - 1) / self.data_shards;
+        let shard_size = payload.len().div_ceil(self.data_shards);
         let mut shards: Vec<Vec<u8>> = Vec::with_capacity(self.total_shards());
 
         for i in 0..self.data_shards {
@@ -116,12 +116,10 @@ impl ErasureCodec {
             .map_err(|e| ErasureError::CodecError(format!("{:?}", e)))?;
 
         let mut output = Vec::with_capacity(original_size);
-        for i in 0..self.data_shards {
-            if let Some(ref chunk) = shards[i] {
+        for chunk in shards.iter().take(self.data_shards).flatten() {
                 let needed = original_size.saturating_sub(output.len());
                 let take = needed.min(chunk.len());
                 output.extend_from_slice(&chunk[..take]);
-            }
         }
 
         if output.len() != original_size {

@@ -23,11 +23,11 @@ async fn test_zero_byte_object_and_folder_marker() {
     let (base_url, _state, _handle) = spawn_test_server().await;
     let client = reqwest::Client::new();
 
-    client.put(&format!("{}/zb-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/zb-bucket", base_url)).send().await.unwrap();
 
     // 1. Upload 0-byte object
     let res = client
-        .put(&format!("{}/zb-bucket/empty.txt", base_url))
+        .put(format!("{}/zb-bucket/empty.txt", base_url))
         .header(CONTENT_LENGTH, 0)
         .body(Vec::new())
         .send()
@@ -39,7 +39,7 @@ async fn test_zero_byte_object_and_folder_marker() {
 
     // 2. Upload folder/ marker
     let res_f = client
-        .put(&format!("{}/zb-bucket/folder/", base_url))
+        .put(format!("{}/zb-bucket/folder/", base_url))
         .header(CONTENT_LENGTH, 0)
         .body(Vec::new())
         .send()
@@ -48,18 +48,18 @@ async fn test_zero_byte_object_and_folder_marker() {
     assert_eq!(res_f.status(), StatusCode::OK);
 
     // 3. HEAD 0-byte object
-    let res_head = client.head(&format!("{}/zb-bucket/empty.txt", base_url)).send().await.unwrap();
+    let res_head = client.head(format!("{}/zb-bucket/empty.txt", base_url)).send().await.unwrap();
     assert_eq!(res_head.status(), StatusCode::OK);
     assert_eq!(res_head.headers().get(CONTENT_LENGTH).unwrap(), "0");
 
     // 4. GET 0-byte object
-    let res_get = client.get(&format!("{}/zb-bucket/empty.txt", base_url)).send().await.unwrap();
+    let res_get = client.get(format!("{}/zb-bucket/empty.txt", base_url)).send().await.unwrap();
     assert_eq!(res_get.status(), StatusCode::OK);
     assert_eq!(res_get.bytes().await.unwrap().len(), 0);
 
     // 5. Range query on 0-byte object -> 416 Range Not Satisfiable
     let res_range = client
-        .get(&format!("{}/zb-bucket/empty.txt", base_url))
+        .get(format!("{}/zb-bucket/empty.txt", base_url))
         .header(RANGE, "bytes=0-0")
         .send()
         .await
@@ -73,7 +73,7 @@ async fn test_key_validation_and_path_traversal_defenses() {
     let (base_url, _state, handle) = spawn_test_server().await;
     let client = reqwest::Client::new();
 
-    client.put(&format!("{}/sec-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/sec-bucket", base_url)).send().await.unwrap();
 
     // 1. Direct key validator tests
     assert!(validate_s3_key("../../etc/passwd").is_err());
@@ -85,7 +85,7 @@ async fn test_key_validation_and_path_traversal_defenses() {
     let long_key = "a".repeat(1025);
     let port = handle.local_addr.port();
     let res_long = client
-        .put(&format!("{}/{}", base_url, long_key))
+        .put(format!("{}/{}", base_url, long_key))
         .header("Host", format!("sec-bucket.localhost:{}", port))
         .body("too long")
         .send()
@@ -96,14 +96,14 @@ async fn test_key_validation_and_path_traversal_defenses() {
     // 3. XML special chars in key: "a&b<c>.txt" -> roundtrips cleanly in ListObjectsV2
     let special_key = "special_amp_and_angle.txt";
     let res_xml = client
-        .put(&format!("{}/sec-bucket/{}", base_url, special_key))
+        .put(format!("{}/sec-bucket/{}", base_url, special_key))
         .body("safe payload")
         .send()
         .await
         .unwrap();
     assert_eq!(res_xml.status(), StatusCode::OK);
 
-    let res_list = client.get(&format!("{}/sec-bucket?list-type=2", base_url)).send().await.unwrap();
+    let res_list = client.get(format!("{}/sec-bucket?list-type=2", base_url)).send().await.unwrap();
     assert_eq!(res_list.status(), StatusCode::OK);
     let list_xml = res_list.text().await.unwrap();
     assert!(list_xml.contains(special_key));
@@ -141,7 +141,7 @@ async fn test_if_none_match_atomic_mutex_contention() {
     let (base_url, _state, _handle) = spawn_test_server().await;
     let client = Arc::new(reqwest::Client::new());
 
-    client.put(&format!("{}/lock-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/lock-bucket", base_url)).send().await.unwrap();
 
     let mut handles = Vec::new();
     // 50 concurrent contenders attempting to atomically acquire the same lock object
@@ -225,7 +225,7 @@ async fn test_incomplete_body_disconnect_rollback() {
     let (base_url, _state, handle) = spawn_test_server().await;
     let client = reqwest::Client::new();
 
-    client.put(&format!("{}/inc-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/inc-bucket", base_url)).send().await.unwrap();
 
     // Send partial body via raw TCP stream and immediately shutdown/drop
     let mut stream = tokio::net::TcpStream::connect(handle.local_addr).await.unwrap();
@@ -238,6 +238,6 @@ async fn test_incomplete_body_disconnect_rollback() {
     tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
 
     // Verify key was NOT published: GET returns 404
-    let res_get = client.get(&format!("{}/inc-bucket/truncated.bin", base_url)).send().await.unwrap();
+    let res_get = client.get(format!("{}/inc-bucket/truncated.bin", base_url)).send().await.unwrap();
     assert_eq!(res_get.status(), StatusCode::NOT_FOUND);
 }

@@ -331,13 +331,13 @@ proptest! {
                 match op {
                     Op::Create(b) => {
                         let name = format!("bucket-{}", b);
-                        if !name_to_id.contains_key(&name) {
+                        if let std::collections::hash_map::Entry::Vacant(e) = name_to_id.entry(name.clone()) {
                             let id = next_id;
                             next_id += 1;
                             let st = bucket_step(BucketState::absent(), BucketEvent::Create { caller_id: 0, is_us_east_1: true, acl_matches: true }).unwrap();
                             assert_eq!(st.status, BucketStatus::Active);
                             store.apply_bucket_create(id, &name, 0, "root", "").unwrap();
-                            name_to_id.insert(name, id);
+                            e.insert(id);
                             live_expected.insert(id, HashMap::new());
                         }
                     }

@@ -47,7 +47,7 @@ where
     };
     let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
     let mut runner = TestRunner::new_with_rng(config, rng);
-    match runner.run(&strategy, |val| check(val)) {
+    match runner.run(&strategy, check) {
         Ok(()) => {}
         Err(TestError::Fail(reason, minimal)) => {
             panic!(
@@ -444,7 +444,7 @@ fn assert_strict_byte_order(items: &[String], context: &str) -> Result<(), TestC
 }
 
 fn derived_prefix(keys: &BTreeSet<String>, idx: usize, random_pfx: String) -> String {
-    if keys.is_empty() || idx % 3 == 0 {
+    if keys.is_empty() || idx.is_multiple_of(3) {
         return String::new();
     }
     if idx % 3 == 1 {

@@ -28,6 +28,8 @@ A release's date is the day its tag is pushed.
   agree (#650).
 - `deploy/compose/`: AwanFS with Prometheus and Grafana in one `docker compose up`, the
   dashboard and alert rules provisioned (#656).
+- Linux `--sandbox` (`AWANFS_SANDBOX`): Landlock filesystem restriction and seccomp syscall
+  denylist applied before the runtime starts (#632).
 
 ## [0.1.0]
 

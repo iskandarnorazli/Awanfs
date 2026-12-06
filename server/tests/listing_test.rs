@@ -10,7 +10,7 @@ fn tags<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     xml.split(&open).skip(1).map(|p| p.split(&close).next().unwrap()).collect()
 }
 
-fn common_prefixes<'a>(xml: &'a str) -> Vec<&'a str> {
+fn common_prefixes(xml: &str) -> Vec<&str> {
     xml.split("<CommonPrefixes>")
         .skip(1)
         .filter_map(|blk| blk.split("</CommonPrefixes>").next())

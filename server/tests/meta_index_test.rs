@@ -181,14 +181,12 @@ fn test_lexicographical_prefix_scan() {
     let mut engine = AwanStorageEngine::new(1000, 32768, 65536);
     let b_id = engine.create_bucket("prefix-bucket").unwrap();
 
-    let keys = vec![
-        "photos/2026/01/a.jpg",
+    let keys = ["photos/2026/01/a.jpg",
         "photos/2026/01/b.jpg",
         "photos/2026/02/c.jpg",
         "photos/2026/03/d.jpg",
         "videos/2026/v1.mp4",
-        "videos/2026/v2.mp4",
-    ];
+        "videos/2026/v2.mp4"];
 
     for (i, k) in keys.iter().enumerate() {
         engine.put_object(b_id, k.as_bytes(), (i as u64 + 1) * 4096, 500, 0, 0, 0, 0).unwrap();

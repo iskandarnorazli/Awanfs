@@ -26,11 +26,11 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
 
     let bucket = "mpu-zero-copy-bucket";
     let key = "multipart-target.bin";
-    client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
 
     // 1. Initiate Multipart Upload
     let init_res = client
-        .post(&format!("{}/{}/{}?uploads", base_url, bucket, key))
+        .post(format!("{}/{}/{}?uploads", base_url, bucket, key))
         .send()
         .await
         .unwrap();
@@ -52,7 +52,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
     for (p_num, pattern) in [(1, 0x11u8), (2, 0x22u8), (3, 0x33u8)] {
         let payload = vec![pattern; part_size];
         let res = client
-            .put(&format!(
+            .put(format!(
                 "{}/{}/{}?partNumber={}&uploadId={}",
                 base_url, bucket, key, p_num, upload_id
             ))
@@ -76,7 +76,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
     comp_xml.push_str("</CompleteMultipartUpload>");
 
     let comp_res = client
-        .post(&format!("{}/{}/{}?uploadId={}", base_url, bucket, key, upload_id))
+        .post(format!("{}/{}/{}?uploadId={}", base_url, bucket, key, upload_id))
         .body(comp_xml)
         .send()
         .await
@@ -86,7 +86,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
     // 4. Test Single-Extent Zero-Copy Range GET (Part 1 chunk start)
     // bytes=0-1023
     let r1 = client
-        .get(&format!("{}/{}/{}", base_url, bucket, key))
+        .get(format!("{}/{}/{}", base_url, bucket, key))
         .header("Range", "bytes=0-1023")
         .send()
         .await
@@ -100,7 +100,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
     // 5. Test Single-Extent Zero-Copy Range GET (Part 2 mid chunk)
     // bytes=5242880-5243880 (5 MiB to 5 MiB + 1000)
     let r2 = client
-        .get(&format!("{}/{}/{}", base_url, bucket, key))
+        .get(format!("{}/{}/{}", base_url, bucket, key))
         .header("Range", "bytes=5242880-5243880")
         .send()
         .await
@@ -116,7 +116,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
     let boundary_start = (part_size - 100) as u64;
     let boundary_end = (part_size + 99) as u64;
     let r3 = client
-        .get(&format!("{}/{}/{}", base_url, bucket, key))
+        .get(format!("{}/{}/{}", base_url, bucket, key))
         .header("Range", format!("bytes={}-{}", boundary_start, boundary_end))
         .send()
         .await
@@ -131,7 +131,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
     let boundary2_start = (part_size * 2 - 50) as u64;
     let boundary2_end = (part_size * 2 + 49) as u64;
     let r4 = client
-        .get(&format!("{}/{}/{}", base_url, bucket, key))
+        .get(format!("{}/{}/{}", base_url, bucket, key))
         .header("Range", format!("bytes={}-{}", boundary2_start, boundary2_end))
         .send()
         .await
@@ -144,7 +144,7 @@ async fn test_multipart_zero_copy_range_gets_and_boundary_crossing() {
 
     // 8. Negative Control: Out-of-bounds range returns 416 Range Not Satisfiable
     let r_oob = client
-        .get(&format!("{}/{}/{}", base_url, bucket, key))
+        .get(format!("{}/{}/{}", base_url, bucket, key))
         .header("Range", "bytes=20000000-25000000")
         .send()
         .await

@@ -5,7 +5,6 @@
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper::service::service_fn;
-use hyper::body::Body as _;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -26,9 +25,11 @@ const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Listener interface for the S3 accept loop so tests can inject transient
 /// and resource-exhaustion errors ahead of real TCP connections.
+pub type BoxAcceptFuture<'a> = Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + 'a>>;
+
 pub trait AcceptListener: Send + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
-    fn accept(&self) -> Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_>>;
+    fn accept(&self) -> BoxAcceptFuture<'_>;
 }
 
 impl AcceptListener for TcpListener {
@@ -549,7 +550,7 @@ mod tests {
         let (stream, _) = accept_res.unwrap();
         let _client = client_res.unwrap();
         let _ = stream.set_nodelay(true);
-        assert_eq!(stream.nodelay().unwrap(), true);
+        assert!(stream.nodelay().unwrap());
     }
 
     #[test]

@@ -137,7 +137,8 @@ fn run_joint_campaign(
     let failure: Mutex<Option<JointFailure>> = Mutex::new(None);
     let chunk = seeds.div_ceil(worker_count as u64);
 
-    let per_worker: Vec<(u64, Vec<u64>, u64, u64, GuidedCorpus<JointOp>)> =
+    type JointWorkerRow = (u64, Vec<u64>, u64, u64, GuidedCorpus<JointOp>);
+    let per_worker: Vec<JointWorkerRow> =
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(worker_count);
             for w in 0..worker_count {

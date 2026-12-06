@@ -55,6 +55,7 @@ fn start(args: &[&str], name: &str) -> (Child, String) {
         }
     }
     let _ = child.kill();
+    let _ = child.wait();
     panic!("the server did not start: {}", std::fs::read_to_string(&log).unwrap_or_default());
 }
 
