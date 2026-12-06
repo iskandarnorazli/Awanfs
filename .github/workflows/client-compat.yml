@@ -17,6 +17,10 @@ permissions:
   pull-requests: write
   actions: write
 
+env:
+  MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
+  RCLONE_VERSION: v1.68.2
+
 jobs:
   client-compat:
     name: Client compatibility matrix
@@ -60,6 +64,12 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: cli-cache
+        with:
+          path: .tmp/client-bin
+          key: client-bin-${{ runner.os }}-${{ runner.arch }}-mc-${{ env.MC_RELEASE }}-rclone-${{ env.RCLONE_VERSION }}
+
       - name: Install Python, CLI, and SDK dependencies
         run: |
           set -euo pipefail
@@ -68,19 +78,21 @@ jobs:
           /tmp/client-venv/bin/pip install --quiet boto3 s3cmd
           echo "/tmp/client-venv/bin" >> "$GITHUB_PATH"
 
-          # rclone (pinned release)
-          curl -fsSL --retry 5 --retry-all-errors \
-            "https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.68.2-linux-amd64.zip" \
-            -o /tmp/rclone.zip
-          unzip -q -j /tmp/rclone.zip "rclone-v1.68.2-linux-amd64/rclone" -d /tmp/client-bin
-          chmod +x /tmp/client-bin/rclone
+          mkdir -p .tmp/client-bin
+          if [ ! -x .tmp/client-bin/rclone ]; then
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip" \
+              -o /tmp/rclone.zip
+            unzip -q -j /tmp/rclone.zip "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d .tmp/client-bin
+            chmod +x .tmp/client-bin/rclone
+          fi
 
-          # MinIO mc
-          curl -fsSL --retry 5 --retry-all-errors \
-            "https://dl.min.io/client/mc/release/linux-amd64/mc" \
-            -o /tmp/client-bin/mc
-          chmod +x /tmp/client-bin/mc
-          echo "/tmp/client-bin" >> "$GITHUB_PATH"
+          if [ ! -x .tmp/client-bin/mc ]; then
+            git clone -q --depth 1 --branch "$MC_RELEASE" https://github.com/minio/mc "$RUNNER_TEMP/mc-src"
+            (cd "$RUNNER_TEMP/mc-src" && commit=$(git rev-parse HEAD) && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/minio/mc/cmd.Version=${MC_RELEASE} -X github.com/minio/mc/cmd.ReleaseTag=${MC_RELEASE} -X github.com/minio/mc/cmd.CommitID=${commit} -X github.com/minio/mc/cmd.ShortCommitID=${commit:0:12}" -o "$GITHUB_WORKSPACE/.tmp/client-bin/mc" .)
+            chmod +x .tmp/client-bin/mc
+          fi
+          echo "$GITHUB_WORKSPACE/.tmp/client-bin" >> "$GITHUB_PATH"
 
           # Build SDK harnesses
           (cd tests/clients/go-sdk && go mod tidy && go build -o compat-go .)
@@ -154,6 +166,10 @@ jobs:
       - name: Render compatibility report
         if: always()
         run: |
+          if [ ! -s /tmp/client-results.jsonl ]; then
+            echo "No client results produced; skipping report render." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           MINT_ARG=""
           if [ -s /tmp/mint-artifact/mint-log/log.json ]; then
             MINT_ARG="--mint-summary /tmp/mint-artifact/mint-log/log.json"
@@ -194,12 +210,12 @@ jobs:
 
       - name: Compare compatibility page
         id: compat_diff
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.run.outcome == 'success'
+        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           python3 scripts/render_client_compat.py --diff docs/client-compatibility.md /tmp/client-compatibility.md --github-output "$GITHUB_OUTPUT"
 
       - name: Open or update client compatibility PR
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.run.outcome == 'success' && steps.compat_diff.outputs.changed == 'true'
+        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.compat_diff.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
