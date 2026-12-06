@@ -1,0 +1,60 @@
+name: Cloud S3 two-phase cutover verification
+
+on:
+  pull_request:
+    paths:
+      - "docs/migrate-from-cloud-s3.md"
+      - "docs/SUMMARY.md"
+      - "scripts/verify_cloud_migration_cutover.sh"
+      - "scripts/test_verify_cloud_migration_cutover.py"
+      - ".github/workflows/cloud-migration-cutover.yml"
+  push:
+    branches: [ "try/*" ]
+  schedule:
+    - cron: "30 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RCLONE_RELEASE: v1.69.1
+
+jobs:
+  verify-cloud-migration-cutover:
+    name: Verify cloud S3 two-phase cutover
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Build awanfs
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: rclone-cache
+        with:
+          path: .tmp/rclone
+          key: cloud-cutover-rclone-${{ env.RCLONE_RELEASE }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Fetch pinned rclone
+        if: steps.rclone-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/rclone "$RUNNER_TEMP/rclone-ext"
+          curl -fsSL --retry 5 "https://github.com/rclone/rclone/releases/download/${RCLONE_RELEASE}/rclone-${RCLONE_RELEASE}-linux-amd64.zip" -o "$RUNNER_TEMP/rclone.zip"
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$RUNNER_TEMP/rclone.zip" "$RUNNER_TEMP/rclone-ext"
+          cp "$(find "$RUNNER_TEMP/rclone-ext" -type f -name rclone | head -n 1)" .tmp/rclone/rclone
+          chmod +x .tmp/rclone/rclone
+
+      - name: Self-tests for cloud cutover block extraction and coverage
+        run: python3 scripts/test_verify_cloud_migration_cutover.py
+
+      - name: Run cloud S3 two-phase cutover verification
+        run: bash scripts/verify_cloud_migration_cutover.sh
