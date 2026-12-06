@@ -1,8 +1,12 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using Amazon;
 using Amazon.S3;
 using Amazon.S3.Model;
+
+AWSConfigsS3.UseSignatureVersion4 = true;
 
 string endpoint = Environment.GetEnvironmentVariable("AWANFS_ENDPOINT")!;
 string accessKey = Environment.GetEnvironmentVariable("AWANFS_ACCESS_KEY")!;
@@ -10,8 +14,11 @@ string secretKey = Environment.GetEnvironmentVariable("AWANFS_SECRET_KEY")!;
 string region = Environment.GetEnvironmentVariable("AWANFS_REGION") ?? "us-east-1";
 string bucket = Environment.GetEnvironmentVariable("AWANFS_BUCKET")!;
 
-var sdkVer = typeof(AmazonS3Client).Assembly.GetName().Version?.ToString() ?? "3.7.410";
-string version = $"AWSSDK.S3/{sdkVer} (.NET {Environment.Version})";
+var infoVer = typeof(AmazonS3Client).Assembly
+    .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+    ?? typeof(AmazonS3Client).Assembly.GetName().Version?.ToString()
+    ?? "3.7.410";
+string version = $"AWSSDK.S3/{infoVer} (.NET {Environment.Version})";
 
 var config = new AmazonS3Config
 {

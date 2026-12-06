@@ -19,7 +19,7 @@ permissions:
 
 env:
   MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
-  RCLONE_VERSION: v1.68.2
+  RCLONE_REL: v1.68.2
 
 jobs:
   client-compat:
@@ -68,7 +68,7 @@ jobs:
         id: cli-cache
         with:
           path: .tmp/client-bin
-          key: client-bin-${{ runner.os }}-${{ runner.arch }}-mc-${{ env.MC_RELEASE }}-rclone-${{ env.RCLONE_VERSION }}
+          key: client-bin-${{ runner.os }}-${{ runner.arch }}-mc-${{ env.MC_RELEASE }}-rclone-${{ env.RCLONE_REL }}
 
       - name: Install Python, CLI, and SDK dependencies
         run: |
@@ -81,9 +81,9 @@ jobs:
           mkdir -p .tmp/client-bin
           if [ ! -x .tmp/client-bin/rclone ]; then
             curl -fsSL --retry 5 --retry-all-errors \
-              "https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip" \
+              "https://github.com/rclone/rclone/releases/download/${RCLONE_REL}/rclone-${RCLONE_REL}-linux-amd64.zip" \
               -o /tmp/rclone.zip
-            unzip -q -j /tmp/rclone.zip "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d .tmp/client-bin
+            unzip -q -j /tmp/rclone.zip "rclone-${RCLONE_REL}-linux-amd64/rclone" -d .tmp/client-bin
             chmod +x .tmp/client-bin/rclone
           fi
 

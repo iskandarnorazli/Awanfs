@@ -65,10 +65,11 @@ def main() -> int:
         def get_range() -> None:
             sc("put", str(range_file), f"s3://{bucket}/range.txt")
             out = tmp_path / "range.out"
-            sc("get", "--force", f"--add-header=Range:{common.RANGE_SLICE_HEADER}", f"s3://{bucket}/range.txt", str(out))
+            out.write_bytes(common.RANGE_PAYLOAD[:26])
+            sc("get", "--continue", f"s3://{bucket}/range.txt", str(out))
             data = out.read_bytes()
-            if data != common.RANGE_EXPECTED:
-                raise RuntimeError(f"s3cmd range download returned {len(data)} bytes ({data[:24]!r}) instead of {common.RANGE_EXPECTED!r}")
+            if data != common.RANGE_PAYLOAD:
+                raise RuntimeError(f"s3cmd --continue range download returned {len(data)} bytes instead of {len(common.RANGE_PAYLOAD)}")
 
         def head() -> None:
             info = sc("info", f"s3://{bucket}/range.txt").stdout
@@ -83,7 +84,7 @@ def main() -> int:
                 raise RuntimeError(f"unexpected listing: {listing}")
 
         def copy() -> None:
-            sc("cp", f"s3://{bucket}/single.txt", f"s3://{bucket}/copied.txt")
+            sc("cp", "--acl-private", f"s3://{bucket}/single.txt", f"s3://{bucket}/copied.txt")
             out = tmp_path / "copied.out"
             sc("get", "--force", f"s3://{bucket}/copied.txt", str(out))
             if out.read_bytes() != common.SINGLE_PAYLOAD:

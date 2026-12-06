@@ -109,13 +109,16 @@ class RenderClientCompatTests(unittest.TestCase):
         records = make_all_pass_records()
         mint_jsonl = "\n".join([
             json.dumps({"name": "aws-sdk-go-v2", "function": "testPut", "status": "PASS"}),
+            "Dependency validation complete",
             json.dumps({"name": "aws-sdk-go-v2", "function": "testSelect", "status": "FAIL"}),
             json.dumps({"name": "minio-py", "function": "statObject", "status": "NA"}),
         ])
         md_json = r.render(records, run_id="1", date="2026-12-06", mint_summary_text=mint_jsonl)
         self.assertIn("## MinIO Mint summary", md_json)
-        self.assertIn("aws-sdk-go-v2", md_json)
-        self.assertIn("minio-py", md_json)
+        self.assertIn("3 Mint tests: 1 passed, 1 failed, 1 skipped.", md_json)
+        self.assertIn("| aws-sdk-go-v2 | 1 | 1 | 0 | 2 |", md_json)
+        self.assertIn("| minio-py | 0 | 0 | 1 | 1 |", md_json)
+        self.assertNotIn("Dependency validation complete", md_json)
 
         mint_md = "# MinIO Mint against AwanFS\n\n380 tests: 300 passed, 50 failed, 30 skipped.\n"
         md_text = r.render(records, run_id="1", date="2026-12-06", mint_summary_text=mint_md)

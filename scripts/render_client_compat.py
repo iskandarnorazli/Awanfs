@@ -75,7 +75,18 @@ def load_known_failures(path: Optional[Path]) -> Dict[Tuple[str, str], str]:
 
 
 def _parse_mint_json_entries(text: str) -> Optional[List[dict]]:
-    """Decode Mint log JSON (JSONL, concatenated objects, or JSON array); None if not JSON."""
+    """Decode Mint log JSON (JSONL, concatenated objects, or JSON array), skipping banner lines."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("["):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, list) and all(isinstance(x, dict) and "name" in x and "status" in x for x in data):
+                return data
+        except json.JSONDecodeError:
+            return None
+
     decoder = json.JSONDecoder()
     idx = 0
     length = len(text)
@@ -85,18 +96,23 @@ def _parse_mint_json_entries(text: str) -> Optional[List[dict]]:
             idx += 1
         if idx >= length:
             break
-        try:
-            obj, end = decoder.raw_decode(text, idx)
-        except json.JSONDecodeError:
-            return None
-        if isinstance(obj, list):
-            entries.extend(item for item in obj if isinstance(item, dict))
-        elif isinstance(obj, dict):
-            entries.append(obj)
-        idx = end
-    if not entries or not all("name" in e and "status" in e for e in entries):
+        if text[idx] == "{":
+            try:
+                obj, end = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(obj, dict) and "name" in obj and "status" in obj:
+                entries.append(obj)
+            idx = end
+            continue
+        # Skip non-JSON stdout banner lines (e.g. "Dependency validation complete").
+        line_start = text.rfind("\n", 0, idx) + 1
+        if text[line_start:idx].strip() == "":
+            next_nl = text.find("\n", idx)
+            idx = next_nl + 1 if next_nl != -1 else length
+            continue
         return None
-    return entries
+    return entries or None
 
 
 def format_mint_summary(mint_text: Optional[str]) -> List[str]:
@@ -109,7 +125,7 @@ def format_mint_summary(mint_text: Optional[str]) -> List[str]:
         counts: "OrderedDict[str, Counter]" = OrderedDict()
         totals: Counter = Counter()
         for entry in entries:
-            sdk = str(entry["name"])
+            sdk = str(entry["name"]).split(":", 1)[0].strip() or "unknown"
             raw_status = str(entry["status"]).strip().upper()
             if raw_status == "PASS":
                 st = "pass"

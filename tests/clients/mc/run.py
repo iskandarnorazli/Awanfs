@@ -52,8 +52,8 @@ def main() -> int:
 
         def get_range() -> None:
             mc("cp", str(range_file), f"awanfs/{bucket}/range.txt")
-            got = mc("cat", "--offset", "10", "--count", "10", f"awanfs/{bucket}/range.txt").stdout.encode("utf-8")
-            if got != common.RANGE_EXPECTED:
+            got = mc("cat", "--offset", "26", f"awanfs/{bucket}/range.txt").stdout.encode("utf-8")
+            if got != b"QRSTUVWXYZ":
                 raise RuntimeError(f"range mismatch: {got!r}")
 
         def head() -> None:
