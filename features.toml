@@ -2343,6 +2343,16 @@ what = "optional: a presented certificate is verified, none means SigV4 or anony
 test = ["server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate", "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary"]
 
 [[setting]]
+id = "sandbox"
+flags = ["--sandbox"]
+env = ["AWANFS_SANDBOX"]
+default = "off"
+feature = "server"
+what = "Linux only: Landlock file rules (data dir read-write; config, certificate and key directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount, namespaces), applied before any thread starts"
+derives = ["refused with exit 2 off Linux, without --data-dir, with --otlp-endpoint, or on a kernel without Landlock"]
+test = ["server/tests/sandbox_test.rs::sandbox_refuses_files_and_syscalls_outside_its_rules", "server/tests/sandbox_test.rs::sandbox_needs_a_data_dir_and_refuses_otlp", "server/tests/sandbox_test.rs::sandbox_flag_is_refused_off_linux"]
+
+[[setting]]
 id = "http-port"
 flags = ["--http-port"]
 env = []
