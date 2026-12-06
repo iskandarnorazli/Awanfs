@@ -225,7 +225,7 @@ fn a_config_readable_by_others_is_refused() {
     let dir = temp_dir("perm");
     let p = write_config(&dir, CONFIG);
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let err = Iam::load(&p).err().expect("refused");
+    let err = Iam::load(&p).expect_err("refused");
     assert!(err.contains("chmod 600"), "{}", err);
 }
 
