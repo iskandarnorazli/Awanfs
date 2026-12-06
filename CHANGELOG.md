@@ -14,6 +14,7 @@ A release's date is the day its tag is pushed.
 
 ### Added
 - Single-node Helm chart (`deploy/helm/awanfs/`) running as a hardened UID 10001 StatefulSet with PVC storage, `/_awanfs/health/{live,ready}` probes, Secret credentials/TLS, and optional Prometheus `ServiceMonitor` (#657).
+- Multi-arch container image (`linux/amd64` and `linux/arm64` manifest list on `ghcr.io`), natively built and smoke-tested on both architectures before publishing (#654).
 - `install.sh` (Linux, macOS) and `install.ps1` (Windows): install the release binary for the
   machine, checked against its `.sha256`; `--systemd` sets up the service on Linux (#668).
 - `.deb` and `.rpm` packages for amd64 and arm64: the binary, the systemd unit, an `awanfs`
