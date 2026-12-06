@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-label="End-to-End Object Lifecycle and Concurrency Flow">
+  <defs>
+    <marker id="arrL-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="390" rx="20" fill="#1b1c22"/>
+  <rect x="0.75" y="0.75" width="1078.5" height="388.5" rx="19.5" fill="none" stroke="#2e303b" stroke-width="1.5"/>
+
+  <text x="34" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#f4f4f6">End-to-End Object Lifecycle &amp; Concurrency Flow</text>
+  <text x="34" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#8e92a4">PutObject → Committed Extent → Streaming Read (Pinned) / Background Compaction → Logical Tombstone → Physical Unlink</text>
+
+  <!-- Start circle -->
+  <circle cx="52" cy="145" r="10" fill="#38bdf8"/>
+  <line x1="62" y1="145" x2="94" y2="145" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrL-dark)"/>
+
+  <!-- State 1: Uploading -->
+  <rect x="98" y="100" width="196" height="90" rx="14" fill="#202129" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="196" y="128" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="800" fill="#f4f4f6">Uploading</text>
+  <text x="196" y="150" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Staged buffers / multipart</text>
+  <text x="196" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">No shard lock held on disk write</text>
+
+  <line x1="294" y1="145" x2="366" y2="145" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrL-dark)"/>
+  <text x="330" y="134" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#8e92a4">fsync +</text>
+  <text x="330" y="163" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#8e92a4">index swap</text>
+
+  <!-- State 2: CommittedExtent -->
+  <rect x="370" y="92" width="250" height="106" rx="14" fill="#202129" stroke="#818cf8" stroke-width="1.8"/>
+  <text x="495" y="122" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#f4f4f6">CommittedExtent</text>
+  <text x="495" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Live &amp; visible to GetObject/LIST</text>
+  <text x="495" y="162" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">4 KiB aligned needle + CRC32C</text>
+  <text x="495" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#a5b4fc">(200 OK returned)</text>
+
+  <!-- Branch A: GET (ActiveReading) -->
+  <line x1="495" y1="198" x2="495" y2="254" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrL-dark)"/>
+  <text x="506" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#8e92a4">GET stream clones handle</text>
+
+  <rect x="355" y="258" width="280" height="90" rx="14" fill="#202129" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="495" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="800" fill="#f4f4f6">ActiveReading (Pinned)</text>
+  <text x="495" y="308" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Handle pinned against delete/overwrite</text>
+  <text x="495" y="326" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Returns to CommittedExtent / drops handle</text>
+
+  <!-- Branch B: Overwrite / DELETE -> Superseded -->
+  <line x1="620" y1="145" x2="720" y2="145" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrL-dark)"/>
+  <text x="670" y="128" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#8e92a4">Overwrite /</text>
+  <text x="670" y="163" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#8e92a4">DELETE</text>
+
+  <rect x="724" y="96" width="316" height="98" rx="14" fill="#202129" stroke="#fb923c" stroke-width="1.5"/>
+  <text x="882" y="125" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="800" fill="#f4f4f6">SupersededOrDeleted</text>
+  <text x="882" y="147" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Atomic index detach + tombstone record</text>
+  <text x="882" y="165" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Marks dead bytes in old volume</text>
+
+  <!-- Compaction -> Compacted & Unlinked -->
+  <line x1="882" y1="194" x2="882" y2="254" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrL-dark)"/>
+  <text x="894" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#8e92a4">Background compaction +</text>
+  <text x="894" y="244" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#8e92a4">last reader handle dropped</text>
+
+  <rect x="724" y="258" width="316" height="90" rx="14" fill="#202129" stroke="#2e303b" stroke-width="1.5"/>
+  <text x="882" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="800" fill="#f4f4f6">Reclaimed &amp; Unlinked</text>
+  <text x="882" y="308" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Live needles copied to new volume</text>
+  <text x="882" y="326" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">Old volume file deleted within --reclaim-within</text>
+
+  <!-- Note box on left bottom -->
+  <rect x="34" y="258" width="286" height="90" rx="14" fill="#22242c" stroke="#2e303b" stroke-width="1"/>
+  <text x="50" y="285" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f4f4f6">Invariants Preserved</text>
+  <text x="50" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">• Readers never block writers or compactor</text>
+  <text x="50" y="323" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">• Pinned extent bytes stay valid until EOF</text>
+  <text x="50" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a1a1aa">• Index swap waits for group-commit sync</text>
+</svg>

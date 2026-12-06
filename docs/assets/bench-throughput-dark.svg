@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540" role="img" aria-label="AwanFS vs MinIO Throughput Ratio Chart (4-CPU Linux, Group Durability)">
+  <defs>
+    <linearGradient id="winGrad-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="65%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <pattern id="bgGridT-dark" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#334155" stroke-opacity="0.14" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1080" height="540" rx="20" fill="#1b1c22"/>
+  <rect width="1080" height="540" rx="20" fill="url(#bgGridT-dark)"/>
+  <rect x="0.75" y="0.75" width="1078.5" height="538.5" rx="19.5" fill="none" stroke="#2e303b" stroke-width="1.5"/>
+
+  <text x="36" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="800" fill="#f4f4f6">Throughput Ratio vs MinIO (Both Servers Sync Every PUT)</text>
+  <text x="36" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#8e92a4">Bars scaled relative to AwanFS per workload (GitHub 4-CPU Linux, 5 alternating runs, median MiB/s)</text>
+  <text x="992" y="66" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#8e92a4">SPEEDUP</text>
+  <line x1="36" y1="84" x2="1044" y2="84" stroke="#2e303b" stroke-width="1"/>
+
+  
+  <g transform="translate(0, 104)">
+    <text x="36" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f4f4f6">PUT 64 KiB</text>
+    <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">16 conns</text>
+
+    <!-- Winner bar: AwanFS -->
+    <rect x="200" y="2" width="570" height="24" rx="12" fill="url(#winGrad-dark)"/>
+    <text x="214" y="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">AwanFS</text>
+    <text x="756" y="18.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">156.32 MiB/s</text>
+
+    <!-- Baseline bar: MinIO -->
+    <rect x="200" y="30" width="181" height="20" rx="10" fill="#2a2d38"/>
+    <text x="391" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#a1a1aa">MinIO: 49.70 MiB/s</text>
+
+    <!-- Ratio badge -->
+    <rect x="944" y="8" width="96" height="32" rx="16" fill="#1e1b4b" stroke="#334155" stroke-width="1"/>
+    <text x="992" y="29" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="800" fill="#a5b4fc">3.15x</text>
+  </g>
+
+  <g transform="translate(0, 170)">
+    <text x="36" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f4f4f6">Mixed 64 KiB</text>
+    <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">16 conns</text>
+
+    <!-- Winner bar: AwanFS -->
+    <rect x="200" y="2" width="570" height="24" rx="12" fill="url(#winGrad-dark)"/>
+    <text x="214" y="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">AwanFS</text>
+    <text x="756" y="18.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">294.66 MiB/s</text>
+
+    <!-- Baseline bar: MinIO -->
+    <rect x="200" y="30" width="267" height="20" rx="10" fill="#2a2d38"/>
+    <text x="477" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#a1a1aa">MinIO: 138.11 MiB/s</text>
+
+    <!-- Ratio badge -->
+    <rect x="944" y="8" width="96" height="32" rx="16" fill="#1e1b4b" stroke="#334155" stroke-width="1"/>
+    <text x="992" y="29" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="800" fill="#a5b4fc">2.13x</text>
+  </g>
+
+  <g transform="translate(0, 236)">
+    <text x="36" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f4f4f6">Range GET 4 KiB</text>
+    <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">16 conns</text>
+
+    <!-- Winner bar: AwanFS -->
+    <rect x="200" y="2" width="570" height="24" rx="12" fill="url(#winGrad-dark)"/>
+    <text x="214" y="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">AwanFS</text>
+    <text x="756" y="18.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">33.70 MiB/s</text>
+
+    <!-- Baseline bar: MinIO -->
+    <rect x="200" y="30" width="303" height="20" rx="10" fill="#2a2d38"/>
+    <text x="513" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#a1a1aa">MinIO: 17.94 MiB/s</text>
+
+    <!-- Ratio badge -->
+    <rect x="944" y="8" width="96" height="32" rx="16" fill="#1e1b4b" stroke="#334155" stroke-width="1"/>
+    <text x="992" y="29" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="800" fill="#a5b4fc">1.88x</text>
+  </g>
+
+  <g transform="translate(0, 302)">
+    <text x="36" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f4f4f6">GET 64 KiB</text>
+    <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">16 conns</text>
+
+    <!-- Winner bar: AwanFS -->
+    <rect x="200" y="2" width="570" height="24" rx="12" fill="url(#winGrad-dark)"/>
+    <text x="214" y="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">AwanFS</text>
+    <text x="756" y="18.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">418.62 MiB/s</text>
+
+    <!-- Baseline bar: MinIO -->
+    <rect x="200" y="30" width="312" height="20" rx="10" fill="#2a2d38"/>
+    <text x="522" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#a1a1aa">MinIO: 229.21 MiB/s</text>
+
+    <!-- Ratio badge -->
+    <rect x="944" y="8" width="96" height="32" rx="16" fill="#1e1b4b" stroke="#334155" stroke-width="1"/>
+    <text x="992" y="29" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="800" fill="#a5b4fc">1.83x</text>
+  </g>
+
+  <g transform="translate(0, 368)">
+    <text x="36" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f4f4f6">GET 1 MiB</text>
+    <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">8 conns</text>
+
+    <!-- Winner bar: AwanFS -->
+    <rect x="200" y="2" width="570" height="24" rx="12" fill="url(#winGrad-dark)"/>
+    <text x="214" y="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">AwanFS</text>
+    <text x="756" y="18.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">4086.93 MiB/s</text>
+
+    <!-- Baseline bar: MinIO -->
+    <rect x="200" y="30" width="335" height="20" rx="10" fill="#2a2d38"/>
+    <text x="545" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#a1a1aa">MinIO: 2402.60 MiB/s</text>
+
+    <!-- Ratio badge -->
+    <rect x="944" y="8" width="96" height="32" rx="16" fill="#1e1b4b" stroke="#334155" stroke-width="1"/>
+    <text x="992" y="29" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="800" fill="#a5b4fc">1.70x</text>
+  </g>
+
+  <g transform="translate(0, 434)">
+    <text x="36" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f4f4f6">PUT 1 MiB</text>
+    <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">8 conns</text>
+
+    <!-- Winner bar: AwanFS -->
+    <rect x="200" y="2" width="570" height="24" rx="12" fill="url(#winGrad-dark)"/>
+    <text x="214" y="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">AwanFS</text>
+    <text x="756" y="18.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">168.96 MiB/s</text>
+
+    <!-- Baseline bar: MinIO -->
+    <rect x="200" y="30" width="525" height="20" rx="10" fill="#2a2d38"/>
+    <text x="735" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#a1a1aa">MinIO: 155.73 MiB/s</text>
+
+    <!-- Ratio badge -->
+    <rect x="944" y="8" width="96" height="32" rx="16" fill="#1e1b4b" stroke="#334155" stroke-width="1"/>
+    <text x="992" y="29" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="800" fill="#a5b4fc">1.08x</text>
+  </g>
+
+
+  <line x1="36" y1="498" x2="1044" y2="498" stroke="#2e303b" stroke-width="1"/>
+  <text x="36" y="522" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">Source: measurements/ratio_2026-11-13.md (run 43400978818) · AwanFS default durability=group vs MinIO 4-dir erasure.</text>
+</svg>

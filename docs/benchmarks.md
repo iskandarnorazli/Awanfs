@@ -6,6 +6,16 @@ Measurement files keep the commands they were produced with; older reports use t
 
 GitHub-hosted `ubuntu-latest`, 4 CPUs, 2026-11-13: 5 runs per server in alternating order, medians of 3 s phases ([`measurements/ratio_2026-11-13.md`](../measurements/ratio_2026-11-13.md), run `43400978818`, command inside).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench-throughput-dark.svg">
+  <img src="assets/bench-throughput-light.svg" alt="AwanFS vs MinIO Throughput Ratio Chart" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench-memory-dark.svg">
+  <img src="assets/bench-memory-light.svg" alt="AwanFS vs MinIO Peak RSS Memory Footprint Chart" width="100%">
+</picture>
+
 | Workload | Clients | AwanFS MiB/s | MinIO MiB/s | AwanFS / MinIO |
 |---|---|---|---|---|
 | PUT 64 KiB | 16 | 156.3 | 49.7 | 3.15x |

@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- ElysiaJS-inspired standalone landing page (`site/index.html`) on GitHub Pages, polished light/dark mdBook theme (`docs/theme/custom.css`), SVG benchmark/architecture visuals in `README.md` and `docs/benchmarks.md`, and live HTML/link fixes (#623).
 - crates.io package metadata (`include` list keeping the `.crate` archive compact) and Trusted Publishing job (`crates` via OIDC in `release.yml`) for `cargo install awanfs` (#675).
 - Single-node Helm chart (`deploy/helm/awanfs/`) running as a hardened UID 10001 StatefulSet with PVC storage, `/_awanfs/health/{live,ready}` probes, Secret credentials/TLS, and optional Prometheus `ServiceMonitor` (#657).
 - Multi-arch container image (`linux/amd64` and `linux/arm64` manifest list on `ghcr.io`), natively built and smoke-tested on both architectures before publishing (#654).
