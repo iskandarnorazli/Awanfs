@@ -1,0 +1,117 @@
+{{- if gt (int .Values.replicas) 1 }}
+{{- fail "awanfs is a single-node server; replicas > 1 is not supported (multi-node is planned in Phase 4, see ROADMAP_AND_DEPENDENCIES.md)." }}
+{{- end }}
+{{- if .Values.tls.enabled }}
+{{- $_ := required "tls.existingSecret is required when tls.enabled is true" .Values.tls.existingSecret }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "awanfs.fullname" . }}
+  labels:
+    {{- include "awanfs.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "awanfs.fullname" . }}
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "awanfs.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "awanfs.selectorLabels" . | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: awanfs
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: s3
+              containerPort: 9000
+              protocol: TCP
+          env:
+            - name: AWANFS_LISTEN
+              value: {{ .Values.listen | quote }}
+            - name: AWANFS_DURABILITY
+              value: {{ .Values.durability | quote }}
+            - name: AWANFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "awanfs.authSecretName" . }}
+                  key: {{ .Values.auth.accessKeyKey }}
+            - name: AWANFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "awanfs.authSecretName" . }}
+                  key: {{ .Values.auth.secretKeyKey }}
+            {{- if .Values.tls.enabled }}
+            - name: AWANFS_TLS_CERT
+              value: /etc/awanfs/tls/{{ .Values.tls.certKey }}
+            - name: AWANFS_TLS_KEY
+              value: /etc/awanfs/tls/{{ .Values.tls.keyKey }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: s3
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+            initialDelaySeconds: {{ .Values.probes.livenessInitialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.livenessPeriodSeconds | default .Values.probes.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: s3
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+            initialDelaySeconds: {{ .Values.probes.readinessInitialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/awanfs/tls
+              readOnly: true
+            {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}
