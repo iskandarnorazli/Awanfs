@@ -18,34 +18,58 @@ python scripts/build_release_matrix.py
 
 ## Start `awanfs` and Verify with AWS CLI
 
-Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`). Running `awanfs` without credentials, `--config`, or `--allow-anonymous` exits with status code `2` ([`sigv4-auth`](../features.toml#L1014), [`server/tests/auth_test.rs`](../server/tests/auth_test.rs)):
+Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`), then create a bucket, upload `hello.txt`, and download it back in `4` commands with [`aws`](clients.md). Running `awanfs` without credentials, `--config`, or `--allow-anonymous` exits with status code `2` ([`sigv4-auth`](../features.toml#L1014), [`server/tests/auth_test.rs`](../server/tests/auth_test.rs)).
+
+### Linux (bash)
+
+In terminal 1, start the server:
 
 ```bash
-AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret \
-  ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
+AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
 ```
 
-On Windows PowerShell:
+In terminal 2 (with `hello.txt` in your working directory), create a [`buckets`](../features.toml#L847) target and round-trip an [`objects`](../features.toml#L930) payload:
+
+```bash
+export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
+```
+
+### Windows (PowerShell)
+
+In terminal 1, start the server:
 
 ```powershell
-$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"
-.\server\target\release\awanfs.exe --port 9000 --data-dir .\s3-data
+$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\server\target\release\awanfs.exe --port 9000 --data-dir .\s3-data
 ```
 
-In a second terminal, check [`health`](../features.toml#L1060) readiness and run end-to-end [`buckets`](../features.toml#L847) and [`objects`](../features.toml#L930) operations with `aws` (verified continuously by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
+In terminal 2 (with `hello.txt` in your working directory), create a bucket and round-trip `hello.txt`:
+
+```powershell
+$env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AWS_DEFAULT_REGION="us-east-1"; aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
+```
+
+### Health Check, Verification, and Cleanup (Optional)
+
+If you need a sample `hello.txt`, want to check [`health`](../features.toml#L1060) readiness, or want to verify and clean up after the quickstart (also exercised by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
 
 ```bash
 curl -sf http://127.0.0.1:9000/_awanfs/health/ready
-export AWS_ACCESS_KEY_ID=s3admin
-export AWS_SECRET_ACCESS_KEY=s3secret
-export AWS_DEFAULT_REGION=us-east-1
-
 echo "hello awanfs" > hello.txt
-aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
-aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
-aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
 cmp -s hello.txt hello.out
+aws --endpoint-url http://127.0.0.1:9000 s3 rm s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 rb s3://quickstart-bkt
+```
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:9000/_awanfs/health/ready
+"hello awanfs" | Set-Content -NoNewline hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
+fc.exe /b hello.txt hello.out
 aws --endpoint-url http://127.0.0.1:9000 s3 rm s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 rb s3://quickstart-bkt
 ```

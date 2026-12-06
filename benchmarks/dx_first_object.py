@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import statistics
@@ -215,6 +216,77 @@ def check_copied_from_docs_against_fixture(
     """Extract documented commands from fixture markdown and compare with executed commands."""
     docs_commands = extract_fenced_commands(fixture_markdown)
     return compare_docs_commands(docs_commands, executed_commands)
+
+
+def extract_platform_quickstart_commands(markdown_text: str, plat: str) -> List[str]:
+    """Extract release-binary quickstart commands for `plat` ('linux' or 'windows') from docs."""
+    heading_re = (
+        re.compile(r"^###\s+Linux\b", re.IGNORECASE)
+        if plat == "linux"
+        else re.compile(r"^###\s+Windows\b", re.IGNORECASE)
+    )
+    lines = markdown_text.splitlines()
+    start_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if heading_re.match(line.strip()):
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return []
+    section_lines: List[str] = []
+    for line in lines[start_idx:]:
+        stripped = line.strip()
+        if stripped.startswith("## ") or stripped.startswith("### "):
+            break
+        section_lines.append(line)
+    return extract_fenced_commands("\n".join(section_lines))
+
+
+def load_release_binary_quickstart_commands(
+    plat: str,
+    doc_rel_path: str = os.path.join("docs", "quickstart.md"),
+) -> List[str]:
+    """Read `doc_rel_path` in REPO_ROOT and extract quickstart commands for `plat`."""
+    full_path = os.path.join(REPO_ROOT, doc_rel_path)
+    with open(full_path, encoding="utf-8") as fh:
+        return extract_platform_quickstart_commands(fh.read(), plat)
+
+
+def parse_awanfs_start_command(cmd: str, plat: str) -> Tuple[Dict[str, str], str, List[str]]:
+    """Parse an AwanFS server start command into (env_overrides, exe_rel, cli_args)."""
+    env_overrides: Dict[str, str] = {}
+    if plat == "linux":
+        tokens = shlex.split(cmd)
+        idx = 0
+        while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx]):
+            key, val = tokens[idx].split("=", 1)
+            env_overrides[key] = val
+            idx += 1
+        if idx >= len(tokens):
+            raise ValueError(f"missing server executable in command: {cmd!r}")
+        return env_overrides, tokens[idx], tokens[idx + 1 :]
+
+    parts = [p.strip() for p in cmd.split(";") if p.strip()]
+    cmd_part: Optional[str] = None
+    for part in parts:
+        m = re.match(r"^\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", part)
+        if m and cmd_part is None:
+            raw_val = m.group(2).strip()
+            if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+                raw_val = raw_val[1:-1]
+            env_overrides[m.group(1)] = raw_val
+        else:
+            if cmd_part is not None:
+                raise ValueError(f"unexpected extra statement {part!r} in server command: {cmd!r}")
+            cmd_part = part
+    if not cmd_part:
+        raise ValueError(f"missing server executable in command: {cmd!r}")
+    tokens = shlex.split(cmd_part, posix=False)
+    cleaned = [
+        t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
+        for t in tokens
+    ]
+    return env_overrides, cleaned[0], cleaned[1:]
 
 
 class FakeReleaseServer:
@@ -552,59 +624,84 @@ def _find_awanfs_bin(explicit: Optional[str]) -> Optional[str]:
     return next((p for p in candidates if p and os.path.isfile(p)), None)
 
 
+def clean_aws_client_env(base_env: Dict[str, str]) -> Dict[str, str]:
+    """Return a copy of `base_env` without AWS_* credential/region overrides."""
+    return {k: v for k, v in base_env.items() if not k.upper().startswith("AWS_")}
+
+
+def build_windows_client_ps1(commands: Sequence[str]) -> str:
+    """Build a PowerShell script executing `commands` verbatim and failing on any non-zero exit."""
+    lines = ["$ErrorActionPreference = 'Stop'"]
+    for cmd in commands:
+        lines.append(cmd)
+        lines.append("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }")
+    return "\n".join(lines) + "\n"
+
+
+def run_quickstart_client_commands(
+    plat: str,
+    client_cmds: Sequence[str],
+    env: Dict[str, str],
+    cwd: str,
+) -> CommandResult:
+    """Execute documented client quickstart commands verbatim in a single shell session."""
+    if plat == "linux":
+        script = "\n".join(client_cmds)
+        return run_cmd(
+            ["bash", "-euo", "pipefail", "-c", script],
+            env=env,
+            cwd=cwd,
+            display=" ; ".join(client_cmds),
+        )
+    ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+    ps_path = os.path.join(cwd, "_dx_quickstart_client.ps1")
+    with open(ps_path, "w", encoding="utf-8") as fh:
+        fh.write(build_windows_client_ps1(client_cmds))
+    try:
+        return run_cmd(
+            [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
+            env=powershell_subprocess_env(ps_bin, env),
+            cwd=cwd,
+            display=" ; ".join(client_cmds),
+        )
+    finally:
+        try:
+            os.remove(ps_path)
+        except OSError:
+            pass
+
+
 def _run_awanfs_release_binary(plat: str, work_dir: str, runs: int, awanfs_bin: Optional[str]) -> CellResult:
     bin_path = _find_awanfs_bin(awanfs_bin)
     if not bin_path:
         return _unmeasured(plat, "AwanFS", "release-binary", "awanfs release binary not built/staged")
 
-    if plat == "linux":
-        docs_cmds = [
-            "AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awanfs --port 9000 --data-dir ./s3-data",
-            "curl -sf http://127.0.0.1:9000/_awanfs/health/ready",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out",
-        ]
-        exec_cmds = list(docs_cmds)
-    else:
-        docs_cmds = [
-            '$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\\server\\target\\release\\awanfs.exe --port 9000 --data-dir .\\s3-data',
-            "curl -sf http://127.0.0.1:9000/_awanfs/health/ready",
-            "export AWS_ACCESS_KEY_ID=s3admin",
-            "export AWS_SECRET_ACCESS_KEY=s3secret",
-            "export AWS_DEFAULT_REGION=us-east-1",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out",
-            "cmp -s hello.txt hello.out",
-        ]
-        exec_cmds = [
-            '$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\\server\\target\\release\\awanfs.exe --port 9000 --data-dir .\\s3-data',
-            "curl.exe -sf http://127.0.0.1:9000/_awanfs/health/ready",
-            '$env:AWS_ACCESS_KEY_ID="s3admin"',
-            '$env:AWS_SECRET_ACCESS_KEY="s3secret"',
-            '$env:AWS_DEFAULT_REGION="us-east-1"',
-            "aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt",
-            "aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out",
-            "python -c 'byte compare hello.txt hello.out'",
-        ]
+    docs_cmds = load_release_binary_quickstart_commands(plat)
+    if not docs_cmds:
+        return _unmeasured(plat, "AwanFS", "release-binary", f"no {plat} quickstart commands found in docs/quickstart.md")
 
+    start_env, exe_rel, cli_args = parse_awanfs_start_command(docs_cmds[0], plat)
+    client_cmds = list(docs_cmds[1:])
+    port = 9000
+    if "--port" in cli_args:
+        port_idx = cli_args.index("--port")
+        if port_idx + 1 < len(cli_args) and cli_args[port_idx + 1].isdigit():
+            port = int(cli_args[port_idx + 1])
+
+    exec_cmds = [docs_cmds[0], *client_cmds]
     copied, diff = compare_docs_commands(docs_cmds, exec_cmds)
     bin_size = os.path.getsize(bin_path)
     samples: List[float] = []
     total_errors = 0
 
     for idx in range(runs):
-        wait_for_port_free("127.0.0.1", 9000)
+        wait_for_port_free("127.0.0.1", port)
         run_dir = tempfile.mkdtemp(prefix=f"awanfs_bin_r{idx}_", dir=work_dir)
         log_path = os.path.join(run_dir, "server.log")
         proc: Optional[subprocess.Popen] = None
         try:
-            rel_dir = os.path.join(run_dir, "server", "target", "release")
-            os.makedirs(rel_dir, exist_ok=True)
-            exe_name = "awanfs.exe" if plat == "windows" else "awanfs"
-            staged_bin = os.path.join(rel_dir, exe_name)
+            staged_bin = os.path.normpath(os.path.join(run_dir, exe_rel))
+            os.makedirs(os.path.dirname(staged_bin), exist_ok=True)
             shutil.copy2(bin_path, staged_bin)
             if plat != "windows":
                 os.chmod(staged_bin, 0o755)
@@ -612,45 +709,25 @@ def _run_awanfs_release_binary(plat: str, work_dir: str, runs: int, awanfs_bin: 
             hello_out = os.path.join(run_dir, "hello.out")
             payload = make_1kib_payload(hello_in)
 
-            srv_env = dict(os.environ, AWANFS_ACCESS_KEY="s3admin", AWANFS_SECRET_KEY="s3secret")
-            cli_env = dict(
-                os.environ,
-                AWS_ACCESS_KEY_ID="s3admin",
-                AWS_SECRET_ACCESS_KEY="s3secret",
-                AWS_DEFAULT_REGION="us-east-1",
-            )
+            srv_env = dict(os.environ, **start_env)
+            cli_env = clean_aws_client_env(os.environ)
             results: List[CommandResult] = []
             t0 = time.monotonic()
             proc = spawn_logged(
-                [staged_bin, "--port", "9000", "--data-dir", os.path.join(run_dir, "s3-data")],
+                [staged_bin, *cli_args],
                 log_path,
                 env=srv_env,
                 cwd=run_dir,
             )
-            tcp_err = wait_for_tcp("127.0.0.1", 9000, proc=proc, timeout=30.0)
+            tcp_err = wait_for_tcp("127.0.0.1", port, proc=proc, timeout=30.0)
             if tcp_err:
                 stop_process(proc)
                 return _unmeasured(plat, "AwanFS", "release-binary", f"server failed: {tcp_err} ({tail_file(log_path)})")
 
-            ok_ready, status_ready, err_ready = wait_for_http_ready("http://127.0.0.1:9000/_awanfs/health/ready", timeout=20.0)
-            results.append(CommandResult("health", 0 if ok_ready else 1, "", err_ready, status_ready))
-            results.append(aws_cmd("http://127.0.0.1:9000", ["s3", "mb", "s3://quickstart-bkt"], env=cli_env, cwd=run_dir))
-            results.append(
-                aws_cmd(
-                    "http://127.0.0.1:9000",
-                    ["s3", "cp", "hello.txt", "s3://quickstart-bkt/hello.txt"],
-                    env=cli_env,
-                    cwd=run_dir,
-                )
-            )
-            results.append(
-                aws_cmd(
-                    "http://127.0.0.1:9000",
-                    ["s3", "cp", "s3://quickstart-bkt/hello.txt", "hello.out"],
-                    env=cli_env,
-                    cwd=run_dir,
-                )
-            )
+            ok_ready, status_ready, err_ready = wait_for_http_ready(f"http://127.0.0.1:{port}/_awanfs/health/ready", timeout=20.0)
+            if not ok_ready:
+                results.append(CommandResult("health", 1, "", err_ready, status_ready))
+            results.append(run_quickstart_client_commands(plat, client_cmds, cli_env, run_dir))
             elapsed = time.monotonic() - t0
             total_errors += count_errors_before_success(results)
             if any(r.returncode != 0 for r in results):
@@ -658,8 +735,10 @@ def _run_awanfs_release_binary(plat: str, work_dir: str, runs: int, awanfs_bin: 
                     plat,
                     "AwanFS",
                     "release-binary",
-                    f"command failed: {[r.stderr for r in results if r.returncode != 0]}",
+                    f"command failed: {[(r.stderr or r.stdout) for r in results if r.returncode != 0]}",
                 )
+            if not os.path.isfile(hello_out):
+                return _unmeasured(plat, "AwanFS", "release-binary", "hello.out was not created")
             with open(hello_out, "rb") as fh:
                 ok_bytes, byte_detail = verify_object_bytes(payload, fh.read())
             if not ok_bytes:
