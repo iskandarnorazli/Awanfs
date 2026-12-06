@@ -97,6 +97,9 @@ def main() -> int:
 
         def versioned_delete() -> None:
             rc("backend", "versioning", f"awanfs:{bucket}", "Enabled")
+            status = rc("backend", "versioning", f"awanfs:{bucket}").stdout.strip()
+            if status != "Enabled":
+                raise RuntimeError(f"expected versioning Enabled, got {status!r}")
             v1_f = tmp_path / "v1.txt"
             v2_f = tmp_path / "v2.txt"
             v1_f.write_bytes(b"v1")
@@ -104,13 +107,13 @@ def main() -> int:
             rc("copyto", str(v1_f), f"awanfs:{bucket}/ver.txt")
             rc("copyto", str(v2_f), f"awanfs:{bucket}/ver.txt")
             rc("deletefile", f"awanfs:{bucket}/ver.txt")
-            proc = rc("lsjson", "--stat", f"awanfs:{bucket}/ver.txt", check=False)
+            proc = rc("copyto", f"awanfs:{bucket}/ver.txt", str(tmp_path / "gone.txt"), check=False)
             if proc.returncode == 0:
-                raise RuntimeError("rclone lsjson --stat after delete marker unexpectedly succeeded")
+                raise RuntimeError("rclone copyto after delete marker unexpectedly succeeded")
             versions = json.loads(rc("lsjson", "--s3-versions", f"awanfs:{bucket}").stdout)
             ver_names = [v["Name"] for v in versions if v["Name"].startswith("ver")]
-            if not ver_names:
-                raise RuntimeError("expected historical versions in --s3-versions listing")
+            if len(ver_names) < 2:
+                raise RuntimeError(f"expected >=2 historical versions in --s3-versions listing, got {ver_names}")
             rc("backend", "cleanup-hidden", f"awanfs:{bucket}")
 
         def delete_bucket() -> None:
