@@ -780,6 +780,14 @@ def _run_awanfs_container(plat: str, work_dir: str, runs: int) -> CellResult:
     )
 
 
+def powershell_subprocess_env(ps_bin: str, env: Dict[str, str]) -> Dict[str, str]:
+    """Strip inherited PSModulePath when invoking Windows PowerShell 5.1 from pwsh."""
+    base = os.path.basename(ps_bin).lower()
+    if base.startswith("powershell"):
+        return {k: v for k, v in env.items() if k.upper() != "PSMODULEPATH"}
+    return dict(env)
+
+
 def _run_awanfs_install_script(
     plat: str,
     work_dir: str,
@@ -862,10 +870,10 @@ def _run_awanfs_install_script(
                     else:
                         inst_dir = os.path.join(run_dir, "prog")
                         inst_env["AWANFS_INSTALL_DIR"] = inst_dir
-                        ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+                        ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
                         res_inst = run_cmd(
                             [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(REPO_ROOT, "install.ps1")],
-                            env=inst_env,
+                            env=powershell_subprocess_env(ps_bin, inst_env),
                             cwd=run_dir,
                         )
                         results.append(res_inst)
@@ -987,6 +995,37 @@ def _parse_garage_node_id(status_out: str) -> str:
         if m:
             return m.group(1)
     return ""
+
+
+def wait_for_garage_container_ready(
+    docker_bin: str,
+    container: str,
+    timeout: float = 30.0,
+    poll_interval: float = 0.2,
+    runner: Optional[Callable[..., CommandResult]] = None,
+) -> Tuple[CommandResult, str, str]:
+    """Poll `docker exec <container> /garage status` until a node id is returned or the container exits."""
+    exec_fn = runner or run_cmd
+    deadline = time.monotonic() + timeout
+    last_res = CommandResult(f"{docker_bin} exec {container} /garage status", 1, "", "")
+    while True:
+        last_res = exec_fn([docker_bin, "exec", container, "/garage", "status"], timeout=15.0)
+        node_id = _parse_garage_node_id(last_res.stdout)
+        if last_res.returncode == 0 and node_id:
+            return last_res, node_id, ""
+        insp = exec_fn([docker_bin, "inspect", "-f", "{{.State.Running}}", container], timeout=10.0)
+        if insp.returncode == 0 and insp.stdout.strip().lower() == "false":
+            logs_res = exec_fn([docker_bin, "logs", "--tail", "20", container], timeout=10.0)
+            logs_text = (logs_res.stdout or logs_res.stderr).strip()
+            detail = last_res.stderr.strip() or last_res.stdout.strip() or f"rc={last_res.returncode}"
+            return last_res, "", f"garage container exited ({detail}; logs: {logs_text})"
+        if time.monotonic() >= deadline:
+            logs_res = exec_fn([docker_bin, "logs", "--tail", "20", container], timeout=10.0)
+            logs_text = (logs_res.stdout or logs_res.stderr).strip()
+            detail = last_res.stderr.strip() or last_res.stdout.strip() or f"rc={last_res.returncode}"
+            return last_res, "", f"could not parse node id within {timeout}s ({detail}; logs: {logs_text})"
+        if poll_interval > 0:
+            time.sleep(poll_interval)
 
 
 def _run_garage_release_binary(plat: str, work_dir: str, runs: int) -> CellResult:
@@ -1165,11 +1204,10 @@ def _run_garage_container(plat: str, work_dir: str, runs: int) -> CellResult:
             tcp_err = wait_for_tcp("127.0.0.1", 3901, timeout=30.0)
             if tcp_err:
                 return _unmeasured(plat, "Garage", "container", tcp_err)
-            st_res = run_cmd([docker_bin, "exec", "garage-container", "/garage", "status"])
+            st_res, node_id, st_err = wait_for_garage_container_ready(docker_bin, "garage-container", timeout=30.0)
             results.append(st_res)
-            node_id = _parse_garage_node_id(st_res.stdout)
-            if not node_id:
-                return _unmeasured(plat, "Garage", "container", f"could not parse node id: {st_res.stdout}")
+            if st_err or not node_id:
+                return _unmeasured(plat, "Garage", "container", st_err or f"could not parse node id: {st_res.stdout}")
             results.append(run_cmd([docker_bin, "exec", "garage-container", "/garage", "layout", "assign", "-z", "dc1", "-c", "1G", node_id]))
             results.append(run_cmd([docker_bin, "exec", "garage-container", "/garage", "layout", "apply", "--version", "1"]))
             results.append(run_cmd([docker_bin, "exec", "garage-container", "/garage", "bucket", "create", "my-first-bucket"]))
@@ -1845,11 +1883,12 @@ def render_markdown(
     ])
     for c in cells:
         status_note = c.status if c.status != "measured" else (c.notes or "measured")
+        clean_note = re.sub(r"\s+", " ", status_note).strip().replace("|", "\\|")
         lines.append(
             f"| {c.platform} | {c.store} | {c.install_path} | {c.runs} | "
             f"{_fmt_num(c.median_s)} | {_fmt_num(c.p95_s)} | {_fmt_int(c.command_count)} | "
             f"{_fmt_int(c.errors_before_success)} | {_fmt_int(c.download_bytes)} | "
-            f"{c.copied_from_docs} | {status_note.replace('|', '\\|')} |"
+            f"{c.copied_from_docs} | {clean_note} |"
         )
 
     lines.extend(["", "## Hypothesis Verdicts", ""])

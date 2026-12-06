@@ -230,6 +230,73 @@ class HypothesisAndMarkdownTests(unittest.TestCase):
             self.assertIn("not measured: Linux binaries only", combined)
             self.assertIn("## Hypothesis Verdicts", combined)
 
+    def test_render_markdown_normalizes_multiline_status(self):
+        cell = self._cell("windows", "AwanFS", "install-script", status="not measured: line1\nline2\n| col")
+        md = dx.render_markdown("cmd", [cell], dx.evaluate_hypotheses([cell]), ["windows: test"])
+        rows = [ln for ln in md.splitlines() if ln.startswith("| windows |")]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("not measured: line1 line2 \\| col", rows[0])
+
+
+class WindowsPowershellAndGarageContainerTests(unittest.TestCase):
+    def test_powershell_subprocess_env_strips_psmodulepath_for_winps(self):
+        base = {
+            "PSModulePath": r"C:\Program Files\PowerShell\7\Modules;C:\Windows\System32",
+            "AWANFS_INSTALL_BASE_URL": "http://127.0.0.1:9999",
+        }
+        cleaned = dx.powershell_subprocess_env("powershell.exe", base)
+        self.assertNotIn("PSModulePath", cleaned)
+        self.assertEqual(cleaned["AWANFS_INSTALL_BASE_URL"], "http://127.0.0.1:9999")
+
+        kept = dx.powershell_subprocess_env(r"C:\Program Files\PowerShell\7\pwsh.EXE", base)
+        self.assertIn("PSModulePath", kept)
+
+    def test_wait_for_garage_container_ready_retries_until_node_id(self):
+        calls = []
+
+        def fake_runner(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[1:4] == ["exec", "garage-container", "/garage"]:
+                if len(calls) < 3:
+                    return dx.CommandResult(" ".join(argv), 1, "", "connection refused")
+                return dx.CommandResult(" ".join(argv), 0, "==== HEALTHY NODES ====\nID  Hostname\n0123456789abcdef  garage\n", "")
+            if argv[1:3] == ["inspect", "-f"]:
+                return dx.CommandResult(" ".join(argv), 0, "true\n", "")
+            return dx.CommandResult(" ".join(argv), 0, "", "")
+
+        st_res, node_id, err = dx.wait_for_garage_container_ready(
+            "docker",
+            "garage-container",
+            timeout=5.0,
+            poll_interval=0.0,
+            runner=fake_runner,
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(node_id, "0123456789abcdef")
+        self.assertEqual(st_res.returncode, 0)
+        self.assertGreaterEqual(len(calls), 3)
+
+    def test_wait_for_garage_container_ready_reports_logs_when_exited(self):
+        def fake_runner(argv, **kwargs):
+            if argv[1:4] == ["exec", "garage-container", "/garage"]:
+                return dx.CommandResult(" ".join(argv), 1, "", "container is not running")
+            if argv[1:3] == ["inspect", "-f"]:
+                return dx.CommandResult(" ".join(argv), 0, "false\n", "")
+            if argv[1:3] == ["logs", "--tail"]:
+                return dx.CommandResult(" ".join(argv), 0, "fatal: bad config\n", "")
+            return dx.CommandResult(" ".join(argv), 0, "", "")
+
+        _, node_id, err = dx.wait_for_garage_container_ready(
+            "docker",
+            "garage-container",
+            timeout=2.0,
+            poll_interval=0.0,
+            runner=fake_runner,
+        )
+        self.assertEqual(node_id, "")
+        self.assertIn("exited", err)
+        self.assertIn("fatal: bad config", err)
+
 
 if __name__ == "__main__":
     unittest.main()
