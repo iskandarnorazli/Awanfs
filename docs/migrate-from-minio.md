@@ -7,7 +7,7 @@ Every command in the runnable migration block below is executed verbatim by [`sc
 ## What carries over cleanly
 
 - **S3 object data and single-part ETags:** Plain objects and multipart objects (`> 5 MiB` parts) copy byte-for-byte. Single-part objects keep matching MD5 ETags; multipart ETags can differ if the sync tool chooses a different part size.
-- **User metadata and HTTP headers:** `x-amz-meta-*` entries, `Content-Type`, and `Cache-Control` carry over when syncing with `rclone sync --metadata` (use `rclone` `>= 1.65`; older `1.60` builds had header-preservation bugs).
+- **User metadata and HTTP headers:** `x-amz-meta-*` entries, `Content-Type`, and `Cache-Control` carry over when syncing with `rclone sync --metadata` (use `rclone` `>= 1.65`; older `1.60` builds had header-preservation bugs, and `rclone` reserves `tier`, `mtime`, and `btime` as system metadata names).
 - **Object tags:** Key-value tags (`GetObjectTagging` / `PutObjectTagging`) are copied per object using `aws s3api`, because `rclone sync --metadata` copies object headers rather than S3 tag sets.
 - **SigV4 credentials:** Point AwanFS at the same access key and secret key via `AWANFS_ACCESS_KEY` / `AWANFS_SECRET_KEY` or `--config awanfs.toml` ([Configuration](configuration.md)) so existing clients keep their credentials.
 - **Bucket policies:** Standard AWS IAM policy JSON copies via `aws s3api get-bucket-policy` and `put-bucket-policy`. (If you rename the bucket during migration, update `Resource` ARNs in `policy.json` first.)

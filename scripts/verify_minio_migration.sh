@@ -453,7 +453,7 @@ aws --endpoint-url "$MINIO_ENDPOINT" s3api put-object --bucket "$SRC_BUCKET" --k
 # 5. User metadata + Content-Type + Cache-Control
 printf '{"service":"awanfs","migrated":true}\n' > "$WORK_DIR/headers.json"
 aws --endpoint-url "$MINIO_ENDPOINT" s3api put-object --bucket "$SRC_BUCKET" --key meta/headers.json --body "$WORK_DIR/headers.json" \
-  --content-type "application/json" --cache-control "max-age=3600, public" --metadata "author=iskandar,tier=archive" >/dev/null
+  --content-type "application/json" --cache-control "max-age=3600, public" --metadata "author=iskandar,project=awanfs" >/dev/null
 
 # 6. SSE-S3 encrypted object
 printf 'confidential sse-s3 payload\n' > "$WORK_DIR/encrypted.txt"
@@ -550,7 +550,7 @@ assert dst_mh.get("CacheControl") == src_mh.get("CacheControl") == "max-age=3600
 )
 src_user_meta = src_mh.get("Metadata", {})
 dst_user_meta = dst_mh.get("Metadata", {})
-assert src_user_meta == {"author": "iskandar", "tier": "archive"}, f"unexpected src metadata: {src_user_meta}"
+assert src_user_meta == {"author": "iskandar", "project": "awanfs"}, f"unexpected src metadata: {src_user_meta}"
 for mk, mv in src_user_meta.items():
     assert dst_user_meta.get(mk) == mv, (
         f"user metadata mismatch for key {mk!r}: src={mv!r} dst={dst_user_meta.get(mk)!r} (all dst={dst_user_meta})"
