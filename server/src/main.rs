@@ -65,6 +65,9 @@ Options:
       --body-idle-timeout <DUR>    Idle timeout between request body frames (default: 20s)
       --region <NAME>              Server region (default: us-east-1, or AWANFS_REGION)
       --allow-anonymous            Allow unsigned requests (or AWANFS_ALLOW_ANONYMOUS=1)
+      --sandbox                    Linux only: Landlock file rules (data dir read-write, config/cert/key
+                                   directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount,
+                                   namespaces); needs --data-dir; refused with --otlp-endpoint (or AWANFS_SANDBOX=1)
       --profile <NAME>             default, or production: refuse to start with anonymous access, no TLS,
                                    plain HTTP next to TLS, a published or short secret key, or
                                    --durability fast (or AWANFS_PROFILE)
@@ -108,6 +111,21 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::process::exit(2);
         }
     };
+    // --sandbox (#632): Landlock and seccomp go on before the runtime starts any thread, so every
+    // thread inherits them. It never starts unsandboxed when asked for.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if s3_server::sandbox::requested(&argv, std::env::var("AWANFS_SANDBOX").ok().as_deref()) {
+        if !cfg!(target_os = "linux") {
+            eprintln!("{}", s3_server::sandbox::OFF_LINUX);
+            std::process::exit(2);
+        }
+        let applied = s3_server::sandbox::plan(&argv, |k| std::env::var(k).ok()).and_then(|p| s3_server::sandbox::apply(&p));
+        if let Err(e) = applied {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }
+        eprintln!("sandbox: Landlock file rules and the seccomp denylist are on");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()?;
     runtime.block_on(serve(allocator, workers, source))
 }
@@ -255,6 +273,8 @@ async fn serve(
             }
         } else if arg == "--allow-anonymous" {
             allow_anonymous = true;
+        } else if arg == "--sandbox" {
+            // Applied in main() before the runtime (#632).
         } else if arg == "--profile" {
             if let Some(p) = args.next() {
                 profile_name = p;
