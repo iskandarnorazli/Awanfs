@@ -32,10 +32,32 @@ jobs:
           set -euo pipefail
           docker run --rm --entrypoint /usr/local/bin/awanfs awanfs:test --version | tee /tmp/version.txt
           grep -q "^awanfs .* (${GITHUB_SHA:0:12}, format " /tmp/version.txt
+      - name: No shell or package manager
+        run: |
+          set -euo pipefail
+          if docker run --rm --entrypoint /bin/sh awanfs:test -c true; then
+            echo "ERROR: /bin/sh executed in container image" >&2
+            exit 1
+          fi
+          cid=$(docker create awanfs:test)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          found=$(docker export "$cid" | tar -t | grep -E '^(\./)?(bin|usr/bin)/(sh|bash|dash|apt|apt-get)$' || true)
+          if [ -n "$found" ]; then
+            echo "ERROR: unexpected shell or package manager entries:" >&2
+            echo "$found" >&2
+            exit 1
+          fi
+      - name: Non-root user
+        run: |
+          set -euo pipefail
+          user=$(docker inspect -f '{{.Config.User}}' awanfs:test)
+          echo "Config.User=$user"
+          [ "$user" = "10001:10001" ]
       - name: Smoke test
         run: |
           set -euo pipefail
-          docker run -d --name awanfs -p 9000:9000 -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:test
+          trap 'docker rm -f awanfs >/dev/null 2>&1 || true' EXIT
+          docker run -d --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 --name awanfs -p 9000:9000 -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:test
           for i in $(seq 1 50); do curl -sf http://127.0.0.1:9000/_awanfs/health/ready && break; sleep 0.2; done
           curl -sf http://127.0.0.1:9000/_awanfs/health/ready
           code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT http://127.0.0.1:9000/unsigned); [ "$code" = 403 ]
@@ -50,6 +72,41 @@ jobs:
           aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket smoke-bkt --key k /tmp/out.txt
           cmp /tmp/in.txt /tmp/out.txt
           docker logs awanfs 2>&1 | tail -5
+          docker stop -t 30 awanfs
+          [ "$(docker inspect -f '{{.State.ExitCode}}' awanfs)" = 0 ]
+      - name: Upgrade from main's image
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          rm -rf /tmp/main
+          git worktree add --detach /tmp/main origin/main
+          docker rm -f awanfs-main awanfs-new >/dev/null 2>&1 || true
+          docker volume rm -f awanfs-upgrade-vol >/dev/null 2>&1 || true
+          cleanup() {
+            docker rm -f awanfs-main awanfs-new >/dev/null 2>&1 || true
+            docker volume rm -f awanfs-upgrade-vol >/dev/null 2>&1 || true
+            git worktree remove --force /tmp/main >/dev/null 2>&1 || rm -rf /tmp/main
+          }
+          trap cleanup EXIT
+          docker build -t awanfs:main /tmp/main
+          docker volume create awanfs-upgrade-vol
+          docker run -d --name awanfs-main -p 9001:9000 -v awanfs-upgrade-vol:/data -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:main
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:9001/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:9001/_awanfs/health/ready
+          export AWS_ACCESS_KEY_ID=smokekey AWS_SECRET_ACCESS_KEY=smokesecret AWS_DEFAULT_REGION=us-east-1
+          aws --endpoint-url http://127.0.0.1:9001 s3api create-bucket --bucket upgrade-bkt
+          echo "upgrade payload from main" > /tmp/upgrade-in.txt
+          aws --endpoint-url http://127.0.0.1:9001 s3api put-object --bucket upgrade-bkt --key obj --body /tmp/upgrade-in.txt
+          docker stop -t 30 awanfs-main
+          [ "$(docker inspect -f '{{.State.ExitCode}}' awanfs-main)" = 0 ]
+          docker rm awanfs-main
+          docker run -d --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 --name awanfs-new -p 9001:9000 -v awanfs-upgrade-vol:/data -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:test
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:9001/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:9001/_awanfs/health/ready
+          aws --endpoint-url http://127.0.0.1:9001 s3api get-object --bucket upgrade-bkt --key obj /tmp/upgrade-out.txt
+          cmp /tmp/upgrade-in.txt /tmp/upgrade-out.txt
+          docker stop -t 30 awanfs-new
+          [ "$(docker inspect -f '{{.State.ExitCode}}' awanfs-new)" = 0 ]
       - name: systemd unit
         run: systemd-analyze verify --man=no deploy/systemd/awanfs.service 2>&1 | grep -v "Command /usr/local/bin/awanfs is not executable" | tee /tmp/verify.txt; ! grep -qiE "error|unknown" /tmp/verify.txt
       - name: Push to ghcr.io

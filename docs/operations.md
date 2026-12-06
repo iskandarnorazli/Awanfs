@@ -6,16 +6,23 @@ Build and run directly with Docker:
 
 ```bash
 docker build -t awanfs .
-docker run -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
+docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 \
+  -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
 ```
 
-[`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
+[`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, runs it on `gcr.io/distroless/cc-debian12` as `10001:10001` (no shell or package manager; all writes stay under `/data`), sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
 
 ```yaml
 services:
   awanfs:
     build: .
     container_name: awanfs
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     ports:
       - "9000:9000"
     environment:
@@ -23,18 +30,13 @@ services:
       - AWANFS_SECRET_KEY=s3secret
     volumes:
       - awanfs_data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/_awanfs/health/ready || exit 1"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
     restart: unless-stopped
 
 volumes:
   awanfs_data:
 ```
 
-Pass `--build` on first run or pull a tagged image if published by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml). Note: [`Dockerfile`](../Dockerfile) hardcodes `--port 9000 --data-dir /data` via `ENTRYPOINT`, so `S3_PORT` / `S3_DATA_DIR` are overridden unless `--entrypoint` is replaced.
+Pass `--build` on first run or pull a tagged image if published by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml). Because the distroless image has no shell or `curl`, probe `http://127.0.0.1:9000/_awanfs/health/ready` from the host or orchestrator rather than an in-container `CMD-SHELL` healthcheck. Note: [`Dockerfile`](../Dockerfile) hardcodes `--port 9000 --data-dir /data` via `ENTRYPOINT`, so `S3_PORT` / `S3_DATA_DIR` are overridden unless `--entrypoint` is replaced.
 
 ## Linux `systemd` Service
 

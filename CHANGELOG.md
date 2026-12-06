@@ -30,6 +30,8 @@ A release's date is the day its tag is pushed.
   dashboard and alert rules provisioned (#656).
 - Linux `--sandbox` (`AWANFS_SANDBOX`): Landlock filesystem restriction and seccomp syscall
   denylist applied before the runtime starts (#632).
+- Container image uses `gcr.io/distroless/cc-debian12` (UID 10001, no shell or package
+  manager) and passes smoke tests under `--read-only --cap-drop=ALL` (#630).
 
 ## [0.1.0]
 
