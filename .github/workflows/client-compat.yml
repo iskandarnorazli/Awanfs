@@ -1,0 +1,269 @@
+name: Client compatibility
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tests/clients/**"
+      - "scripts/render_client_compat.py"
+      - "scripts/test_render_client_compat.py"
+      - ".github/workflows/client-compat.yml"
+      - "docs/client-compatibility.md"
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  client-compat:
+    name: Client compatibility matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+
+      - name: Self-test render_client_compat.py
+        run: python3 scripts/test_render_client_compat.py
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            server
+            tests/clients/rust-sdk
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "maven"
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Python, CLI, and SDK dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/client-venv
+          /tmp/client-venv/bin/pip install --quiet --upgrade pip
+          /tmp/client-venv/bin/pip install --quiet boto3 s3cmd
+          echo "/tmp/client-venv/bin" >> "$GITHUB_PATH"
+
+          # rclone (pinned release)
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.68.2-linux-amd64.zip" \
+            -o /tmp/rclone.zip
+          unzip -q -j /tmp/rclone.zip "rclone-v1.68.2-linux-amd64/rclone" -d /tmp/client-bin
+          chmod +x /tmp/client-bin/rclone
+
+          # MinIO mc
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://dl.min.io/client/mc/release/linux-amd64/mc" \
+            -o /tmp/client-bin/mc
+          chmod +x /tmp/client-bin/mc
+          echo "/tmp/client-bin" >> "$GITHUB_PATH"
+
+          # Build SDK harnesses
+          (cd tests/clients/go-sdk && go mod tidy && go build -o compat-go .)
+          (cd tests/clients/js-sdk && npm install --no-audit --no-fund --silent)
+          (cd tests/clients/java-sdk && mvn -q -B compile)
+          (cd tests/clients/dotnet-sdk && dotnet build --configuration Release --nologo)
+          cargo build --release --manifest-path tests/clients/rust-sdk/Cargo.toml
+
+      - name: Build AwanFS
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - name: Start AwanFS
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/awanfs-client-compat-data /tmp/awanfs-compat.log /tmp/awanfs-compat.pid
+          mkdir -p /tmp/awanfs-client-compat-data
+          AWANFS_ACCESS_KEY=compatkey \
+          AWANFS_SECRET_KEY=compatsecret \
+          AWANFS_LOG=off \
+            nohup ./server/target/release/awanfs \
+              --port 9000 \
+              --data-dir /tmp/awanfs-client-compat-data \
+              --auto-compaction off \
+              --region us-east-1 \
+              </dev/null >/tmp/awanfs-compat.log 2>&1 &
+          echo $! > /tmp/awanfs-compat.pid
+          for _ in $(seq 1 50); do
+            if curl -sf "http://127.0.0.1:9000/_awanfs/health/ready" >/dev/null; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "awanfs did not become ready" >&2
+          kill "$(cat /tmp/awanfs-compat.pid)" 2>/dev/null || true
+          wait "$(cat /tmp/awanfs-compat.pid)" 2>/dev/null || true
+          cat /tmp/awanfs-compat.log >&2 || true
+          exit 1
+
+      - name: Run all 10 client harnesses
+        id: run
+        run: |
+          /tmp/client-venv/bin/python tests/clients/run_all.py \
+            --endpoint http://127.0.0.1:9000 \
+            --access-key compatkey \
+            --secret-key compatsecret \
+            --region us-east-1 \
+            --output /tmp/client-results.jsonl
+
+      - name: Stop AwanFS
+        if: always()
+        run: |
+          if [ -f /tmp/awanfs-compat.pid ]; then
+            PID=$(cat /tmp/awanfs-compat.pid)
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+          fi
+          tail -n 30 /tmp/awanfs-compat.log || true
+
+      - name: Fetch latest Mint summary (if available)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf /tmp/mint-artifact
+          mkdir -p /tmp/mint-artifact
+          RUN_ID="$(gh run list --workflow mint.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)"
+          if [ -n "$RUN_ID" ]; then
+            gh run download "$RUN_ID" -n mint-results -D /tmp/mint-artifact || true
+          fi
+
+      - name: Render compatibility report
+        if: always()
+        run: |
+          MINT_ARG=""
+          if [ -s /tmp/mint-artifact/mint-log/log.json ]; then
+            MINT_ARG="--mint-summary /tmp/mint-artifact/mint-log/log.json"
+          elif [ -s /tmp/mint-artifact/mint-report.md ]; then
+            MINT_ARG="--mint-summary /tmp/mint-artifact/mint-report.md"
+          fi
+          KNOWN_ARG=""
+          if [ -f tests/clients/known_failures.json ]; then
+            KNOWN_ARG="--known-failures tests/clients/known_failures.json"
+          fi
+          python3 scripts/render_client_compat.py /tmp/client-results.jsonl \
+            --output /tmp/client-compatibility.md \
+            --run-id "$GITHUB_RUN_ID" \
+            $MINT_ARG \
+            $KNOWN_ARG
+          cat /tmp/client-compatibility.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: client-compat-results
+          path: |
+            /tmp/client-results.jsonl
+            /tmp/client-compatibility.md
+            /tmp/awanfs-compat.log
+
+      - name: Verify no unrecorded failures
+        run: |
+          KNOWN_ARG=""
+          if [ -f tests/clients/known_failures.json ]; then
+            KNOWN_ARG="--known-failures tests/clients/known_failures.json"
+          fi
+          python3 scripts/render_client_compat.py /tmp/client-results.jsonl \
+            --output /tmp/client-compatibility.md \
+            --run-id "$GITHUB_RUN_ID" \
+            $KNOWN_ARG \
+            --check-failures
+
+      - name: Compare compatibility page
+        id: compat_diff
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.run.outcome == 'success'
+        run: |
+          python3 scripts/render_client_compat.py --diff docs/client-compatibility.md /tmp/client-compatibility.md --github-output "$GITHUB_OUTPUT"
+
+      - name: Open or update client compatibility PR
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.run.outcome == 'success' && steps.compat_diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="bot/client-compat"
+          BASE="main"
+          if [ "$BRANCH" = "$BASE" ]; then
+            echo "Refusing to push to $BASE" >&2
+            exit 1
+          fi
+
+          git config user.name "Iskandar Norazli"
+          git config user.email "111472977+iskandarnorazli@users.noreply.github.com"
+
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --no-tags origin
+          fi
+          git fetch --no-tags origin "$BASE:refs/remotes/origin/$BASE"
+
+          if git show "origin/$BASE:docs/client-compatibility.md" > /tmp/main-client-compatibility.md 2>/dev/null; then
+            MAIN_DIFF="$(python3 scripts/render_client_compat.py --diff /tmp/main-client-compatibility.md /tmp/client-compatibility.md)"
+            if printf '%s\n' "$MAIN_DIFF" | grep -q '^changed=false$'; then
+              echo "docs/client-compatibility.md matches origin/$BASE; no PR needed."
+              exit 0
+            fi
+          fi
+
+          OPEN_PR="$(gh pr list --base "$BASE" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch --no-tags origin "$BRANCH:refs/remotes/origin/$BRANCH"
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+            if [ -n "$OPEN_PR" ]; then
+              BRANCH_DIFF="$(python3 scripts/render_client_compat.py --diff docs/client-compatibility.md /tmp/client-compatibility.md)"
+              if printf '%s\n' "$BRANCH_DIFF" | grep -q '^changed=false$'; then
+                echo "Open PR #$OPEN_PR on $BRANCH already matches; no new commit needed."
+                exit 0
+              fi
+            fi
+            git merge --no-edit -X theirs "origin/$BASE"
+          else
+            git checkout -B "$BRANCH" "origin/$BASE"
+          fi
+
+          cp /tmp/client-compatibility.md docs/client-compatibility.md
+
+          if ! git diff --quiet -- docs/client-compatibility.md; then
+            git add -- docs/client-compatibility.md
+            git commit -m "docs: refresh client compatibility matrix (run $GITHUB_RUN_ID)"
+          fi
+
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+          BODY=$(printf "Updates \`docs/client-compatibility.md\` from client compatibility run %s.\n" "$GITHUB_RUN_ID")
+
+          if [ -n "$OPEN_PR" ]; then
+            gh pr edit "$OPEN_PR" --body "$BODY"
+            echo "Updated PR #$OPEN_PR on $BRANCH (run $GITHUB_RUN_ID)."
+          else
+            gh pr create --base "$BASE" --head "$BRANCH" \
+              --title "docs: refresh client compatibility matrix (run $GITHUB_RUN_ID)" \
+              --body "$BODY"
+          fi
+
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run s3-tests.yml --ref "$BRANCH"
+          echo "Dispatched ci.yml and s3-tests.yml on $BRANCH for its required checks."
