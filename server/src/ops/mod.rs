@@ -1038,6 +1038,7 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
                 .or_500());
         }
     };
+    let principal = with_client_cert(&c.parts.extensions, iam.as_deref(), principal, path)?;
     let principal_label = match &principal {
         Principal::Root => ROOT_ACCOUNT.to_string(),
         Principal::User { account, name, .. } => {
@@ -1051,6 +1052,36 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
     };
     crate::request_log::note_principal(principal_label);
     Ok(Authenticated { classified: c, principal, iam })
+}
+
+/// Folds the connection's verified client certificate into who signed the request (#360,
+/// owner decision rule 2 A). Without a certificate `signed` stands. With one, it must name a
+/// user (`client_cert_uri`); an unsigned request becomes that user, and a signed one stands only
+/// when the signature names the same user. Anything else is `403 AccessDenied`.
+fn with_client_cert(
+    ext: &hyper::http::Extensions,
+    iam: Option<&crate::iam::Iam>,
+    signed: Principal,
+    path: &str,
+) -> Result<Principal, Response<ResponseBody>> {
+    let Some(cert) = ext.get::<crate::tls::ClientCert>() else { return Ok(signed) };
+    let mapped = iam.and_then(|i| i.user_by_cert_uris(&cert.uris)).map(|u| Principal::User {
+        account: u.account.clone(),
+        name: u.name.clone(),
+        id: u.id.clone(),
+    });
+    match (mapped, signed) {
+        (Some(user), Principal::Anonymous) => Ok(user),
+        (Some(user), signed) if user == signed => Ok(user),
+        _ => {
+            let xml = s3_error_xml("AccessDenied", "The client certificate names no user, or another user than the signature", path, "req-auth");
+            Err(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500())
+        }
+    }
 }
 
 /// The authenticate stage for a form: the form's own signature stands in for the
@@ -1087,6 +1118,7 @@ fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authen
         crate::post_object::check_policy(&policy, &form.fields, bucket, key, now).map_err(refuse)?;
         form.policy = Some(policy);
     }
+    let principal = with_client_cert(&c.parts.extensions, iam.as_deref(), principal, &path)?;
     crate::request_log::note_principal(match &principal {
         Principal::Anonymous => "anonymous".to_string(),
         Principal::Root => crate::iam::ROOT_ACCOUNT.to_string(),
