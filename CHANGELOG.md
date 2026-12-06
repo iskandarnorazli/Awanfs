@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- crates.io package metadata (`include` list keeping the `.crate` archive compact) and Trusted Publishing job (`crates` via OIDC in `release.yml`) for `cargo install awanfs` (#675).
 - Single-node Helm chart (`deploy/helm/awanfs/`) running as a hardened UID 10001 StatefulSet with PVC storage, `/_awanfs/health/{live,ready}` probes, Secret credentials/TLS, and optional Prometheus `ServiceMonitor` (#657).
 - Multi-arch container image (`linux/amd64` and `linux/arm64` manifest list on `ghcr.io`), natively built and smoke-tested on both architectures before publishing (#654).
 - `install.sh` (Linux, macOS) and `install.ps1` (Windows): install the release binary for the
