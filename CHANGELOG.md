@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Changed
+- Cleaner `README.md` overview, single-node maturity summary linking S3/client compatibility and MinIO migration guides, live docs links, and updated repository About metadata (#729).
 - Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).
 
 ### Added
