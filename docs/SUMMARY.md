@@ -15,6 +15,7 @@
 - [Migrate from Garage, SeaweedFS & RustFS](migrate-from-s3-stores.md)
 - [S3 Compatibility](s3-compatibility.md)
 - [Client Compatibility](client-compatibility.md)
+- [Ecosystem Compatibility](ecosystem-compatibility.md)
 - [Benchmarks](benchmarks.md)
 
 # Architecture & Verification
