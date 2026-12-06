@@ -1966,6 +1966,27 @@ server_tests = [
 ]
 
 [[feature]]
+id = "mtls"
+name = "Client certificates mapped to IAM users (--client-ca, --client-cert, client_cert_uri)"
+status = "done"
+gaps = { fuzz = "not needed: rustls and webpki verify the certificate; x509-parser reads the URI SAN of a certificate rustls already verified", ceph = "not needed: the ceph suite has no client-certificate tests" }
+issue = "#360"
+user_visible = true
+drive = ["mtls"]
+server_tests = [
+  "server/tests/mtls_test.rs::a_mapped_certificate_is_its_user_and_never_more",
+  "server/tests/mtls_test.rs::an_unmapped_certificate_authenticates_nobody",
+  "server/tests/mtls_test.rs::bad_certificates_fail_the_handshake",
+  "server/tests/mtls_test.rs::without_a_certificate_optional_keeps_sigv4_and_anonymous_as_today",
+  "server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate",
+  "server/tests/mtls_test.rs::a_certificate_and_a_signature_must_name_the_same_user",
+  "server/tests/mtls_test.rs::a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not",
+  "server/tests/mtls_test.rs::a_client_cert_uri_names_one_user",
+  "server/tests/mtls_test.rs::the_uri_san_is_read_from_the_certificate",
+  "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary",
+]
+
+[[feature]]
 id = "access-log"
 name = "S3 access log file (--access-log)"
 status = "done"
@@ -2236,6 +2257,15 @@ server_tests = ["server/tests/static_website_test.rs::bucket_website_put_get_and
 # `untested` names why no test pins a setting yet.
 
 [[setting]]
+id = "version"
+flags = ["--version", "-V"]
+env = []
+default = "off"
+feature = "server"
+what = "print awanfs <version> (<commit>, format <n>, <target>) and exit 0 before reading any other flag or opening anything"
+test = ["server/tests/version_test.rs::version_prints_one_line_and_opens_nothing"]
+
+[[setting]]
 id = "port"
 flags = ["--port", "-p"]
 env = ["S3_PORT", "AWAN_S3_PORT"]
@@ -2292,6 +2322,25 @@ default = "none"
 feature = "tls"
 what = "TLS private key PEM; goes with --cert"
 test = ["server/tests/tls_test.rs::cert_without_key_stops_the_binary"]
+
+[[setting]]
+id = "client-ca"
+flags = ["--client-ca"]
+env = ["AWANFS_CLIENT_CA"]
+default = "none: no client certificates asked for"
+feature = "mtls"
+what = "PEM CAs that sign client certificates; a verified certificate's URI SAN authenticates as the user with that client_cert_uri; needs --cert and --key"
+derives = ["client CA reload within 60 s of a file change, or on SIGHUP"]
+test = ["server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary", "server/tests/mtls_test.rs::a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not"]
+
+[[setting]]
+id = "client-cert"
+flags = ["--client-cert"]
+env = ["AWANFS_CLIENT_CERT"]
+default = "optional"
+feature = "mtls"
+what = "optional: a presented certificate is verified, none means SigV4 or anonymous; required: a connection without one fails its handshake; needs --client-ca"
+test = ["server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate", "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary"]
 
 [[setting]]
 id = "sandbox"

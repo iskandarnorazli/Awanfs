@@ -11,6 +11,7 @@ pub mod clock;
 pub mod checksum;
 pub mod cluster;
 pub mod coalesce;
+pub mod build_info;
 pub mod compaction;
 pub mod compress;
 pub mod cors;

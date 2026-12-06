@@ -42,6 +42,8 @@ parking_lot = "0.12"
 reed-solomon-erasure = "6.0"
 lru = "0.19"
 memmap2 = "0.9"
+# #360: the SPIFFE URI SAN of a verified client certificate (owner decision, rule 3 A).
+x509-parser = { version = "0.18", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

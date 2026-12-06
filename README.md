@@ -1,5 +1,7 @@
 # AwanFS (`awanfs`)
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/iskandarnorazli/Awanfs/badge)](https://scorecard.dev/viewer/?uri=github.com/iskandarnorazli/Awanfs)
+
 Split from `awan-lang/awan-storage` on 2026-11-12, with its git history. Measurement files keep the commands they were produced with, which use the old `benchmarks/s3_warp/` path.
 
 Pure-Rust single-node S3-compatible object storage daemon using 4096-byte sector-aligned WORM needle volumes (up to 32 GiB), a 64-byte columnar Struct-of-Arrays (`ObjectMeta`) index, and staged parallel multipart uploads. Measured at `52.1` to `53.8 MiB` peak RSS on `4 KiB` workloads at 64 connections (`measurements/2026-11-27-edge-footprint.md`, run `45902220481`).
@@ -14,13 +16,33 @@ Read this before you run it anywhere that matters. Plan of record: the Phase 1-4
 
 ## 30-Second Start
 
+Install the release binary for your machine, checked against its `.sha256` (#668):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex
+```
+
+`install.sh` takes `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (Linux, glibc instead of the static musl build), `--force` and `--systemd` (Linux, as root: the unit, the `awanfs` user and `/etc/awanfs/awanfs.env` with new keys); `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR` and `AWANFS_INSTALL_FORCE=1`. No release is published yet: until the first one, build from source:
+
 ```bash
 cargo build --locked --release --manifest-path server/Cargo.toml
 AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
   ./server/target/release/awanfs --port 9000 --data-dir ./s3_data
 ```
 
-Listens on `127.0.0.1:9000` with `group` durability by default. See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
+Listens on `127.0.0.1:9000` with `group` durability by default.
+
+Debian, Ubuntu and Fedora packages (from a release's assets; #655) install `/usr/bin/awanfs`, the systemd unit, an `awanfs` user, `/var/lib/awanfs` and a commented `/etc/awanfs/awanfs.toml`. Replace that config's example users and secrets before you start the service; it is not started for you:
+
+```bash
+sudo apt install ./awanfs_0.1.0_amd64.deb        # or ..._arm64.deb
+sudo dnf install ./awanfs-0.1.0.x86_64.rpm       # or ...aarch64.rpm
+sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
+``` See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
 
 ## Measured Highlights
 
@@ -35,10 +57,12 @@ Listens on `127.0.0.1:9000` with `group` durability by default. See [`docs/quick
 
 ## Documentation
 
-- [`docs/quickstart.md`](docs/quickstart.md): building from source, release binaries, AWS CLI verification, supported operations, and test suites.
+- [`docs/quickstart.md`](docs/quickstart.md): building from source, release binaries, AWS CLI verification, supported operations, and test suites. Each release has six binaries, each with a `.sha256`: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl` (static) and `aarch64-apple-darwin` (#651).
+- [`PACKAGING.md`](PACKAGING.md): for distribution packagers, the vendored source tarball each release publishes (`awanfs-<version>-src.tar.gz`, builds offline), what the binary needs at run time, and the systemd unit.
 - [`docs/configuration.md`](docs/configuration.md): flags, environment variables, durability modes, TLS, IAM policies ([`deploy/awanfs.example.toml`](deploy/awanfs.example.toml)), and memory budget.
 - [`docs/operations.md`](docs/operations.md): Docker, `systemd`, shutdown, health/metrics/logging/OTLP traces, SSE key rotation, and storage modules.
 - [`docs/benchmarks.md`](docs/benchmarks.md): nightly MinIO ratio, edge footprint, 16-core comparison, and running benchmarks locally ([`benchmarks/README.md`](benchmarks/README.md)).
+- [`docs/s3-compatibility.md`](docs/s3-compatibility.md): every S3 operation and behaviour with its status (supported, partial and what is missing, not supported, out of scope with its decision), its ceph tests and the release that added it; generated from `features.toml`.
 - [`docs/clients.md`](docs/clients.md): `boto3`, Polars, DuckDB, JS, Go, Rust, `aws` CLI, `s5cmd`, and `rclone` migration.
 - [`FEATURES.md`](FEATURES.md), [`API_SPECIFICATION.md`](API_SPECIFICATION.md), and [`TUTORIAL_AND_MIGRATION_GUIDE.md`](TUTORIAL_AND_MIGRATION_GUIDE.md).
 
@@ -46,11 +70,13 @@ Listens on `127.0.0.1:9000` with `group` durability by default. See [`docs/quick
 
 Full table and defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) and [`docs/configuration.md`](docs/configuration.md). Every operator flag and environment variable read by `awanfs`:
 
-- **Network & TLS:** `--listen` (`AWANFS_LISTEN`), `--cert` (`AWANFS_TLS_CERT`), `--key` (`AWANFS_TLS_KEY`), `--http-port`, `--admin-listen` (`AWANFS_ADMIN_LISTEN`: health, metrics and scrub on their own plain-HTTP address, off the S3 ports), `--worker-threads` (`AWANFS_WORKER_THREADS`), `--max-connections` (`AWANFS_MAX_CONNECTIONS`), `--body-idle-timeout`.
+- **Network & TLS:** `--listen` (`AWANFS_LISTEN`), `--cert` (`AWANFS_TLS_CERT`), `--key` (`AWANFS_TLS_KEY`), `--client-ca` (`AWANFS_CLIENT_CA`) and `--client-cert optional|required` (`AWANFS_CLIENT_CERT`) for client certificates mapped to users by `client_cert_uri`, `--http-port`, `--admin-listen` (`AWANFS_ADMIN_LISTEN`: health, metrics and scrub on their own plain-HTTP address, off the S3 ports), `--worker-threads` (`AWANFS_WORKER_THREADS`), `--max-connections` (`AWANFS_MAX_CONNECTIONS`), `--body-idle-timeout`.
 - **Sandbox (Linux):** `--sandbox` (`AWANFS_SANDBOX=1`) applies Landlock file rules and a seccomp denylist before any thread starts: the data directory is read-write, the directories of `--config`, `--cert`, `--key`, `--client-ca` and the SSE key files are read-only, `/proc/meminfo` and `/sys/fs/cgroup` are readable, the `--access-log` directory may append; everything else is refused, and `execve`, `ptrace`, `bpf`, `mount` and the namespace calls fail with `EPERM`. It needs `--data-dir`, is refused with `--otlp-endpoint` (name resolution reads `/etc`), and the server exits 2 rather than run unsandboxed on a kernel without Landlock or off Linux.
 - **Auth, Policy & Encryption:** `AWANFS_ACCESS_KEY`, `AWANFS_SECRET_KEY`, `--config` (`AWANFS_CONFIG`), `--allow-anonymous` (`AWANFS_ALLOW_ANONYMOUS`), `--profile` (`AWANFS_PROFILE`), `--default-bucket-ownership` (`AWANFS_DEFAULT_BUCKET_OWNERSHIP`), `--allow-ssec-over-http` (`AWANFS_ALLOW_SSEC_OVER_HTTP`), `--sse-master-key-file` (`AWANFS_SSE_MASTER_KEY_FILE`), `--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`).
 - **Durability, Storage & Memory:** `--durability` (`AWANFS_DURABILITY`), `--verify-payloads-at-boot` (`AWANFS_VERIFY_PAYLOADS_AT_BOOT`), `--compaction-rate` (`AWANFS_COMPACTION_RATE_MB`), `--auto-compaction` (`AWANFS_AUTO_COMPACTION`), `--reclaim-within <30d|12h|15m|90s>` (`AWANFS_RECLAIM_WITHIN`: deleted and overwritten bytes leave the volume files within the duration plus one compaction pass, for erasure requests; dead bytes found at a restart count as due, so the first pass after a restart compacts them; key names in tombstones go with the tombstone's own volume), `--scrub-mib-per-sec` (`AWANFS_SCRUB_MIB_PER_SEC`), `--memory-budget` (`AWANFS_MEMORY_BUDGET`), `--region` (`AWANFS_REGION`), `--allow-small-parts`, `--lifecycle-day-seconds`.
-- **Observability & CLI:** `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`), `--help` (`-h`).
+- **Metrics stack:** `docker compose -f deploy/compose/docker-compose.yml up -d` starts AwanFS with Prometheus and Grafana, the dashboard and alert rules loaded ([`deploy/compose/README.md`](deploy/compose/README.md)).
+- **Admin endpoints:** `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`, described in [`docs/admin-openapi.yaml`](docs/admin-openapi.yaml).
+- **Observability & CLI:** `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`), `--help` (`-h`), `--version` (`-V`: `awanfs <version> (<commit>, format <n>, <target>)`; the same facts are the first startup line and the `awanfs_build_info` metric).
 
 ## License
 

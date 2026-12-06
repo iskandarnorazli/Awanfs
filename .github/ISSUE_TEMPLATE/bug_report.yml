@@ -1,0 +1,67 @@
+name: Bug report
+description: Something AwanFS did wrong. Please include its version and what you ran.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A security problem goes to [SECURITY.md](https://github.com/iskandarnorazli/Awanfs/blob/main/SECURITY.md), not here.
+  - type: checkboxes
+    id: not-security
+    attributes:
+      label: Not a security report
+      options:
+        - label: This is not a security problem (those go to SECURITY.md, privately).
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: awanfs --version
+      description: The full line `awanfs --version` prints.
+      placeholder: awanfs 0.1.0 (0123456789ab, format 3, x86_64-unknown-linux-gnu)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you installed it
+      options:
+        - Release binary
+        - Container image
+        - Install script
+        - Package (.deb or .rpm)
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and filesystem
+      placeholder: Ubuntu 24.04, ext4
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What you ran and what happened
+      description: The command or client call, and its full output. What you expected instead.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: server-log
+    attributes:
+      label: Server log lines
+      description: The server's stderr around the time it happened.
+      render: text
+  - type: dropdown
+    id: data-loss
+    attributes:
+      label: Was data lost or changed?
+      options:
+        - "No"
+        - "Yes"
+        - Not sure
+    validations:
+      required: true

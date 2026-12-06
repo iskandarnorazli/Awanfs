@@ -5136,23 +5136,44 @@ impl S3ServiceState {
     }
 }
 
+/// One endpoint under `/_awanfs/` (#661).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminRoute {
+    Live,
+    Ready,
+    Metrics,
+    Scrub,
+}
+
+/// Every endpoint under `/_awanfs/`: the router serves exactly these, and
+/// `docs/admin-openapi.yaml` is checked against this table (#661).
+pub const ADMIN_ROUTES: &[(&str, AdminRoute)] = &[
+    ("/_awanfs/health/live", AdminRoute::Live),
+    ("/_awanfs/health/ready", AdminRoute::Ready),
+    ("/_awanfs/metrics", AdminRoute::Metrics),
+    ("/_awanfs/scrub", AdminRoute::Scrub),
+];
+
 /// `/_awanfs/health/live` and `/_awanfs/health/ready`, answered without authentication.
 fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Response<ResponseBody> {
     if method != Method::GET && method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD");
     }
-    match path {
-        "/_awanfs/health/live" => with_profile(plain(StatusCode::OK, "live")),
-        "/_awanfs/health/ready" => with_profile(match state.readiness() {
+    let Some(&(_, route)) = ADMIN_ROUTES.iter().find(|(p, _)| *p == path) else {
+        return plain(StatusCode::NOT_FOUND, "no such endpoint");
+    };
+    match route {
+        AdminRoute::Live => with_profile(plain(StatusCode::OK, "live")),
+        AdminRoute::Ready => with_profile(match state.readiness() {
             None => plain(StatusCode::OK, "ready"),
             Some(reason) => plain(StatusCode::SERVICE_UNAVAILABLE, &format!("not ready: {}", reason)),
         }),
-        "/_awanfs/metrics" => Response::builder()
+        AdminRoute::Metrics => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
             .body(full_body(Bytes::from(render_metrics(state))))
             .unwrap(),
-        "/_awanfs/scrub" => {
+        AdminRoute::Scrub => {
             let body = serde_json::to_string_pretty(&state.scrub.report()).unwrap_or_else(|_| "{}".to_string());
             Response::builder()
                 .status(StatusCode::OK)
@@ -5160,7 +5181,6 @@ fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Respon
                 .body(full_body(Bytes::from(body)))
                 .unwrap()
         }
-        _ => plain(StatusCode::NOT_FOUND, "no such endpoint"),
     }
 }
 
@@ -5168,6 +5188,7 @@ fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Respon
 pub fn render_metrics(state: &S3ServiceState) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(8192);
+    out.push_str(&crate::build_info::metric());
     let _ = writeln!(out, "# HELP awanfs_profile The startup profile (#358).\n# TYPE awanfs_profile gauge\nawanfs_profile{{profile=\"{}\"}} 1", crate::profile::active().as_str());
     state.metrics.render(&mut out);
     state.bucket_config_metrics.render(&mut out);
