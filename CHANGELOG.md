@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- crates.io package metadata (`include` list keeping the `.crate` archive compact) and Trusted Publishing job (`crates` via OIDC in `release.yml`) for `cargo install awanfs` (#675).
 - `install.sh` (Linux, macOS) and `install.ps1` (Windows): install the release binary for the
   machine, checked against its `.sha256`; `--systemd` sets up the service on Linux (#668).
 - `.deb` and `.rpm` packages for amd64 and arm64: the binary, the systemd unit, an `awanfs`
