@@ -14,6 +14,7 @@ A release's date is the day its tag is pushed.
 
 ### Added
 - MinIO migration guide (`docs/migrate-from-minio.md`) and CI verification (`scripts/verify_minio_migration.sh`, `.github/workflows/minio-migration.yml`) mirroring a pinned MinIO bucket into AwanFS and verifying objects, metadata, tags, SSE-S3, bucket policy, lifecycle, and versioning (#665).
+- `awanfs status [--url <URL>] [--json]` (exits 0 ready, 1 not ready, 2 unreachable) and `awanfs inspect-volume <data-dir> [--json]` (strictly read-only volume and journal summary, refusing when `<data-dir>/.awanfs.lock` is held), plus the `awanfs_uptime_seconds` metric (#660).
 - ElysiaJS-inspired standalone landing page (`site/index.html`) on GitHub Pages, polished light/dark mdBook theme (`docs/theme/custom.css`), SVG benchmark/architecture visuals in `README.md` and `docs/benchmarks.md`, and live HTML/link fixes (#623).
 - crates.io package metadata (`include` list keeping the `.crate` archive compact) and Trusted Publishing job (`crates` via OIDC in `release.yml`) for `cargo install awanfs` (#675).
 - Single-node Helm chart (`deploy/helm/awanfs/`) running as a hardened UID 10001 StatefulSet with PVC storage, `/_awanfs/health/{live,ready}` probes, Secret credentials/TLS, and optional Prometheus `ServiceMonitor` (#657).
