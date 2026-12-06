@@ -12,6 +12,9 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Changed
+- Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).
+
 ### Added
 - Multi-store migration guide (`docs/migrate-from-s3-stores.md`) and CI verification (`scripts/verify_store_migrations.sh`, `.github/workflows/store-migrations.yml`) migrating Garage (`v2.5.0`), SeaweedFS (`4.54`), and RustFS (`1.0.5`) buckets into AwanFS and verifying objects, ETags, metadata, tags, policies, lifecycle rules, and versioning where supported (#732).
 - End-to-end live install DX smoke verification across `crates.io`, GitHub Releases (`install.sh`, `install.ps1`, `.deb`, `.rpm`), and GHCR container image (`scripts/verify_live_install.py`, `scripts/test_verify_live_install.py`, `.github/workflows/verify-live-install.yml`) (#730).

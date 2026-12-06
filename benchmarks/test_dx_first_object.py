@@ -298,5 +298,117 @@ class WindowsPowershellAndGarageContainerTests(unittest.TestCase):
         self.assertIn("fatal: bad config", err)
 
 
+class RepoQuickstartDocsTests(unittest.TestCase):
+    def test_extract_platform_quickstart_commands_and_parse_start_from_fixture(self):
+        md = """## Start
+
+### Linux (bash)
+
+```bash
+AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret \\
+  ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
+```
+
+```bash
+export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
+```
+
+### Windows (PowerShell)
+
+```powershell
+$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\\server\\target\\release\\awanfs.exe --port 9000 --data-dir .\\s3-data
+```
+
+```powershell
+$env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AWS_DEFAULT_REGION="us-east-1"; aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
+```
+
+### Optional
+```bash
+curl -sf http://127.0.0.1:9000/_awanfs/health/ready
+```
+"""
+        linux_cmds = dx.extract_platform_quickstart_commands(md, "linux")
+        win_cmds = dx.extract_platform_quickstart_commands(md, "windows")
+        self.assertEqual(len(linux_cmds), 4)
+        self.assertEqual(len(win_cmds), 4)
+        env_l, exe_l, args_l = dx.parse_awanfs_start_command(linux_cmds[0], "linux")
+        self.assertEqual(env_l, {"AWANFS_ACCESS_KEY": "s3admin", "AWANFS_SECRET_KEY": "s3secret"})
+        self.assertEqual(exe_l, "./server/target/release/awanfs")
+        self.assertEqual(args_l, ["--port", "9000", "--data-dir", "./s3-data"])
+        env_w, exe_w, args_w = dx.parse_awanfs_start_command(win_cmds[0], "windows")
+        self.assertEqual(env_w, {"AWANFS_ACCESS_KEY": "s3admin", "AWANFS_SECRET_KEY": "s3secret"})
+        self.assertEqual(exe_w, ".\\server\\target\\release\\awanfs.exe")
+        self.assertEqual(args_w, ["--port", "9000", "--data-dir", ".\\s3-data"])
+
+    def _assert_valid_quickstart(self, cmds, plat: str):
+        self.assertGreaterEqual(len(cmds), 1, f"{plat} quickstart missing in docs")
+        self.assertLessEqual(len(cmds), 4, f"{plat} quickstart must be <= 4 commands, got {len(cmds)}: {cmds}")
+        env_map, exe_rel, args = dx.parse_awanfs_start_command(cmds[0], plat)
+        self.assertIn("AWANFS_ACCESS_KEY", env_map)
+        self.assertIn("AWANFS_SECRET_KEY", env_map)
+        self.assertIn("--data-dir", args)
+        if plat == "linux":
+            self.assertTrue(exe_rel.endswith("/awanfs"))
+            self.assertIn("export AWS_ACCESS_KEY_ID=", cmds[1])
+            self.assertIn("AWS_SECRET_ACCESS_KEY=", cmds[1])
+            self.assertIn("AWS_DEFAULT_REGION=", cmds[1])
+        else:
+            self.assertTrue(exe_rel.endswith("\\awanfs.exe"))
+            self.assertIn("$env:AWS_ACCESS_KEY_ID=", cmds[1])
+            self.assertIn("$env:AWS_SECRET_ACCESS_KEY=", cmds[1])
+            self.assertIn("$env:AWS_DEFAULT_REGION=", cmds[1])
+            for c in cmds:
+                self.assertNotIn("export ", c)
+                self.assertNotIn("cmp -s", c)
+                self.assertNotIn("curl -sf", c)
+        joined = "\n".join(cmds[1:])
+        self.assertIn("s3 mb s3://quickstart-bkt", joined)
+        self.assertIn("s3 cp hello.txt s3://quickstart-bkt/hello.txt", joined)
+        self.assertIn("s3 cp s3://quickstart-bkt/hello.txt hello.out", joined)
+
+    def test_repo_quickstart_docs_linux_and_windows_verbatim_within_4_commands(self):
+        linux_qs = dx.load_release_binary_quickstart_commands("linux", os.path.join("docs", "quickstart.md"))
+        win_qs = dx.load_release_binary_quickstart_commands("windows", os.path.join("docs", "quickstart.md"))
+        self._assert_valid_quickstart(linux_qs, "linux")
+        self._assert_valid_quickstart(win_qs, "windows")
+
+        copied_l, diff_l = dx.compare_docs_commands(linux_qs, linux_qs)
+        copied_w, diff_w = dx.compare_docs_commands(win_qs, win_qs)
+        self.assertEqual((copied_l, diff_l), ("yes", ""))
+        self.assertEqual((copied_w, diff_w), ("yes", ""))
+
+    def test_repo_readme_matches_quickstart_linux_and_windows_verbatim(self):
+        linux_qs = dx.load_release_binary_quickstart_commands("linux", os.path.join("docs", "quickstart.md"))
+        win_qs = dx.load_release_binary_quickstart_commands("windows", os.path.join("docs", "quickstart.md"))
+        linux_readme = dx.load_release_binary_quickstart_commands("linux", "README.md")
+        win_readme = dx.load_release_binary_quickstart_commands("windows", "README.md")
+        self._assert_valid_quickstart(linux_readme, "linux")
+        self._assert_valid_quickstart(win_readme, "windows")
+        self.assertEqual(linux_readme, linux_qs)
+        self.assertEqual(win_readme, win_qs)
+
+    def test_clean_aws_client_env_and_windows_ps1_builder(self):
+        cleaned = dx.clean_aws_client_env({
+            "PATH": "/usr/bin",
+            "AWS_ACCESS_KEY_ID": "old",
+            "AWS_SECRET_ACCESS_KEY": "old",
+            "AWS_DEFAULT_REGION": "eu-west-1",
+            "AWANFS_ACCESS_KEY": "keep",
+        })
+        self.assertEqual(cleaned, {"PATH": "/usr/bin", "AWANFS_ACCESS_KEY": "keep"})
+
+        win_cmds = dx.load_release_binary_quickstart_commands("windows", os.path.join("docs", "quickstart.md"))
+        ps1 = dx.build_windows_client_ps1(win_cmds[1:])
+        self.assertIn("$ErrorActionPreference = 'Stop'", ps1)
+        self.assertEqual(ps1.count("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"), len(win_cmds[1:]))
+        for cmd in win_cmds[1:]:
+            self.assertIn(cmd, ps1)
+
+
 if __name__ == "__main__":
     unittest.main()
