@@ -51,9 +51,27 @@ AWANFS_SECRET_KEY=s3secret
 
 [`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) runs the binary as a hardened service with `DynamicUser=yes`, `StateDirectory=awanfs`, `ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs`, `TimeoutStopSec=45`, and `LimitNOFILE=65536`. Both Docker and `systemd` stop with SIGTERM, which finishes requests in flight and syncs before exit.
 
+## Windows Service
+
+From an elevated Administrator PowerShell or Command Prompt, register and manage AwanFS as a native Windows service:
+
+```powershell
+awanfs.exe service install --port 9000 --data-dir C:\ProgramData\awanfs\data --config C:\ProgramData\awanfs\awanfs.toml
+awanfs.exe service start
+awanfs.exe service status
+awanfs.exe service stop
+awanfs.exe service uninstall
+```
+
+`service install` forwards all server flags (`--port`, `--listen`, `--data-dir`, `--config`, `--cert`, `--key`, `--durability`, `--allow-anonymous`, and any other `awanfs` options, resolving relative paths to absolute paths), registers service `awanfs` under the `NT SERVICE\awanfs` virtual account with `AutoStart` at boot and `Restart` recovery on failure, creates `%ProgramData%\awanfs\logs`, and grants `NT SERVICE\awanfs` read/write ACLs on `%ProgramData%\awanfs\logs` and `--data-dir` plus read ACLs on `--config`, `--cert`, `--key`, `--client-ca`, and SSE key files. Any `AWANFS_*` / `S3_*` environment variables present at install time (such as `AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`) are persisted for the service.
+
+Service lifecycle events, listening addresses, errors, and `"clean shutdown"` are written to `%ProgramData%\awanfs\logs\awanfs-service.log` and the Windows Event Log (`Application`, source `awanfs`). `service uninstall` stops and removes the SCM registration while leaving `--data-dir` and logs intact.
+
+On Linux and macOS, `awanfs service ...` prints `awanfs service is only supported on Windows` and exits `2`.
+
 ## Stopping
 
-Ctrl-C or SIGTERM (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.
+Ctrl-C, SIGTERM, or Windows SCM `Stop` / `Shutdown` (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.
 
 ## Health, Metrics, Logs, and Traces
 
