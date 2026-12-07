@@ -2,7 +2,7 @@
 
 [Overview](readme.md)
 
-# Get Started
+# Tutorial
 
 - [Tutorial: First Secured Server](tutorial.md)
 - [Quickstart & Testing](quickstart.md)
@@ -23,21 +23,24 @@
 - [Migrate from Garage, SeaweedFS & RustFS](migrate-from-s3-stores.md)
 - [Migrate from Cloud S3 (AWS S3, R2, B2, Spaces, Wasabi)](migrate-from-cloud-s3.md)
 
-# Reference & Operations
+# Reference
 
+- [Server Settings](reference/settings.md)
 - [Configuration](configuration.md)
-  - [Server Settings](reference/settings.md)
 - [Operations & Deployment](operations.md)
-  - [Admin HTTP API](reference/admin-api.md)
-  - [Prometheus Metrics](reference/metrics.md)
-  - [S3 Error Codes](reference/error-codes.md)
+- [Admin HTTP API](reference/admin-api.md)
+- [Prometheus Metrics](reference/metrics.md)
+- [S3 Error Codes](reference/error-codes.md)
 - [S3 Compatibility](s3-compatibility.md)
 - [Client Compatibility](client-compatibility.md)
 - [Ecosystem Compatibility](ecosystem-compatibility.md)
 - [Benchmarks](benchmarks.md)
 
-# Architecture & Verification
+# Explanation
 
+- [Storage Layout & Crash Durability](explanation/storage-and-durability.md)
+- [Group Commit & Tail Latency](explanation/group-commit-latency.md)
+- [Scope & Design Non-Goals](explanation/scope-and-non-goals.md)
 - [Architecture](architecture.md)
 - [On-Disk Format](format.md)
 - [State Machines](state-machines.md)
