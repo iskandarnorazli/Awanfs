@@ -79,10 +79,22 @@ html.ayu .awan-bench-subtitle {
 }
 
 .awan-bench-controls {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   margin-bottom: 18px;
+}
+
+.awan-ctrl-row-cat {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px;
+}
+
+.awan-ctrl-row-sliders {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
 }
 
 .awan-ctrl-group {
@@ -90,6 +102,329 @@ html.ayu .awan-bench-subtitle {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+}
+
+.awan-slider-group {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+html.dark .awan-slider-group,
+html.navy .awan-slider-group,
+html.coal .awan-slider-group,
+html.ayu .awan-slider-group {
+  background: #16171e;
+  border-color: #2e303b;
+}
+
+.awan-slider-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.awan-slider-colon {
+  margin-left: 1px;
+}
+
+.awan-slider-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.3;
+  background: #0f172a;
+  color: #ffffff;
+  border: 1px solid #0f172a;
+}
+
+html.dark .awan-slider-badge,
+html.navy .awan-slider-badge,
+html.coal .awan-slider-badge,
+html.ayu .awan-slider-badge {
+  background: #38bdf8;
+  color: #0f172a;
+  border-color: #38bdf8;
+}
+
+.awan-slider-track-wrap {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.awan-range-input {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  margin: 2px 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.awan-range-input:focus-visible {
+  outline: 2px solid #0284c7;
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+html.dark .awan-range-input:focus-visible,
+html.navy .awan-range-input:focus-visible,
+html.coal .awan-range-input:focus-visible,
+html.ayu .awan-range-input:focus-visible {
+  outline-color: #38bdf8;
+}
+
+.awan-range-input::-webkit-slider-runnable-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    #0284c7 var(--slider-pct, 0%),
+    #cbd5e1 var(--slider-pct, 0%)
+  );
+  border: 1px solid #94a3b8;
+}
+
+.awan-range-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background: #0284c7;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 0 0 1.5px #0f172a, 0 2px 4px rgba(15, 23, 42, 0.25);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.awan-range-input:hover::-webkit-slider-thumb {
+  background: #0f172a;
+  transform: scale(1.08);
+}
+
+.awan-range-input::-moz-range-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: #cbd5e1;
+  border: 1px solid #94a3b8;
+}
+
+.awan-range-input::-moz-range-progress {
+  height: 6px;
+  border-radius: 9999px;
+  background: #0284c7;
+}
+
+.awan-range-input::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #0284c7;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 0 0 1.5px #0f172a, 0 2px 4px rgba(15, 23, 42, 0.25);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.awan-range-input:hover::-moz-range-thumb {
+  background: #0f172a;
+  transform: scale(1.08);
+}
+
+html.dark .awan-range-input::-webkit-slider-runnable-track,
+html.navy .awan-range-input::-webkit-slider-runnable-track,
+html.coal .awan-range-input::-webkit-slider-runnable-track,
+html.ayu .awan-range-input::-webkit-slider-runnable-track {
+  background: linear-gradient(
+    to right,
+    #38bdf8 var(--slider-pct, 0%),
+    #2e303b var(--slider-pct, 0%)
+  );
+  border-color: #475569;
+}
+
+html.dark .awan-range-input::-webkit-slider-thumb,
+html.navy .awan-range-input::-webkit-slider-thumb,
+html.coal .awan-range-input::-webkit-slider-thumb,
+html.ayu .awan-range-input::-webkit-slider-thumb {
+  background: #38bdf8;
+  border-color: #16171e;
+  box-shadow: 0 0 0 1.5px #f4f4f6, 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+html.dark .awan-range-input:hover::-webkit-slider-thumb,
+html.navy .awan-range-input:hover::-webkit-slider-thumb,
+html.coal .awan-range-input:hover::-webkit-slider-thumb,
+html.ayu .awan-range-input:hover::-webkit-slider-thumb {
+  background: #f4f4f6;
+}
+
+html.dark .awan-range-input::-moz-range-track,
+html.navy .awan-range-input::-moz-range-track,
+html.coal .awan-range-input::-moz-range-track,
+html.ayu .awan-range-input::-moz-range-track {
+  background: #2e303b;
+  border-color: #475569;
+}
+
+html.dark .awan-range-input::-moz-range-progress,
+html.navy .awan-range-input::-moz-range-progress,
+html.coal .awan-range-input::-moz-range-progress,
+html.ayu .awan-range-input::-moz-range-progress {
+  background: #38bdf8;
+}
+
+html.dark .awan-range-input::-moz-range-thumb,
+html.navy .awan-range-input::-moz-range-thumb,
+html.coal .awan-range-input::-moz-range-thumb,
+html.ayu .awan-range-input::-moz-range-thumb {
+  background: #38bdf8;
+  border-color: #16171e;
+  box-shadow: 0 0 0 1.5px #f4f4f6, 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+html.dark .awan-range-input:hover::-moz-range-thumb,
+html.navy .awan-range-input:hover::-moz-range-thumb,
+html.coal .awan-range-input:hover::-moz-range-thumb,
+html.ayu .awan-range-input:hover::-moz-range-thumb {
+  background: #f4f4f6;
+}
+
+.awan-slider-ticks {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 3px 2px;
+  width: 100%;
+  min-width: 0;
+}
+
+.awan-slider-tick {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #334155;
+  border-radius: 6px;
+  padding: 2px 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.awan-slider-tick:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.awan-slider-tick.active {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+}
+
+html.dark .awan-slider-tick,
+html.navy .awan-slider-tick,
+html.coal .awan-slider-tick,
+html.ayu .awan-slider-tick {
+  color: #cbd5e1;
+}
+
+html.dark .awan-slider-tick:hover,
+html.navy .awan-slider-tick:hover,
+html.coal .awan-slider-tick:hover,
+html.ayu .awan-slider-tick:hover {
+  background: #232634;
+  color: #f4f4f6;
+}
+
+html.dark .awan-slider-tick.active,
+html.navy .awan-slider-tick.active,
+html.coal .awan-slider-tick.active,
+html.ayu .awan-slider-tick.active {
+  background: #38bdf8;
+  color: #0f172a;
+  border-color: #38bdf8;
+  font-weight: 700;
+}
+
+.awan-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  max-width: 100%;
+}
+
+html.dark .awan-segmented,
+html.navy .awan-segmented,
+html.coal .awan-segmented,
+html.ayu .awan-segmented {
+  background: #16171e;
+  border-color: #2e303b;
+}
+
+.awan-segmented .awan-pill {
+  border-radius: 7px;
+  border-color: transparent;
+  background: transparent;
+  padding: 4px 10px;
+}
+
+.awan-segmented .awan-pill:hover {
+  background: #e2e8f0;
+  border-color: transparent;
+}
+
+.awan-segmented .awan-pill.active {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+}
+
+html.dark .awan-segmented .awan-pill,
+html.navy .awan-segmented .awan-pill,
+html.coal .awan-segmented .awan-pill,
+html.ayu .awan-segmented .awan-pill {
+  background: transparent;
+  border-color: transparent;
+}
+
+html.dark .awan-segmented .awan-pill:hover,
+html.navy .awan-segmented .awan-pill:hover,
+html.coal .awan-segmented .awan-pill:hover,
+html.ayu .awan-segmented .awan-pill:hover {
+  background: #232634;
+  border-color: transparent;
+}
+
+html.dark .awan-segmented .awan-pill.active,
+html.navy .awan-segmented .awan-pill.active,
+html.coal .awan-segmented .awan-pill.active,
+html.ayu .awan-segmented .awan-pill.active {
+  background: #38bdf8;
+  color: #0f172a;
+  border-color: #38bdf8;
 }
 
 .awan-ctrl-label {
@@ -458,6 +793,8 @@ html.ayu .awan-store-track {
   color: #1e293b;
   border: 1px dashed #94a3b8;
   max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 html.dark .awan-not-measured-pill,
@@ -479,6 +816,7 @@ html.ayu .awan-not-measured-pill {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px 16px;
+  overflow-wrap: anywhere;
 }
 
 html.dark .awan-bench-provenance,
@@ -518,10 +856,18 @@ html.ayu .awan-bench-provenance a {
     padding: 12px;
   }
   .awan-pill {
-    padding: 4px 9px;
-    font-size: 0.76rem;
+    padding: 4px 8px;
+    font-size: 0.75rem;
+  }
+  .awan-slider-group {
+    padding: 9px 10px;
+  }
+  .awan-slider-tick {
+    font-size: 0.66rem;
+    padding: 2px 3px;
   }
   .awan-store-val {
     text-align: left;
+    overflow-wrap: anywhere;
   }
 }

@@ -151,6 +151,37 @@ class TestExportBenchData(unittest.TestCase):
             self.assertNotRegex(txt, r'<rect[^>]+fill="#e2e8f0"', f"{name} still uses low-contrast #e2e8f0 bar fill")
             self.assertNotRegex(txt, r'<rect[^>]+fill="#2a2d38"', f"{name} still uses low-contrast #2a2d38 bar fill")
 
+    def test_benchmarks_md_removes_16_core_laptop_section(self):
+        bench_md = os.path.join(ROOT, "docs", "benchmarks.md")
+        with open(bench_md, encoding="utf-8") as fh:
+            txt = fh.read()
+        self.assertNotIn("16-Core Laptop Benchmark", txt)
+        self.assertNotIn("Not measured in [`measurements/2026-11-18-market-claims.md`]", txt)
+
+        readme_md = os.path.join(ROOT, "README.md")
+        with open(readme_md, encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertNotIn("16-core comparison", readme)
+        self.assertIn("interactive multi-store scaling explorer", readme)
+
+    def test_bench_charts_renders_stepped_range_sliders(self):
+        js_path = os.path.join(ROOT, "docs", "assets", "bench-charts.js")
+        with open(js_path, encoding="utf-8") as fh:
+            js = fh.read()
+        self.assertIn('<input type="range"', js)
+        for key, label in (("size", "Object Size"), ("concurrency", "Concurrency"), ("cores", "Server Cores")):
+            self.assertIn(label, js)
+            self.assertRegex(js, rf'data-slider="{key}"|renderSlider\([^)]*"{key}"')
+        self.assertIn("data-slider-tick", js)
+        self.assertIn('"input"', js)
+
+        css_path = os.path.join(ROOT, "docs", "assets", "bench-charts.css")
+        with open(css_path, encoding="utf-8") as fh:
+            css = fh.read()
+        self.assertIn("awan-range-input", css)
+        self.assertIn("::-webkit-slider-thumb", css)
+        self.assertIn("::-moz-range-thumb", css)
+
 
 if __name__ == "__main__":
     unittest.main()
