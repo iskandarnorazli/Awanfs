@@ -13,7 +13,9 @@ three times per pull request that touches the server:
 - it restores the snapshot, starts a server on it and reads every key back.
 
 The check passes only when every object acknowledged before the snapshot has its bytes, and
-every other object is either absent or whole.
+every other object is either absent or whole. A separate negative-control run removes the largest
+volume file from a restored snapshot and confirms that the check fails with missing acknowledged
+keys.
 
 **Do not rely on `cp`, `rsync` or `tar` of the directory while the server runs.** Such a copy
 reads files at different moments, so nothing guarantees that the volumes, the journal and the

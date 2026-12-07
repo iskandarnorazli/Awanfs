@@ -32,7 +32,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -136,6 +136,22 @@ def writer(port: int, tid: int, stop: threading.Event, out: List[Write], lock: t
         i += 1
 
 
+def corrupt_restore(restore_dir: str) -> Tuple[str, int]:
+    """Negative control (#674, option A): delete the largest volume_*.dat file in `restore_dir`."""
+    candidates = []
+    if os.path.isdir(restore_dir):
+        for name in sorted(os.listdir(restore_dir)):
+            if name.startswith("volume_") and name.endswith(".dat"):
+                path = os.path.join(restore_dir, name)
+                if os.path.isfile(path):
+                    candidates.append((os.path.getsize(path), name, path))
+    if not candidates:
+        raise smoke.SmokeError(f"negative control found no volume_*.dat in {restore_dir}")
+    size, name, path = max(candidates)
+    os.remove(path)
+    return name, size
+
+
 def run(args) -> int:
     work = tempfile.mkdtemp(prefix="awanfs_backup_")
     writes: List[Write] = []
@@ -170,6 +186,9 @@ def run(args) -> int:
         if os.path.exists(args.restore_dir):
             shutil.rmtree(args.restore_dir)
         subprocess.run(args.restore_cmd.replace("{restore}", args.restore_dir), shell=True, check=True)
+        if args.corrupt_restore:
+            removed_name, removed_size = corrupt_restore(args.restore_dir)
+            print(f"negative control: removed {removed_name} ({removed_size} bytes) from {args.restore_dir}")
         restored_server = smoke.Server(
             os.path.abspath(args.binary), args.restore_dir, smoke.free_port(), os.path.join(work, "restored.log")
         )
@@ -214,6 +233,11 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--deletes", action="store_true", help="writers also DELETE keys (30%% of operations)")
     ap.add_argument("--reclaim-within", default="", help="pass --reclaim-within to the server, so compaction rewrites volumes during the run")
+    ap.add_argument(
+        "--corrupt-restore",
+        action="store_true",
+        help="negative control: delete the largest volume_*.dat file from the restored directory before verification",
+    )
     args = ap.parse_args(argv)
     try:
         return run(args)

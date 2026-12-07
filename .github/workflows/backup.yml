@@ -55,3 +55,25 @@ jobs:
               --restore-cmd "sudo cp -a /mnt/b/snap {restore} && sudo chown -R $(id -u):$(id -g) {restore}" \
               --restore-dir "$RUNNER_TEMP/restored"
           done
+      - name: Negative control (corrupted restore fails check)
+        run: |
+          set -euo pipefail
+          sudo btrfs subvolume delete /mnt/b/snap 2>/dev/null || true
+          rm -rf /mnt/b/data/* /mnt/b/data/.[!.]* 2>/dev/null || true
+          set +e
+          python3 scripts/backup_snapshot_check.py --binary server/target/debug/awanfs \
+            --data-dir /mnt/b/data --seed 4 --deletes --reclaim-within 2s \
+            --backup-cmd 'sudo btrfs subvolume snapshot -r /mnt/b/data /mnt/b/snap' \
+            --restore-cmd "sudo cp -a /mnt/b/snap {restore} && sudo chown -R $(id -u):$(id -g) {restore}" \
+            --restore-dir "$RUNNER_TEMP/restored" \
+            --corrupt-restore 2>&1 | tee "$RUNNER_TEMP/neg.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "negative control exit code: $rc"
+          if [ "$rc" -eq 0 ]; then
+            echo "ERROR: negative control exited 0 on a corrupted restore"
+            exit 1
+          fi
+          grep -q "negative control: removed volume_.*\.dat" "$RUNNER_TEMP/neg.log"
+          grep -q "acknowledged before the backup, missing" "$RUNNER_TEMP/neg.log"
+          grep -q "backup check FAILED:" "$RUNNER_TEMP/neg.log"
