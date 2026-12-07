@@ -10,8 +10,12 @@
 # Reference & Operations
 
 - [Configuration](configuration.md)
+  - [Server Settings](reference/settings.md)
 - [Operations & Deployment](operations.md)
   - [Backup & Restore](how-to/backup.md)
+  - [Admin HTTP API](reference/admin-api.md)
+  - [Prometheus Metrics](reference/metrics.md)
+  - [S3 Error Codes](reference/error-codes.md)
 - [Migrate from MinIO](migrate-from-minio.md)
 - [Migrate from Garage, SeaweedFS & RustFS](migrate-from-s3-stores.md)
 - [Migrate from Cloud S3 (AWS S3, R2, B2, Spaces, Wasabi)](migrate-from-cloud-s3.md)
