@@ -300,7 +300,8 @@ main .awan-arch-frame {
   border: 1px solid rgba(56, 189, 248, 0.28);
   background: #0f172a;
 }
-main .awan-arch-frame img {
+main .awan-arch-frame img,
+main .awan-arch-frame video {
   width: 100%;
   max-width: 100%;
   height: auto;

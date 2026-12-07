@@ -9,7 +9,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <p>Concurrent PUTs reserve 4096-byte aligned offsets atomically with <code>fetch_add</code>, append self-describing <code>AWN3</code> needles and 42-byte <code>.idx</code> records, then flush once via group commit <code>fdatasync</code> before publishing to the live index.</p>
     </div>
     <div class="awan-arch-frame">
-      <img src="assets/arch-write-path.gif" alt="Animation of 4096B WORM needle append, atomic offset reservation, and group commit fdatasync" width="854" height="480">
+      <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation of 4096B WORM needle append, atomic offset reservation, and group commit fdatasync"><source src="assets/arch-write-path.mp4" type="video/mp4"></video>
     </div>
     <div class="awan-arch-card-links">
       <a href="#3-on-disk-storage-layout-worm-needle-volumes--crash-recovery">On-Disk Needle Layout &rarr;</a>
@@ -23,7 +23,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <p>Keys resolve through the <code>XXH3</code> hash table and Adaptive Radix Tree (ART) prefix index to a 64-byte <code>ObjectMeta</code> Struct-of-Arrays row, then fetch bytes in a single positioned <code>pread()</code> with zero filesystem inode walks.</p>
     </div>
     <div class="awan-arch-frame">
-      <img src="assets/arch-columnar-index.gif" alt="Animation of 64B columnar SoA ObjectMeta lookup and single positioned pread cold GET" width="854" height="480">
+      <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation of 64B columnar SoA ObjectMeta lookup and single positioned pread cold GET"><source src="assets/arch-columnar-index.mp4" type="video/mp4"></video>
     </div>
     <div class="awan-arch-card-links">
       <a href="#2-memory-model--data-structures">Memory Model &amp; SoA Table &rarr;</a>
@@ -37,7 +37,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <p>Parallel <code>UploadPart</code> requests write independent part files without lock contention; <code>CompleteMultipartUpload</code> records a compact <code>PartExtent</code> manifest with zero payload copy, and <code>Range GET</code> binary-searches <code>cumulative_end</code> to stream across extents.</p>
     </div>
     <div class="awan-arch-frame">
-      <img src="assets/arch-multipart-extents.gif" alt="Animation of zero-copy multipart upload and O(log P) range extent streaming" width="854" height="480">
+      <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation of zero-copy multipart upload and O(log P) range extent streaming"><source src="assets/arch-multipart-extents.mp4" type="video/mp4"></video>
     </div>
     <div class="awan-arch-card-links">
       <a href="#c-zero-copy-multipart--clone-extent-table-flat-partextent">PartExtent Table &rarr;</a>
@@ -51,7 +51,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <p>On boot, recovery replays the <code>.idx</code> journal, verifies <code>CRC32C</code> checksums, drops any torn tail at the last valid 4096-byte boundary, and rebuilds the SoA index; rate-limited live compaction copies only live needles into a new volume and reclaims tombstones.</p>
     </div>
     <div class="awan-arch-frame">
-      <img src="assets/arch-recovery-compaction.gif" alt="Animation of crash recovery journal replay, torn-tail drop, and rate-limited live compaction" width="854" height="480">
+      <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation of crash recovery journal replay, torn-tail drop, and rate-limited live compaction"><source src="assets/arch-recovery-compaction.mp4" type="video/mp4"></video>
     </div>
     <div class="awan-arch-card-links">
       <a href="#3-on-disk-storage-layout-worm-needle-volumes--crash-recovery">Recovery &amp; Compaction &rarr;</a>
@@ -65,7 +65,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <p>File-per-object stores pay directory walks, sidecar metadata, and multiple <code>fsync()</code> calls per PUT; multi-daemon/KV stores add an extra lookup and RPC/IPC hop. AwanFS reserves offsets with atomic <code>fetch_add</code>, batches group-commit <code>fdatasync()</code> (<code>3.15x</code> vs MinIO on synced 64 KiB PUT in run <code>43400978818</code>; <code>262.3 MiB/s</code> at <code>c=64</code> 4c in run <code>47664674400</code>), and serves cold GETs in one <code>pread()</code>.</p>
     </div>
     <div class="awan-arch-frame">
-      <img src="assets/arch-vs-vendors.gif" alt="Animation comparing file-per-object, multi-daemon KV, and AwanFS WORM needle architectures for 64 KiB PUT and cold GET" width="854" height="480">
+      <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation comparing file-per-object, multi-daemon KV, and AwanFS WORM needle architectures for 64 KiB PUT and cold GET"><source src="assets/arch-vs-vendors.mp4" type="video/mp4"></video>
     </div>
     <div class="awan-arch-card-links">
       <a href="#1-architectural-invariants">Architectural Invariants &rarr;</a>
@@ -79,7 +79,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <p>AwanFS ships as one static Rust binary (<code>12.4 MiB</code> Linux, <code>10.4 MiB</code> Windows) and a <code>13.4 MiB</code> distroless container image with zero GC runtime, zero embedded RocksDB/C++ database or web console bloat, and a 64-byte columnar <code>ObjectMeta</code> index.</p>
     </div>
     <div class="awan-arch-frame">
-      <img src="assets/arch-footprint-comparison.gif" alt="Animation comparing compiled binary and distroless container sizes across AwanFS, SeaweedFS, Garage, and RustFS" width="854" height="480">
+      <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation comparing compiled binary and distroless container sizes across AwanFS, SeaweedFS, Garage, and RustFS"><source src="assets/arch-footprint-comparison.mp4" type="video/mp4"></video>
     </div>
     <div class="awan-arch-card-links">
       <a href="#2-memory-model--data-structures">64B Columnar SoA &rarr;</a>

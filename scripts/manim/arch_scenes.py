@@ -1,23 +1,22 @@
-"""Manim architecture animation generator for AwanFS documentation (#751, #754).
+"""Manim architecture animation generator for AwanFS documentation (#751, #754, #773).
 
-Renders looping 854x480 @ 15fps GIFs into docs/assets/ without LaTeX or
-committed build caches:
-  - docs/assets/arch-write-path.gif
-  - docs/assets/arch-columnar-index.gif
-  - docs/assets/arch-multipart-extents.gif
-  - docs/assets/arch-recovery-compaction.gif
-  - docs/assets/arch-vs-vendors.gif
-  - docs/assets/arch-footprint-comparison.gif
+Renders crisp 1920x1080 @ 30fps looping H.264 (yuv420p, +faststart) MP4s into
+docs/assets/ without LaTeX or committed build caches:
+  - docs/assets/arch-write-path.mp4
+  - docs/assets/arch-columnar-index.mp4
+  - docs/assets/arch-multipart-extents.mp4
+  - docs/assets/arch-recovery-compaction.mp4
+  - docs/assets/arch-vs-vendors.mp4
+  - docs/assets/arch-footprint-comparison.mp4
 
 Usage:
-    uv run --python 3.12 --with manim --with pillow python scripts/manim/arch_scenes.py
+    uv run --python 3.12 --with manim python scripts/manim/arch_scenes.py
 """
 import argparse
 import pathlib
 import tempfile
 import av
 import numpy as np
-from PIL import Image
 from manim import (
     Arrow,
     DOWN,
@@ -729,12 +728,12 @@ class FootprintComparisonScene(Scene):
 
 
 SCENES = {
-    "arch-write-path.gif": WritePathScene,
-    "arch-columnar-index.gif": ColumnarIndexScene,
-    "arch-multipart-extents.gif": MultipartExtentsScene,
-    "arch-recovery-compaction.gif": RecoveryCompactionScene,
-    "arch-vs-vendors.gif": VendorComparisonScene,
-    "arch-footprint-comparison.gif": FootprintComparisonScene,
+    "arch-write-path.mp4": WritePathScene,
+    "arch-columnar-index.mp4": ColumnarIndexScene,
+    "arch-multipart-extents.mp4": MultipartExtentsScene,
+    "arch-recovery-compaction.mp4": RecoveryCompactionScene,
+    "arch-vs-vendors.mp4": VendorComparisonScene,
+    "arch-footprint-comparison.mp4": FootprintComparisonScene,
 }
 
 
@@ -747,44 +746,50 @@ def snap_background(arr: np.ndarray, tol: int = 6) -> np.ndarray:
     return out
 
 
-def mp4_to_optimized_gif(mp4_path: pathlib.Path, out_gif: pathlib.Path, fps: int = 15) -> tuple[int, int]:
-    """Decode MP4 frames with PyAV and encode an optimized, infinitely looping GIF89a."""
-    frames: list[Image.Image] = []
-    with av.open(str(mp4_path)) as container:
-        for frame in container.decode(video=0):
+def transcode_faststart_mp4(
+    raw_mp4: pathlib.Path,
+    out_mp4: pathlib.Path,
+    width: int = 1920,
+    height: int = 1080,
+    fps: int = 30,
+    crf: str = "20",
+) -> tuple[int, int]:
+    """Re-encode Manim MP4 to crisp H.264 yuv420p with +faststart and clean BG_RGB background."""
+    frames: list[np.ndarray] = []
+    with av.open(str(raw_mp4)) as in_container:
+        for frame in in_container.decode(video=0):
             arr = snap_background(frame.to_ndarray(format="rgb24"))
-            frames.append(Image.fromarray(arr, mode="RGB"))
+            frames.append(arr)
 
     if not frames:
-        raise RuntimeError(f"decoded 0 frames from {mp4_path}")
+        raise RuntimeError(f"decoded 0 frames from {raw_mp4}")
 
-    quantized = [
-        f.quantize(colors=96, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-        for f in frames
-    ]
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(out_mp4), mode="w", options={"movflags": "+faststart"}) as out_container:
+        stream = out_container.add_stream("libx264", rate=fps)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": crf, "preset": "slow"}
 
-    out_gif.parent.mkdir(parents=True, exist_ok=True)
-    duration_ms = max(20, int(round(1000.0 / fps)))
-    quantized[0].save(
-        out_gif,
-        format="GIF",
-        save_all=True,
-        append_images=quantized[1:],
-        duration=duration_ms,
-        loop=0,
-        optimize=True,
-    )
-    return len(quantized), out_gif.stat().st_size
+        for arr in frames:
+            vframe = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for packet in stream.encode(vframe):
+                out_container.mux(packet)
+        for packet in stream.encode():
+            out_container.mux(packet)
+
+    return len(frames), out_mp4.stat().st_size
 
 
-def render_scene(gif_name: str, scene_cls: type[Scene], tmp_root: pathlib.Path) -> tuple[int, int]:
+def render_scene(mp4_name: str, scene_cls: type[Scene], tmp_root: pathlib.Path) -> tuple[int, int]:
     scene_media = tmp_root / scene_cls.__name__
     scene_media.mkdir(parents=True, exist_ok=True)
 
     config.media_dir = str(scene_media)
-    config.pixel_width = 854
-    config.pixel_height = 480
-    config.frame_rate = 15
+    config.pixel_width = 1920
+    config.pixel_height = 1080
+    config.frame_rate = 30
     config.format = "mp4"
     config.save_as_gif = False
     config.write_to_movie = True
@@ -796,25 +801,25 @@ def render_scene(gif_name: str, scene_cls: type[Scene], tmp_root: pathlib.Path) 
     mp4s = [p for p in scene_media.rglob("*.mp4") if "partial_movie_files" not in p.parts]
     if not mp4s:
         raise RuntimeError(f"no rendered mp4 found for {scene_cls.__name__} in {scene_media}")
-    out_gif = ASSETS_DIR / gif_name
-    return mp4_to_optimized_gif(mp4s[0], out_gif, fps=15)
+    out_mp4 = ASSETS_DIR / mp4_name
+    return transcode_faststart_mp4(mp4s[0], out_mp4, width=1920, height=1080, fps=30, crf="20")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Render AwanFS Manim architecture GIFs")
+    parser = argparse.ArgumentParser(description="Render AwanFS Manim architecture MP4s")
     parser.add_argument(
         "--only",
         choices=sorted(SCENES.keys()),
-        help="Render a single GIF by filename",
+        help="Render a single MP4 by filename",
     )
     args = parser.parse_args()
 
     selected = {args.only: SCENES[args.only]} if args.only else SCENES
     with tempfile.TemporaryDirectory(prefix="awan_manim_", ignore_cleanup_errors=True) as tmp:
         tmp_root = pathlib.Path(tmp)
-        for gif_name, scene_cls in selected.items():
-            frames, size = render_scene(gif_name, scene_cls, tmp_root)
-            print(f"Rendered {gif_name}: {frames} frames, {size:,} bytes ({size / 1024:.1f} KiB)")
+        for mp4_name, scene_cls in selected.items():
+            frames, size = render_scene(mp4_name, scene_cls, tmp_root)
+            print(f"Rendered {mp4_name}: {frames} frames, {size:,} bytes ({size / 1024:.1f} KiB)")
     return 0
 
 
