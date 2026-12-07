@@ -907,6 +907,55 @@ fn replace_executable(staging_path: &Path, target_exe: &Path) -> Result<(), Stri
 }
 
 #[cfg(any(windows, test))]
+const WINDOWS_SHARING_VIOLATION_ERROR: i32 = 32;
+#[cfg(any(windows, test))]
+const WINDOWS_SWAP_MAX_ATTEMPTS: usize = 10;
+#[cfg(any(windows, test))]
+const WINDOWS_SWAP_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+#[cfg(any(windows, test))]
+fn is_sharing_violation(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(WINDOWS_SHARING_VIOLATION_ERROR)
+}
+
+#[cfg(any(windows, test))]
+fn retry_on_sharing_violation<F>(
+    mut op: F,
+    max_attempts: usize,
+    delay: Duration,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 1..=attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if is_sharing_violation(&e) && attempt < attempts => {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("loop always returns on the final attempt")
+}
+
+#[cfg(any(windows, test))]
+fn remove_file_if_present_with_retry(path: &Path) -> std::io::Result<()> {
+    retry_on_sharing_violation(
+        || match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+        WINDOWS_SWAP_MAX_ATTEMPTS,
+        WINDOWS_SWAP_RETRY_DELAY,
+    )
+}
+
+#[cfg(any(windows, test))]
 fn replace_executable_windows_swap(staging_path: &Path, target_exe: &Path) -> Result<(), String> {
     let mut old_name = target_exe
         .file_name()
@@ -915,8 +964,13 @@ fn replace_executable_windows_swap(staging_path: &Path, target_exe: &Path) -> Re
     old_name.push(".old");
     let old_path = target_exe.with_file_name(old_name);
 
-    let _ = std::fs::remove_file(&old_path);
-    std::fs::rename(target_exe, &old_path).map_err(|e| {
+    let _ = remove_file_if_present_with_retry(&old_path);
+    retry_on_sharing_violation(
+        || std::fs::rename(target_exe, &old_path),
+        WINDOWS_SWAP_MAX_ATTEMPTS,
+        WINDOWS_SWAP_RETRY_DELAY,
+    )
+    .map_err(|e| {
         format!(
             "failed to move current binary {} to {}: {}",
             target_exe.display(),
@@ -924,8 +978,16 @@ fn replace_executable_windows_swap(staging_path: &Path, target_exe: &Path) -> Re
             e
         )
     })?;
-    if let Err(e) = std::fs::rename(staging_path, target_exe) {
-        let _ = std::fs::rename(&old_path, target_exe);
+    if let Err(e) = retry_on_sharing_violation(
+        || std::fs::rename(staging_path, target_exe),
+        WINDOWS_SWAP_MAX_ATTEMPTS,
+        WINDOWS_SWAP_RETRY_DELAY,
+    ) {
+        let _ = retry_on_sharing_violation(
+            || std::fs::rename(&old_path, target_exe),
+            WINDOWS_SWAP_MAX_ATTEMPTS,
+            WINDOWS_SWAP_RETRY_DELAY,
+        );
         return Err(format!(
             "failed to move new binary {} into {}: {}",
             staging_path.display(),
@@ -933,7 +995,7 @@ fn replace_executable_windows_swap(staging_path: &Path, target_exe: &Path) -> Re
             e
         ));
     }
-    let _ = std::fs::remove_file(&old_path);
+    let _ = remove_file_if_present_with_retry(&old_path);
     Ok(())
 }
 
@@ -1209,6 +1271,137 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
         assert!(!staging.exists());
         assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_on_sharing_violation_recovers_after_transient_error_32() {
+        let mut attempts = 0usize;
+        let res = retry_on_sharing_violation(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(())
+                }
+            },
+            5,
+            Duration::from_millis(1),
+        );
+        assert!(res.is_ok(), "expected recovery, got: {:?}", res);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retry_on_sharing_violation_does_not_retry_non_sharing_errors() {
+        let mut attempts_raw5 = 0usize;
+        let res_raw5 = retry_on_sharing_violation(
+            || {
+                attempts_raw5 += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            5,
+            Duration::from_millis(1),
+        );
+        assert_eq!(res_raw5.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(attempts_raw5, 1, "raw os error 5 must fail immediately without retry");
+
+        let mut attempts_perm = 0usize;
+        let res_perm = retry_on_sharing_violation(
+            || {
+                attempts_perm += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            },
+            5,
+            Duration::from_millis(1),
+        );
+        assert_eq!(res_perm.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts_perm, 1, "PermissionDenied must fail immediately without retry");
+    }
+
+    #[test]
+    fn retry_on_sharing_violation_fails_after_exhausting_attempts() {
+        let mut attempts = 0usize;
+        let res = retry_on_sharing_violation(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            4,
+            Duration::from_millis(1),
+        );
+        let err = res.expect_err("persistent os error 32 must fail");
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_retries_on_transient_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("awanfs_swap_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("awanfs.exe");
+        let staging = dir.join(".awanfs-update-staging.exe");
+        let old = dir.join("awanfs.exe.old");
+        std::fs::write(&target, b"old-binary").unwrap();
+        std::fs::write(&staging, b"new-binary").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target_clone = target.clone();
+        let locker = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&target_clone)
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            drop(file);
+        });
+
+        rx.recv().unwrap();
+        let res = replace_executable_windows_swap(&staging, &target);
+        locker.join().unwrap();
+
+        assert!(res.is_ok(), "expected swap retry to recover from transient lock: {:?}", res);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+        assert!(!staging.exists());
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_returns_context_when_sharing_violation_persists() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("awanfs_swap_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("awanfs.exe");
+        let staging = dir.join(".awanfs-update-staging.exe");
+        let old = dir.join("awanfs.exe.old");
+        std::fs::write(&target, b"old-binary").unwrap();
+        std::fs::write(&staging, b"new-binary").unwrap();
+
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+
+        let err = replace_executable_windows_swap(&staging, &target)
+            .expect_err("persistent sharing violation must fail after bounded retries");
+        assert!(err.contains(&target.display().to_string()), "err: {}", err);
+        assert!(err.contains(&old.display().to_string()), "err: {}", err);
+        assert!(err.contains("32"), "expected os error 32 in err: {}", err);
+
+        drop(_lock);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-binary");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
