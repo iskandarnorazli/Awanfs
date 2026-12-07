@@ -2,7 +2,7 @@
 
 How to work (goal first, evidence, tests first, the owner decides, handoffs) is the
 `iskandar-mode` skill. This file is what is specific to this repository; where the two
-disagree, this file wins. `CLAUDE.md` points here.
+disagree, this file wins.
 
 AwanFS is an S3-compatible object store in Rust (`server/`). The plan of record is the
 GitHub milestones and [`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md);
@@ -14,7 +14,7 @@ decisions are numbered in [`ARCHITECTURE.md`](ARCHITECTURE.md); stored bytes are
 
 ## Which issues
 
-- Work on any unblocked issue labelled `ready:antigravity` or `ready:claude` with no `wip:` label (owner, 2026-11-24). Claude may take `ready:antigravity` issues too, adding `wip:claude` when it starts ([owner, 2026-12-03](https://github.com/iskandarnorazli/Awanfs/issues/618#issuecomment-7372074570)). An empty queue means stop and say so.
+- Work on any unblocked issue labelled `ready:antigravity` (or any remaining legacy `ready:claude`) with no `wip:` label (owner, 2026-12-07). An empty queue means stop and say so.
 - **A bug you found yourself** may be fixed on an issue you file, without a `ready:*` label, when all of these hold ([owner, 2026-11-26](https://github.com/iskandarnorazli/Awanfs/issues/413#issuecomment-7181818860)):
   - the issue has its gate written before any code;
   - a test fails first, and the negative control is recorded;
@@ -32,13 +32,13 @@ decisions are numbered in [`ARCHITECTURE.md`](ARCHITECTURE.md); stored bytes are
 
 ## How an issue is worked
 
-1. Add `wip:antigravity` (or `wip:claude`). Branch from `main`: `issue/<n>-<slug>`. **One issue, one branch, one PR**, even when several issues are worked in parallel (owner, 2026-11-17). Never combine issues into a batch PR: in #216 ten issues in one PR hid a regression, skipped each issue's checks and could not be reverted one at a time.
+1. Add `wip:antigravity`. Branch from `main`: `issue/<n>-<slug>`. **One issue, one branch, one PR**, even when several issues are worked in parallel (owner, 2026-11-17). Never combine issues into a batch PR: in #216 ten issues in one PR hid a regression, skipped each issue's checks and could not be reverted one at a time.
 2. Read the Goal, the Gate and the Stop list. Write the tests first and show them failing.
 3. Commit as `Iskandar Norazli <111472977+iskandarnorazli@users.noreply.github.com>`, with no AI or Co-Authored-By lines. The message states the tests added, the commands run with their results, and the negative control: the fix turned off, the new test failing. A change a user can see adds its `CHANGELOG.md` line under `[Unreleased]` with its issue number, or the PR carries the `no-changelog` label (#650; `scripts/check_changelog.py` runs on the PR).
 4. Push the branch and open a **draft** PR. Never push `main` directly and never force-push.
 5. **Wait for the PR's checks and read them:** `gh pr checks <pr>`. Every check passes, including `s3tests`; it runs the ceph suite when the PR changes server code and passes in seconds otherwise. A failing or pending check means the work is not done: fix it, or stop and say why. `main` requires these checks, so a red PR cannot merge. Check the evidence comment with `python3 scripts/check_gate_comment.py <issue>` so every gate line is answered.
 6. Comment on the issue: each gate line, its command and its result, and the `gh pr checks <pr>` output pasted as it printed. A suite-wide line ("cargo test passed") does not answer a line that names something else (a journey, a test list, a run id). Remove `wip:`. Once every required check in `gh pr checks <pr>` is green and `python3 scripts/check_gate_comment.py <issue>` exits `0`, mark the PR ready and merge it with `gh pr ready <pr> && gh pr merge <pr> --squash --delete-branch`, then close the linked issue (owner, 2026-11-24). If any check fails or a stop condition triggers, leave the PR as draft, add `needs-review` or `needs-decision`, and stop.
-   **A PR on an issue labelled `security` is never merged by the agent that built it** ([owner, 2026-12-03](https://github.com/iskandarnorazli/Awanfs/issues/618#issuecomment-7372074570)). The builder posts the evidence, leaves the PR as draft and adds `needs-review`; the other agent (Claude or Antigravity) or the owner reviews it and merges it. Either agent may merge any PR it did not build, security ones included. PRs built by Claude's helpers count as built by Claude. (#575 and #576 were merged by their builder against such a condition written on #121.)
+   **Security PRs (owner, 2026-12-07):** Claude is no longer used and Antigravity's PRs do not wait for another agent to review or merge. For an issue labelled `security`, Antigravity runs a fresh-context adversarial challenger subagent over the full diff (checking threat surfaces, negative controls, and twin surfaces), verifies every CI check (`s3tests`, `TSan`, `Miri`, `cargo deny`, `Test` on Linux/arm64/Windows) and `python3 scripts/check_gate_comment.py <issue>`, posts the gate evidence and adversarial review summary on the issue, and marks the PR ready and squash-merges it once all checks pass (stopping only when an owner decision or stop condition triggers).
 7. Stop and leave a comment when the work needs a file the issue does not list, a design decision, or a change to an existing test's expectation. Removing a test from `tests/s3tests/passing.txt` is a change to a test's expectation.
 
 ## Gate commands
@@ -79,6 +79,7 @@ at sizes up to 1 MiB ([owner, 2026-11-26](https://github.com/iskandarnorazli/Awa
 
 ## Traps this repository has hit
 
+- **A PR that raises `FORMAT_VERSION` commits the previous format's fixture** in `tests/fixtures/data-dirs/` in the same PR, made by `server/tests/upgrade_fixtures.rs` (#653); `upgrade_compat_test` checks every format loads.
 - **Bucket names are 3 to 63 characters.** Tests with a two-character bucket fail for the wrong reason (it happened twice).
 - **A spawned server's stderr is never a pipe nobody reads.** It writes a line per request; a full pipe stops it (#135). Send it to a file. Kill a child before reading its stderr.
 - **A measurement file starts with the command that produced it**, and its numbers are that command's output. A number nobody measured is written "not measured". Benchmark jobs write to their own paths, never over a file in `measurements/` (`scripts/check_workflow_outputs.py`).

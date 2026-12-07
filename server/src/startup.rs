@@ -1,0 +1,667 @@
+//! What the server checks before it opens anything (#659). `parse` reads the flags and
+//! environment, `check` applies every rule that refuses a start. The daemon (`awanfs`) and
+//! `awanfs check-config` both call them, so a start is refused exactly when `check-config`
+//! reports an error. Problems that depend on the machine rather than the configuration (the data
+//! directory, binding a port, opening the access log, starting the OTLP exporter) are found
+//! only by starting.
+
+use crate::memory::Budget;
+use crate::profile::Profile;
+use crate::{AuthConfig, Durability};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One reason the server would not start, or a warning, named by its `[[setting]]` id in
+/// `features.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub setting: &'static str,
+    pub message: String,
+}
+
+fn problem(setting: &'static str, message: impl Into<String>) -> Problem {
+    Problem { setting, message: message.into() }
+}
+
+/// The settings as given, before any rule is applied.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub help: bool,
+    pub port: u16,
+    pub data_dir: Option<PathBuf>,
+    pub listen: String,
+    pub allow_anonymous: bool,
+    pub profile_name: String,
+    pub access_log: Option<String>,
+    pub config_path: Option<PathBuf>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub client_ca: Option<PathBuf>,
+    pub client_cert_mode: Option<String>,
+    pub http_port: Option<u16>,
+    pub admin_listen: Option<String>,
+    pub compaction_mb: Option<u64>,
+    pub scrub_mib_per_sec: u64,
+    pub otlp: Option<String>,
+    pub auto_compaction: bool,
+    pub reclaim_within: Option<String>,
+    pub durability: String,
+    pub memory_budget: Option<String>,
+    pub lifecycle_day_seconds: u64,
+    pub body_idle_timeout: Duration,
+    pub region: String,
+    pub allow_small_parts: bool,
+    pub allow_ssec_over_http: bool,
+    pub sse_master_key_file: Option<PathBuf>,
+    pub sse_kms_keys_file: Option<PathBuf>,
+    pub per_bucket_metrics: bool,
+    pub verify_payloads_at_boot: bool,
+    pub default_ownership_raw: String,
+    pub max_connections: usize,
+    pub worker_threads: Option<String>,
+    /// Problems found while reading a flag's value (a malformed number, a missing value).
+    pub parse_errors: Vec<Problem>,
+}
+
+/// Reads the flags (`args` without the program name) and the environment, as the daemon always
+/// has. A value that cannot be read is recorded in `parse_errors` and reading goes on, so every
+/// problem is reported at once.
+pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
+    let mut errors = Vec::new();
+    let mut o = Options {
+        help: false,
+        port: std::env::var("S3_PORT")
+            .ok()
+            .or_else(|| std::env::var("AWAN_S3_PORT").ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(9000),
+        data_dir: std::env::var("S3_DATA_DIR").ok().or_else(|| std::env::var("AWAN_S3_DATA_DIR").ok()).map(PathBuf::from),
+        listen: std::env::var("AWANFS_LISTEN").ok().unwrap_or_else(|| "127.0.0.1".to_string()),
+        allow_anonymous: std::env::var("AWANFS_ALLOW_ANONYMOUS").ok().as_deref() == Some("1"),
+        profile_name: std::env::var("AWANFS_PROFILE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "default".to_string()),
+        access_log: None,
+        config_path: None,
+        tls_cert: std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        tls_key: std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        client_ca: std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
+        http_port: None,
+        admin_listen: std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty()),
+        compaction_mb: std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok()),
+        scrub_mib_per_sec: std::env::var("AWANFS_SCRUB_MIB_PER_SEC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(crate::scrub::DEFAULT_SCRUB_MIB_PER_SEC),
+        otlp: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty()),
+        auto_compaction: std::env::var("AWANFS_AUTO_COMPACTION").ok().as_deref() != Some("off"),
+        reclaim_within: std::env::var("AWANFS_RECLAIM_WITHIN").ok().filter(|s| !s.is_empty()),
+        durability: std::env::var("AWANFS_DURABILITY").ok().unwrap_or_else(|| "group".to_string()),
+        memory_budget: None,
+        lifecycle_day_seconds: 86_400,
+        body_idle_timeout: crate::body_timeout::DEFAULT_BODY_IDLE_TIMEOUT,
+        region: std::env::var("AWANFS_REGION").ok().unwrap_or_else(|| "us-east-1".to_string()),
+        allow_small_parts: false,
+        allow_ssec_over_http: std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1"),
+        sse_master_key_file: std::env::var("AWANFS_SSE_MASTER_KEY_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        sse_kms_keys_file: std::env::var("AWANFS_SSE_KMS_KEYS_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        per_bucket_metrics: std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1"),
+        verify_payloads_at_boot: std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1"),
+        default_ownership_raw: std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
+            .ok()
+            .unwrap_or_else(|| "BucketOwnerEnforced".to_string()),
+        max_connections: 0,
+        worker_threads: None,
+        parse_errors: Vec::new(),
+    };
+    match std::env::var("AWANFS_MAX_CONNECTIONS").ok() {
+        Some(v) if !v.is_empty() => match v.parse::<usize>() {
+            Ok(n) => o.max_connections = n,
+            Err(_) => errors
+                .push(problem("max-connections", format!("AWANFS_MAX_CONNECTIONS must be a non-negative integer, not {:?}", v))),
+        },
+        _ => {}
+    }
+
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            o.help = true;
+            break;
+        } else if arg == "--port" || arg == "-p" {
+            if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                o.port = p;
+            }
+        } else if arg == "--listen" {
+            if let Some(a) = args.next() {
+                o.listen = a;
+            }
+        } else if arg == "--durability" {
+            if let Some(d) = args.next() {
+                o.durability = d;
+            }
+        } else if arg == "--cert" {
+            o.tls_cert = args.next().map(PathBuf::from);
+        } else if arg == "--key" {
+            o.tls_key = args.next().map(PathBuf::from);
+        } else if arg == "--client-ca" {
+            o.client_ca = args.next().map(PathBuf::from);
+        } else if arg == "--client-cert" {
+            o.client_cert_mode = args.next();
+        } else if arg == "--http-port" {
+            o.http_port = args.next().and_then(|p| p.parse().ok());
+        } else if arg == "--admin-listen" {
+            o.admin_listen = Some(args.next().unwrap_or_default());
+        } else if arg == "--compaction-rate" {
+            o.compaction_mb = args.next().and_then(|v| v.parse::<u64>().ok());
+        } else if arg == "--scrub-mib-per-sec" {
+            match args.next() {
+                None => errors.push(problem("scrub-rate", "--scrub-mib-per-sec requires a non-negative integer")),
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => o.scrub_mib_per_sec = n,
+                    Err(_) => errors
+                        .push(problem("scrub-rate", format!("--scrub-mib-per-sec must be a non-negative integer, not {:?}", v))),
+                },
+            }
+        } else if arg == "--otlp-endpoint" {
+            o.otlp = args.next();
+        } else if arg == "--auto-compaction" {
+            o.auto_compaction = args.next().as_deref() != Some("off");
+        } else if arg == "--reclaim-within" {
+            o.reclaim_within = args.next();
+        } else if arg == "--access-log" {
+            o.access_log = args.next();
+        } else if arg == "--config" {
+            o.config_path = args.next().map(PathBuf::from);
+        } else if arg == "--memory-budget" {
+            o.memory_budget = args.next();
+        } else if arg == "--lifecycle-day-seconds" {
+            if let Some(v) = args.next().and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0) {
+                o.lifecycle_day_seconds = v;
+            }
+        } else if arg == "--body-idle-timeout" {
+            match args.next() {
+                None => errors.push(problem("body-idle-timeout", "--body-idle-timeout requires a value such as 20s")),
+                Some(v) => match crate::body_timeout::parse_timeout_duration(&v) {
+                    Ok(d) => o.body_idle_timeout = d,
+                    Err(e) => errors.push(problem("body-idle-timeout", format!("--body-idle-timeout: {}", e))),
+                },
+            }
+        } else if arg == "--region" {
+            if let Some(r) = args.next() {
+                o.region = r;
+            }
+        } else if arg == "--allow-anonymous" {
+            o.allow_anonymous = true;
+        } else if arg == "--sandbox" {
+            // Applied in main() before the runtime (#632).
+        } else if arg == "--profile" {
+            if let Some(p) = args.next() {
+                o.profile_name = p;
+            }
+        } else if arg == "--allow-small-parts" {
+            o.allow_small_parts = true;
+        } else if arg == "--allow-ssec-over-http" {
+            o.allow_ssec_over_http = true;
+        } else if arg == "--sse-master-key-file" {
+            match args.next() {
+                None => errors.push(problem("sse-master-key-file", "--sse-master-key-file requires a file path")),
+                Some(p) => o.sse_master_key_file = Some(PathBuf::from(p)),
+            }
+        } else if arg == "--sse-kms-keys-file" {
+            match args.next() {
+                None => errors.push(problem("sse-kms-keys-file", "--sse-kms-keys-file requires a file path")),
+                Some(p) => o.sse_kms_keys_file = Some(PathBuf::from(p)),
+            }
+        } else if arg == "--per-bucket-metrics" {
+            o.per_bucket_metrics = true;
+        } else if arg == "--worker-threads" {
+            // The first one counts, as before #659 (`workers::worker_threads_flag`).
+            let v = args.next().unwrap_or_default();
+            if o.worker_threads.is_none() {
+                o.worker_threads = Some(v);
+            }
+        } else if arg == "--max-connections" {
+            match args.next() {
+                None => errors.push(problem("max-connections", "--max-connections requires a non-negative integer")),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => o.max_connections = n,
+                    Err(_) => errors.push(problem(
+                        "max-connections",
+                        format!("--max-connections must be a non-negative integer, not {:?}", v),
+                    )),
+                },
+            }
+        } else if arg == "--verify-payloads-at-boot" {
+            o.verify_payloads_at_boot = true;
+        } else if arg == "--default-bucket-ownership" {
+            match args.next() {
+                None => errors.push(problem(
+                    "default-bucket-ownership",
+                    "--default-bucket-ownership requires BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter",
+                )),
+                Some(v) => o.default_ownership_raw = v,
+            }
+        } else if arg == "--data-dir" || arg == "-d" {
+            if let Some(d) = args.next() {
+                o.data_dir = Some(PathBuf::from(d));
+            }
+        }
+    }
+    o.parse_errors = errors;
+    o
+}
+
+/// Everything `check` loaded and decided, for the daemon to use.
+pub struct Checked {
+    pub budget: Budget,
+    pub workers: usize,
+    pub worker_source: &'static str,
+    pub auth: AuthConfig,
+    pub iam: Option<Arc<crate::iam::ReloadingIam>>,
+    pub durability: Durability,
+    pub addr: SocketAddr,
+    pub admin_addr: Option<SocketAddr>,
+    pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
+    pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
+    pub default_bucket_ownership: crate::acl::BucketOwnership,
+    pub reclaim_within: Option<Duration>,
+    pub tls: Option<Arc<crate::tls::ReloadingCert>>,
+    pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
+    pub profile: Profile,
+    pub warnings: Vec<Problem>,
+}
+
+/// What `check` found: either the server may start, or the reasons it may not.
+pub struct Report {
+    pub errors: Vec<Problem>,
+    pub warnings: Vec<Problem>,
+    pub checked: Option<Checked>,
+}
+
+/// Every rule that refuses a start, applied to `o`. Reads the files the settings name (the
+/// config, the TLS certificate and key, the SSE key files) and opens nothing else.
+pub fn check(o: &Options) -> Report {
+    let mut errors = o.parse_errors.clone();
+    let mut warnings = Vec::new();
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+
+    let workers = match crate::workers::pick_worker_threads(
+        o.worker_threads.as_deref(),
+        std::env::var("AWANFS_WORKER_THREADS").ok().as_deref(),
+        crate::workers::affinity_cores(),
+        available,
+    ) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            errors.push(problem("worker-threads", e));
+            None
+        }
+    };
+    let budget = match crate::memory::resolve(
+        o.memory_budget.as_deref(),
+        std::env::var("AWANFS_MEMORY_BUDGET").ok().as_deref(),
+        crate::memory::detect(),
+    ) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            errors.push(problem("memory-budget", e));
+            None
+        }
+    };
+
+    let auth = AuthConfig::from_env(o.allow_anonymous);
+    let config_path =
+        o.config_path.clone().or_else(|| std::env::var("AWANFS_CONFIG").ok().filter(|s| !s.is_empty()).map(PathBuf::from));
+    let mut config_failed = false;
+    let iam = match config_path {
+        Some(p) => match crate::iam::ReloadingIam::open(&p) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                errors.push(problem("config", format!("cannot load the config: {}", e)));
+                config_failed = true;
+                None
+            }
+        },
+        None => None,
+    };
+    let has_users = iam.as_ref().is_some_and(|r| !r.current().is_empty());
+    // #130 (owner decision, 2026-11-13): policies are checked for Principal::User only, so an
+    // unsigned request accepted by --allow-anonymous would get more access than any user the
+    // config restricts. Refuse the combination rather than serve that. --allow-anonymous on its
+    // own is still allowed. A policy model for public access is #122.
+    if has_users && auth.allow_anonymous {
+        errors.push(problem(
+            "allow-anonymous",
+            "--allow-anonymous with users in --config: unsigned requests are not checked against \
+             any policy, so anyone who can reach the port would get more access than the users \
+             you restricted. Serve the users without --allow-anonymous, or drop --config to run \
+             an open server.",
+        ));
+    }
+    // A config that failed to load is reported above; whether it had users is unknown.
+    if auth.credentials.is_none() && !has_users && !auth.allow_anonymous && !config_failed {
+        errors.push(problem(
+            "root-credentials",
+            "No credentials: set AWANFS_ACCESS_KEY and AWANFS_SECRET_KEY, give users in --config, or pass --allow-anonymous to let anyone who can reach the port read, write and delete.",
+        ));
+    }
+    let durability = match Durability::parse(&o.durability) {
+        Some(d) => Some(d),
+        None => {
+            errors.push(problem(
+                "durability",
+                format!("--durability must be group (default), fast or strict, not {:?}", o.durability),
+            ));
+            None
+        }
+    };
+    let addr = match format!("{}:{}", o.listen, o.port).parse::<SocketAddr>() {
+        Ok(a) => Some(a),
+        Err(_) => {
+            errors.push(problem("listen", format!("--listen must be an IP address, not {:?}", o.listen)));
+            None
+        }
+    };
+    // #631: the admin endpoints on their own plain-HTTP address.
+    let admin_addr = match o.admin_listen.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse() {
+            Ok(a) => Some(a),
+            Err(_) => {
+                errors.push(problem(
+                    "admin-listen",
+                    format!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw),
+                ));
+                None
+            }
+        },
+    };
+    let sse_master_key = match o.sse_master_key_file {
+        Some(ref path) => match crate::sse::SseMasterKey::from_file(path) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                errors.push(problem("sse-master-key-file", e));
+                None
+            }
+        },
+        None => None,
+    };
+    let sse_kms_store = match o.sse_kms_keys_file {
+        Some(ref path) => match crate::sse::SseKmsStore::from_file(path) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                errors.push(problem("sse-kms-keys-file", e));
+                None
+            }
+        },
+        None => None,
+    };
+    let default_bucket_ownership = match crate::acl::parse_ownership_str(&o.default_ownership_raw) {
+        Some(x) => Some(x),
+        None => {
+            errors.push(problem(
+                "default-bucket-ownership",
+                format!(
+                    "--default-bucket-ownership must be BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter, not {:?}",
+                    o.default_ownership_raw
+                ),
+            ));
+            None
+        }
+    };
+    if o.lifecycle_day_seconds != 86_400 {
+        warnings.push(problem(
+            "lifecycle-day-seconds",
+            format!("--lifecycle-day-seconds {} is set (default 86400); for test use only", o.lifecycle_day_seconds),
+        ));
+    }
+    // TLS (#30, owner decision 18): with --cert and --key the port serves HTTPS only; plain
+    // HTTP needs --http-port.
+    // Client certificates (#360): --client-ca verifies them and maps their URI SANs to users;
+    // both flags need TLS, and --client-cert means nothing without --client-ca.
+    let client_mode: Option<crate::tls::ClientCertMode> = match o.client_cert_mode.as_deref() {
+        None => Some(crate::tls::ClientCertMode::Optional),
+        Some(m) => match m.parse() {
+            Ok(mode) => Some(mode),
+            Err(e) => {
+                errors.push(problem("client-cert", e));
+                None
+            }
+        },
+    };
+    if o.client_cert_mode.is_some() && o.client_ca.is_none() {
+        errors.push(problem("client-cert", "--client-cert needs --client-ca"));
+    }
+    if o.client_ca.is_some() && o.tls_cert.is_none() {
+        errors.push(problem("client-ca", "--client-ca needs TLS (--cert and --key)"));
+    }
+    let client_verifier = match (o.client_ca.as_ref(), o.tls_cert.is_some(), client_mode) {
+        (Some(p), true, Some(mode)) => match crate::tls::ReloadingClientCa::open(p, mode) {
+            Ok(ca) => Some(ca),
+            Err(e) => {
+                errors.push(problem("client-ca", format!("cannot load the client CA: {}", e)));
+                None
+            }
+        },
+        _ => None,
+    };
+    let mut tls_failed = false;
+    let tls = match (&o.tls_cert, &o.tls_key) {
+        (Some(c), Some(k)) => match crate::tls::ReloadingCert::open(c, k) {
+            Ok(rc) => Some(rc),
+            Err(e) => {
+                errors.push(problem("tls-cert", format!("cannot load the TLS certificate: {}", e)));
+                tls_failed = true;
+                None
+            }
+        },
+        (None, None) => None,
+        _ => {
+            errors.push(problem("tls-key", "--cert and --key go together"));
+            tls_failed = true;
+            None
+        }
+    };
+    let reclaim_within = match o.reclaim_within.as_deref() {
+        None => None,
+        Some(v) => match crate::compaction::parse_reclaim_within(v) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                errors.push(problem("reclaim-within", e));
+                None
+            }
+        },
+    };
+    // #358: --profile production refuses an unsafe configuration, one problem per reason.
+    let profile = match Profile::parse(&o.profile_name) {
+        Some(p) => Some(p),
+        None => {
+            errors.push(problem("profile", format!("--profile must be default or production, not {:?}", o.profile_name)));
+            None
+        }
+    };
+    if profile == Some(Profile::Production) {
+        let https = tls.is_some() || tls_failed;
+        let root_secret = auth.credentials.as_ref().map(|(_, s)| s.as_str());
+        let users = iam.as_ref().map(|r| r.current());
+        let user_secrets: Vec<(&str, &str)> =
+            users.as_ref().map(|u| u.users().map(|u| (u.name.as_str(), u.secret.as_str())).collect()).unwrap_or_default();
+        let facts = crate::profile::StartupFacts {
+            anonymous: auth.allow_anonymous,
+            tls: https,
+            plain_http_port: https && o.http_port.is_some(),
+            listen: &o.listen,
+            root_secret,
+            user_secrets,
+            durability_fast: matches!(durability, Some(Durability::Fast)),
+        };
+        for p in crate::profile::production_problems(&facts) {
+            errors.push(problem("profile", format!("--profile production: {}", p)));
+        }
+    }
+
+    let checked = match (workers, budget, durability, addr, default_bucket_ownership, profile) {
+        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(profile))
+            if errors.is_empty() =>
+        {
+            Some(Checked {
+                budget,
+                workers,
+                worker_source,
+                auth,
+                iam,
+                durability,
+                addr,
+                admin_addr,
+                sse_master_key,
+                sse_kms_store,
+                default_bucket_ownership: own,
+                reclaim_within,
+                tls,
+                client_verifier,
+                profile,
+                warnings: warnings.clone(),
+            })
+        }
+        _ => None,
+    };
+    Report { errors, warnings, checked }
+}
+
+/// `awanfs check-config [flags...]`: prints each problem as `error: <setting>: <reason>` and each
+/// warning as `warning: <setting>: <reason>`, and returns the exit code: 0 when the server would
+/// start with these settings, 2 when it would not.
+pub fn check_config_main<I: IntoIterator<Item = String>>(args: I) -> i32 {
+    let o = parse(args);
+    let report = check(&o);
+    for w in &report.warnings {
+        println!("warning: {}: {}", w.setting, w.message);
+    }
+    for e in &report.errors {
+        println!("error: {}: {}", e.setting, e.message);
+    }
+    if report.errors.is_empty() {
+        println!("check-config: the server would start (profile {})", o.profile_name);
+        0
+    } else {
+        println!(
+            "check-config: the server would refuse to start ({} {})",
+            report.errors.len(),
+            if report.errors.len() == 1 { "problem" } else { "problems" }
+        );
+        2
+    }
+}
+
+/// The settings registry (`[[setting]]` in `features.toml`), built into the binary (#659).
+const REGISTRY: &str = include_str!("../../features.toml");
+
+#[derive(serde::Deserialize)]
+struct Registry {
+    #[serde(default)]
+    setting: Vec<RegistrySetting>,
+}
+
+#[derive(serde::Deserialize)]
+struct RegistrySetting {
+    id: String,
+    #[serde(default)]
+    flags: Vec<String>,
+    #[serde(default)]
+    env: Vec<String>,
+    default: String,
+    what: String,
+    #[serde(default)]
+    internal: Option<String>,
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; N];
+    ring::rand::SystemRandom::new().fill(&mut b).expect("the OS random source");
+    b
+}
+
+/// `awanfs init-config [--profile production]`: a starting config with one administrator whose
+/// keys come from the OS random source (a 32-byte secret, base64), and every setting of the
+/// registry at its default, as comments. Settings are flags and environment variables, not
+/// keys of the config file, which holds `[[users]]` and `[[buckets]]` only.
+pub fn init_config(production: bool) -> String {
+    const AK: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let access_key: String = std::iter::once("AK".to_string())
+        .chain(random_bytes::<18>().iter().map(|b| (AK[(*b & 31) as usize] as char).to_string()))
+        .collect();
+    let secret = base64(&random_bytes::<32>());
+    let mut s = String::new();
+    s.push_str(&format!("# awanfs.toml, made by `awanfs init-config` ({}).\n", crate::build_info::version_line()));
+    s.push_str("#\n# The file holds a secret: on Unix the server refuses it unless only its owner can read it\n");
+    s.push_str("# (`chmod 600 awanfs.toml`). Check it with `awanfs check-config --config awanfs.toml`.\n");
+    if production {
+        s.push_str("#\n# For --profile production, start with TLS and the profile:\n");
+        s.push_str("#   awanfs --config awanfs.toml --profile production --cert cert.pem --key key.pem\n");
+    }
+    s.push_str("\n# One administrator with access to every bucket. Add users with their own policies; see\n");
+    s.push_str("# deploy/awanfs.example.toml.\n[[users]]\nname = \"admin\"\n");
+    s.push_str(&format!("access_key = \"{}\"\nsecret_key = \"{}\"\n", access_key, secret));
+    s.push_str(
+        "policy = '''{\"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"s3:*\", \"Resource\": \"arn:aws:s3:::*\"}]}'''\n",
+    );
+    s.push_str("\n# Settings: flags and environment variables (not keys of this file), each at its default.\n");
+    let reg: Registry = toml::from_str(REGISTRY).expect("features.toml parses");
+    for st in reg.setting.iter().filter(|st| st.internal.is_none()) {
+        let names: Vec<&str> = st.flags.iter().chain(st.env.iter()).map(String::as_str).collect();
+        let default = if production && st.id == "profile" { "production (given to init-config)" } else { st.default.as_str() };
+        s.push_str(&format!("#\n# {}: {}\n#   {}\n#   default: {}\n", st.id, names.join(", "), st.what, default));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        for (input, want) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), want, "{:?}", input);
+        }
+        assert_eq!(base64(&[0u8; 32]).len(), 44);
+    }
+
+    #[test]
+    fn init_config_lists_every_registry_setting_operators_see() {
+        let reg: Registry = toml::from_str(REGISTRY).unwrap();
+        let out = init_config(false);
+        for st in reg.setting.iter().filter(|st| st.internal.is_none()) {
+            assert!(out.contains(&format!("# {}: ", st.id)), "{} missing", st.id);
+        }
+    }
+}

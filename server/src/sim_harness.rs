@@ -312,7 +312,7 @@ pub fn run_fuzz_input_routed(
     data: &[u8],
     global_tracker: Option<&FaultTracker>,
 ) -> Result<(u64, Vec<u8>), String> {
-    if !data.is_empty() && data[0] % 5 == 0 {
+    if !data.is_empty() && data[0].is_multiple_of(5) {
         let seed = xxh3_64(data);
         let op_count = ((seed % FUZZ_MAX_OPS as u64) as usize).max(1);
         let max_span = FUZZ_SPANS[((seed >> 8) as usize) % FUZZ_SPANS.len()];
@@ -453,13 +453,15 @@ struct RecoveredSnapshot {
     multipart_count: usize,
 }
 
+type SimVolumeMap = BTreeMap<u32, Arc<VolumeManager<SimFs>>>;
+
 fn recover_volumes(
     fs: &SimFs,
     dir: &Path,
     staging_dir: &Path,
     max_span: u64,
     clock: Arc<dyn Clock>,
-) -> Result<(BTreeMap<u32, Arc<VolumeManager<SimFs>>>, RecoveredSnapshot), String> {
+) -> Result<(SimVolumeMap, RecoveredSnapshot), String> {
     let mut ids = volume_ids_in_fs(fs, dir);
     if ids.is_empty() {
         ids.push(1);
@@ -713,7 +715,7 @@ impl SimStorageHarness {
         let vm = self.volumes.get(&vol_id).ok_or(VolumeError::CorruptIndex)?;
         if entry.flags & AWAN_FLAG_MULTIPART != 0 {
             let (_, full) = read_multipart_payload(&self.fs, &self.staging_dir, vm, local, entry.crc)
-                .map_err(|msg| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, msg)))?;
+                .map_err(|msg| VolumeError::Io(std::io::Error::other(msg)))?;
             Ok(full)
         } else {
             read_needle_payload(vm, local, entry.crc)
@@ -981,11 +983,12 @@ impl SimStorageHarness {
     }
 
     fn exec_compact(&mut self, seal_if_single: bool) {
-        if self.volumes.len() == 1 && seal_if_single {
-            if self.roll_volume(self.active_id).is_err() {
-                self.push_trace_u8(19);
-                return;
-            }
+        if self.volumes.len() == 1
+            && seal_if_single
+            && self.roll_volume(self.active_id).is_err()
+        {
+            self.push_trace_u8(19);
+            return;
         }
         if self.volumes.len() < 2 {
             self.push_trace_u8(20);

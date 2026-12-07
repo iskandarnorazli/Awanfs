@@ -1208,6 +1208,7 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::result_unit_err)] // Public parser signature asserted with Err(()) by existing tests and fuzzers
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
     if input.is_empty() {
         return Ok(Vec::new());
@@ -1263,7 +1264,7 @@ mod tests {
                     assert!(id >= last_id, "reader observed stale snapshot {} < {}", id, last_id);
                     last_id = id;
                     observed += 1;
-                    if observed % 4 == 0 {
+                    if observed.is_multiple_of(4) {
                         std::thread::yield_now();
                     }
                     if d.load(Ordering::Acquire) && observed >= 16 {

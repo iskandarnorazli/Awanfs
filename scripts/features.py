@@ -565,9 +565,14 @@ SERVER_WIDE = "server"
 
 
 def server_flags(root: Path) -> Set[str]:
-    """Flags `server/src/main.rs` compares its arguments with (#494)."""
-    main = root / "server" / "src" / "main.rs"
-    return set(FLAG_RE.findall(main.read_text(encoding="utf-8"))) if main.is_file() else set()
+    """Flags `server/src/main.rs` and `server/src/startup.rs` (#659) compare their arguments
+    with (#494)."""
+    found: Set[str] = set()
+    for name in ("main.rs", "startup.rs"):
+        path = root / "server" / "src" / name
+        if path.is_file():
+            found.update(FLAG_RE.findall(path.read_text(encoding="utf-8")))
+    return found
 
 
 def server_env_vars(root: Path) -> Set[str]:
@@ -739,6 +744,15 @@ def check_registry(
 
     if mint_tests or verify_mint_literals:
         problems.extend(_check_suite_coverage("mint", feats, "mint", mint_tests, verify_mint_literals))
+
+    # docs/s3-compatibility.md is rendered from this registry (#667); a stale page fails here.
+    if (root / "scripts" / "render_s3_compat.py").is_file():
+        sys.path.insert(0, str(root / "scripts"))
+        import render_s3_compat
+
+        why = render_s3_compat.stale(root)
+        if why:
+            problems.append(why)
 
     return problems
 

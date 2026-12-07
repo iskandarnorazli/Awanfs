@@ -196,7 +196,7 @@ impl<'a, F: VolFile> AlignedScanWindow<'a, F> {
     /// Returns `Ok(None)` only at EOF/overflow; propagates underlying read I/O errors.
     fn read_at(&mut self, offset: u64, need_bytes: usize) -> Result<Option<&[u8]>, io::Error> {
         debug_assert_eq!(offset % SECTOR_SIZE as u64, 0);
-        debug_assert!(need_bytes > 0 && need_bytes % SECTOR_SIZE == 0);
+        debug_assert!(need_bytes > 0 && need_bytes.is_multiple_of(SECTOR_SIZE));
         if need_bytes > self.buf.len() {
             self.buf = AlignedBuffer::new(need_bytes);
             self.buf_len = 0;
@@ -625,7 +625,7 @@ impl Journaled {
 
     fn has(&self, offset: u64) -> bool {
         let s = offset / SECTOR_SIZE as u64;
-        offset % SECTOR_SIZE as u64 == 0 && self.0.get((s / 64) as usize).is_some_and(|w| w & (1 << (s % 64)) != 0)
+        offset.is_multiple_of(SECTOR_SIZE as u64) && self.0.get((s / 64) as usize).is_some_and(|w| w & (1 << (s % 64)) != 0)
     }
 }
 
@@ -642,7 +642,7 @@ fn scan_journal<F: VolFile>(journal: &F, journal_len: u64, marks: &mut Journaled
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o >= SECTOR_SIZE as u64 {
                 max_off = Some(max_off.map_or(o, |m| m.max(o)));
@@ -666,7 +666,7 @@ fn scan_journal_total_len<F: VolFile>(journal: &F, journal_len: u64, target_offs
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o == target_offset {
                 return Ok(Some(u64::from_le_bytes(r[20..28].try_into().unwrap())));
@@ -719,7 +719,7 @@ fn next_indexed_in_journal<F: VolFile>(journal: &F, journal_len: u64, after: u64
     while pos < valid_len {
         let n = buf.len().min((valid_len - pos) as usize);
         journal.read_at(pos, &mut buf[..n])?;
-        for r in buf[..n].chunks_exact(IDX_RECORD) {
+        for r in buf[..n].as_chunks::<IDX_RECORD>().0 {
             let o = u64::from_le_bytes(r[12..20].try_into().unwrap());
             if o >= SECTOR_SIZE as u64 && o > after {
                 best = Some(best.map_or(o, |b| b.min(o)));
@@ -1429,7 +1429,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     fn sync_files_once(&self, flush_journal: bool) -> Result<u64, SyncFailure> {
         let fsync = |error: VolumeError| SyncFailure { error, fsync: true };
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
-            return Err(fsync(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected sync failure"))));
+            return Err(fsync(VolumeError::Io(std::io::Error::other("injected sync failure"))));
         }
         // A write's seq is taken after its record is queued, so every write up to `target` has
         // its record numbered below `limit`, and its bytes were written before this sync.
@@ -1477,7 +1477,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     }
 
     fn poisoned_error() -> VolumeError {
-        VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "an earlier sync of this volume failed; its later writes are never reported durable (#542)"))
+        VolumeError::Io(std::io::Error::other("an earlier sync of this volume failed; its later writes are never reported durable (#542)"))
     }
 
     /// Appends one record to the `.idx` journal. A record that cannot be written stays pending
@@ -1499,7 +1499,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         let n = self.journal_pushed.fetch_add(1, Ordering::SeqCst);
         pending.push((n, rec));
         if self.fail_next_index.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected index failure")));
+            return Err(VolumeError::Io(std::io::Error::other("injected index failure")));
         }
         Ok(())
     }
@@ -1584,7 +1584,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                     }
                 })
                 .await
-                .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?
+                .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
             }
             crate::fsm::DurabilityRoute::Shared => match DurableWait::new(self, seq).await {
                 GroupWaitResult::Durable => Ok(()),
@@ -1597,7 +1597,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                         r
                     })
                     .await
-                    .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?
+                    .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
                 }
             },
         }
@@ -1809,7 +1809,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
 
         let p_start = 64 + key_bytes.len() + attrs.len();
         let raw_len = p_start + payload.len();
-        let total_len = (((raw_len + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE) as u64;
+        let total_len = (raw_len.div_ceil(SECTOR_SIZE) * SECTOR_SIZE) as u64;
 
         let mut buf = self.needle_buffer(total_len as usize);
 
@@ -1856,7 +1856,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             return Err(VolumeError::VolumeFull { offset, len: total_len });
         }
         let written = if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected write failure")))
+            Err(VolumeError::Io(std::io::Error::other("injected write failure")))
         } else {
             // Write payload tail sectors before sector 0 (NeedleHeader) so a crash never leaves
             // a valid header pointing at unwritten tail sectors (matching NeedleWriter::finish).
@@ -1908,7 +1908,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         hdr: &NeedleHeader,
     ) -> Result<(NeedleLocation, bool), VolumeError> {
         let total_len = hdr.total_len();
-        if hdr.magic != NEEDLE_MAGIC || total_len == 0 || total_len % SECTOR_SIZE as u64 != 0 {
+        if hdr.magic != NEEDLE_MAGIC || total_len == 0 || !total_len.is_multiple_of(SECTOR_SIZE as u64) {
             return Err(VolumeError::CorruptIndex);
         }
         if needed_format_for_flags(hdr.flags, hdr.attrs_len > 0) > self.format {
@@ -1999,8 +1999,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         total_len: u64,
     ) -> Result<(), VolumeError> {
         if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(VolumeError::Io(io::Error::other(
                 "injected write failure",
             )));
         }
@@ -2048,7 +2047,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         // A gap until `finish` indexes it, whatever happens to the writer.
         self.gaps.lock().insert(offset, total_len);
         if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "injected write failure")));
+            return Err(VolumeError::Io(std::io::Error::other("injected write failure")));
         }
         // The whole needle at once: its chunks then never extend the file (#178).
         self.ensure_allocated(offset + total_len)?;
@@ -2815,4 +2814,672 @@ impl<Fs: VolFs> VolumeManager<Fs> {
 
         Ok(())
     }
+}
+
+/// Strictly read-only `VolFile` backed by `std::fs::File::open` (#660).
+struct ReadOnlyFile(std::fs::File);
+
+impl ReadOnlyFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self(std::fs::File::open(path)?))
+    }
+}
+
+impl VolFile for ReadOnlyFile {
+    fn write_aligned_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only inspection"))
+    }
+    fn read_aligned_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        crate::direct_io::read_exact_at(&self.0, offset, buf)
+    }
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only inspection"))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        crate::direct_io::read_exact_at(&self.0, offset, buf)
+    }
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+    fn set_len(&self, _len: u64) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only inspection"))
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only inspection"))
+    }
+    fn make_sparse(&self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only inspection"))
+    }
+    fn map(&self) -> io::Result<Option<Mmap>> {
+        Ok(None)
+    }
+}
+
+fn open_journal_read_only(path: &Path) -> io::Result<ReadOnlyFile> {
+    ReadOnlyFile::open(path)
+}
+
+/// Per-volume summary returned by `inspect_data_dir_read_only` (#660).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeInspection {
+    pub volume_id: u32,
+    pub dat_path: String,
+    pub idx_path: String,
+    pub format_version: u32,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub needle_count: u64,
+    pub live_needles: u64,
+    pub dead_needles: u64,
+    pub live_bytes: u64,
+    pub live_payload_bytes: u64,
+    pub dead_bytes: u64,
+    pub gaps: u64,
+    pub journal_exists: bool,
+    pub journal_size_bytes: u64,
+    pub journal_records: u64,
+    pub journal_torn_bytes: u64,
+    pub journal_unjournaled_needles: u64,
+    pub journal_max_offset: Option<u64>,
+    pub journal_state: String,
+}
+
+/// Aggregate totals across all inspected volumes (#660).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct InspectionTotals {
+    pub volume_count: u64,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub needle_count: u64,
+    pub live_needles: u64,
+    pub dead_needles: u64,
+    pub live_bytes: u64,
+    pub live_payload_bytes: u64,
+    pub dead_bytes: u64,
+}
+
+/// Complete read-only inspection report for a data directory (#660).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DataDirInspection {
+    pub data_dir: String,
+    pub volumes: Vec<VolumeInspection>,
+    pub totals: InspectionTotals,
+}
+
+fn discover_volume_ids(dir: &Path) -> Result<Vec<u32>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+    let mut ids = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(id) = name.strip_prefix("volume_").and_then(|s| s.strip_suffix(".dat")).and_then(|s| s.parse::<u32>().ok()) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn multipart_logical_size_from_bytes(payload: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    let version: u32 = header.strip_prefix("AWNMPU")?.parse().ok()?;
+    if version == 0 || version > 1 {
+        return None;
+    }
+    lines.next()?.parse::<u64>().ok()
+}
+
+fn check_data_dir_lock_read_only(dir: &Path) -> Result<(), String> {
+    let lock_path = dir.join(".awanfs.lock");
+    match std::fs::File::open(&lock_path) {
+        Ok(lock_file) => match lock_file.try_lock_shared() {
+            Ok(()) => {
+                drop(lock_file);
+                Ok(())
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "data directory {} is locked by a running server ({}); stop the server before running inspect-volume",
+                dir.display(),
+                lock_path.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(format!("cannot check lock {}: {}", lock_path.display(), e))
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot open lock {}: {}", lock_path.display(), e)),
+    }
+}
+
+/// Inspects every volume and journal in `dir` strictly read-only (`File::open` only, never writes,
+/// creates, or truncates), refusing if `.awanfs.lock` is held by a running server (#660).
+pub fn inspect_data_dir_read_only(dir: &Path) -> Result<DataDirInspection, String> {
+    if !dir.exists() {
+        return Err(format!("data directory {} does not exist", dir.display()));
+    }
+    if !dir.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    check_data_dir_lock_read_only(dir)?;
+
+    let ids = discover_volume_ids(dir)?;
+
+    struct NeedleRec {
+        vol_idx: usize,
+        total_len: u64,
+        logical_size: u64,
+        is_live: bool,
+        counts_toward_payload: bool,
+    }
+    struct AttrUpdRec {
+        group: crate::attrs::AttrGroup,
+        created_at_ns: u64,
+        vol_offset: u64,
+        needle_idx: usize,
+    }
+
+    let mut volumes = Vec::with_capacity(ids.len());
+    let mut needles: Vec<NeedleRec> = Vec::new();
+    let mut unversioned_live: std::collections::HashMap<(u32, String), (usize, u64, u16, u64)> =
+        std::collections::HashMap::new();
+    let mut version_store = crate::versions::VersionStore::default();
+    let mut versioned_keys: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+    let mut versioned_needle_idx: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut pending_updates: std::collections::HashMap<(u32, u64, u64), Vec<AttrUpdRec>> =
+        std::collections::HashMap::new();
+    let mut updated_keys: std::collections::HashMap<(u32, u64), String> = std::collections::HashMap::new();
+
+    for (vol_idx, &volume_id) in ids.iter().enumerate() {
+        let dat_path = dir.join(format!("volume_{:04}.dat", volume_id));
+        let idx_path = dir.join(format!("volume_{:04}.idx", volume_id));
+
+        let dat_file = ReadOnlyFile::open(&dat_path)
+            .map_err(|e| format!("cannot open {}: {}", dat_path.display(), e))?;
+        let size_bytes = dat_file
+            .len()
+            .map_err(|e| format!("cannot stat {}: {}", dat_path.display(), e))?;
+        if size_bytes < SECTOR_SIZE as u64 {
+            return Err(format!(
+                "{}: file is {} bytes, shorter than the {}-byte superblock",
+                dat_path.display(),
+                size_bytes,
+                SECTOR_SIZE
+            ));
+        }
+
+        let mut super_buf = AlignedBuffer::new(SECTOR_SIZE);
+        dat_file
+            .read_aligned_at(0, &mut super_buf)
+            .map_err(|e| format!("cannot read superblock of {}: {}", dat_path.display(), e))?;
+        let magic = u32::from_le_bytes(super_buf[0..4].try_into().unwrap());
+        if magic != SUPERBLOCK_MAGIC {
+            return Err(format!(
+                "{}: invalid superblock magic {:#010x} (expected {:#010x})",
+                dat_path.display(),
+                magic,
+                SUPERBLOCK_MAGIC
+            ));
+        }
+        let format_version = superblock_format(&super_buf);
+        if format_version > FORMAT_VERSION {
+            return Err(format!(
+                "{}: {}",
+                dat_path.display(),
+                VolumeError::UnsupportedFormat {
+                    found: format_version,
+                    supported: FORMAT_VERSION
+                }
+            ));
+        }
+
+        let (journal_file, journal_exists, journal_size_bytes, journal_records, journal_torn_bytes, valid_journal_len) =
+            match open_journal_read_only(&idx_path) {
+                Ok(jf) => {
+                    let jlen = jf
+                        .len()
+                        .map_err(|e| format!("cannot stat {}: {}", idx_path.display(), e))?;
+                    let recs = jlen / IDX_RECORD as u64;
+                    let torn = jlen % IDX_RECORD as u64;
+                    (Some(jf), true, jlen, recs, torn, recs * IDX_RECORD as u64)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (None, false, 0, 0, 0, 0),
+                Err(e) => return Err(format!("cannot open {}: {}", idx_path.display(), e)),
+            };
+
+        let mut journaled = Journaled::new(size_bytes.max(MAX_VOLUME_SPAN));
+        let max_indexed = match journal_file.as_ref() {
+            Some(jf) => scan_journal(jf, valid_journal_len, &mut journaled)
+                .map_err(|e| format!("cannot scan {}: {}", idx_path.display(), e))?,
+            None => None,
+        };
+
+        let mut scan_offset = SECTOR_SIZE as u64;
+        let mut last_valid_end = SECTOR_SIZE as u64;
+        let mut gaps: u64 = 0;
+        let mut needle_count: u64 = 0;
+        let mut unjournaled_needles: u64 = 0;
+        let mut verified_ignored: u64 = 0;
+        let mut window = AlignedScanWindow::new(&dat_file, size_bytes, None);
+
+        while let Some(sector) = window
+            .read_at(scan_offset, SECTOR_SIZE)
+            .map_err(|e| format!("cannot read {}: {}", dat_path.display(), e))?
+        {
+            let mut header_bytes = [0u8; 64];
+            header_bytes.copy_from_slice(&sector[0..64]);
+            let magic = u32::from_le_bytes(header_bytes[0..4].try_into().unwrap());
+            let valid_hdr = match (magic == NEEDLE_MAGIC)
+                .then(|| NeedleHeader::decode(&header_bytes).ok())
+                .flatten()
+            {
+                Some(hdr) if scan_offset.checked_add(hdr.total_len()).is_some_and(|end| end <= size_bytes) => {
+                    let check_payload = !journaled.has(scan_offset);
+                    if verify_needle_integrity(&mut window, scan_offset, &hdr, check_payload, &mut verified_ignored)
+                        .map_err(|e| format!("cannot verify needle in {}: {}", dat_path.display(), e))?
+                    {
+                        Some(hdr)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let Some(hdr) = valid_hdr else {
+                let jumped = if let (Some(jf), Some(max_off)) = (journal_file.as_ref(), max_indexed) {
+                    if scan_offset < max_off {
+                        next_indexed_in_journal(jf, valid_journal_len, scan_offset)
+                            .map_err(|e| format!("cannot scan {}: {}", idx_path.display(), e))?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match jumped {
+                    Some(next) => {
+                        gaps += 1;
+                        if next.saturating_sub(scan_offset) > SCAN_BATCH_BYTES as u64 {
+                            window.cap_next_refill(SKIP_REFILL_BYTES);
+                        }
+                        scan_offset = next;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+
+            let total_len = hdr.total_len();
+            needle_count += 1;
+            if !journaled.has(scan_offset) {
+                unjournaled_needles += 1;
+            }
+
+            let key_end = 64 + hdr.key_len as usize;
+            let key = if key_end <= SECTOR_SIZE {
+                let s = window
+                    .read_at(scan_offset, SECTOR_SIZE)
+                    .map_err(|e| format!("cannot read key in {}: {}", dat_path.display(), e))?
+                    .ok_or_else(|| format!("{}: unexpected EOF reading key at {}", dat_path.display(), scan_offset))?;
+                String::from_utf8_lossy(&s[64..key_end]).to_string()
+            } else {
+                let need_bytes = key_end.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+                let s = window
+                    .read_at(scan_offset, need_bytes)
+                    .map_err(|e| format!("cannot read key in {}: {}", dat_path.display(), e))?
+                    .ok_or_else(|| format!("{}: unexpected EOF reading key at {}", dat_path.display(), scan_offset))?;
+                String::from_utf8_lossy(&s[64..key_end]).to_string()
+            };
+
+            let flags = hdr.flags;
+            let b = hdr.bucket_id as u32;
+            let g = global_offset(volume_id, scan_offset);
+            let kh = xxh3_64(key.as_bytes());
+
+            let read_payload = |hdr: &NeedleHeader, off: u64| -> Result<Vec<u8>, String> {
+                let len = hdr.payload_size as usize;
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    dat_file
+                        .read_at(off + hdr.payload_start() as u64, &mut buf)
+                        .map_err(|e| format!("cannot read payload in {}: {}", dat_path.display(), e))?;
+                }
+                Ok(buf)
+            };
+
+            let sse_plaintext_size = if hdr.attrs_len > 0
+                && flags
+                    & (crate::meta_index::FLAG_MULTIPART
+                        | crate::meta_index::FLAG_ATTR_UPDATE
+                        | crate::meta_index::FLAG_TOMBSTONE
+                        | crate::meta_index::FLAG_VERSION_DELETE)
+                    == 0
+            {
+                let a_start = hdr.attrs_start();
+                let p_start = hdr.payload_start();
+                let need_bytes = p_start.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+                window
+                    .read_at(scan_offset, need_bytes)
+                    .map_err(|e| format!("cannot read attrs in {}: {}", dat_path.display(), e))?
+                    .and_then(|slice| {
+                        crate::attrs::Attrs::raw_tag_value(&slice[a_start..p_start], crate::attrs::TAG_SSE)
+                            .and_then(crate::sse::SseAttr::plaintext_size_from_raw)
+                    })
+            } else {
+                None
+            };
+
+            let logical_size = if flags
+                & (crate::meta_index::FLAG_TOMBSTONE
+                    | crate::meta_index::FLAG_VERSION_DELETE
+                    | crate::meta_index::FLAG_ATTR_UPDATE)
+                != 0
+            {
+                0
+            } else if flags & crate::meta_index::FLAG_MULTIPART != 0 {
+                let payload = read_payload(&hdr, scan_offset)?;
+                if crc32c::crc32c(&payload) == hdr.payload_crc32c {
+                    multipart_logical_size_from_bytes(&payload).unwrap_or(hdr.payload_size)
+                } else {
+                    hdr.payload_size
+                }
+            } else if let Some(pt) = sse_plaintext_size {
+                pt
+            } else if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
+                if hdr.payload_size as usize >= crate::compress::PREFIX_LEN {
+                    let mut prefix = [0u8; crate::compress::PREFIX_LEN];
+                    if dat_file
+                        .read_at(scan_offset + hdr.payload_start() as u64, &mut prefix)
+                        .is_ok()
+                    {
+                        crate::compress::logical_size(&prefix).unwrap_or(hdr.payload_size)
+                    } else {
+                        hdr.payload_size
+                    }
+                } else {
+                    hdr.payload_size
+                }
+            } else {
+                hdr.payload_size
+            };
+
+            let needle_idx = needles.len();
+            needles.push(NeedleRec {
+                vol_idx,
+                total_len,
+                logical_size,
+                is_live: false,
+                counts_toward_payload: false,
+            });
+
+            if flags & crate::meta_index::FLAG_ATTR_UPDATE != 0 {
+                if let Ok(payload) = read_payload(&hdr, scan_offset) {
+                    if crc32c::crc32c(&payload) == hdr.payload_crc32c {
+                        if let Ok((target_vid, upd_attrs)) = crate::attrs::decode_attr_update(&payload) {
+                            let mut seen_groups = Vec::new();
+                            for (tag, _) in upd_attrs.iter() {
+                                let grp = crate::attrs::AttrGroup::from_tag(tag);
+                                if !seen_groups.contains(&grp) {
+                                    seen_groups.push(grp);
+                                }
+                            }
+                            if !seen_groups.is_empty() {
+                                updated_keys.entry((b, kh)).or_insert_with(|| key.clone());
+                                let slot = pending_updates.entry((b, kh, target_vid)).or_default();
+                                for grp in seen_groups {
+                                    slot.push(AttrUpdRec {
+                                        group: grp,
+                                        created_at_ns: hdr.created_at_ns,
+                                        vol_offset: g,
+                                        needle_idx,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if flags & (crate::meta_index::FLAG_VERSIONED | crate::meta_index::FLAG_VERSION_DELETE) != 0
+                || version_store.has(b, &key)
+            {
+                if !version_store.has(b, &key) {
+                    let before = unversioned_live.remove(&(b, key.clone())).map(|(prev_idx, prev_g, prev_flags, prev_sz)| {
+                        needles[prev_idx].is_live = false;
+                        needles[prev_idx].counts_toward_payload = false;
+                        crate::versions::Version {
+                            ts: 0,
+                            modified: 0,
+                            null: true,
+                            marker: false,
+                            vol_offset: prev_g,
+                            size: prev_sz,
+                            etag_hi: 0,
+                            etag_lo: 0,
+                            part_count: 0,
+                            flags: prev_flags,
+                        }
+                    });
+                    version_store.start(b, &key, before);
+                }
+                versioned_keys.insert((b, key.clone()));
+                versioned_needle_idx.insert(g, needle_idx);
+
+                let null = flags & crate::meta_index::FLAG_NULL_ID != 0 || flags & crate::meta_index::FLAG_VERSIONED == 0;
+                let before_history = flags & (crate::meta_index::FLAG_VERSIONED | crate::meta_index::FLAG_VERSION_DELETE) == 0;
+                let ts = if before_history { 0 } else { hdr.created_at_ns };
+                let modified = if before_history {
+                    (hdr.created_at_ns / 1_000_000).saturating_mul(1_000_000)
+                } else {
+                    hdr.created_at_ns
+                };
+
+                if before_history && flags & crate::meta_index::FLAG_TOMBSTONE != 0 {
+                    pending_updates.remove(&(b, kh, 0));
+                    version_store.apply(b, &key, crate::versions::Event::Remove(0));
+                } else if flags & crate::meta_index::FLAG_VERSION_DELETE != 0 {
+                    if let Ok(p) = read_payload(&hdr, scan_offset) {
+                        if p.len() == 8 {
+                            let del_id = u64::from_le_bytes(p[..8].try_into().unwrap());
+                            pending_updates.remove(&(b, kh, del_id));
+                            version_store.apply(b, &key, crate::versions::Event::Remove(del_id));
+                        }
+                    }
+                } else if flags & crate::meta_index::FLAG_TOMBSTONE != 0 {
+                    if null {
+                        if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
+                            list.retain(|u| u.created_at_ns > hdr.created_at_ns);
+                        }
+                    }
+                    version_store.apply(
+                        b,
+                        &key,
+                        crate::versions::Event::Put(crate::versions::Version {
+                            ts,
+                            modified,
+                            null,
+                            marker: true,
+                            vol_offset: g,
+                            size: 0,
+                            etag_hi: 0,
+                            etag_lo: 0,
+                            part_count: 0,
+                            flags,
+                        }),
+                    );
+                } else {
+                    if before_history || null {
+                        if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
+                            list.retain(|u| u.created_at_ns > hdr.created_at_ns);
+                        }
+                    }
+                    version_store.apply(
+                        b,
+                        &key,
+                        crate::versions::Event::Put(crate::versions::Version {
+                            ts,
+                            modified,
+                            null,
+                            marker: false,
+                            vol_offset: g,
+                            size: logical_size,
+                            etag_hi: hdr.etag_hi,
+                            etag_lo: hdr.etag_lo,
+                            part_count: 0,
+                            flags,
+                        }),
+                    );
+                }
+                version_store.tidy(b, &key);
+            } else if flags & crate::meta_index::FLAG_TOMBSTONE != 0 {
+                pending_updates.remove(&(b, kh, 0));
+                if let Some((prev_idx, _, _, _)) = unversioned_live.remove(&(b, key.clone())) {
+                    needles[prev_idx].is_live = false;
+                    needles[prev_idx].counts_toward_payload = false;
+                }
+            } else {
+                if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
+                    list.retain(|u| u.created_at_ns > hdr.created_at_ns);
+                }
+                if let Some((prev_idx, _, _, _)) =
+                    unversioned_live.insert((b, key.clone()), (needle_idx, g, flags, hdr.created_at_ns))
+                {
+                    needles[prev_idx].is_live = false;
+                    needles[prev_idx].counts_toward_payload = false;
+                }
+                needles[needle_idx].is_live = true;
+                needles[needle_idx].counts_toward_payload = true;
+            }
+
+            if journaled.has(scan_offset) && total_len > SCAN_BATCH_BYTES as u64 {
+                window.cap_next_refill(SKIP_REFILL_BYTES);
+            }
+            last_valid_end = scan_offset + total_len;
+            scan_offset += total_len;
+        }
+
+        let journal_state = if !journal_exists {
+            "missing".to_string()
+        } else if journal_torn_bytes > 0 {
+            "torn".to_string()
+        } else if unjournaled_needles > 0 {
+            "behind".to_string()
+        } else if journal_records == 0 && needle_count == 0 {
+            "empty".to_string()
+        } else {
+            "clean".to_string()
+        };
+
+        volumes.push(VolumeInspection {
+            volume_id,
+            dat_path: dat_path.display().to_string(),
+            idx_path: idx_path.display().to_string(),
+            format_version,
+            size_bytes,
+            used_bytes: last_valid_end,
+            needle_count,
+            live_needles: 0,
+            dead_needles: 0,
+            live_bytes: 0,
+            live_payload_bytes: 0,
+            dead_bytes: 0,
+            gaps,
+            journal_exists,
+            journal_size_bytes,
+            journal_records,
+            journal_torn_bytes,
+            journal_unjournaled_needles: unjournaled_needles,
+            journal_max_offset: max_indexed,
+            journal_state,
+        });
+    }
+
+    for (b, key) in &versioned_keys {
+        if let Some(list) = version_store.versions(*b, key) {
+            for v in list {
+                if let Some(&idx) = versioned_needle_idx.get(&v.vol_offset) {
+                    needles[idx].is_live = true;
+                }
+            }
+        }
+        if let Some(cur) = version_store.current(*b, key) {
+            if !cur.marker {
+                if let Some(&idx) = versioned_needle_idx.get(&cur.vol_offset) {
+                    needles[idx].counts_toward_payload = true;
+                }
+            }
+        }
+    }
+
+    for ((b_id, kh, target_vid), mut updates) in pending_updates {
+        let Some(key) = updated_keys.get(&(b_id, kh)) else {
+            continue;
+        };
+        let target_base_ns = if version_store.has(b_id, key) {
+            version_store.versions(b_id, key).and_then(|list| {
+                list.iter().find_map(|v| {
+                    if !v.marker && v.id() == target_vid {
+                        Some(v.ts)
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else if target_vid == 0 {
+            unversioned_live.get(&(b_id, key.clone())).map(|&(_, _, _, created_ns)| created_ns)
+        } else {
+            None
+        };
+        let Some(base_ns) = target_base_ns else {
+            continue;
+        };
+        updates.sort_by_key(|a| (a.created_at_ns, a.vol_offset));
+        let mut latest_per_group: std::collections::HashMap<crate::attrs::AttrGroup, usize> =
+            std::collections::HashMap::new();
+        for u in updates {
+            if u.created_at_ns > base_ns {
+                latest_per_group.insert(u.group, u.needle_idx);
+            }
+        }
+        for idx in latest_per_group.into_values() {
+            needles[idx].is_live = true;
+        }
+    }
+
+    for n in &needles {
+        let vol = &mut volumes[n.vol_idx];
+        if n.is_live {
+            vol.live_needles += 1;
+            vol.live_bytes += n.total_len;
+            if n.counts_toward_payload {
+                vol.live_payload_bytes += n.logical_size;
+            }
+        } else {
+            vol.dead_needles += 1;
+            vol.dead_bytes += n.total_len;
+        }
+    }
+
+    let mut totals = InspectionTotals {
+        volume_count: volumes.len() as u64,
+        ..Default::default()
+    };
+    for v in &volumes {
+        totals.size_bytes += v.size_bytes;
+        totals.used_bytes += v.used_bytes;
+        totals.needle_count += v.needle_count;
+        totals.live_needles += v.live_needles;
+        totals.dead_needles += v.dead_needles;
+        totals.live_bytes += v.live_bytes;
+        totals.live_payload_bytes += v.live_payload_bytes;
+        totals.dead_bytes += v.dead_bytes;
+    }
+
+    Ok(DataDirInspection {
+        data_dir: dir.display().to_string(),
+        volumes,
+        totals,
+    })
 }

@@ -110,7 +110,7 @@ async fn no_payload_byte_is_read_before_the_body_is_polled() {
     }
     assert!(got == body);
     let read = state.work.snapshot().since(&before);
-    assert!(read.disk_reads >= 1 + (LEN / s3_server::stream_read::read_chunk()) as u64, "{:?}", read);
+    assert!(read.disk_reads > (LEN / s3_server::stream_read::read_chunk()) as u64, "{:?}", read);
 }
 
 /// Flips one byte of the stored payload, behind the server's back.
@@ -149,10 +149,7 @@ async fn a_corrupted_byte_in_the_first_a_middle_or_the_last_chunk_cuts_a_full_ge
         let old = corrupt(&dir, local, "big", at);
         let res = c.get(format!("{}/pbkt/big", url)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "the headers went before the bytes were checked");
-        match res.bytes().await {
-            Ok(b) => assert!(b.len() < LEN, "a corrupted byte at {} must cut the transfer, got all {} bytes", at, b.len()),
-            Err(_) => {}
-        }
+        if let Ok(b) = res.bytes().await { assert!(b.len() < LEN, "a corrupted byte at {} must cut the transfer, got all {} bytes", at, b.len()) }
         assert_eq!(state.read_checksum_failures.load(Ordering::SeqCst), failures + 1, "counted, corruption at {}", at);
         restore(&dir, local, "big", at, old);
     }

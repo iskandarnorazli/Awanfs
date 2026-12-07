@@ -24,10 +24,10 @@ async fn test_lifecycle_xml_roundtrip_and_deletion() {
     let client = reqwest::Client::new();
 
     // 1. Create bucket
-    client.put(&format!("{}/lc-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/lc-bucket", base_url)).send().await.unwrap();
 
     // 2. GET ?lifecycle before setting -> 404 NoSuchLifecycleConfiguration
-    let res = client.get(&format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
+    let res = client.get(format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert!(res.text().await.unwrap().contains("NoSuchLifecycleConfiguration"));
 
@@ -44,7 +44,7 @@ async fn test_lifecycle_xml_roundtrip_and_deletion() {
         </LifecycleConfiguration>";
 
     let res = client
-        .put(&format!("{}/lc-bucket?lifecycle", base_url))
+        .put(format!("{}/lc-bucket?lifecycle", base_url))
         .header(CONTENT_TYPE, "application/xml")
         .body(xml_payload)
         .send()
@@ -53,7 +53,7 @@ async fn test_lifecycle_xml_roundtrip_and_deletion() {
     assert_eq!(res.status(), StatusCode::OK);
 
     // 4. GET ?lifecycle -> 200 OK with matching XML
-    let res = client.get(&format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
+    let res = client.get(format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.text().await.unwrap();
     assert!(body.contains("<ID>purge-logs</ID>"));
@@ -62,11 +62,11 @@ async fn test_lifecycle_xml_roundtrip_and_deletion() {
     assert!(body.contains("<DaysAfterInitiation>3</DaysAfterInitiation>"));
 
     // 5. DELETE ?lifecycle -> 204 No Content
-    let res = client.delete(&format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
+    let res = client.delete(format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
     // 6. GET ?lifecycle after delete -> 404 NoSuchLifecycleConfiguration
-    let res = client.get(&format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
+    let res = client.get(format!("{}/lc-bucket?lifecycle", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
@@ -75,7 +75,7 @@ async fn test_prefix_scoped_expiration_and_negative_control() {
     let (base_url, state, _handle) = spawn_test_server().await;
     let client = reqwest::Client::new();
 
-    client.put(&format!("{}/expire-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/expire-bucket", base_url)).send().await.unwrap();
 
     // Configure 7-day expiration for "logs/" prefix only
     let xml_payload = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -89,7 +89,7 @@ async fn test_prefix_scoped_expiration_and_negative_control() {
         </LifecycleConfiguration>";
 
     client
-        .put(&format!("{}/expire-bucket?lifecycle", base_url))
+        .put(format!("{}/expire-bucket?lifecycle", base_url))
         .header(CONTENT_TYPE, "application/xml")
         .body(xml_payload)
         .send()
@@ -98,14 +98,14 @@ async fn test_prefix_scoped_expiration_and_negative_control() {
 
     // Upload logs/a.txt and keep/b.txt
     client
-        .put(&format!("{}/expire-bucket/logs/a.txt", base_url))
+        .put(format!("{}/expire-bucket/logs/a.txt", base_url))
         .body("log payload to expire")
         .send()
         .await
         .unwrap();
 
     client
-        .put(&format!("{}/expire-bucket/keep/b.txt", base_url))
+        .put(format!("{}/expire-bucket/keep/b.txt", base_url))
         .body("important permanent document")
         .send()
         .await
@@ -132,18 +132,18 @@ async fn test_prefix_scoped_expiration_and_negative_control() {
     run_lifecycle_sweep(&state, &state.lifecycle, simulated_now);
 
     // Verify logs/a.txt was expired (404 NoSuchKey)
-    let res_a = client.get(&format!("{}/expire-bucket/logs/a.txt", base_url)).send().await.unwrap();
+    let res_a = client.get(format!("{}/expire-bucket/logs/a.txt", base_url)).send().await.unwrap();
     assert_eq!(res_a.status(), StatusCode::NOT_FOUND);
 
     // Verify keep/b.txt was preserved (200 OK)
-    let res_b = client.get(&format!("{}/expire-bucket/keep/b.txt", base_url)).send().await.unwrap();
+    let res_b = client.get(format!("{}/expire-bucket/keep/b.txt", base_url)).send().await.unwrap();
     assert_eq!(res_b.status(), StatusCode::OK);
     assert_eq!(res_b.text().await.unwrap(), "important permanent document");
 
     // Negative Control: When prefix check is disabled, keep/b.txt is also erroneously expired!
     // Re-upload keep/b.txt
     client
-        .put(&format!("{}/expire-bucket/keep/b.txt", base_url))
+        .put(format!("{}/expire-bucket/keep/b.txt", base_url))
         .body("important permanent document")
         .send()
         .await
@@ -161,7 +161,7 @@ async fn test_prefix_scoped_expiration_and_negative_control() {
     set_fault_disable_prefix_check(true);
     run_lifecycle_sweep(&state, &state.lifecycle, simulated_now);
 
-    let res_b_fault = client.get(&format!("{}/expire-bucket/keep/b.txt", base_url)).send().await.unwrap();
+    let res_b_fault = client.get(format!("{}/expire-bucket/keep/b.txt", base_url)).send().await.unwrap();
     assert_eq!(res_b_fault.status(), StatusCode::NOT_FOUND); // Fault proven!
 
     set_fault_disable_prefix_check(false);
@@ -172,7 +172,7 @@ async fn test_stale_multipart_abort_sweep() {
     let (base_url, state, _handle) = spawn_test_server().await;
     let client = reqwest::Client::new();
 
-    client.put(&format!("{}/stale-mp-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/stale-mp-bucket", base_url)).send().await.unwrap();
 
     // Lifecycle rule: abort incomplete multipart uploads after 3 days
     let xml_payload = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -186,7 +186,7 @@ async fn test_stale_multipart_abort_sweep() {
         </LifecycleConfiguration>";
 
     client
-        .put(&format!("{}/stale-mp-bucket?lifecycle", base_url))
+        .put(format!("{}/stale-mp-bucket?lifecycle", base_url))
         .header(CONTENT_TYPE, "application/xml")
         .body(xml_payload)
         .send()
@@ -195,7 +195,7 @@ async fn test_stale_multipart_abort_sweep() {
 
     // Initiate upload under uploads/
     let res = client
-        .post(&format!("{}/stale-mp-bucket/uploads/file.tar?uploads", base_url))
+        .post(format!("{}/stale-mp-bucket/uploads/file.tar?uploads", base_url))
         .send()
         .await
         .unwrap();
@@ -205,7 +205,7 @@ async fn test_stale_multipart_abort_sweep() {
 
     // Stage a part
     client
-        .put(&format!("{}/stale-mp-bucket/uploads/file.tar?partNumber=1&uploadId={}", base_url, upload_id))
+        .put(format!("{}/stale-mp-bucket/uploads/file.tar?partNumber=1&uploadId={}", base_url, upload_id))
         .body("partial chunk 1")
         .send()
         .await
@@ -224,13 +224,13 @@ async fn test_stale_multipart_abort_sweep() {
     run_lifecycle_sweep(&state, &state.lifecycle, simulated_now);
 
     // Verify upload was aborted: ListMultipartUploads is empty
-    let res_list = client.get(&format!("{}/stale-mp-bucket?uploads", base_url)).send().await.unwrap();
+    let res_list = client.get(format!("{}/stale-mp-bucket?uploads", base_url)).send().await.unwrap();
     assert_eq!(res_list.status(), StatusCode::OK);
     assert!(!res_list.text().await.unwrap().contains(&upload_id));
 
     // UploadPart on aborted upload returns 404 NoSuchUpload
     let res_part = client
-        .put(&format!("{}/stale-mp-bucket/uploads/file.tar?partNumber=2&uploadId={}", base_url, upload_id))
+        .put(format!("{}/stale-mp-bucket/uploads/file.tar?partNumber=2&uploadId={}", base_url, upload_id))
         .body("chunk 2")
         .send()
         .await

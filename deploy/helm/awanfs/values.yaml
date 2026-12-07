@@ -1,0 +1,56 @@
+# Default values for awanfs (single-node chart; Phase 4 adds multi-node).
+replicas: 1
+
+image:
+  repository: ghcr.io/iskandarnorazli/awanfs
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 9000
+
+auth:
+  # Name of an existing Kubernetes Secret holding S3 credentials.
+  # When empty, the chart creates one from accessKey and secretKey.
+  existingSecret: ""
+  accessKeyKey: access-key
+  secretKeyKey: secret-key
+  accessKey: ""
+  secretKey: ""
+
+tls:
+  enabled: false
+  existingSecret: ""
+  certKey: tls.crt
+  keyKey: tls.key
+
+durability: group
+listen: 0.0.0.0
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+
+probes:
+  livenessPath: /_awanfs/health/live
+  readinessPath: /_awanfs/health/ready
+  livenessInitialDelaySeconds: 5
+  readinessInitialDelaySeconds: 2
+  periodSeconds: 5
+  timeoutSeconds: 3
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+resources: {}

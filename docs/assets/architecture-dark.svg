@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 280" width="1080" height="280" role="img" aria-label="AwanFS Storage and Request Pipeline Architecture">
+  <defs>
+    <linearGradient id="archGrad-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="280" rx="20" fill="#1b1c22"/>
+  <rect x="0.75" y="0.75" width="1078.5" height="278.5" rx="19.5" fill="none" stroke="#2e303b" stroke-width="1.5"/>
+
+  <text x="34" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#f4f4f6">AwanFS Single-Node Storage Pipeline</text>
+  <text x="34" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#8e92a4">Zero external database dependencies · Linear path from HTTP socket to 4 KiB-aligned disk sector</text>
+
+  <!-- Step 1 -->
+  <rect x="34" y="84" width="224" height="140" rx="14" fill="#202129" stroke="#2e303b" stroke-width="1.3"/>
+  <rect x="34" y="84" width="224" height="4" rx="2" fill="#38bdf8"/>
+  <text x="50" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#7dd3fc">1 · FRONTEND &amp; AUTH</text>
+  <text x="50" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#f4f4f6">Hyper + Rustls</text>
+  <text x="50" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">HTTP/1.1 &amp; HTTP/2 · mTLS</text>
+  <text x="50" y="177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">SigV4 + SPIFFE IAM</text>
+  <text x="50" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Bucket Policy &amp; ACLs</text>
+  <text x="50" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8e92a4">s3_api.rs · sigv4.rs · iam.rs</text>
+
+  <line x1="258" y1="154" x2="294" y2="154" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-dark)"/>
+
+  <!-- Step 2 -->
+  <rect x="298" y="84" width="224" height="140" rx="14" fill="#202129" stroke="#2e303b" stroke-width="1.3"/>
+  <rect x="298" y="84" width="224" height="4" rx="2" fill="#818cf8"/>
+  <text x="314" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#a5b4fc">2 · METADATA &amp; MVCC</text>
+  <text x="314" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#f4f4f6">64B SoA Index</text>
+  <text x="314" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Columnar ObjectMeta</text>
+  <text x="314" y="177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Versioning · Object Lock</text>
+  <text x="314" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Mmap Disk Spill &gt; Budget</text>
+  <text x="314" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8e92a4">meta_index.rs · spill.rs</text>
+
+  <line x1="522" y1="154" x2="558" y2="154" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-dark)"/>
+
+  <!-- Step 3 -->
+  <rect x="562" y="84" width="234" height="140" rx="14" fill="#202129" stroke="#2e303b" stroke-width="1.3"/>
+  <rect x="562" y="84" width="234" height="4" rx="2" fill="#fb923c"/>
+  <text x="578" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#fb923c">3 · DURABLE VOLUME LOG</text>
+  <text x="578" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#f4f4f6">4 KiB WORM Needles</text>
+  <text x="578" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Group / Strict / Fast Sync</text>
+  <text x="578" y="177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">32 GiB Rolling + Journal</text>
+  <text x="578" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">zstd · SSE-S3/KMS/C · CRC32C</text>
+  <text x="578" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8e92a4">volume.rs · sse.rs · compress.rs</text>
+
+  <line x1="796" y1="154" x2="832" y2="154" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-dark)"/>
+
+  <!-- Step 4 -->
+  <rect x="836" y="84" width="210" height="140" rx="14" fill="#202129" stroke="#2e303b" stroke-width="1.3"/>
+  <rect x="836" y="84" width="210" height="4" rx="2" fill="#6ee7b7"/>
+  <text x="852" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#6ee7b7">4 · RUNTIME &amp; OPS</text>
+  <text x="852" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#f4f4f6">Self-Healing</text>
+  <text x="852" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Compactor &amp; Erasure Pass</text>
+  <text x="852" y="177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Background Scrub</text>
+  <text x="852" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#a1a1aa">Metrics · OTLP · Sandbox</text>
+  <text x="852" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8e92a4">compaction.rs · scrub.rs</text>
+
+  <text x="34" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#8e92a4">Wait-free reads via Arc/mmap handle pinning · Background compaction copies live extents before unlinking old volumes</text>
+</svg>

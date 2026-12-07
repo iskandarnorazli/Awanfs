@@ -82,6 +82,7 @@ fn is_delete_leaf(path: &[String]) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 fn push_delete_text(
     path: &[String],
     quiet: &mut Option<String>,
@@ -230,7 +231,7 @@ pub fn parse_delete_objects(body: &str) -> Result<DeleteRequest, Refusal> {
                     &mut cur_etag,
                     &mut cur_lmt,
                     &mut cur_size,
-                    &v,
+                    v,
                 )?;
             }
             Ok(Event::GeneralRef(r)) => {
@@ -357,10 +358,10 @@ pub fn parse_versioning(body: &str) -> Result<VersioningRequest, Refusal> {
                 let v = t.as_ref();
                 match path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
                     ["VersioningConfiguration", "Status"] => {
-                        status.get_or_insert_with(String::new).push_str(&v);
+                        status.get_or_insert_with(String::new).push_str(v);
                     }
                     ["VersioningConfiguration", n] if is_mfa(n) => {
-                        mfa_delete.get_or_insert_with(String::new).push_str(&v);
+                        mfa_delete.get_or_insert_with(String::new).push_str(v);
                     }
                     _ => {
                         if !v.trim().is_empty() {
@@ -525,7 +526,7 @@ pub fn parse_complete_multipart(body: &str) -> Result<Vec<CompletedPart>, Refusa
             }
             Ok(Event::Text(t)) => {
                 let v = t.as_ref();
-                append_text(&path, &mut draft, &v)?;
+                append_text(&path, &mut draft, v)?;
             }
             Ok(Event::GeneralRef(r)) => {
                 let mut v = String::new();

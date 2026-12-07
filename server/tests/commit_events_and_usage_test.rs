@@ -180,7 +180,7 @@ async fn commit_events_concurrent_order_and_final_state_match_index() {
             for step in 0..30usize {
                 let bucket = if step % 3 == 0 { "ev-bkt-b" } else { "ev-bkt-a" };
                 let key = format!("k{}", rng.gen_range(8));
-                let sz = (rng.gen_range(256) + 1) as usize;
+                let sz = rng.gen_range(256) + 1;
                 let payload = vec![b'a' + (worker as u8); sz];
                 let path = format!("/{}/{}", bucket, key);
                 if rng.gen_range(4) == 0 {
@@ -392,7 +392,7 @@ async fn usage_counters_match_oracle_through_ops_spill_compaction_versioning_and
         let path = format!("/{}/{}", bucket, key);
         match rng.gen_range(5) {
             0..=2 => {
-                let len = if step % 11 == 0 { 0 } else { (rng.gen_range(300) + 1) as usize };
+                let len = if step % 11 == 0 { 0 } else { rng.gen_range(300) + 1 };
                 let body = vec![b'x'; len];
                 let (st, _, _) = raw_http(addr, "PUT", &path, &[], &body).await;
                 assert_eq!(st, 200);

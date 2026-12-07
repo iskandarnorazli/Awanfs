@@ -5,7 +5,6 @@
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper::service::service_fn;
-use hyper::body::Body as _;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -26,9 +25,11 @@ const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Listener interface for the S3 accept loop so tests can inject transient
 /// and resource-exhaustion errors ahead of real TCP connections.
+pub type BoxAcceptFuture<'a> = Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + 'a>>;
+
 pub trait AcceptListener: Send + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
-    fn accept(&self) -> Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_>>;
+    fn accept(&self) -> BoxAcceptFuture<'_>;
 }
 
 impl AcceptListener for TcpListener {
@@ -453,16 +454,23 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http, role };
                             let activity = Arc::new(ConnActivity::default());
                             let stream = IdleIo::new(stream, Arc::clone(&activity), state.header_idle_timeout());
-                            let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
-                                req.extensions_mut().insert(conn_info);
-                                let in_flight = activity.begin();
-                                let fut = handle_s3_request(Arc::clone(&state_clone), req);
-                                async move {
-                                    let resp = fut.await?;
-                                    Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
-                                }
-                            });
+                            // The service is made once the connection's client certificate, if
+                            // any, is known (#360): a verified one rides on every request.
+                            let make_service = move |client_cert: Option<crate::tls::ClientCert>| {
+                                service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                    req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
+                                    req.extensions_mut().insert(conn_info);
+                                    if let Some(cc) = &client_cert {
+                                        req.extensions_mut().insert(cc.clone());
+                                    }
+                                    let in_flight = activity.begin();
+                                    let fut = handle_s3_request(Arc::clone(&state_clone), req);
+                                    async move {
+                                        let resp = fut.await?;
+                                        Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
+                                    }
+                                })
+                            };
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
                             let acceptor = acceptor.clone();
@@ -474,10 +482,13 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                         // TLS port) closes just that connection.
                                         let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
                                         let Ok(Ok(tls_stream)) = handshake.await else { return };
+                                        let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
+                                        let service = make_service(client_cert);
                                         let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }
                                     None => {
+                                        let service = make_service(None);
                                         let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }
@@ -539,7 +550,7 @@ mod tests {
         let (stream, _) = accept_res.unwrap();
         let _client = client_res.unwrap();
         let _ = stream.set_nodelay(true);
-        assert_eq!(stream.nodelay().unwrap(), true);
+        assert!(stream.nodelay().unwrap());
     }
 
     #[test]

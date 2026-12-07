@@ -180,7 +180,7 @@ fn xml_entities_and_general_refs_round_trip_across_all_parsers() {
 
     // 6. object_lock
     let lh_xml = "<LegalHold><Status>&#x4F;&#78;</Status></LegalHold>";
-    assert_eq!(s3_server::object_lock::parse_legal_hold(lh_xml).expect("char refs ON"), true);
+    assert!(s3_server::object_lock::parse_legal_hold(lh_xml).expect("char refs ON"));
     assert!(s3_server::object_lock::parse_legal_hold("<LegalHold><Status>&nope;</Status></LegalHold>").is_err());
 
     // 7. sse

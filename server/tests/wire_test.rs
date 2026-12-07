@@ -22,20 +22,20 @@ async fn test_bucket_lifecycle_and_batch_delete() {
     let client = reqwest::Client::new();
 
     // 1. HeadBucket on non-existent -> 404
-    let res = client.head(&format!("{}/mybucket", base_url)).send().await.unwrap();
+    let res = client.head(format!("{}/mybucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
     // 2. CreateBucket -> 200 OK
-    let res = client.put(&format!("{}/mybucket", base_url)).send().await.unwrap();
+    let res = client.put(format!("{}/mybucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     // 3. HeadBucket on created -> 200 OK
-    let res = client.head(&format!("{}/mybucket", base_url)).send().await.unwrap();
+    let res = client.head(format!("{}/mybucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     // 4. PutObject -> 200 OK
     let res = client
-        .put(&format!("{}/mybucket/data.bin", base_url))
+        .put(format!("{}/mybucket/data.bin", base_url))
         .body(vec![1u8, 2, 3, 4, 5])
         .send()
         .await
@@ -44,7 +44,7 @@ async fn test_bucket_lifecycle_and_batch_delete() {
     assert!(res.headers().contains_key(ETAG));
 
     // 5. DeleteBucket while non-empty -> 409 Conflict
-    let res = client.delete(&format!("{}/mybucket", base_url)).send().await.unwrap();
+    let res = client.delete(format!("{}/mybucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::CONFLICT);
     let body = res.text().await.unwrap();
     assert!(body.contains("BucketNotEmpty"));
@@ -55,7 +55,7 @@ async fn test_bucket_lifecycle_and_batch_delete() {
           <Object><Key>data.bin</Key></Object>\n\
         </Delete>";
     let res = client
-        .post(&format!("{}/mybucket?delete", base_url))
+        .post(format!("{}/mybucket?delete", base_url))
         .header(CONTENT_TYPE, "application/xml")
         .body(delete_xml)
         .send()
@@ -66,11 +66,11 @@ async fn test_bucket_lifecycle_and_batch_delete() {
     assert!(resp_xml.contains("<Key>data.bin</Key>"));
 
     // 7. DeleteBucket on empty -> 204 No Content
-    let res = client.delete(&format!("{}/mybucket", base_url)).send().await.unwrap();
+    let res = client.delete(format!("{}/mybucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
     // 8. HeadBucket on deleted -> 404
-    let res = client.head(&format!("{}/mybucket", base_url)).send().await.unwrap();
+    let res = client.head(format!("{}/mybucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
@@ -80,7 +80,7 @@ async fn test_virtual_host_vs_path_style_routing() {
     let client = reqwest::Client::new();
 
     // Create bucket via path style
-    let res = client.put(&format!("{}/vh-bucket", base_url)).send().await.unwrap();
+    let res = client.put(format!("{}/vh-bucket", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     // PutObject via virtual hosted style: Host: vh-bucket.localhost:PORT
@@ -88,7 +88,7 @@ async fn test_virtual_host_vs_path_style_routing() {
     let vhost_header = format!("vh-bucket.localhost:{}", port);
 
     let res = client
-        .put(&format!("{}/config.json", base_url))
+        .put(format!("{}/config.json", base_url))
         .header(HOST, &vhost_header)
         .body("{\"status\":\"ok\"}")
         .send()
@@ -97,14 +97,14 @@ async fn test_virtual_host_vs_path_style_routing() {
     assert_eq!(res.status(), StatusCode::OK);
 
     // Read via path style: /{bucket}/{key}
-    let res = client.get(&format!("{}/vh-bucket/config.json", base_url)).send().await.unwrap();
+    let res = client.get(format!("{}/vh-bucket/config.json", base_url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let text = res.text().await.unwrap();
     assert_eq!(text, "{\"status\":\"ok\"}");
 
     // Read via virtual hosted style: Host: vh-bucket.s3.localhost:PORT, URI: /config.json
     let res = client
-        .get(&format!("{}/config.json", base_url))
+        .get(format!("{}/config.json", base_url))
         .header(HOST, format!("vh-bucket.s3.localhost:{}", port))
         .send()
         .await
@@ -120,11 +120,11 @@ async fn test_rfc9110_range_requests_and_clamping() {
     let client = reqwest::Client::new();
 
     // Create bucket and put 11-byte object: "0123456789A"
-    client.put(&format!("{}/range-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/range-bucket", base_url)).send().await.unwrap();
 
     let payload = b"0123456789A";
     let res = client
-        .put(&format!("{}/range-bucket/sample.txt", base_url))
+        .put(format!("{}/range-bucket/sample.txt", base_url))
         .body(payload.to_vec())
         .send()
         .await
@@ -133,7 +133,7 @@ async fn test_rfc9110_range_requests_and_clamping() {
 
     // 1. Explicit range: bytes=0-4 -> "01234" (5 bytes)
     let res = client
-        .get(&format!("{}/range-bucket/sample.txt", base_url))
+        .get(format!("{}/range-bucket/sample.txt", base_url))
         .header(RANGE, "bytes=0-4")
         .send()
         .await
@@ -143,7 +143,7 @@ async fn test_rfc9110_range_requests_and_clamping() {
 
     // 2. Offset range: bytes=5- -> "56789A" (6 bytes)
     let res = client
-        .get(&format!("{}/range-bucket/sample.txt", base_url))
+        .get(format!("{}/range-bucket/sample.txt", base_url))
         .header(RANGE, "bytes=5-")
         .send()
         .await
@@ -153,7 +153,7 @@ async fn test_rfc9110_range_requests_and_clamping() {
 
     // 3. Suffix range: bytes=-4 -> "789A" (4 bytes)
     let res = client
-        .get(&format!("{}/range-bucket/sample.txt", base_url))
+        .get(format!("{}/range-bucket/sample.txt", base_url))
         .header(RANGE, "bytes=-4")
         .send()
         .await
@@ -163,7 +163,7 @@ async fn test_rfc9110_range_requests_and_clamping() {
 
     // 4. Clamped range: bytes=0-999999 -> clamped to size - 1 (10) -> full 11 bytes
     let res = client
-        .get(&format!("{}/range-bucket/sample.txt", base_url))
+        .get(format!("{}/range-bucket/sample.txt", base_url))
         .header(RANGE, "bytes=0-999999")
         .send()
         .await
@@ -174,7 +174,7 @@ async fn test_rfc9110_range_requests_and_clamping() {
 
     // 5. Out of bounds range: bytes=100-200 on 11-byte object -> 416 Range Not Satisfiable
     let res = client
-        .get(&format!("{}/range-bucket/sample.txt", base_url))
+        .get(format!("{}/range-bucket/sample.txt", base_url))
         .header(RANGE, "bytes=100-200")
         .send()
         .await

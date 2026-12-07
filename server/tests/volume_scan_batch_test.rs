@@ -64,6 +64,7 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 131 + seed * 17 + 29) % 251) as u8).collect()
 }
 
+#[allow(clippy::too_many_arguments)] // Test helper recording expected needle metadata
 fn record_write(
     expected: &mut Vec<ExpectedNeedle>,
     bucket_id: u16,
@@ -242,7 +243,7 @@ fn simfs_scan_and_reopen_clamps_near_eof_and_torn_tail() {
         let after = fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed));
         let dat = after.open(&dir.join("volume_0001.dat"), FileKind::Data, false).unwrap();
         let raw_len = dat.len().unwrap();
-        if raw_len % SECTOR_SIZE as u64 != 0 {
+        if !raw_len.is_multiple_of(SECTOR_SIZE as u64) {
             saw_torn_tail = true;
         }
         let reopened = VolumeManager::open_with(&after, dir, 1, false, Arc::clone(&clock) as _).unwrap();

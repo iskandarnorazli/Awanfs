@@ -59,14 +59,14 @@ jobs:
       MINIO_RELEASE: RELEASE.2025-09-07T16-13-09Z
       MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
     steps:
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: tools
         with:
           path: |
             .tmp/minio
             .tmp/warp
           key: selfhosted-tools-Windows-${{ env.MINIO_RELEASE }}-mc-${{ env.MC_RELEASE }}-warp-v1
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.tools.outputs.cache-hit != 'true'
         with:
           go-version: stable
@@ -85,12 +85,12 @@ jobs:
       - name: Tool versions
         shell: bash
         run: .tmp/minio/minio.exe --version | head -1 && .tmp/minio/mc.exe --version | head -1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: minio-windows
           path: .tmp/minio
           retention-days: 3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: warp-windows
           path: .tmp/warp
@@ -101,12 +101,12 @@ jobs:
     runs-on: [ self-hosted, bench ]
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: minio-windows
           path: .tmp/minio
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: warp-windows
           path: .tmp/warp
@@ -211,7 +211,7 @@ jobs:
                      "from other machines and are not this run's output.")
               print(msg)
               open(out, "a", encoding="utf-8").write(msg + "\n")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: bench-selfhosted

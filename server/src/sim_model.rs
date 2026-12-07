@@ -450,7 +450,8 @@ mod tests {
                     .iter()
                     .rposition(|(op, outcome)| matches!(op, SimOperation::Sync) && *outcome == Outcome::Ok);
 
-                let mut by_key: BTreeMap<u8, Vec<(Option<(u32, u64)>, bool)>> = BTreeMap::new();
+                type KeyVersionTrace = Vec<(Option<(u32, u64)>, bool)>;
+                let mut by_key: BTreeMap<u8, KeyVersionTrace> = BTreeMap::new();
                 for (idx, (op, outcome)) in seq.iter().enumerate() {
                     let forced = *outcome == Outcome::Ok && last_sync_ok.is_some_and(|s| idx < s);
                     match *op {

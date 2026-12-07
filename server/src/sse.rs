@@ -78,7 +78,7 @@ pub(crate) fn zeroize(buf: &mut [u8]) {
 
 /// Overwrites a secret string's bytes with zeros (#501). Zeros are valid UTF-8, so the string
 /// stays valid until it is dropped.
-pub(crate) fn zeroize_string(s: &mut String) {
+pub(crate) fn zeroize_string(s: &mut str) {
     // SAFETY: only zero bytes are written, which keeps the contents valid UTF-8.
     zeroize(unsafe { s.as_bytes_mut() });
 }
@@ -282,6 +282,8 @@ impl fmt::Debug for SseMasterKey {
     }
 }
 
+pub type WrappedDekParts = ([u8; SSE_S3_KEY_FP_LEN], [u8; 12], [u8; SSE_S3_WRAPPED_LEN]);
+
 impl SseMasterKey {
     pub fn from_raw(raw: [u8; 32]) -> Self {
         Self {
@@ -443,7 +445,7 @@ impl SseMasterKey {
     pub fn wrap_dek_v2(
         &self,
         dek: &SseDek,
-    ) -> Result<([u8; SSE_S3_KEY_FP_LEN], [u8; 12], [u8; SSE_S3_WRAPPED_LEN]), SseError> {
+    ) -> Result<WrappedDekParts, SseError> {
         let wrap_nonce = random_bytes::<12>()?;
         let (fp, wrapped) = self.wrap_dek_v2_with_nonce(dek, wrap_nonce)?;
         Ok((fp, wrap_nonce, wrapped))
@@ -1684,7 +1686,7 @@ impl Awe1ChunkTransform {
 
 impl ChunkTransform for Awe1ChunkTransform {
     fn transform(&self, logical_offset: u64, chunk: Bytes) -> Result<Bytes, String> {
-        if logical_offset % (AWE1_CHUNK_STORED as u64) != 0 {
+        if !logical_offset.is_multiple_of(AWE1_CHUNK_STORED as u64) {
             return Err("unaligned encrypted chunk offset".to_string());
         }
         let delta_chunks = (logical_offset / (AWE1_CHUNK_STORED as u64)) as u32;
@@ -2083,7 +2085,7 @@ pub fn parse_bucket_encryption_xml(xml: &str) -> Result<BucketEncryptionConfig, 
                 }
             }
             Ok(Event::Text(t)) => {
-                text_buf.push_str(&t.as_ref());
+                text_buf.push_str(t.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e)

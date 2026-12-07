@@ -27,11 +27,11 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
     let client = reqwest::Client::new();
 
     // 1. Create bucket
-    client.put(&format!("{}/mp-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/mp-bucket", base_url)).send().await.unwrap();
 
     // 2. Initiate Multipart Upload: POST /{bucket}/{key}?uploads
     let res = client
-        .post(&format!("{}/mp-bucket/large-file.bin?uploads", base_url))
+        .post(format!("{}/mp-bucket/large-file.bin?uploads", base_url))
         .send()
         .await
         .unwrap();
@@ -53,7 +53,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
 
     // Upload Part 3
     let res3 = client
-        .put(&format!("{}/mp-bucket/large-file.bin?partNumber=3&uploadId={}", base_url, upload_id))
+        .put(format!("{}/mp-bucket/large-file.bin?partNumber=3&uploadId={}", base_url, upload_id))
         .body(p3_data.to_vec())
         .send()
         .await
@@ -63,7 +63,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
 
     // Upload Part 1
     let res1 = client
-        .put(&format!("{}/mp-bucket/large-file.bin?partNumber=1&uploadId={}", base_url, upload_id))
+        .put(format!("{}/mp-bucket/large-file.bin?partNumber=1&uploadId={}", base_url, upload_id))
         .body(p1_data.to_vec())
         .send()
         .await
@@ -73,7 +73,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
 
     // Upload Part 2 (first time)
     client
-        .put(&format!("{}/mp-bucket/large-file.bin?partNumber=2&uploadId={}", base_url, upload_id))
+        .put(format!("{}/mp-bucket/large-file.bin?partNumber=2&uploadId={}", base_url, upload_id))
         .body(p2_temp.to_vec())
         .send()
         .await
@@ -81,7 +81,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
 
     // Overwrite Part 2 (atomic replacement)
     let res2 = client
-        .put(&format!("{}/mp-bucket/large-file.bin?partNumber=2&uploadId={}", base_url, upload_id))
+        .put(format!("{}/mp-bucket/large-file.bin?partNumber=2&uploadId={}", base_url, upload_id))
         .body(p2_final.to_vec())
         .send()
         .await
@@ -91,7 +91,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
 
     // 4. ListParts: verify all 3 parts present
     let res_lp = client
-        .get(&format!("{}/mp-bucket/large-file.bin?uploadId={}", base_url, upload_id))
+        .get(format!("{}/mp-bucket/large-file.bin?uploadId={}", base_url, upload_id))
         .send()
         .await
         .unwrap();
@@ -112,7 +112,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
     );
 
     let res_cmp = client
-        .post(&format!("{}/mp-bucket/large-file.bin?uploadId={}", base_url, upload_id))
+        .post(format!("{}/mp-bucket/large-file.bin?uploadId={}", base_url, upload_id))
         .header(CONTENT_TYPE, "application/xml")
         .body(complete_xml)
         .send()
@@ -128,7 +128,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
     expected_payload.extend_from_slice(p2_final);
     expected_payload.extend_from_slice(p3_data);
 
-    let res_get = client.get(&format!("{}/mp-bucket/large-file.bin", base_url)).send().await.unwrap();
+    let res_get = client.get(format!("{}/mp-bucket/large-file.bin", base_url)).send().await.unwrap();
     assert_eq!(res_get.status(), StatusCode::OK);
     let body_bytes = res_get.bytes().await.unwrap();
     assert_eq!(body_bytes.as_ref(), expected_payload.as_slice());
@@ -137,7 +137,7 @@ async fn test_multipart_lifecycle_out_of_order_and_composite_etag() {
     let p1_len = p1_data.len();
     let range_header = format!("bytes={}-{}", p1_len - 5, p1_len + 5);
     let res_range = client
-        .get(&format!("{}/mp-bucket/large-file.bin", base_url))
+        .get(format!("{}/mp-bucket/large-file.bin", base_url))
         .header(RANGE, range_header)
         .send()
         .await
@@ -153,17 +153,17 @@ async fn test_multipart_negative_controls_and_abort() {
     let (base_url, _handle) = spawn_test_server(true).await; // Enforce >= 5 MiB size validation
     let client = reqwest::Client::new();
 
-    client.put(&format!("{}/abort-bucket", base_url)).send().await.unwrap();
+    client.put(format!("{}/abort-bucket", base_url)).send().await.unwrap();
 
     // Initiate upload
-    let res = client.post(&format!("{}/abort-bucket/test.bin?uploads", base_url)).send().await.unwrap();
+    let res = client.post(format!("{}/abort-bucket/test.bin?uploads", base_url)).send().await.unwrap();
     let upload_id = res.text().await.unwrap()
         .split("<UploadId>").nth(1).unwrap()
         .split("</UploadId>").next().unwrap().to_string();
 
     // Upload small 100-byte parts
     let res1 = client
-        .put(&format!("{}/abort-bucket/test.bin?partNumber=1&uploadId={}", base_url, upload_id))
+        .put(format!("{}/abort-bucket/test.bin?partNumber=1&uploadId={}", base_url, upload_id))
         .body(vec![1u8; 100])
         .send()
         .await
@@ -171,7 +171,7 @@ async fn test_multipart_negative_controls_and_abort() {
     let etag1 = res1.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
 
     let res2 = client
-        .put(&format!("{}/abort-bucket/test.bin?partNumber=2&uploadId={}", base_url, upload_id))
+        .put(format!("{}/abort-bucket/test.bin?partNumber=2&uploadId={}", base_url, upload_id))
         .body(vec![2u8; 100])
         .send()
         .await
@@ -187,7 +187,7 @@ async fn test_multipart_negative_controls_and_abort() {
         etag1, etag2
     );
     let res_small = client
-        .post(&format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
+        .post(format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
         .header(CONTENT_TYPE, "application/xml")
         .body(cmp_xml)
         .send()
@@ -205,7 +205,7 @@ async fn test_multipart_negative_controls_and_abort() {
         etag2, etag1
     );
     let res_order = client
-        .post(&format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
+        .post(format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
         .header(CONTENT_TYPE, "application/xml")
         .body(out_of_order_xml)
         .send()
@@ -216,7 +216,7 @@ async fn test_multipart_negative_controls_and_abort() {
 
     // Abort Multipart Upload
     let res_ab = client
-        .delete(&format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
+        .delete(format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
         .send()
         .await
         .unwrap();
@@ -224,7 +224,7 @@ async fn test_multipart_negative_controls_and_abort() {
 
     // ListParts after abort returns 404 NoSuchUpload
     let res_after = client
-        .get(&format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
+        .get(format!("{}/abort-bucket/test.bin?uploadId={}", base_url, upload_id))
         .send()
         .await
         .unwrap();

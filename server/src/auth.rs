@@ -196,7 +196,7 @@ fn update_trimmed_header_bytes(hasher: &mut Sha256, raw: &[u8], how: HeaderText)
         } else {
             prev_space = false;
             if b < 0x80 {
-                hasher.update(&[b]);
+                hasher.update([b]);
             } else {
                 let s = (b as char).encode_utf8(&mut tmp);
                 hasher.update(s.as_bytes());

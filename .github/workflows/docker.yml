@@ -1,7 +1,8 @@
 name: Docker image
 
-# Builds the image, smoke-tests it (health, PUT and GET with the aws CLI's signing keys and
-# with --allow-anonymous off, a clean stop), and on a v* tag pushes it to ghcr.io (#49).
+# Builds the multi-arch container image on native amd64 and arm64 runners, smoke-tests each
+# platform with #630's hardened runtime flags, and on a v* tag pushes each architecture by
+# digest and creates a multi-arch manifest list on ghcr.io (#49, #630, #654).
 # Also checks the systemd unit with systemd-analyze verify.
 
 on:
@@ -21,21 +22,73 @@ permissions:
 
 jobs:
   image:
-    runs-on: ubuntu-latest
+    name: Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    arch: amd64, platform: linux/amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64, platform: linux/arm64 }
     steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        run: docker build --build-arg AWANFS_GIT_COMMIT=${{ github.sha }} -t awanfs:test .
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (${{ matrix.platform }})
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "${{ matrix.platform }}" --build-arg AWANFS_GIT_COMMIT="${{ github.sha }}" --load -t awanfs:test .
+      - name: Architecture
+        run: |
+          set -euo pipefail
+          arch=$(docker inspect -f '{{.Architecture}}' awanfs:test)
+          echo "docker Architecture=$arch"
+          [ "$arch" = "${{ matrix.arch }}" ]
       - name: Version
         run: |
           set -euo pipefail
           docker run --rm --entrypoint /usr/local/bin/awanfs awanfs:test --version | tee /tmp/version.txt
           grep -q "^awanfs .* (${GITHUB_SHA:0:12}, format " /tmp/version.txt
+      - name: No shell or package manager
+        run: |
+          set -euo pipefail
+          if docker run --rm --entrypoint /bin/sh awanfs:test -c true; then
+            echo "ERROR: /bin/sh executed in container image" >&2
+            exit 1
+          fi
+          cid=$(docker create awanfs:test)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          found=$(docker export "$cid" | tar -t | grep -E '^(\./)?(bin|usr/bin)/(sh|bash|dash|apt|apt-get)$' || true)
+          if [ -n "$found" ]; then
+            echo "ERROR: unexpected shell or package manager entries:" >&2
+            echo "$found" >&2
+            exit 1
+          fi
+      - name: Non-root user
+        run: |
+          set -euo pipefail
+          user=$(docker inspect -f '{{.Config.User}}' awanfs:test)
+          echo "Config.User=$user"
+          [ "$user" = "10001:10001" ]
+      - name: Ensure aws CLI
+        run: |
+          set -euo pipefail
+          if command -v aws >/dev/null 2>&1; then
+            aws --version
+            exit 0
+          fi
+          command -v unzip >/dev/null 2>&1 || (sudo apt-get update -q && sudo apt-get install -y -q unzip)
+          arch=$(uname -m)
+          curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip" -o /tmp/awscliv2.zip
+          unzip -q /tmp/awscliv2.zip -d /tmp/awscli
+          sudo /tmp/awscli/aws/install
+          rm -rf /tmp/awscliv2.zip /tmp/awscli
+          aws --version
       - name: Smoke test
         run: |
           set -euo pipefail
-          docker run -d --name awanfs -p 9000:9000 -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:test
+          trap 'docker rm -f awanfs >/dev/null 2>&1 || true' EXIT
+          docker run -d --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 --name awanfs -p 9000:9000 -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:test
           for i in $(seq 1 50); do curl -sf http://127.0.0.1:9000/_awanfs/health/ready && break; sleep 0.2; done
           curl -sf http://127.0.0.1:9000/_awanfs/health/ready
           code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT http://127.0.0.1:9000/unsigned); [ "$code" = 403 ]
@@ -50,17 +103,102 @@ jobs:
           aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket smoke-bkt --key k /tmp/out.txt
           cmp /tmp/in.txt /tmp/out.txt
           docker logs awanfs 2>&1 | tail -5
+          docker stop -t 30 awanfs
+          [ "$(docker inspect -f '{{.State.ExitCode}}' awanfs)" = 0 ]
+      - name: Upgrade from main's image
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          rm -rf /tmp/main
+          git worktree add --detach /tmp/main origin/main
+          docker rm -f awanfs-main awanfs-new >/dev/null 2>&1 || true
+          docker volume rm -f awanfs-upgrade-vol >/dev/null 2>&1 || true
+          cleanup() {
+            docker rm -f awanfs-main awanfs-new >/dev/null 2>&1 || true
+            docker volume rm -f awanfs-upgrade-vol >/dev/null 2>&1 || true
+            git worktree remove --force /tmp/main >/dev/null 2>&1 || rm -rf /tmp/main
+          }
+          trap cleanup EXIT
+          docker buildx build --platform "${{ matrix.platform }}" --load -t awanfs:main /tmp/main
+          docker volume create awanfs-upgrade-vol
+          docker run -d --name awanfs-main -p 9001:9000 -v awanfs-upgrade-vol:/data -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:main
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:9001/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:9001/_awanfs/health/ready
+          export AWS_ACCESS_KEY_ID=smokekey AWS_SECRET_ACCESS_KEY=smokesecret AWS_DEFAULT_REGION=us-east-1
+          aws --endpoint-url http://127.0.0.1:9001 s3api create-bucket --bucket upgrade-bkt
+          echo "upgrade payload from main" > /tmp/upgrade-in.txt
+          aws --endpoint-url http://127.0.0.1:9001 s3api put-object --bucket upgrade-bkt --key obj --body /tmp/upgrade-in.txt
+          docker stop -t 30 awanfs-main
+          [ "$(docker inspect -f '{{.State.ExitCode}}' awanfs-main)" = 0 ]
+          docker rm awanfs-main
+          docker run -d --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 --name awanfs-new -p 9001:9000 -v awanfs-upgrade-vol:/data -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:test
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:9001/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:9001/_awanfs/health/ready
+          aws --endpoint-url http://127.0.0.1:9001 s3api get-object --bucket upgrade-bkt --key obj /tmp/upgrade-out.txt
+          cmp /tmp/upgrade-in.txt /tmp/upgrade-out.txt
+          docker stop -t 30 awanfs-new
+          [ "$(docker inspect -f '{{.State.ExitCode}}' awanfs-new)" = 0 ]
       - name: systemd unit
         run: systemd-analyze verify --man=no deploy/systemd/awanfs.service 2>&1 | grep -v "Command /usr/local/bin/awanfs is not executable" | tee /tmp/verify.txt; ! grep -qiE "error|unknown" /tmp/verify.txt
-      - name: Push to ghcr.io
+      - name: Log in to ghcr.io
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push by digest to ghcr.io
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          set -euo pipefail
           image="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
-          docker tag awanfs:test "$image:${GITHUB_REF_NAME}"
-          docker tag awanfs:test "$image:latest"
-          docker push "$image:${GITHUB_REF_NAME}"
-          docker push "$image:latest"
+          mkdir -p digests
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --build-arg AWANFS_GIT_COMMIT="${{ github.sha }}" \
+            --output "type=image,name=${image},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file /tmp/meta.json \
+            .
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' /tmp/meta.json > "digests/${{ matrix.arch }}.digest"
+          cat "digests/${{ matrix.arch }}.digest"
+      - name: Upload image digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.digest
+
+  manifest:
+    name: Multi-arch manifest list
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Create and inspect manifest list
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create \
+            -t "${image}:${GITHUB_REF_NAME}" \
+            -t "${image}:latest" \
+            "${image}@$(cat digests/amd64.digest)" \
+            "${image}@$(cat digests/arm64.digest)"
+          docker buildx imagetools inspect "${image}:${GITHUB_REF_NAME}"
 
   compose:
     name: Compose stack (AwanFS, Prometheus, Grafana)
@@ -69,7 +207,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build the image
         run: docker build -t awanfs:compose .
       - name: Start the stack, PUT an object, check scraping and the dashboard (#656)
