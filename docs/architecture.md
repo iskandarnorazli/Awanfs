@@ -58,6 +58,45 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
       <a href="#b-32-gib-sparse-pre-allocation-durability-modes--crash-recovery">Durability Modes &rarr;</a>
     </div>
   </article>
+
+  <article class="awan-arch-card">
+    <div class="awan-arch-card-head">
+      <h3>5. Why AwanFS Differs from Other S3 Vendors</h3>
+      <p>File-per-object stores pay directory walks, sidecar metadata, and multiple <code>fsync()</code> calls per PUT; multi-daemon/KV stores add an extra lookup and RPC/IPC hop. AwanFS reserves offsets with atomic <code>fetch_add</code>, batches group-commit <code>fdatasync()</code> (<code>3.15x</code> vs MinIO on synced 64 KiB PUT in run <code>43400978818</code>; <code>262.3 MiB/s</code> at <code>c=64</code> 4c in run <code>47664674400</code>), and serves cold GETs in one <code>pread()</code>.</p>
+    </div>
+    <div class="awan-arch-frame">
+      <img src="assets/arch-vs-vendors.gif" alt="Animation comparing file-per-object, multi-daemon KV, and AwanFS WORM needle architectures for 64 KiB PUT and cold GET" width="854" height="480">
+    </div>
+    <div class="awan-arch-card-links">
+      <a href="#1-architectural-invariants">Architectural Invariants &rarr;</a>
+      <a href="#3-on-disk-storage-layout-worm-needle-volumes--crash-recovery">WORM Needle Volumes &rarr;</a>
+    </div>
+  </article>
+
+  <article class="awan-arch-card">
+    <div class="awan-arch-card-head">
+      <h3>6. Single-Binary &amp; Container Footprint</h3>
+      <p>AwanFS ships as one static Rust binary (<code>12.4 MiB</code> Linux, <code>10.4 MiB</code> Windows) and a <code>13.4 MiB</code> distroless container image with zero GC runtime, zero embedded RocksDB/C++ database or web console bloat, and a 64-byte columnar <code>ObjectMeta</code> index.</p>
+    </div>
+    <div class="awan-arch-frame">
+      <img src="assets/arch-footprint-comparison.gif" alt="Animation comparing compiled binary and distroless container sizes across AwanFS, SeaweedFS, Garage, and RustFS" width="854" height="480">
+    </div>
+    <div class="awan-arch-card-links">
+      <a href="#2-memory-model--data-structures">64B Columnar SoA &rarr;</a>
+      <a href="#1-architectural-invariants">Single-Binary Invariants &rarr;</a>
+    </div>
+  </article>
 </div>
+
+### Compiled Binary &amp; Container Footprint (Measured)
+
+Measured in [measurements/2026-12-06-dx-first-object-quickstart.md](../measurements/2026-12-06-dx-first-object-quickstart.md) (DX run `47694190287`):
+
+| Store | Linux Release Binary | Windows Release Binary | Linux Container Image | Notes |
+|---|---|---|---|---|
+| **AwanFS** | **12.4 MiB** (13,047,608 B) | **10.4 MiB** (10,889,216 B) | **13.4 MiB** (14,068,643 B) | Single static Rust binary; `gcr.io/distroless/cc-debian12` image |
+| SeaweedFS (`4.54`) | 46.4 MiB (48,705,323 B) | 47.4 MiB (49,661,289 B) | 269.6 MiB (282,730,192 B) | `weed` multi-component Go binary + container |
+| Garage (`v2.5.0`) | 66.2 MiB (69,426,824 B) | not published | 26.4 MiB (27,669,457 B) | Upstream publishes Linux static binaries only; embeds LMDB/SQLite |
+| RustFS (`1.0.5`) | 116.8 MiB (122,476,523 B) | 111.8 MiB (117,223,006 B) | 128.6 MiB (134,848,685 B) | Includes embedded web console and multi-drive erasure runtime |
 
 {{#include ../ARCHITECTURE.md}}

@@ -1,4 +1,4 @@
-"""Tests for AwanFS Manim architecture walkthrough animations (#751).
+"""Tests for AwanFS Manim architecture walkthrough animations (#751, #754).
 
     python3 scripts/test_arch_scenes.py
 """
@@ -17,6 +17,8 @@ EXPECTED_GIFS = (
     "arch-columnar-index.gif",
     "arch-multipart-extents.gif",
     "arch-recovery-compaction.gif",
+    "arch-vs-vendors.gif",
+    "arch-footprint-comparison.gif",
 )
 
 MIN_BYTES = 10 * 1024 + 1  # > 10 KiB
@@ -129,6 +131,45 @@ class ArchScenesTest(unittest.TestCase):
             with self.subTest(gif=name):
                 pat = re.compile(rf"assets/{re.escape(name)}")
                 self.assertRegex(text, pat, f"docs/architecture.md must reference assets/{name}")
+
+    def test_architecture_doc_has_footprint_table_citing_run(self):
+        self.assertTrue(os.path.isfile(ARCH_DOC), f"missing {ARCH_DOC}")
+        with open(ARCH_DOC, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("47694190287", text, "docs/architecture.md must cite DX measurement run 47694190287")
+        self.assertIn(
+            "measurements/2026-12-06-dx-first-object-quickstart.md",
+            text,
+            "docs/architecture.md must cite measurements/2026-12-06-dx-first-object-quickstart.md",
+        )
+        for token in (
+            "AwanFS",
+            "SeaweedFS",
+            "Garage",
+            "RustFS",
+            "12.4 MiB",
+            "13,047,608",
+            "10.4 MiB",
+            "10,889,216",
+            "13.4 MiB",
+            "14,068,643",
+            "46.4 MiB",
+            "48,705,323",
+            "269.6 MiB",
+            "282,730,192",
+            "66.2 MiB",
+            "69,426,824",
+            "26.4 MiB",
+            "27,669,457",
+            "116.8 MiB",
+            "122,476,523",
+            "111.8 MiB",
+            "117,223,006",
+            "128.6 MiB",
+            "134,848,685",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text, f"footprint table must include {token}")
 
 
 if __name__ == "__main__":
