@@ -57,7 +57,7 @@ Measured on `runnervmu7lcj` (`Linux-7.0.0-1020-azure-aarch64-with-glibc2.39`, 4 
 
 Run the default AwanFS vs MinIO benchmark or AwanFS-only suite:
 
-```bash
+```bash norun: benchmark suite requires MinIO/warp and writes to measurements/
 python benchmarks/bench.py                 # AwanFS vs MinIO, report in measurements/
 python benchmarks/bench.py --awanfs-only   # no MinIO needed
 ```
@@ -66,6 +66,6 @@ See [`benchmarks/README.md`](../benchmarks/README.md) for what it measures and h
 
 [`benchmarks/run_warp_benchmark.py`](../benchmarks/run_warp_benchmark.py) drives `AwanFS`, MinIO, and RustFS comparisons (`--sizes`, `--concurrent`, `--duration`, `--runs`, `--rss-ceiling-mib`, `--output` are flags of that benchmark script, not `awanfs`):
 
-```bash
+```bash norun: benchmark suite requires MinIO, RustFS, warp, and multi-GiB write to measurements/
 python benchmarks/run_warp_benchmark.py --sizes 64KiB,1MiB,1GiB,10GiB --concurrent 64 --duration 3s --output measurements/s3_warp_minio_vs_awan.md
 ```

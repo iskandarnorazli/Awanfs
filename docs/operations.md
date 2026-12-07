@@ -4,7 +4,7 @@
 
 Build and run directly with Docker:
 
-```bash
+```bash norun: docker build and foreground container run (verified in docker.yml)
 docker build -t awanfs .
 docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 \
   -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
@@ -12,7 +12,7 @@ docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-li
 
 [`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, runs it on `gcr.io/distroless/cc-debian12` as `10001:10001` (no shell or package manager; all writes stay under `/data`), sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
 
-```yaml
+```yaml norun: Docker Compose configuration snippet
 services:
   awanfs:
     build: .
@@ -42,7 +42,7 @@ Pass `--build` on first run or pull a tagged image if published by [`.github/wor
 
 Install `awanfs` to `/usr/local/bin/awanfs`, copy [`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) to `/etc/systemd/system/awanfs.service`, and create `/etc/awanfs/awanfs.env` (`chmod 0600`) with:
 
-```ini
+```ini norun: systemd environment file snippet
 AWANFS_ACCESS_KEY=s3admin
 AWANFS_SECRET_KEY=s3secret
 # AWANFS_LISTEN=0.0.0.0
@@ -55,7 +55,7 @@ AWANFS_SECRET_KEY=s3secret
 
 From an elevated Administrator PowerShell or Command Prompt, register and manage AwanFS as a native Windows service:
 
-```powershell
+```powershell norun: requires elevated Administrator privileges and Windows SCM registration (verified in windows-service.yml)
 awanfs.exe service install --port 9000 --data-dir C:\ProgramData\awanfs\data --config C:\ProgramData\awanfs\awanfs.toml
 awanfs.exe service start
 awanfs.exe service status
@@ -73,7 +73,7 @@ On Linux and macOS, `awanfs service ...` prints `awanfs service is only supporte
 
 Standalone binaries installed via `install.sh`, `install.ps1`, or release tarballs can check for and install updates over HTTPS (`#714`):
 
-```bash
+```bash norun: requires published GitHub release and replaces running binary
 awanfs update --check
 awanfs update
 awanfs update --version v0.2.0
