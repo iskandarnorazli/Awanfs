@@ -1,4 +1,4 @@
-"""Tests for AwanFS Manim architecture walkthrough animations (#751, #754).
+"""Tests for AwanFS Manim architecture walkthrough animations (#751, #754, #758).
 
     python3 scripts/test_arch_scenes.py
 """
@@ -10,6 +10,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(ROOT, "docs", "assets")
 ARCH_DOC = os.path.join(ROOT, "docs", "architecture.md")
+THEME_CSS = os.path.join(ROOT, "docs", "theme", "custom.css")
 SCENE_SCRIPT = os.path.join(ROOT, "scripts", "manim", "arch_scenes.py")
 
 EXPECTED_GIFS = (
@@ -170,6 +171,31 @@ class ArchScenesTest(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, text, f"footprint table must include {token}")
+
+    def test_architecture_grid_is_single_column_full_width(self):
+        self.assertTrue(os.path.isfile(THEME_CSS), f"missing {THEME_CSS}")
+        with open(THEME_CSS, encoding="utf-8") as fh:
+            css = fh.read()
+        css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+
+        grid_blocks = re.findall(r"main\s+\.awan-arch-grid\s*\{([^}]*)\}", css_no_comments)
+        self.assertTrue(grid_blocks, "docs/theme/custom.css must define main .awan-arch-grid")
+        for block in grid_blocks:
+            self.assertNotIn(
+                "repeat(2",
+                block.lower(),
+                "main .awan-arch-grid must not use a 2-column repeat(2, ...) layout",
+            )
+        self.assertRegex(
+            grid_blocks[0],
+            r"grid-template-columns\s*:\s*(?:1fr|minmax\(\s*0\s*,\s*1fr\s*\))\s*;",
+            "main .awan-arch-grid must configure single-column grid-template-columns: 1fr",
+        )
+
+        img_blocks = re.findall(r"main\s+\.awan-arch-frame\s+img\s*\{([^}]*)\}", css_no_comments)
+        self.assertTrue(img_blocks, "docs/theme/custom.css must define main .awan-arch-frame img")
+        self.assertRegex(img_blocks[0], r"width\s*:\s*100%\s*;")
+        self.assertRegex(img_blocks[0], r"height\s*:\s*auto\s*;")
 
 
 if __name__ == "__main__":

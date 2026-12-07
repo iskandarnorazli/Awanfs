@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Changed
+- Switch the architecture Manim walkthrough card grid (`main .awan-arch-grid` in `docs/theme/custom.css`) from two columns to a single full-width column (`1fr`) so all six architecture GIFs in `docs/architecture.md` render large and readable (#758).
 - Scope Interactive Multi-Store Scaling Explorer slider and X-axis ticks to measured operations with nearest-tick snapping, show `<N>/<M> stores measured` coverage badges, replace stale `"not measured (pending #727)"` fallbacks with `"not measured in this slice"`, and merge supplementary `measurements/multistore-s3-*.json` files in `scripts/export_bench_data.py` (with `--check`) (#756).
 - Remove the `16-Core Laptop Benchmark` table from `docs/benchmarks.md` (and `16-core comparison` from `README.md`), and convert the Interactive Multi-Store Scaling Explorer's Object Size, Concurrency, and Server Cores controls to accessible stepped `<input type="range">` sliders with live value badges, clickable ticks, and high-contrast light/dark styling (`docs/assets/bench-charts.js`, `docs/assets/bench-charts.css`) (#750).
 - Cleaner `README.md` overview, single-node maturity summary linking S3/client compatibility and MinIO migration guides, live docs links, and updated repository About metadata (#729).
