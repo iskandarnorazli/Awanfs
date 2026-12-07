@@ -1,0 +1,527 @@
+/* Shared styles for AwanFS interactive benchmark charts (#728).
+ * Works inside both site/index.html (.dark) and mdBook (.light/.rust/.navy/.coal/.ayu).
+ */
+
+.awan-bench-explorer,
+.awan-bench-explorer * {
+  box-sizing: border-box;
+}
+
+.awan-bench-explorer button {
+  font-family: inherit;
+}
+
+.awan-bench-explorer {
+  margin-top: 28px;
+  border-radius: 20px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #0f172a;
+  padding: 24px;
+  box-shadow: var(--shadow, 0 10px 30px -14px rgba(15, 23, 42, 0.14));
+  max-width: 100%;
+  overflow: hidden;
+}
+
+html.dark .awan-bench-explorer,
+html.navy .awan-bench-explorer,
+html.coal .awan-bench-explorer,
+html.ayu .awan-bench-explorer {
+  background: #1b1c24;
+  border-color: #2e303b;
+  color: #f4f4f6;
+}
+
+.awan-bench-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+html.dark .awan-bench-header,
+html.navy .awan-bench-header,
+html.coal .awan-bench-header,
+html.ayu .awan-bench-header {
+  border-bottom-color: #2e303b;
+}
+
+.awan-bench-title {
+  font-size: 1.18rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #0f172a;
+  margin: 0 0 4px 0;
+}
+
+html.dark .awan-bench-title,
+html.navy .awan-bench-title,
+html.coal .awan-bench-title,
+html.ayu .awan-bench-title {
+  color: #f4f4f6;
+}
+
+.awan-bench-subtitle {
+  font-size: 0.86rem;
+  color: #334155;
+  margin: 0;
+}
+
+html.dark .awan-bench-subtitle,
+html.navy .awan-bench-subtitle,
+html.coal .awan-bench-subtitle,
+html.ayu .awan-bench-subtitle {
+  color: #cbd5e1;
+}
+
+.awan-bench-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.awan-ctrl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.awan-ctrl-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #334155;
+}
+
+html.dark .awan-ctrl-label,
+html.navy .awan-ctrl-label,
+html.coal .awan-ctrl-label,
+html.ayu .awan-ctrl-label {
+  color: #cbd5e1;
+}
+
+.awan-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.awan-pill {
+  appearance: none;
+  border: 1px solid #94a3b8;
+  background: #f8fafc;
+  color: #0f172a;
+  border-radius: 9999px;
+  padding: 5px 11px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.25;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.awan-pill:hover {
+  border-color: #0284c7;
+  background: #eff6ff;
+}
+
+.awan-pill.active {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+}
+
+html.dark .awan-pill,
+html.navy .awan-pill,
+html.coal .awan-pill,
+html.ayu .awan-pill {
+  background: #232634;
+  color: #e2e8f0;
+  border-color: #475569;
+}
+
+html.dark .awan-pill:hover,
+html.navy .awan-pill:hover,
+html.coal .awan-pill:hover,
+html.ayu .awan-pill:hover {
+  border-color: #38bdf8;
+  background: #2c3144;
+}
+
+html.dark .awan-pill.active,
+html.navy .awan-pill.active,
+html.coal .awan-pill.active,
+html.ayu .awan-pill.active {
+  background: #38bdf8;
+  color: #0f172a;
+  border-color: #38bdf8;
+}
+
+.awan-bench-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.awan-chart-panel,
+.awan-bars-panel {
+  border-radius: 16px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #0f172a;
+  padding: 16px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+html.dark .awan-chart-panel,
+html.dark .awan-bars-panel,
+html.navy .awan-chart-panel,
+html.navy .awan-bars-panel,
+html.coal .awan-chart-panel,
+html.coal .awan-bars-panel,
+html.ayu .awan-chart-panel,
+html.ayu .awan-bars-panel {
+  background: #16171e;
+  border-color: #2e303b;
+  color: #f4f4f6;
+}
+
+.awan-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.awan-panel-title {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+html.dark .awan-panel-title,
+html.navy .awan-panel-title,
+html.coal .awan-panel-title,
+html.ayu .awan-panel-title {
+  color: #f4f4f6;
+}
+
+.awan-panel-meta {
+  font-size: 0.78rem;
+  color: #334155;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html.dark .awan-panel-meta,
+html.navy .awan-panel-meta,
+html.coal .awan-panel-meta,
+html.ayu .awan-panel-meta {
+  color: #cbd5e1;
+}
+
+.awan-svg-wrap {
+  width: 100%;
+  overflow: hidden;
+}
+
+.awan-svg-wrap svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.awan-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.awan-legend-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.awan-legend-btn.off {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+html.dark .awan-legend-btn,
+html.navy .awan-legend-btn,
+html.coal .awan-legend-btn,
+html.ayu .awan-legend-btn {
+  background: #20222c;
+  border-color: #3f4354;
+  color: #f4f4f6;
+}
+
+.awan-swatch {
+  width: 12px;
+  height: 4px;
+  border-radius: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.awan-readout {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+html.dark .awan-readout,
+html.navy .awan-readout,
+html.coal .awan-readout,
+html.ayu .awan-readout {
+  background: #1e2029;
+  border-color: #334155;
+  color: #f4f4f6;
+}
+
+.awan-readout-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px 12px;
+  margin-top: 6px;
+}
+
+.awan-readout-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.76rem;
+  color: #0f172a;
+}
+
+html.dark .awan-readout-item,
+html.navy .awan-readout-item,
+html.coal .awan-readout-item,
+html.ayu .awan-readout-item {
+  color: #e2e8f0;
+}
+
+.awan-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.awan-store-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.awan-store-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 0.82rem;
+}
+
+.awan-store-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: #0f172a;
+  flex-shrink: 0;
+}
+
+html.dark .awan-store-name,
+html.navy .awan-store-name,
+html.coal .awan-store-name,
+html.ayu .awan-store-name {
+  color: #f4f4f6;
+}
+
+.awan-sync-tag {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  border: 1px solid;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.awan-sync-yes {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+.awan-sync-no {
+  background: #fff7ed;
+  color: #9a3412;
+  border-color: #fdba74;
+}
+
+html.dark .awan-sync-yes,
+html.navy .awan-sync-yes,
+html.coal .awan-sync-yes,
+html.ayu .awan-sync-yes {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+html.dark .awan-sync-no,
+html.navy .awan-sync-no,
+html.coal .awan-sync-no,
+html.ayu .awan-sync-no {
+  background: rgba(251, 146, 60, 0.16);
+  color: #fdba74;
+  border-color: rgba(251, 146, 60, 0.45);
+}
+
+.awan-store-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.3;
+  color: #0f172a;
+  white-space: normal;
+  text-align: right;
+  max-width: 100%;
+}
+
+html.dark .awan-store-val,
+html.navy .awan-store-val,
+html.coal .awan-store-val,
+html.ayu .awan-store-val {
+  color: #f4f4f6;
+}
+
+.awan-store-track {
+  width: 100%;
+  height: 16px;
+  border-radius: 9999px;
+  background: #e2e8f0;
+  border: 1px solid #cbd5e1;
+  overflow: hidden;
+}
+
+html.dark .awan-store-track,
+html.navy .awan-store-track,
+html.coal .awan-store-track,
+html.ayu .awan-store-track {
+  background: #232634;
+  border-color: #3f4354;
+}
+
+.awan-store-fill {
+  height: 100%;
+  border-radius: 9999px;
+  min-width: 6px;
+  transition: width 0.2s ease;
+}
+
+.awan-not-measured-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  background: #f1f5f9;
+  color: #1e293b;
+  border: 1px dashed #94a3b8;
+  max-width: 100%;
+}
+
+html.dark .awan-not-measured-pill,
+html.navy .awan-not-measured-pill,
+html.coal .awan-not-measured-pill,
+html.ayu .awan-not-measured-pill {
+  background: #222532;
+  color: #cbd5e1;
+  border-color: #64748b;
+}
+
+.awan-bench-provenance {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+  font-size: 0.78rem;
+  color: #334155;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+html.dark .awan-bench-provenance,
+html.navy .awan-bench-provenance,
+html.coal .awan-bench-provenance,
+html.ayu .awan-bench-provenance {
+  border-top-color: #2e303b;
+  color: #cbd5e1;
+}
+
+.awan-bench-provenance a {
+  color: #0369a1;
+  text-decoration: underline;
+  font-weight: 600;
+}
+
+html.dark .awan-bench-provenance a,
+html.navy .awan-bench-provenance a,
+html.coal .awan-bench-provenance a,
+html.ayu .awan-bench-provenance a {
+  color: #7dd3fc;
+}
+
+@media (max-width: 960px) {
+  .awan-bench-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .awan-bench-explorer {
+    padding: 14px;
+    border-radius: 16px;
+  }
+  .awan-chart-panel,
+  .awan-bars-panel {
+    padding: 12px;
+  }
+  .awan-pill {
+    padding: 4px 9px;
+    font-size: 0.76rem;
+  }
+  .awan-store-val {
+    text-align: left;
+  }
+}

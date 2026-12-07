@@ -6,6 +6,7 @@
   <title>AwanFS — Pure-Rust S3-Compatible Object Storage</title>
   <meta name="description" content="Single-node S3-compatible object storage daemon in Rust using 4096B WORM needle volumes, a 64B columnar SoA metadata index, and group-commit durability.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="assets/bench-charts.css">
   <script>
     (function () {
       try {
@@ -32,7 +33,9 @@
       --pill-bd: #bfdbfe;
       --pill-tx: #1d4ed8;
       --nav-bg: rgba(255, 255, 255, 0.80);
-      --bar-base: #e2e8f0;
+      --bar-base: #475569;
+      --bar-base-bd: #334155;
+      --bar-base-tx: #0f172a;
       --shadow: 0 12px 36px -14px rgba(15, 23, 42, 0.12);
     }
     html.dark {
@@ -51,7 +54,9 @@
       --pill-bd: rgba(125, 211, 252, 0.28);
       --pill-tx: #7dd3fc;
       --nav-bg: rgba(22, 22, 26, 0.80);
-      --bar-base: #2a2d38;
+      --bar-base: #94a3b8;
+      --bar-base-bd: #cbd5e1;
+      --bar-base-tx: #f4f4f6;
       --shadow: 0 18px 42px -18px rgba(0, 0, 0, 0.55);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -427,11 +432,12 @@
       height: 18px;
       border-radius: 9999px;
       background: var(--bar-base);
+      border: 1px solid var(--bar-base-bd);
     }
     .bar-base-val {
       font-size: 0.78rem;
-      font-weight: 600;
-      color: var(--text-3);
+      font-weight: 700;
+      color: var(--bar-base-tx);
       white-space: nowrap;
     }
     .bench-foot {
@@ -788,11 +794,13 @@
             </div>
 
             <div class="bench-foot">
-              <span>Sources: <code>measurements/ratio_2026-11-13.md</code> · <code>measurements/2026-11-27-edge-footprint.md</code></span>
+              <span>Sources: <code>measurements/ratio_2026-11-13.md</code> · <code>measurements/2026-11-27-edge-footprint.md</code> · <code>measurements/multistore-s3.json</code></span>
               <a href="docs/benchmarks.html" class="text-link">Full Benchmark Report →</a>
             </div>
           </div>
         </div>
+
+        <div data-awanfs-bench-explorer></div>
       </div>
     </section>
 
@@ -923,5 +931,7 @@ helm install awanfs deploy/helm/awanfs --set auth.existingSecret=awanfs-creds</c
       });
     })();
   </script>
+  <script src="assets/bench-data.js"></script>
+  <script src="assets/bench-charts.js"></script>
 </body>
 </html>

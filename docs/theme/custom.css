@@ -252,6 +252,11 @@ html.navy .status-out-of-scope, html.coal .status-out-of-scope, html.ayu .status
   background: rgba(148, 163, 184, 0.16); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.3);
 }
 
+/* Interactive benchmark explorer integration inside mdBook */
+main .awan-bench-explorer {
+  margin: 20px 0 28px;
+}
+
 /* Mobile header cleanup so title never truncates awkwardly */
 @media (max-width: 640px) {
   .menu-title { font-size: 1.05rem; }
