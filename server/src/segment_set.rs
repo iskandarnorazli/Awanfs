@@ -301,7 +301,9 @@ mod tests {
 
     /// Random segments over a small key space (so they overlap), and the model: the maps
     /// applied oldest to newest.
-    fn random(seed: u64, nsegs: usize, per: usize) -> (Vec<BTreeMap<Vec<u8>, Entry>>, BTreeMap<Vec<u8>, ObjectMeta>) {
+    type RandomSegments = (Vec<BTreeMap<Vec<u8>, Entry>>, BTreeMap<Vec<u8>, ObjectMeta>);
+
+    fn random(seed: u64, nsegs: usize, per: usize) -> RandomSegments {
         let mut rng = SimRng::new(seed);
         let mut maps = Vec::new();
         let mut model = BTreeMap::new();

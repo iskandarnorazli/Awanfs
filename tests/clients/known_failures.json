@@ -1,0 +1,9 @@
+{
+  "entries": [
+    {
+      "client": "s3cmd",
+      "task": "presigned_get",
+      "issue": "out of scope (PR #232: s3cmd 2.4.0 signurl only emits SigV2)"
+    }
+  ]
+}

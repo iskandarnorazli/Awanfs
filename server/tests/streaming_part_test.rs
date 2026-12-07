@@ -49,7 +49,7 @@ async fn a_large_part_is_written_in_pieces() {
     assert_eq!(c.post(format!("{}/sp-bkt/obj?uploadId={}", url, id)).body(xml).send().await.unwrap().status(), StatusCode::OK);
     let got = c.get(format!("{}/sp-bkt/obj", url)).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(got.len(), big.len() + small.len());
-    assert!(&got[..big.len()] == &big[..] && &got[big.len()..] == &small[..]);
+    assert!(got[..big.len()] == big[..] && got[big.len()..] == small[..]);
 }
 
 #[tokio::test]
@@ -76,7 +76,7 @@ async fn a_failed_reupload_of_a_part_keeps_the_earlier_part() {
     let xml = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>", etag);
     assert_eq!(c.post(format!("{}/sp-bkt/obj?uploadId={}", url, id)).body(xml).send().await.unwrap().status(), StatusCode::OK);
     let got = c.get(format!("{}/sp-bkt/obj", url)).send().await.unwrap().bytes().await.unwrap();
-    assert!(&got[..] == &first[..], "the object is the first, acknowledged upload of part 1");
+    assert!(got[..] == first[..], "the object is the first, acknowledged upload of part 1");
 }
 
 #[tokio::test]
@@ -140,6 +140,6 @@ async fn concurrent_streamed_parts_and_hash_mismatch_cleanup() {
     let got = c.get(format!("{}/sp-bkt/obj", url)).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(got.len(), 4 * part_len);
     for (i, (_, _, body)) in parts.iter().enumerate() {
-        assert!(&got[i * part_len..(i + 1) * part_len] == &body[..], "part {} mismatch", i + 1);
+        assert!(got[i * part_len..(i + 1) * part_len] == body[..], "part {} mismatch", i + 1);
     }
 }

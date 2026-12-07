@@ -1,0 +1,254 @@
+name: Ecosystem compatibility
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tests/ecosystem/**"
+      - "scripts/render_ecosystem_compat.py"
+      - "scripts/test_render_ecosystem_compat.py"
+      - ".github/workflows/ecosystem-compat.yml"
+      - "docs/ecosystem-compatibility.md"
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  RESTIC_VERSION: "0.17.3"
+  LITESTREAM_VERSION: "0.3.13"
+  S5CMD_VERSION: "2.3.0"
+
+jobs:
+  ecosystem-compat:
+    name: Ecosystem compatibility matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+
+      - name: Self-test render_ecosystem_compat.py
+        run: python3 scripts/test_render_ecosystem_compat.py
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            server
+            tests/ecosystem/object-store
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: eco-bin-cache
+        with:
+          path: .tmp/ecosystem-bin
+          key: eco-bin-${{ runner.os }}-${{ runner.arch }}-restic-${{ env.RESTIC_VERSION }}-litestream-${{ env.LITESTREAM_VERSION }}-s5cmd-${{ env.S5CMD_VERSION }}
+
+      - name: Install Python, CLI, and Rust ecosystem connectors
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/ecosystem-venv
+          /tmp/ecosystem-venv/bin/pip install --quiet --upgrade pip
+          /tmp/ecosystem-venv/bin/pip install --quiet \
+            duckdb polars pyarrow s3fs opendal boto3 Django django-storages
+          echo "/tmp/ecosystem-venv/bin" >> "$GITHUB_PATH"
+
+          mkdir -p .tmp/ecosystem-bin
+          if [ ! -x .tmp/ecosystem-bin/restic ]; then
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2" \
+              -o /tmp/restic.bz2
+            bunzip2 -c /tmp/restic.bz2 > .tmp/ecosystem-bin/restic
+            chmod +x .tmp/ecosystem-bin/restic
+          fi
+
+          if [ ! -x .tmp/ecosystem-bin/litestream ]; then
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://github.com/benbjohnson/litestream/releases/download/v${LITESTREAM_VERSION}/litestream-v${LITESTREAM_VERSION}-linux-amd64.tar.gz" \
+              -o /tmp/litestream.tar.gz
+            tar -xzf /tmp/litestream.tar.gz -C .tmp/ecosystem-bin litestream
+            chmod +x .tmp/ecosystem-bin/litestream
+          fi
+
+          if [ ! -x .tmp/ecosystem-bin/s5cmd ]; then
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://github.com/peak/s5cmd/releases/download/v${S5CMD_VERSION}/s5cmd_${S5CMD_VERSION}_Linux-64bit.tar.gz" \
+              -o /tmp/s5cmd.tar.gz
+            tar -xzf /tmp/s5cmd.tar.gz -C .tmp/ecosystem-bin s5cmd
+            chmod +x .tmp/ecosystem-bin/s5cmd
+          fi
+          echo "$GITHUB_WORKSPACE/.tmp/ecosystem-bin" >> "$GITHUB_PATH"
+
+          cargo build --locked --release --manifest-path tests/ecosystem/object-store/Cargo.toml
+
+      - name: Build AwanFS
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - name: Start AwanFS
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/awanfs-eco-data /tmp/awanfs-eco.log /tmp/awanfs-eco.pid
+          mkdir -p /tmp/awanfs-eco-data
+          AWANFS_ACCESS_KEY=compatkey \
+          AWANFS_SECRET_KEY=compatsecret \
+          AWANFS_LOG=off \
+            nohup ./server/target/release/awanfs \
+              --port 9000 \
+              --data-dir /tmp/awanfs-eco-data \
+              --auto-compaction off \
+              --region us-east-1 \
+              </dev/null >/tmp/awanfs-eco.log 2>&1 &
+          echo $! > /tmp/awanfs-eco.pid
+          for _ in $(seq 1 50); do
+            if curl -sf "http://127.0.0.1:9000/_awanfs/health/ready" >/dev/null; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "awanfs did not become ready" >&2
+          kill "$(cat /tmp/awanfs-eco.pid)" 2>/dev/null || true
+          wait "$(cat /tmp/awanfs-eco.pid)" 2>/dev/null || true
+          cat /tmp/awanfs-eco.log >&2 || true
+          exit 1
+
+      - name: Run all 9 ecosystem connector harnesses
+        id: run
+        run: |
+          /tmp/ecosystem-venv/bin/python tests/ecosystem/run_all.py \
+            --endpoint http://127.0.0.1:9000 \
+            --access-key compatkey \
+            --secret-key compatsecret \
+            --region us-east-1 \
+            --output /tmp/ecosystem-results.jsonl
+
+      - name: Stop AwanFS
+        if: always()
+        run: |
+          if [ -f /tmp/awanfs-eco.pid ]; then
+            PID=$(cat /tmp/awanfs-eco.pid)
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+          fi
+          tail -n 30 /tmp/awanfs-eco.log || true
+
+      - name: Render compatibility report
+        if: always()
+        run: |
+          if [ ! -s /tmp/ecosystem-results.jsonl ]; then
+            echo "No ecosystem results produced; skipping report render." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          KNOWN_ARG=""
+          if [ -f tests/ecosystem/known_failures.json ]; then
+            KNOWN_ARG="--known-failures tests/ecosystem/known_failures.json"
+          fi
+          python3 scripts/render_ecosystem_compat.py /tmp/ecosystem-results.jsonl \
+            --output /tmp/ecosystem-compatibility.md \
+            --run-id "$GITHUB_RUN_ID" \
+            $KNOWN_ARG
+          cat /tmp/ecosystem-compatibility.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ecosystem-compat-results
+          path: |
+            /tmp/ecosystem-results.jsonl
+            /tmp/ecosystem-compatibility.md
+            /tmp/awanfs-eco.log
+
+      - name: Verify no unrecorded failures
+        run: |
+          KNOWN_ARG=""
+          if [ -f tests/ecosystem/known_failures.json ]; then
+            KNOWN_ARG="--known-failures tests/ecosystem/known_failures.json"
+          fi
+          python3 scripts/render_ecosystem_compat.py /tmp/ecosystem-results.jsonl \
+            --output /tmp/ecosystem-compatibility.md \
+            --run-id "$GITHUB_RUN_ID" \
+            $KNOWN_ARG \
+            --check-failures
+
+      - name: Compare compatibility page
+        id: compat_diff
+        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: |
+          python3 scripts/render_ecosystem_compat.py --diff docs/ecosystem-compatibility.md /tmp/ecosystem-compatibility.md --github-output "$GITHUB_OUTPUT"
+
+      - name: Open or update ecosystem compatibility PR
+        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.compat_diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="bot/ecosystem-compat"
+          BASE="main"
+          if [ "$BRANCH" = "$BASE" ]; then
+            echo "Refusing to push to $BASE" >&2
+            exit 1
+          fi
+
+          git config user.name "Iskandar Norazli"
+          git config user.email "111472977+iskandarnorazli@users.noreply.github.com"
+
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --no-tags origin
+          fi
+          git fetch --no-tags origin "$BASE:refs/remotes/origin/$BASE"
+
+          if git show "origin/$BASE:docs/ecosystem-compatibility.md" > /tmp/main-ecosystem-compatibility.md 2>/dev/null; then
+            MAIN_DIFF="$(python3 scripts/render_ecosystem_compat.py --diff /tmp/main-ecosystem-compatibility.md /tmp/ecosystem-compatibility.md)"
+            if printf '%s\n' "$MAIN_DIFF" | grep -q '^changed=false$'; then
+              echo "docs/ecosystem-compatibility.md matches origin/$BASE; no PR needed."
+              exit 0
+            fi
+          fi
+
+          OPEN_PR="$(gh pr list --base "$BASE" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch --no-tags origin "$BRANCH:refs/remotes/origin/$BRANCH"
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+            if [ -n "$OPEN_PR" ]; then
+              BRANCH_DIFF="$(python3 scripts/render_ecosystem_compat.py --diff docs/ecosystem-compatibility.md /tmp/ecosystem-compatibility.md)"
+              if printf '%s\n' "$BRANCH_DIFF" | grep -q '^changed=false$'; then
+                echo "Open PR #$OPEN_PR on $BRANCH already matches; no new commit needed."
+                exit 0
+              fi
+            fi
+            git merge --no-edit -X theirs "origin/$BASE"
+          else
+            git checkout -B "$BRANCH" "origin/$BASE"
+          fi
+
+          cp /tmp/ecosystem-compatibility.md docs/ecosystem-compatibility.md
+
+          if ! git diff --quiet -- docs/ecosystem-compatibility.md; then
+            git add -- docs/ecosystem-compatibility.md
+            git commit -m "docs: refresh ecosystem compatibility matrix (run $GITHUB_RUN_ID)"
+          fi
+
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+          BODY=$(printf "Updates \`docs/ecosystem-compatibility.md\` from ecosystem compatibility run %s.\n" "$GITHUB_RUN_ID")
+
+          if [ -n "$OPEN_PR" ]; then
+            gh pr edit "$OPEN_PR" --body "$BODY"
+            echo "Updated PR #$OPEN_PR on $BRANCH (run $GITHUB_RUN_ID)."
+          else
+            gh pr create --base "$BASE" --head "$BRANCH" \
+              --title "docs: refresh ecosystem compatibility matrix (run $GITHUB_RUN_ID)" \
+              --body "$BODY"
+          fi
+
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run s3-tests.yml --ref "$BRANCH"
+          echo "Dispatched ci.yml and s3-tests.yml on $BRANCH for its required checks."

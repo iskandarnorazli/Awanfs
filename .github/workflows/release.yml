@@ -5,6 +5,11 @@ name: Release
 # workflow_dispatch: binaries as run artifacts. A pushed tag v*: also a GitHub release.
 
 on:
+  pull_request:
+    paths:
+      - "server/Cargo.toml"
+      - "server/build.rs"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
   push:
     tags: [ "v*" ]
@@ -15,6 +20,7 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -33,13 +39,13 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu,  bin: awanfs }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, bin: awanfs }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Add target
         run: rustup target add ${{ matrix.target }}
       - name: musl tools
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
           key: ${{ matrix.target }}
@@ -100,7 +106,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/awanfs-${{ matrix.target }}${{ endsWith(matrix.bin, '.exe') && '.exe' || '' }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: awanfs-${{ matrix.target }}
           path: out/*
@@ -110,12 +116,13 @@ jobs:
     # it builds with `cargo build --locked --offline --release --manifest-path server/Cargo.toml`.
     # Checked here by building it in a container with no network.
     name: Source tarball (vendored)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Make the tarball
         run: |
           set -euo pipefail
@@ -144,7 +151,7 @@ jobs:
             ./server/target/release/awanfs --version | tee /tmp/version.txt
             grep -q \"^awanfs .* (\$(cat COMMIT), format \" /tmp/version.txt
           "
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: awanfs-source
           path: out/*
@@ -153,6 +160,7 @@ jobs:
     # .deb and .rpm for amd64 and arm64 (#655), from the gnu binaries the build jobs made and
     # smoke-tested. nFPM config: packaging/nfpm.yaml; build: packaging/build.sh.
     name: Packages (.deb, .rpm)
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -200,6 +208,7 @@ jobs:
     # Each package installs in a clean container, serves a PUT and a GET as the awanfs user, and
     # keeps an edited config and its data when installed over itself (packaging/test_install.sh).
     name: Package install (${{ matrix.image }}, ${{ matrix.arch }})
+    if: github.event_name != 'pull_request'
     needs: packages
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -231,20 +240,75 @@ jobs:
           up=$(ls upgrade/${{ matrix.glob }})
           sh packaging/test_install.sh "${{ matrix.image }}" "$pkg" "$up"
 
+  crate-check:
+    name: Crate package & install check (#675)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+          key: crate-check
+      - name: Package list and build (.crate < 10 MiB)
+        run: |
+          set -euo pipefail
+          cargo package --locked --list --manifest-path server/Cargo.toml
+          cargo package --locked --manifest-path server/Cargo.toml
+          crate=$(ls server/target/package/awanfs-*.crate)
+          size=$(stat -c '%s' "$crate")
+          echo "crate=$crate size=${size} bytes"
+          [ "$size" -lt 10485760 ]
+      - name: Unpack, install, and run awanfs --version
+        run: |
+          set -euo pipefail
+          crate=$(ls server/target/package/awanfs-*.crate)
+          rm -rf /tmp/crate-unpack /tmp/crate-inst
+          mkdir -p /tmp/crate-unpack /tmp/crate-inst
+          tar -xzf "$crate" -C /tmp/crate-unpack
+          pkg_dir=$(find /tmp/crate-unpack -mindepth 1 -maxdepth 1 -type d)
+          AWANFS_GIT_COMMIT="${GITHUB_SHA:0:12}" cargo install --locked --path "$pkg_dir" --root /tmp/crate-inst
+          /tmp/crate-inst/bin/awanfs --version
+      - name: Publish dry-run
+        run: cargo publish --dry-run --locked --manifest-path server/Cargo.toml
+
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, source, packages, packages-test]
+    needs: [build, source, packages, packages-test, crate-check]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: The tag, server/Cargo.toml and the top CHANGELOG.md entry agree (#650)
         run: python3 scripts/check_release_version.py "$GITHUB_REF_NAME" --notes release-notes.md
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           body_path: release-notes.md
+
+  crates:
+    name: Publish to crates.io (#675)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, crate-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The tag, server/Cargo.toml and the top CHANGELOG.md entry agree (#650)
+        run: python3 scripts/check_release_version.py "$GITHUB_REF_NAME"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --manifest-path server/Cargo.toml

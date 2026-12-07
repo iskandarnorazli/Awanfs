@@ -1,0 +1,86 @@
+name: Store migrations verification
+
+on:
+  pull_request:
+    paths:
+      - "docs/migrate-from-s3-stores.md"
+      - "docs/SUMMARY.md"
+      - "scripts/verify_store_migrations.sh"
+      - "scripts/test_verify_store_migrations.py"
+      - ".github/workflows/store-migrations.yml"
+  push:
+    branches: [ "try/*" ]
+  schedule:
+    - cron: "15 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GARAGE_RELEASE: v2.5.0
+  SEAWEEDFS_RELEASE: "4.54"
+  RUSTFS_RELEASE: "1.0.5"
+  RCLONE_RELEASE: v1.69.1
+
+jobs:
+  verify-store-migrations:
+    name: Verify store migrations (Garage, SeaweedFS, RustFS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Build awanfs
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: store-mig-cache
+        with:
+          path: |
+            .tmp/garage
+            .tmp/seaweedfs
+            .tmp/rustfs
+            .tmp/rclone
+          key: store-mig-garage-${{ env.GARAGE_RELEASE }}-seaweedfs-${{ env.SEAWEEDFS_RELEASE }}-rustfs-${{ env.RUSTFS_RELEASE }}-rclone-${{ env.RCLONE_RELEASE }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Fetch pinned Garage, SeaweedFS, RustFS, and rclone
+        if: steps.store-mig-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 benchmarks/fetch_garage.py --tag "${GARAGE_RELEASE}"
+          python3 benchmarks/fetch_seaweedfs.py --tag "${SEAWEEDFS_RELEASE}"
+
+          mkdir -p .tmp/rustfs /tmp/rustfs-dl
+          rustfs_tag=""
+          for t in "${RUSTFS_RELEASE}" "v${RUSTFS_RELEASE}"; do
+            if gh release view "$t" -R rustfs/rustfs >/dev/null 2>&1; then rustfs_tag="$t"; break; fi
+          done
+          [ -n "$rustfs_tag" ] || { echo "RustFS release ${RUSTFS_RELEASE} not found" >&2; exit 1; }
+          asset=$(gh release view "$rustfs_tag" -R rustfs/rustfs --json assets --jq '.assets[].name' | grep -Ei 'linux.*(x86_64|amd64).*\.zip$' | grep -vi musl | head -1)
+          [ -z "$asset" ] && asset=$(gh release view "$rustfs_tag" -R rustfs/rustfs --json assets --jq '.assets[].name' | grep -Ei 'linux.*(x86_64|amd64).*\.zip$' | head -1)
+          [ -n "$asset" ] || { echo "No RustFS linux zip asset for ${rustfs_tag}" >&2; exit 1; }
+          gh release download "$rustfs_tag" -R rustfs/rustfs -p "$asset" -D /tmp/rustfs-dl
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall("/tmp/rustfs-dl/out")' "/tmp/rustfs-dl/$asset"
+          cp "$(find /tmp/rustfs-dl/out -type f -name rustfs | head -1)" .tmp/rustfs/rustfs
+          chmod +x .tmp/rustfs/rustfs
+
+          mkdir -p .tmp/rclone
+          curl -fsSL --retry 5 "https://github.com/rclone/rclone/releases/download/${RCLONE_RELEASE}/rclone-${RCLONE_RELEASE}-linux-amd64.zip" -o /tmp/rclone.zip
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall("/tmp/rclone-ext")' /tmp/rclone.zip
+          cp "$(find /tmp/rclone-ext -type f -name rclone | head -n 1)" .tmp/rclone/rclone
+          chmod +x .tmp/rclone/rclone
+
+      - name: Self-tests for store migration block extraction and coverage
+        run: python3 scripts/test_verify_store_migrations.py
+
+      - name: Run Garage, SeaweedFS, and RustFS to AwanFS migration verification
+        run: bash scripts/verify_store_migrations.sh

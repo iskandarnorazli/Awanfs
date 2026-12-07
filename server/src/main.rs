@@ -1,9 +1,16 @@
 //! awan-storage/server/src/main.rs
 //! S3 Storage Server binary entry point
 
+mod admin_cli;
+mod update;
+#[cfg(windows)]
+mod winservice;
+
 use s3_server::{AuthConfig, Durability, S3ServiceState};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// glibc raises its mmap threshold after a large block is freed, so later 1 MiB buffers come from
@@ -35,6 +42,19 @@ fn print_help() {
 awanfs — AwanFS S3-compatible object storage server
 
 Usage: awanfs [OPTIONS]
+       awanfs status [--url <URL>] [--json]
+       awanfs inspect-volume <DATA_DIR> [--json]
+       awanfs update [--check] [--version <vX.Y.Z>] [--force]
+       awanfs service <install|uninstall|start|stop|status> [OPTIONS]
+
+Subcommands:
+  status [--url <URL>] [--json]    Print a one-screen summary from /_awanfs/ endpoints (default URL: http://127.0.0.1:9000)
+  inspect-volume <DATA_DIR> [--json]
+                                   Inspect a stopped server's data directory strictly read-only
+  update [--check] [--version <vX.Y.Z>] [--force]
+                                   Self-update standalone binary from GitHub Releases (SHA-256 verified)
+  service <install|uninstall|start|stop|status> [OPTIONS]
+                                   Manage the Windows service (Windows only; install forwards server options)
 
 Options:
   -p, --port <PORT>                Listen port (default: 9000, or S3_PORT / AWAN_S3_PORT)
@@ -43,6 +63,10 @@ Options:
       --durability <MODE>          group (default), fast, or strict (or AWANFS_DURABILITY)
       --cert <PATH>                TLS certificate PEM path (or AWANFS_TLS_CERT)
       --key <PATH>                 TLS private key PEM path (or AWANFS_TLS_KEY)
+      --client-ca <PATH>           PEM CAs that sign client certificates; a verified certificate's URI SAN
+                                   authenticates as the user whose client_cert_uri matches (or AWANFS_CLIENT_CA)
+      --client-cert <MODE>         optional (default) or required: whether clients must present one
+                                   (or AWANFS_CLIENT_CERT; needs --client-ca)
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
       --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address;
                                    the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
@@ -61,6 +85,9 @@ Options:
       --body-idle-timeout <DUR>    Idle timeout between request body frames (default: 20s)
       --region <NAME>              Server region (default: us-east-1, or AWANFS_REGION)
       --allow-anonymous            Allow unsigned requests (or AWANFS_ALLOW_ANONYMOUS=1)
+      --sandbox                    Linux only: Landlock file rules (data dir read-write, config/cert/key
+                                   directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount,
+                                   namespaces); needs --data-dir; refused with --otlp-endpoint (or AWANFS_SANDBOX=1)
       --profile <NAME>             default, or production: refuse to start with anonymous access, no TLS,
                                    plain HTTP next to TLS, a published or short secret key, or
                                    --durability fast (or AWANFS_PROFILE)
@@ -81,38 +108,144 @@ Options:
     );
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // --version / -V (#649): before any other flag is read, and before anything is opened.
-    if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
-        println!("{}", s3_server::build_info::version_line());
-        return Ok(());
+pub(crate) enum ServeError {
+    Exit { code: i32, message: String },
+    Other(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl ServeError {
+    fn exit(code: i32, message: impl Into<String>) -> Self {
+        Self::Exit {
+            code,
+            message: message.into(),
+        }
     }
-    println!("{}", s3_server::build_info::version_line());
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for ServeError {
+    fn from(err: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<std::net::AddrParseError> for ServeError {
+    fn from(err: std::net::AddrParseError) -> Self {
+        Self::Other(Box::new(err))
+    }
+}
+
+impl From<std::io::Error> for ServeError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Other(Box::new(err))
+    }
+}
+
+pub(crate) type ReadyCallback = Box<dyn FnOnce(&str) + Send>;
+pub(crate) type LogCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) struct ServeOptions<'a> {
+    pub args: &'a [String],
+    pub allocator: &'static str,
+    pub workers: usize,
+    pub worker_source: &'static str,
+    pub shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+    pub on_ready: Option<ReadyCallback>,
+    pub on_log: Option<LogCallback>,
+}
+
+pub(crate) fn build_runtime_for_args(
+    argv: &[String],
+) -> Result<(&'static str, usize, &'static str, tokio::runtime::Runtime), ServeError> {
     let allocator = fix_mmap_threshold();
     // The runtime is built here, not by #[tokio::main], so its worker count can follow the
     // process affinity on Windows and --worker-threads (#456).
     let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let (workers, source) = match s3_server::workers::pick_worker_threads(
-        s3_server::workers::worker_threads_flag(std::env::args().skip(1)).as_deref(),
+    let (workers, source) = s3_server::workers::pick_worker_threads(
+        s3_server::workers::worker_threads_flag(argv.iter().cloned()).as_deref(),
         std::env::var("AWANFS_WORKER_THREADS").ok().as_deref(),
         s3_server::workers::affinity_cores(),
         available,
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(2);
+    )
+    .map_err(|e| ServeError::exit(2, e))?;
+    // --sandbox (#632): Landlock and seccomp go on before the runtime starts any thread, so every
+    // thread inherits them. It never starts unsandboxed when asked for.
+    if s3_server::sandbox::requested(argv, std::env::var("AWANFS_SANDBOX").ok().as_deref()) {
+        if !cfg!(target_os = "linux") {
+            return Err(ServeError::exit(2, s3_server::sandbox::OFF_LINUX));
         }
-    };
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()?;
-    runtime.block_on(serve(allocator, workers, source))
+        s3_server::sandbox::plan(argv, |k| std::env::var(k).ok())
+            .and_then(|p| s3_server::sandbox::apply(&p))
+            .map_err(|e| ServeError::exit(2, e))?;
+        eprintln!("sandbox: Landlock file rules and the seccomp denylist are on");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
+    Ok((allocator, workers, source, runtime))
 }
 
-async fn serve(
-    allocator: &'static str,
-    workers: usize,
-    worker_source: &'static str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(sub) = argv.first().map(String::as_str) {
+        if sub == "status" {
+            std::process::exit(admin_cli::run_status(&argv[1..]));
+        }
+        if sub == "inspect-volume" {
+            std::process::exit(admin_cli::run_inspect_volume(&argv[1..]));
+        }
+        if sub == "update" {
+            std::process::exit(update::run(&argv[1..]));
+        }
+        if sub == "service" {
+            #[cfg(windows)]
+            {
+                std::process::exit(winservice::run(&argv[1..]));
+            }
+            #[cfg(not(windows))]
+            {
+                eprintln!("awanfs service is only supported on Windows");
+                std::process::exit(2);
+            }
+        }
+    }
+    // --version / -V (#649): before any other flag is read, and before anything is opened.
+    if argv.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("{}", s3_server::build_info::version_line());
+        return Ok(());
+    }
+    println!("{}", s3_server::build_info::version_line());
+    let (allocator, workers, source, runtime) = match build_runtime_for_args(&argv) {
+        Ok(parts) => parts,
+        Err(ServeError::Exit { code, message }) => {
+            eprintln!("{}", message);
+            std::process::exit(code);
+        }
+        Err(ServeError::Other(e)) => return Err(e),
+    };
+    let opts = ServeOptions {
+        args: &argv,
+        allocator,
+        workers,
+        worker_source: source,
+        shutdown: Box::pin(wait_for_stop_signal()),
+        on_ready: None,
+        on_log: None,
+    };
+    match runtime.block_on(serve_with_options(opts)) {
+        Ok(()) => Ok(()),
+        Err(ServeError::Exit { code, message }) => {
+            eprintln!("{}", message);
+            std::process::exit(code);
+        }
+        Err(ServeError::Other(e)) => Err(e),
+    }
+}
+
+pub(crate) async fn serve_with_options(opts: ServeOptions<'_>) -> Result<(), ServeError> {
+    let allocator = opts.allocator;
+    let workers = opts.workers;
+    let worker_source = opts.worker_source;
     let mut port: u16 = std::env::var("S3_PORT")
         .or_else(|_| std::env::var("AWAN_S3_PORT"))
         .ok()
@@ -130,6 +263,8 @@ async fn serve(
     let mut config_path: Option<PathBuf> = None;
     let mut tls_cert: Option<PathBuf> = std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut tls_key: Option<PathBuf> = std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut client_ca: Option<PathBuf> = std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut client_cert_mode: Option<String> = std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty());
     let mut http_port: Option<u16> = None;
     let mut admin_listen: Option<String> = std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty());
     let mut compaction_mb: Option<u64> = std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok());
@@ -163,14 +298,16 @@ async fn serve(
         Ok(v) if !v.is_empty() => match v.parse::<usize>() {
             Ok(n) => n,
             Err(_) => {
-                eprintln!("AWANFS_MAX_CONNECTIONS must be a non-negative integer, not {:?}", v);
-                std::process::exit(2);
+                return Err(ServeError::exit(
+                    2,
+                    format!("AWANFS_MAX_CONNECTIONS must be a non-negative integer, not {:?}", v),
+                ));
             }
         },
         _ => 0,
     };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = opts.args.iter().cloned();
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             print_help();
@@ -193,6 +330,10 @@ async fn serve(
             tls_cert = args.next().map(PathBuf::from);
         } else if arg == "--key" {
             tls_key = args.next().map(PathBuf::from);
+        } else if arg == "--client-ca" {
+            client_ca = args.next().map(PathBuf::from);
+        } else if arg == "--client-cert" {
+            client_cert_mode = args.next();
         } else if arg == "--http-port" {
             http_port = args.next().and_then(|p| p.parse().ok());
         } else if arg == "--admin-listen" {
@@ -201,14 +342,15 @@ async fn serve(
             compaction_mb = args.next().and_then(|v| v.parse::<u64>().ok());
         } else if arg == "--scrub-mib-per-sec" {
             let Some(v) = args.next() else {
-                eprintln!("--scrub-mib-per-sec requires a non-negative integer");
-                std::process::exit(2);
+                return Err(ServeError::exit(2, "--scrub-mib-per-sec requires a non-negative integer"));
             };
             match v.parse::<u64>() {
                 Ok(n) => scrub_mib_per_sec = n,
                 Err(_) => {
-                    eprintln!("--scrub-mib-per-sec must be a non-negative integer, not {:?}", v);
-                    std::process::exit(2);
+                    return Err(ServeError::exit(
+                        2,
+                        format!("--scrub-mib-per-sec must be a non-negative integer, not {:?}", v),
+                    ));
                 }
             }
         } else if arg == "--otlp-endpoint" {
@@ -229,14 +371,12 @@ async fn serve(
             }
         } else if arg == "--body-idle-timeout" {
             let Some(v) = args.next() else {
-                eprintln!("--body-idle-timeout requires a value such as 20s");
-                std::process::exit(2);
+                return Err(ServeError::exit(2, "--body-idle-timeout requires a value such as 20s"));
             };
             match s3_server::body_timeout::parse_timeout_duration(&v) {
                 Ok(d) => body_idle_timeout = d,
                 Err(e) => {
-                    eprintln!("--body-idle-timeout: {}", e);
-                    std::process::exit(2);
+                    return Err(ServeError::exit(2, format!("--body-idle-timeout: {}", e)));
                 }
             }
         } else if arg == "--region" {
@@ -245,6 +385,8 @@ async fn serve(
             }
         } else if arg == "--allow-anonymous" {
             allow_anonymous = true;
+        } else if arg == "--sandbox" {
+            // Applied in main() before the runtime (#632).
         } else if arg == "--profile" {
             if let Some(p) = args.next() {
                 profile_name = p;
@@ -255,14 +397,12 @@ async fn serve(
             allow_ssec_over_http = true;
         } else if arg == "--sse-master-key-file" {
             let Some(p) = args.next() else {
-                eprintln!("--sse-master-key-file requires a file path");
-                std::process::exit(2);
+                return Err(ServeError::exit(2, "--sse-master-key-file requires a file path"));
             };
             sse_master_key_file = Some(PathBuf::from(p));
         } else if arg == "--sse-kms-keys-file" {
             let Some(p) = args.next() else {
-                eprintln!("--sse-kms-keys-file requires a file path");
-                std::process::exit(2);
+                return Err(ServeError::exit(2, "--sse-kms-keys-file requires a file path"));
             };
             sse_kms_keys_file = Some(PathBuf::from(p));
         } else if arg == "--per-bucket-metrics" {
@@ -272,22 +412,25 @@ async fn serve(
             args.next();
         } else if arg == "--max-connections" {
             let Some(v) = args.next() else {
-                eprintln!("--max-connections requires a non-negative integer");
-                std::process::exit(2);
+                return Err(ServeError::exit(2, "--max-connections requires a non-negative integer"));
             };
             match v.parse::<usize>() {
                 Ok(n) => max_connections = n,
                 Err(_) => {
-                    eprintln!("--max-connections must be a non-negative integer, not {:?}", v);
-                    std::process::exit(2);
+                    return Err(ServeError::exit(
+                        2,
+                        format!("--max-connections must be a non-negative integer, not {:?}", v),
+                    ));
                 }
             }
         } else if arg == "--verify-payloads-at-boot" {
             verify_payloads_at_boot = true;
         } else if arg == "--default-bucket-ownership" {
             let Some(v) = args.next() else {
-                eprintln!("--default-bucket-ownership requires BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter");
-                std::process::exit(2);
+                return Err(ServeError::exit(
+                    2,
+                    "--default-bucket-ownership requires BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter",
+                ));
             };
             default_ownership_raw = v;
         } else if arg == "--data-dir" || arg == "-d" {
@@ -306,8 +449,7 @@ async fn serve(
     ) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(2);
+            return Err(ServeError::exit(2, e));
         }
     };
     if let Err(in_force) = s3_server::memory::configure(budget) {
@@ -335,8 +477,7 @@ async fn serve(
         Some(p) => match s3_server::iam::ReloadingIam::open(&p) {
             Ok(r) => Some(r),
             Err(e) => {
-                eprintln!("cannot load the config: {}", e);
-                std::process::exit(2);
+                return Err(ServeError::exit(2, format!("cannot load the config: {}", e)));
             }
         },
         None => None,
@@ -348,23 +489,27 @@ async fn serve(
     // own is still allowed: the startup message below says what it means. A policy model for
     // public access is #122.
     if has_users && auth.allow_anonymous {
-        eprintln!(
+        return Err(ServeError::exit(
+            2,
             "--allow-anonymous with users in --config: unsigned requests are not checked against \
              any policy, so anyone who can reach the port would get more access than the users \
              you restricted. Serve the users without --allow-anonymous, or drop --config to run \
-             an open server."
-        );
-        std::process::exit(2);
+             an open server.",
+        ));
     }
     if auth.credentials.is_none() && !has_users && !auth.allow_anonymous {
-        eprintln!("No credentials: set AWANFS_ACCESS_KEY and AWANFS_SECRET_KEY, give users in --config, or pass --allow-anonymous to let anyone who can reach the port read, write and delete.");
-        std::process::exit(2);
+        return Err(ServeError::exit(
+            2,
+            "No credentials: set AWANFS_ACCESS_KEY and AWANFS_SECRET_KEY, give users in --config, or pass --allow-anonymous to let anyone who can reach the port read, write and delete.",
+        ));
     }
     let durability = match Durability::parse(&durability) {
         Some(d) => d,
         None => {
-            eprintln!("--durability must be group (default), fast or strict, not {:?}", durability);
-            std::process::exit(2);
+            return Err(ServeError::exit(
+                2,
+                format!("--durability must be group (default), fast or strict, not {:?}", durability),
+            ));
         }
     };
     let addr: SocketAddr = format!("{}:{}", listen, port).parse()?;
@@ -374,8 +519,10 @@ async fn serve(
         Some(raw) => match raw.parse() {
             Ok(a) => Some(a),
             Err(_) => {
-                eprintln!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw);
-                std::process::exit(2);
+                return Err(ServeError::exit(
+                    2,
+                    format!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw),
+                ));
             }
         },
     };
@@ -384,8 +531,7 @@ async fn serve(
         Some(ref path) => match s3_server::sse::SseMasterKey::from_file(path) {
             Ok(k) => Some(Arc::new(k)),
             Err(e) => {
-                eprintln!("{}", e);
-                std::process::exit(2);
+                return Err(ServeError::exit(2, e));
             }
         },
         None => None,
@@ -394,19 +540,54 @@ async fn serve(
         Some(ref path) => match s3_server::sse::SseKmsStore::from_file(path) {
             Ok(k) => Some(Arc::new(k)),
             Err(e) => {
-                eprintln!("{}", e);
-                std::process::exit(2);
+                return Err(ServeError::exit(2, e));
             }
         },
         None => None,
     };
     s3_server::volume::set_verify_payloads_at_boot(verify_payloads_at_boot);
+    let data_dir_lock = match data_dir {
+        Some(ref dir) => {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return Err(ServeError::exit(2, format!("cannot create {}: {}", dir.display(), e)));
+            }
+            let lock_path = dir.join(".awanfs.lock");
+            let lock_file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot open {}: {}", lock_path.display(), e)));
+                }
+            };
+            match lock_file.try_lock() {
+                Ok(()) => Some((lock_path, lock_file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(ServeError::exit(
+                        2,
+                        format!(
+                            "cannot lock {}: another awanfs process is running on {}",
+                            lock_path.display(),
+                            dir.display()
+                        ),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(ServeError::exit(2, format!("cannot lock {}: {}", lock_path.display(), e)));
+                }
+            }
+        }
+        None => None,
+    };
     let mut state = match data_dir {
         Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("cannot serve {}: {}", dir.display(), e);
-                std::process::exit(2);
+                return Err(ServeError::exit(2, format!("cannot serve {}: {}", dir.display(), e)));
             }
         },
         None => S3ServiceState::new(),
@@ -416,11 +597,13 @@ async fn serve(
     let default_bucket_ownership = match s3_server::acl::parse_ownership_str(&default_ownership_raw) {
         Some(o) => o,
         None => {
-            eprintln!(
-                "--default-bucket-ownership must be BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter, not {:?}",
-                default_ownership_raw
-            );
-            std::process::exit(2);
+            return Err(ServeError::exit(
+                2,
+                format!(
+                    "--default-bucket-ownership must be BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter, not {:?}",
+                    default_ownership_raw
+                ),
+            ));
         }
     };
     state.auth = auth;
@@ -451,8 +634,7 @@ async fn serve(
     // Traces (#43): off unless an OTLP endpoint is given.
     if let Some(ref endpoint) = otlp {
         if let Err(e) = s3_server::trace::init(endpoint, "awanfs") {
-            eprintln!("cannot start OTLP export: {}", e);
-            std::process::exit(2);
+            return Err(ServeError::exit(2, format!("cannot start OTLP export: {}", e)));
         }
     }
     // S3 server access log (#46): --access-log <file> or -, or AWANFS_ACCESS_LOG; off by default.
@@ -467,10 +649,11 @@ async fn serve(
                 let _ = writeln!(std::io::stdout().lock(), "{}", line);
             })
         } else {
-            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&target).unwrap_or_else(|e| {
-                eprintln!("cannot open the access log {}: {}", target, e);
-                std::process::exit(2);
-            });
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&target)
+                .map_err(|e| ServeError::exit(2, format!("cannot open the access log {}: {}", target, e)))?;
             s3_server::request_log::bounded_sink(4096, dropped, move |line: &str| {
                 use std::io::Write;
                 let _ = writeln!(file, "{}", line);
@@ -490,21 +673,43 @@ async fn serve(
     }
     // TLS (#30, owner decision 18): with --cert and --key the port serves HTTPS only; plain
     // HTTP needs --http-port.
+    // Client certificates (#360): --client-ca verifies them and maps their URI SANs to users;
+    // both flags need TLS, and --client-cert means nothing without --client-ca.
+    let client_mode: s3_server::tls::ClientCertMode = match client_cert_mode.as_deref() {
+        None => s3_server::tls::ClientCertMode::Optional,
+        Some(m) => m.parse().map_err(|e: String| ServeError::exit(2, e))?,
+    };
+    if client_cert_mode.is_some() && client_ca.is_none() {
+        return Err(ServeError::exit(2, "--client-cert needs --client-ca"));
+    }
+    if client_ca.is_some() && tls_cert.is_none() {
+        return Err(ServeError::exit(2, "--client-ca needs TLS (--cert and --key)"));
+    }
+    let client_verifier = match client_ca.as_ref() {
+        Some(p) => match s3_server::tls::ReloadingClientCa::open(p, client_mode) {
+            Ok(ca) => {
+                s3_server::tls::watch_reloadable(Arc::clone(&ca), std::time::Duration::from_secs(60));
+                Some(ca)
+            }
+            Err(e) => {
+                return Err(ServeError::exit(2, format!("cannot load the client CA: {}", e)));
+            }
+        },
+        None => None,
+    };
     let tls = match (&tls_cert, &tls_key) {
         (Some(c), Some(k)) => match s3_server::tls::ReloadingCert::open(c, k) {
             Ok(rc) => {
                 rc.watch(std::time::Duration::from_secs(60));
-                Some(s3_server::tls::server_config(rc))
+                Some(s3_server::tls::server_config_with_clients(rc, client_verifier))
             }
             Err(e) => {
-                eprintln!("cannot load the TLS certificate: {}", e);
-                std::process::exit(2);
+                return Err(ServeError::exit(2, format!("cannot load the TLS certificate: {}", e)));
             }
         },
         (None, None) => None,
         _ => {
-            eprintln!("--cert and --key go together");
-            std::process::exit(2);
+            return Err(ServeError::exit(2, "--cert and --key go together"));
         }
     };
     let https = tls.is_some();
@@ -514,12 +719,13 @@ async fn serve(
     // Automatic compaction (owner decision 15): on unless --auto-compaction off. With
     // --reclaim-within (#361) it also runs, more often, to bound how long dead bytes stay; then
     // it runs even with --auto-compaction off, compacting only for the bound.
-    let reclaim = reclaim_within.as_deref().map(|v| {
-        s3_server::compaction::parse_reclaim_within(v).unwrap_or_else(|e| {
-            eprintln!("{}", e);
-            std::process::exit(2);
-        })
-    });
+    let reclaim = match reclaim_within.as_deref() {
+        Some(v) => Some(
+            s3_server::compaction::parse_reclaim_within(v)
+                .map_err(|e| ServeError::exit(2, e))?,
+        ),
+        None => None,
+    };
     if let Some(within) = reclaim {
         state.set_reclaim_within(within);
         let every = s3_server::compaction::reclaim_pass_period(within);
@@ -536,8 +742,10 @@ async fn serve(
     let profile = match s3_server::profile::Profile::parse(&profile_name) {
         Some(p) => p,
         None => {
-            eprintln!("--profile must be default or production, not {:?}", profile_name);
-            std::process::exit(2);
+            return Err(ServeError::exit(
+                2,
+                format!("--profile must be default or production, not {:?}", profile_name),
+            ));
         }
     };
     if profile == s3_server::profile::Profile::Production {
@@ -558,11 +766,12 @@ async fn serve(
         };
         let problems = s3_server::profile::production_problems(&facts);
         if !problems.is_empty() {
-            eprintln!("--profile production refuses to start:");
+            let mut msg = String::from("--profile production refuses to start:");
             for p in &problems {
-                eprintln!("  - {}", p);
+                msg.push_str("\n  - ");
+                msg.push_str(p);
             }
-            std::process::exit(2);
+            return Err(ServeError::exit(2, msg));
         }
     }
     s3_server::profile::set_active(profile);
@@ -613,13 +822,25 @@ async fn serve(
         ),
         None => None,
     };
-    println!("S3 Storage Server listening on {}://{} (profile {})", if https { "https" } else { "http" }, handle.local_addr, profile.as_str());
+    let listen_msg = format!(
+        "S3 Storage Server listening on {}://{} (profile {})",
+        if https { "https" } else { "http" },
+        handle.local_addr,
+        profile.as_str()
+    );
+    println!("{}", listen_msg);
     if let Some(ref a) = admin {
         println!("Admin endpoints on http://{}", a.local_addr);
     }
+    if let Some(ready) = opts.on_ready {
+        ready(&listen_msg);
+    }
 
-    wait_for_stop_signal().await;
+    opts.shutdown.await;
     eprintln!("stop signal received: finishing requests in flight");
+    if let Some(ref log) = opts.on_log {
+        log("stop signal received: finishing requests in flight");
+    }
     // Readiness goes false first, so a load balancer stops sending new requests.
     state_for_stop.set_not_ready(Some("shutting down"));
     if let Some(p) = plain {
@@ -628,6 +849,9 @@ async fn serve(
     let finished = handle.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
     if !finished {
         eprintln!("some connections were still open after 30 s");
+        if let Some(ref log) = opts.on_log {
+            log("some connections were still open after 30 s");
+        }
     }
     // The admin listener closes last, so probes see "shutting down" while S3 drains (#631).
     if let Some(a) = admin {
@@ -635,12 +859,21 @@ async fn serve(
     }
     if !state_for_stop.scheduler.shutdown(std::time::Duration::from_secs(10)).await {
         eprintln!("some background tasks did not finish within 10 s");
+        if let Some(ref log) = opts.on_log {
+            log("some background tasks did not finish within 10 s");
+        }
     }
     if let Err(e) = state_for_stop.sync_all_volumes() {
-        eprintln!("final sync failed: {:?}", e);
-        std::process::exit(1);
+        return Err(ServeError::exit(1, format!("final sync failed: {:?}", e)));
+    }
+    if let Some((lock_path, lock_file)) = data_dir_lock {
+        drop(lock_file);
+        let _ = std::fs::remove_file(lock_path);
     }
     eprintln!("stopped");
+    if let Some(ref log) = opts.on_log {
+        log("clean shutdown");
+    }
     Ok(())
 }
 

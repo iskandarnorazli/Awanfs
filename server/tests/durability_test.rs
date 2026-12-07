@@ -82,7 +82,7 @@ mod kill {
 
     async fn start(dir: &Path, mode: &str) -> (Child, String) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
             .args(["--port", &port.to_string(), "--data-dir", dir.to_str().unwrap(), "--allow-anonymous", "--durability", mode])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -97,6 +97,8 @@ mod kill {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let _ = child.kill();
+        let _ = child.wait();
         panic!("awanfs --durability {} did not start", mode);
     }
 
@@ -122,7 +124,7 @@ mod kill {
             let res = c.get(format!("{}/bkt/{}", url, key)).send().await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "{}: GET {}", mode, key);
             assert_eq!(res.headers().get(ETAG).unwrap().to_str().unwrap(), etag);
-            assert!(&res.bytes().await.unwrap()[..] == &body[..], "{}: bytes of {}", mode, key);
+            assert!(res.bytes().await.unwrap()[..] == body[..], "{}: bytes of {}", mode, key);
         }
         child.kill().ok();
         child.wait().ok();
@@ -269,6 +271,6 @@ mod during_a_sync {
         assert!(vm.flush_if_dirty().is_err());
         assert_eq!(vm.phase(), VolumePhase::Poisoned);
         assert!(matches!(vm.write_needle(1, "b", b"two", 1, 0, 0), Err(VolumeError::VolumeFull { .. })));
-        assert_eq!(vm.flush_if_dirty().unwrap(), false, "the flusher stops syncing a poisoned volume");
+        assert!(!vm.flush_if_dirty().unwrap(), "the flusher stops syncing a poisoned volume");
     }
 }

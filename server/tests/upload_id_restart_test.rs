@@ -52,5 +52,5 @@ async fn a_new_upload_after_a_restart_does_not_touch_a_completed_object() {
 
     let res = c.get(format!("{}/up-bkt/done", url)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK, "the completed object is still readable");
-    assert!(&res.bytes().await.unwrap()[..] == &original[..], "and still has its own bytes");
+    assert!(res.bytes().await.unwrap()[..] == original[..], "and still has its own bytes");
 }

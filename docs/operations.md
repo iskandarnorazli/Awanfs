@@ -6,16 +6,23 @@ Build and run directly with Docker:
 
 ```bash
 docker build -t awanfs .
-docker run -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
+docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 \
+  -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
 ```
 
-[`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
+[`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, runs it on `gcr.io/distroless/cc-debian12` as `10001:10001` (no shell or package manager; all writes stay under `/data`), sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
 
 ```yaml
 services:
   awanfs:
     build: .
     container_name: awanfs
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     ports:
       - "9000:9000"
     environment:
@@ -23,18 +30,13 @@ services:
       - AWANFS_SECRET_KEY=s3secret
     volumes:
       - awanfs_data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/_awanfs/health/ready || exit 1"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
     restart: unless-stopped
 
 volumes:
   awanfs_data:
 ```
 
-Pass `--build` on first run or pull a tagged image if published by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml). Note: [`Dockerfile`](../Dockerfile) hardcodes `--port 9000 --data-dir /data` via `ENTRYPOINT`, so `S3_PORT` / `S3_DATA_DIR` are overridden unless `--entrypoint` is replaced.
+Pass `--build` on first run or pull a tagged image if published by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml). Because the distroless image has no shell or `curl`, probe `http://127.0.0.1:9000/_awanfs/health/ready` from the host or orchestrator rather than an in-container `CMD-SHELL` healthcheck. Note: [`Dockerfile`](../Dockerfile) hardcodes `--port 9000 --data-dir /data` via `ENTRYPOINT`, so `S3_PORT` / `S3_DATA_DIR` are overridden unless `--entrypoint` is replaced.
 
 ## Linux `systemd` Service
 
@@ -49,9 +51,47 @@ AWANFS_SECRET_KEY=s3secret
 
 [`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) runs the binary as a hardened service with `DynamicUser=yes`, `StateDirectory=awanfs`, `ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs`, `TimeoutStopSec=45`, and `LimitNOFILE=65536`. Both Docker and `systemd` stop with SIGTERM, which finishes requests in flight and syncs before exit.
 
+## Windows Service
+
+From an elevated Administrator PowerShell or Command Prompt, register and manage AwanFS as a native Windows service:
+
+```powershell
+awanfs.exe service install --port 9000 --data-dir C:\ProgramData\awanfs\data --config C:\ProgramData\awanfs\awanfs.toml
+awanfs.exe service start
+awanfs.exe service status
+awanfs.exe service stop
+awanfs.exe service uninstall
+```
+
+`service install` forwards all server flags (`--port`, `--listen`, `--data-dir`, `--config`, `--cert`, `--key`, `--durability`, `--allow-anonymous`, and any other `awanfs` options, resolving relative paths to absolute paths), registers service `awanfs` under the `NT SERVICE\awanfs` virtual account with `AutoStart` at boot and `Restart` recovery on failure, creates `%ProgramData%\awanfs\logs`, and grants `NT SERVICE\awanfs` read/write ACLs on `%ProgramData%\awanfs\logs` and `--data-dir` plus read ACLs on `--config`, `--cert`, `--key`, `--client-ca`, and SSE key files. Any `AWANFS_*` / `S3_*` environment variables present at install time (such as `AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`) are persisted for the service.
+
+Service lifecycle events, listening addresses, errors, and `"clean shutdown"` are written to `%ProgramData%\awanfs\logs\awanfs-service.log` and the Windows Event Log (`Application`, source `awanfs`). `service uninstall` stops and removes the SCM registration while leaving `--data-dir` and logs intact.
+
+On Linux and macOS, `awanfs service ...` prints `awanfs service is only supported on Windows` and exits `2`.
+
+## Self-Update
+
+Standalone binaries installed via `install.sh`, `install.ps1`, or release tarballs can check for and install updates over HTTPS (`#714`):
+
+```bash
+awanfs update --check
+awanfs update
+awanfs update --version v0.2.0
+```
+
+`awanfs update` performs these checks before replacing the running binary:
+
+1. **Package and container guards:** Unless `--force` is passed, `awanfs update` refuses to overwrite binaries owned by `.deb` (`dpkg -S`), `.rpm` (`rpm -qf`), `/usr/bin/awanfs`, or running inside a container (`/.dockerenv`, `/run/.containerenv`, `container`, or container cgroups), printing the matching `apt`, `dnf`, or `docker pull` command instead.
+2. **TLS and SHA-256 verification:** Downloads the release binary for the binary's compiled target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, or `aarch64-apple-darwin`) and its `.sha256` file over HTTPS using system root CAs (`rustls-native-certs`). Refuses HTTP URLs and HTTP redirects, and aborts with the original binary untouched on any checksum mismatch.
+3. **Optional Ed25519 signature verification:** When `AWANFS_UPDATE_PUBKEY` is set (64 hex chars, base64, or a file path), `awanfs update` also downloads `<asset>.sig` and verifies the Ed25519 signature over the downloaded binary before installing.
+4. **Smoke check and atomic swap:** Runs `<new-bin> --version` on the staging file before swapping. On Unix it sets mode `0755` and atomically renames over the target executable; on Windows it moves the current executable to `<exe>.old`, moves the verified binary into place, and cleans `.old` best-effort.
+5. **No automatic daemon restart:** `awanfs update` never restarts a running service or daemon automatically; after replacing the binary, restart the service manually (`sudo systemctl restart awanfs` on Linux, or `awanfs service stop` followed by `awanfs service start` on Windows).
+
+Optional environment overrides: `AWANFS_UPDATE_BASE_URL` (override release base URL for private mirrors), `AWANFS_UPDATE_CA_FILE` (PEM root CA file for TLS), and `AWANFS_UPDATE_PUBKEY` (require Ed25519 `.sig` verification).
+
 ## Stopping
 
-Ctrl-C or SIGTERM (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.
+Ctrl-C, SIGTERM, or Windows SCM `Stop` / `Shutdown` (Ctrl-Break, console close or system shutdown on Windows) marks the server not ready, stops accepting connections, lets requests in flight finish (up to 30 s), syncs every volume and exits 0.
 
 ## Health, Metrics, Logs, and Traces
 

@@ -23,10 +23,12 @@ pub struct PinnedExtent {
     pub epoch_version: u64,
 }
 
+pub type PinnedVersionsMap = HashMap<(u32, String), Vec<Arc<PinnedExtent>>>;
+
 pub struct MvccStore {
     pub current_epoch: AtomicU64,
     /// (bucket_id, key) -> active pinned versions
-    pub active_versions: Arc<RwLock<HashMap<(u32, String), Vec<Arc<PinnedExtent>>>>>,
+    pub active_versions: Arc<RwLock<PinnedVersionsMap>>,
 }
 
 impl MvccStore {

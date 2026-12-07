@@ -44,6 +44,7 @@ struct RefStmt {
     referer_if_exists: Option<&'static str>,
 }
 
+#[allow(clippy::too_many_arguments)] // Differential test reference evaluator mirroring production signature
 fn ref_eval_policy(
     stmts: &[RefStmt],
     principal: &Principal,

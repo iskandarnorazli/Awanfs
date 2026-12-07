@@ -47,6 +47,7 @@ fn no_lock_config_bucket_error(resource: &str) -> Response<ResponseBody> {
     )
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn resolve_target_version(
     state: &S3ServiceState,
     b_id: u32,

@@ -20,17 +20,16 @@ jobs:
       matrix:
         os: [ ubuntu-latest, ubuntu-24.04-arm, windows-latest ]
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
       - name: Build and test the server
         run: cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
-      # #534, option A (owner, 2026-12-03): the deny in server/src/ops/mod.rs makes any
-      # unwrap/expect in ops/ an error; the rest of the crate's warnings are #603.
-      - name: Clippy (no unwrap or expect in server/src/ops, #534)
+      # #534 and #603: full-crate clippy -D warnings across all targets (and ops/ unwrap/expect deny).
+      - name: Clippy (-D warnings across the server crate, #534, #603)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets
+        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - name: Print CRC32C implementation path
         run: cargo test --locked --manifest-path server/Cargo.toml --test streaming_digest_test test_crc32c_implementation_path -- --nocapture
       - name: Spill index at 1.2M keys, peak RSS at most 200 MB (#13, Linux)
@@ -39,12 +38,12 @@ jobs:
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test metadata_spill_test -- --ignored --nocapture
       - name: Release build
         run: cargo build --locked --release --manifest-path server/Cargo.toml
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: warp-smoke-cache
         with:
           path: .tmp/warp
           key: warp-${{ runner.os }}-${{ runner.arch }}-v1
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.warp-smoke-cache.outputs.cache-hit != 'true'
         with:
           go-version: stable
@@ -77,7 +76,7 @@ jobs:
     name: Dashboard and alert rules
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Dashboard is valid JSON
         run: python3 -m json.tool deploy/grafana/awanfs-dashboard.json > /dev/null
       - name: Every Dockerfile COPY/ADD source exists (#683)
@@ -92,6 +91,8 @@ jobs:
         run: python3 scripts/test_check_profile.py && python3 scripts/check_profile.py
       - name: s3-tests ratchet log self-tests
         run: python3 scripts/test_check_ratchet_log.py
+      - name: Every action is pinned to a commit SHA (#627)
+        run: python3 scripts/test_check_action_pins.py && python3 scripts/check_action_pins.py
       - name: Doc links and repository paths exist (#624)
         run: python3 scripts/test_check_doc_links.py && python3 scripts/check_doc_links.py README.md docs
       - name: Feature registry self-tests and check
@@ -129,8 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .tmp/tla2tools-1.7.4.jar
           key: tla2tools-1.7.4
@@ -142,19 +143,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
       - run: cargo build --locked --release --manifest-path server/Cargo.toml
       - name: Journeys (scripts/verify_drive.sh)
         run: bash scripts/verify_drive.sh
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: warp-cache
         with:
           path: .tmp/warp
           key: warp-linux-v1
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.warp-cache.outputs.cache-hit != 'true'
         with:
           go-version: stable
@@ -203,7 +204,7 @@ jobs:
             --budget 256MiB --budget-mib 256 --size 4KiB --unique-keys --concurrency 64 --duration 20 \
             --overhead 200 --put-file-ceiling 64 --driver warp --warp-bin .tmp/warp/warp \
             --data-dir "$RUNNER_TEMP/budget_4k"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: drive-evidence

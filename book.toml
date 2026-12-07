@@ -1,0 +1,47 @@
+[book]
+title = "AwanFS"
+authors = ["Iskandar Norazli"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["docs/theme/custom.css"]
+git-repository-url = "https://github.com/iskandarnorazli/Awanfs"
+edit-url-template = "https://github.com/iskandarnorazli/Awanfs/edit/main/{path}"
+site-url = "/Awanfs/docs/"
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true
+limit-results = 20
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+expand = true
+
+[output.html.print]
+enable = true
+
+[output.html.redirect]
+"/readme.html" = "/Awanfs/docs/index.html"
+"/README.html" = "/Awanfs/docs/index.html"
+"/ARCHITECTURE.html" = "/Awanfs/docs/architecture.html"
+"/FORMAT.html" = "/Awanfs/docs/format.html"
+"/STATE_MACHINES.html" = "/Awanfs/docs/state-machines.html"
+"/VERIFICATION.html" = "/Awanfs/docs/verification.html"
+"/docs/quickstart.html" = "/Awanfs/docs/quickstart.html"
+"/docs/configuration.html" = "/Awanfs/docs/configuration.html"
+"/docs/operations.html" = "/Awanfs/docs/operations.html"
+"/docs/benchmarks.html" = "/Awanfs/docs/benchmarks.html"
+"/docs/s3-compatibility.html" = "/Awanfs/docs/s3-compatibility.html"
+"/docs/clients.html" = "/Awanfs/docs/clients.html"

@@ -41,7 +41,7 @@ pub fn sort_key_for(key: u8) -> Vec<u8> {
 }
 
 pub fn joint_max_span(seed: u64) -> u64 {
-    if seed % 2 == 0 {
+    if seed.is_multiple_of(2) {
         64 * 1024
     } else {
         128 * 1024
@@ -152,13 +152,17 @@ pub struct LiveObj {
     pub crc: u32,
 }
 
+type JointVolumeMap = BTreeMap<u32, Arc<VolumeManager<SimFs>>>;
+type JointScanResult = (JointVolumeMap, BTreeMap<u8, LiveObj>, BTreeMap<u8, Option<(u32, u64)>>);
+type ReplayMetaResult = (BTreeMap<u8, (u64, u32, u64)>, BTreeMap<Vec<u8>, Entry>);
+
 fn scan_full_volumes(
     fs: &SimFs,
     dir: &Path,
     max_span: u64,
     clock: Arc<ManualClock>,
     work: &Arc<WorkCounters>,
-) -> Result<(BTreeMap<u32, Arc<VolumeManager<SimFs>>>, BTreeMap<u8, LiveObj>, BTreeMap<u8, Option<(u32, u64)>>), String> {
+) -> Result<JointScanResult, String> {
     let mut ids = volume_ids_in_fs(fs, dir);
     if ids.is_empty() {
         ids.push(1);
@@ -237,7 +241,7 @@ fn named_meta_files_only(fs: &SimFs, dir: &Path, st: &MetaStore<SimFs>) -> Resul
 fn replay_meta_and_tail(
     meta: &MetaStore<SimFs>,
     volumes: &BTreeMap<u32, Arc<VolumeManager<SimFs>>>,
-) -> Result<(BTreeMap<u8, (u64, u32, u64)>, BTreeMap<Vec<u8>, Entry>), String> {
+) -> Result<ReplayMetaResult, String> {
     // Validate level invariants & get-vs-range consistency across segments.
     for (lvl_idx, lvl) in meta.segments().levels().iter().enumerate().skip(1) {
         for w in lvl.windows(2) {
@@ -1282,7 +1286,7 @@ pub fn run_joint_fuzz_input_routed(
     data: &[u8],
     global_tracker: Option<&FaultTracker>,
 ) -> Result<(u64, Vec<u8>), String> {
-    if !data.is_empty() && data[0] % 5 == 0 {
+    if !data.is_empty() && data[0].is_multiple_of(5) {
         let seed = xxh3_64(data);
         let op_count = ((seed % JOINT_FUZZ_MAX_OPS as u64) as usize).max(1);
         let max_span = JOINT_FUZZ_SPANS[((seed >> 8) as usize) % JOINT_FUZZ_SPANS.len()];

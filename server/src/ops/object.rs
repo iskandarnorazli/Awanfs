@@ -176,6 +176,7 @@ fn with_expiration_header(
 
 const MAX_USER_METADATA_BYTES: usize = 2048;
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn valid_header_str<'a>(val: &'a hyper::header::HeaderValue, key: &str) -> Result<&'a str, Response<ResponseBody>> {
     let bytes = val.as_bytes();
     if bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
@@ -189,6 +190,7 @@ fn valid_header_str<'a>(val: &'a hyper::header::HeaderValue, key: &str) -> Resul
 /// per byte (ISO-8859-1). ASCII is unchanged. CR and LF stay refused. botocore sends `\xe9` as
 /// UTF-8 (0xC3 0xA9) and reads response headers as ISO-8859-1, so ceph's
 /// `test_object_set_get_unicode_metadata` needs `header_bytes` to answer 0xE9.
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn meta_value_text(val: &hyper::header::HeaderValue, key: &str) -> Result<String, Response<ResponseBody>> {
     let bytes = val.as_bytes();
     if bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
@@ -219,6 +221,7 @@ fn strip_aws_chunked(raw: &str) -> String {
         .join(", ")
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub(crate) fn request_attrs_map(
     headers: &HeaderMap,
     key: &str,
@@ -294,6 +297,7 @@ fn has_integrity_checksum(headers: &HeaderMap) -> bool {
             .any(|s| s.to_ascii_lowercase().contains("x-amz-checksum-"))
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub(super) fn apply_lock_headers_and_default(
     state: &S3ServiceState,
     b_id: u32,
@@ -386,6 +390,8 @@ pub(super) fn apply_owner_attr(attrs: &mut crate::attrs::Attrs, writer_account: 
 /// Validates request ACL headers (`x-amz-acl`, `x-amz-grant-*`) against bucket ownership and
 /// PublicAccessBlock rules, and writes `TAG_OWNER` and `TAG_ACL` onto `attrs` (#122). Returns the
 /// effective object owner account on success.
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub(super) fn apply_object_ownership_and_acl(
     state: &S3ServiceState,
     b_id: u32,
@@ -472,6 +478,7 @@ pub(super) fn apply_object_ownership_and_acl(
     Ok(eff_obj_acct.to_string())
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn request_attrs_with_checksum(
     headers: &HeaderMap,
     key: &str,
@@ -494,6 +501,7 @@ fn with_tagging_count(b: hyper::http::response::Builder, count: usize) -> hyper:
     }
 }
 
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn request_attrs(headers: &HeaderMap, key: &str) -> Result<Vec<u8>, Response<ResponseBody>> {
     request_attrs_with_checksum(headers, key, None, "", "")
 }
@@ -541,6 +549,7 @@ struct ResponseOverrides<'a> {
 }
 
 impl<'a> ResponseOverrides<'a> {
+    #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
     fn from_query(
         query_map: &'a HashMap<String, String>,
         key: &str,
@@ -673,7 +682,8 @@ pub(crate) fn no_such_version(key: &str, head: bool) -> Response<ResponseBody> {
         .or_500()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
+#[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub(crate) fn finish_version_put(
     state: &S3ServiceState,
     b_id: u32,
@@ -1768,11 +1778,13 @@ pub async fn copy_object(
 
 /// Bounded hash-and-write pipeline driver for streamed `PutObject` requests, driven by
 /// `crate::fsm::pipeline_step`.
+type WriterTaskResult = Result<(crate::volume::NeedleWriter, Option<[u8; 16]>), (&'static str, String)>;
+
 struct StreamPipeline {
     state: crate::fsm::PipelineState,
     tx: Option<tokio::sync::mpsc::Sender<crate::work::InflightBuf>>,
     recycle_rx: Option<tokio::sync::mpsc::Receiver<crate::work::InflightBuf>>,
-    writer_task: Option<tokio::task::JoinHandle<Result<(crate::volume::NeedleWriter, Option<[u8; 16]>), (&'static str, String)>>>,
+    writer_task: Option<tokio::task::JoinHandle<WriterTaskResult>>,
     cur_buf: crate::work::InflightBuf,
     work: Arc<crate::work::WorkCounters>,
     failure: Option<Result<Response<ResponseBody>, hyper::Error>>,
@@ -1782,7 +1794,7 @@ impl StreamPipeline {
     fn new(
         tx: tokio::sync::mpsc::Sender<crate::work::InflightBuf>,
         recycle_rx: tokio::sync::mpsc::Receiver<crate::work::InflightBuf>,
-        writer_task: tokio::task::JoinHandle<Result<(crate::volume::NeedleWriter, Option<[u8; 16]>), (&'static str, String)>>,
+        writer_task: tokio::task::JoinHandle<WriterTaskResult>,
         work: Arc<crate::work::WorkCounters>,
         cap: usize,
     ) -> Self {
@@ -2049,7 +2061,7 @@ where
         drop(recycle_tx.try_send(crate::work::InflightBuf::with_capacity(&state.work, COALESCE_CAP)));
         let sse_nonce_prefix = stream_sse_attr.as_ref().map(|a| a.nonce_prefix()).unwrap_or([0; 4]);
         let writer_task = tokio::task::spawn_blocking(
-            move || -> Result<(crate::volume::NeedleWriter, Option<[u8; 16]>), (&'static str, String)> {
+            move || -> WriterTaskResult {
                 let mut enc_writer = match stream_dek {
                     Some(dek) => Some(
                         crate::sse::Awe1EncryptWriter::new(&dek, sse_nonce_prefix, 0, len)
@@ -2091,13 +2103,14 @@ where
         );
         let mut pipe = StreamPipeline::new(tx, recycle_rx, writer_task, Arc::clone(&state.work), COALESCE_CAP);
         let mut total_fed: u64 = 0;
-        let mut outcome: Option<(
+        type StagedOutcome = (
             crate::volume::NeedleWriter,
             u64,
             u64,
             String,
             Option<(crate::checksum::ChecksumAlgorithm, String)>,
-        )> = None;
+        );
+        let mut outcome: Option<StagedOutcome> = None;
         loop {
             match pipe.state {
                 crate::fsm::PipelineState::Filling => {
@@ -2651,6 +2664,7 @@ where
     Ok(after_late_failure(key, late, answer))
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 pub async fn get_or_head_object(
     state: Arc<S3ServiceState>,
     b_id: u32,
@@ -3461,7 +3475,8 @@ pub async fn get_object_attributes(
         };
         let extents_opt = state.multipart.get_completed_extents(b_id, key);
         let total = part_sizes.len();
-        let mut page: Vec<(usize, u64, Option<(crate::checksum::ChecksumAlgorithm, String)>)> = Vec::new();
+        type ListedVersionPart = (usize, u64, Option<(crate::checksum::ChecksumAlgorithm, String)>);
+        let mut page: Vec<ListedVersionPart> = Vec::new();
         let mut has_more = false;
         for (idx, &psz) in part_sizes.iter().enumerate() {
             let p_num = idx + 1;

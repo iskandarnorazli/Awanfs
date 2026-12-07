@@ -125,7 +125,7 @@ async fn get_of_a_corrupted_payload_is_an_error_not_zeros() {
          flipped file offset {} (byte now {:#x}, was {:#x}); direct volume read {:?}",
         body.len(),
         body.iter().all(|b| *b == 0),
-        &body[..] == &payload[..],
+        body[..] == payload[..],
         pos,
         now[pos],
         head[pos],
@@ -188,7 +188,7 @@ async fn completed_multipart_object_survives_restart() {
     assert_eq!(res.status(), StatusCode::OK, "the multipart object is gone after a restart");
     let body = res.bytes().await.unwrap();
     assert_eq!(body.len(), whole.len());
-    assert!(&body[..] == &whole[..], "the multipart object's bytes changed across a restart");
+    assert!(body[..] == whole[..], "the multipart object's bytes changed across a restart");
 }
 
 #[test]

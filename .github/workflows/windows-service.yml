@@ -1,0 +1,183 @@
+name: Windows service
+
+on:
+  pull_request:
+    paths:
+      - 'server/**'
+      - '.github/workflows/windows-service.yml'
+  push:
+    branches: [ "main", "try/*" ]
+    paths:
+      - 'server/**'
+      - '.github/workflows/windows-service.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-service:
+    name: Windows service (SCM lifecycle)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Run winservice CLI tests
+        run: cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml --test winservice_test
+      - name: Build release binary
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+      - name: Full Windows SCM lifecycle check (release binary)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if (-not $isAdmin) {
+            throw "Expected elevated Administrator privileges on windows-latest"
+          }
+
+          $exe = (Resolve-Path "server/target/release/awanfs.exe").Path
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = ($listener.LocalEndpoint).Port
+          $listener.Stop()
+
+          $dataDir = Join-Path $env:RUNNER_TEMP ("awanfs-svc-data-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          $logPath = Join-Path $env:ProgramData "awanfs\logs\awanfs-service.log"
+          $logOffset = if (Test-Path $logPath) { (Get-Item $logPath).Length } else { 0 }
+
+          function Wait-Ready([string]$Url, [int]$TimeoutSeconds = 30) {
+            $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+            while ((Get-Date) -lt $deadline) {
+              try {
+                $resp = Invoke-WebRequest -Uri "$Url/_awanfs/health/ready" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) { return }
+              } catch {}
+              Start-Sleep -Milliseconds 200
+            }
+            throw "Service did not become ready at $Url within ${TimeoutSeconds}s"
+          }
+
+          function Get-ServicePid {
+            $lines = & sc.exe queryex awanfs 2>$null
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $running = $false
+            $svcPid = $null
+            foreach ($line in $lines) {
+              if ($line -match 'STATE\s*:\s*\d+\s+RUNNING') { $running = $true }
+              if ($line -match 'PID\s*:\s*(\d+)') { $svcPid = [int]$Matches[1] }
+            }
+            if ($running -and $svcPid -gt 0) { return $svcPid }
+            return $null
+          }
+
+          try {
+            & $exe service uninstall 2>$null | Out-Null
+            $baseUrl = "http://127.0.0.1:$port"
+            $payload = "awanfs-winservice-ci-payload-664"
+
+            # 1. Install
+            & $exe service install --port $port --data-dir $dataDir --allow-anonymous
+            if ($LASTEXITCODE -ne 0) { throw "awanfs service install failed with exit code $LASTEXITCODE" }
+
+            $qc = (& sc.exe qc awanfs) -join "`n"
+            if ($qc -notmatch 'AUTO_START') { throw "Expected AUTO_START in sc qc:`n$qc" }
+            if ($qc -notmatch 'NT SERVICE\\awanfs') { throw "Expected NT SERVICE\awanfs in sc qc:`n$qc" }
+            $qfail = (& sc.exe qfailure awanfs) -join "`n"
+            if ($qfail -notmatch 'RESTART') { throw "Expected RESTART in sc qfailure:`n$qfail" }
+
+            # 2. Start and PUT object
+            & $exe service start
+            if ($LASTEXITCODE -ne 0) { throw "awanfs service start failed with exit code $LASTEXITCODE" }
+            Wait-Ready -Url $baseUrl
+            Invoke-RestMethod -Method Put -Uri "$baseUrl/svc-ci-bkt" | Out-Null
+            Invoke-RestMethod -Method Put -Uri "$baseUrl/svc-ci-bkt/hello.txt" -Body $payload | Out-Null
+
+            # 3. sc.exe stop -> stops within 30s with clean-shutdown log line
+            & sc.exe stop awanfs
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe stop failed with exit code $LASTEXITCODE" }
+            $stopDeadline = (Get-Date).AddSeconds(30)
+            $stopped = $false
+            while ((Get-Date) -lt $stopDeadline) {
+              $q = (& sc.exe query awanfs) -join "`n"
+              if ($q -match 'STATE\s*:\s*1\s+STOPPED') {
+                $stopped = $true
+                break
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $stopped) {
+              $stateNow = (& sc.exe queryex awanfs) -join "`n"
+              throw "Service did not reach STOPPED within 30s after sc.exe stop:`n$stateNow"
+            }
+
+            if (-not (Test-Path $logPath)) {
+              throw "Expected service log file at $logPath"
+            }
+            $allBytes = [System.IO.File]::ReadAllBytes($logPath)
+            $newLog = [System.Text.Encoding]::UTF8.GetString($allBytes, [int]$logOffset, $allBytes.Length - [int]$logOffset)
+            if ($newLog -notmatch 'clean shutdown') {
+              throw "Expected 'clean shutdown' in ${logPath}:`n$newLog"
+            }
+
+            $events = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'awanfs' } -MaxEvents 10
+            if (-not $events -or $events.Count -eq 0) {
+              throw "Expected Windows Event Log entries for provider 'awanfs'"
+            }
+
+            # 4. Start again and GET object
+            & $exe service start
+            if ($LASTEXITCODE -ne 0) { throw "awanfs service start (second) failed with exit code $LASTEXITCODE" }
+            Wait-Ready -Url $baseUrl
+            $got1 = Invoke-RestMethod -Method Get -Uri "$baseUrl/svc-ci-bkt/hello.txt"
+            if ($got1 -ne $payload) { throw "Object mismatch after restart: got '$got1', expected '$payload'" }
+
+            # 5. Force-kill process and verify SCM restarts automatically
+            $pidBefore = Get-ServicePid
+            if (-not $pidBefore) { throw "Could not determine running awanfs PID before taskkill" }
+            & taskkill /F /PID $pidBefore
+            if ($LASTEXITCODE -ne 0) { throw "taskkill /F /PID $pidBefore failed" }
+
+            $restartDeadline = (Get-Date).AddSeconds(30)
+            $pidAfter = $null
+            while ((Get-Date) -lt $restartDeadline) {
+              $candidate = Get-ServicePid
+              if ($candidate -and $candidate -ne $pidBefore) {
+                $pidAfter = $candidate
+                break
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not $pidAfter) {
+              $stateAfter = (& sc.exe queryex awanfs) -join "`n"
+              throw "SCM did not restart awanfs within 30s after taskkill:`n$stateAfter"
+            }
+            Wait-Ready -Url $baseUrl
+            $got2 = Invoke-RestMethod -Method Get -Uri "$baseUrl/svc-ci-bkt/hello.txt"
+            if ($got2 -ne $payload) { throw "Object mismatch after crash recovery: got '$got2', expected '$payload'" }
+
+            # 6. Uninstall leaves data directory intact
+            & $exe service uninstall
+            if ($LASTEXITCODE -ne 0) { throw "awanfs service uninstall failed with exit code $LASTEXITCODE" }
+            & sc.exe query awanfs 2>$null | Out-Null
+            $queryExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($queryExit -eq 0) { throw "Service still exists in SCM after uninstall" }
+            if (-not (Test-Path $dataDir)) { throw "Data directory $dataDir was deleted by uninstall" }
+            $volFiles = Get-ChildItem -Path $dataDir -Filter "volume_*"
+            if (-not $volFiles) { throw "Expected volume files to remain in $dataDir after uninstall" }
+          } finally {
+            if (Get-Service -Name awanfs -ErrorAction SilentlyContinue) {
+              & $exe service uninstall 2>$null | Out-Null
+            }
+            Remove-Item -Path $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Run Rust ignored SCM lifecycle test
+        run: cargo test --locked --manifest-path server/Cargo.toml --test winservice_test -- --ignored --nocapture
