@@ -7,9 +7,12 @@ and that the committed docs/assets/bench-data.js matches the exporter output.
 
     python3 scripts/test_export_bench_data.py
 """
+import glob
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -181,6 +184,343 @@ class TestExportBenchData(unittest.TestCase):
         self.assertIn("awan-range-input", css)
         self.assertIn("::-webkit-slider-thumb", css)
         self.assertIn("::-moz-range-thumb", css)
+
+    def test_merges_supplementary_multistore_files_with_measured_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = os.path.join(tmp, "measurements")
+            os.makedirs(mdir)
+            stores_meta = [
+                {"store": "AwanFS", "version": "0.1.0", "default_durability": "sync", "put_waits_for_sync": True},
+                {"store": "MinIO", "version": "2025", "default_durability": "nosync", "put_waits_for_sync": False},
+            ]
+            with open(os.path.join(mdir, "multistore-s3.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "run_id": "1001",
+                    "generated_utc": "2026-12-06T00:00:00Z",
+                    "machine": {"hostname": "linux-a", "logical_cores": 4, "cpu_model": "EPYC"},
+                    "stores_metadata": stores_meta,
+                    "records": [
+                        {"store": "AwanFS", "op": "PUT", "size": "64KiB", "cores": 4, "concurrency": 64, "status": "measured", "mib_per_sec": 150.0, "ops_per_sec": 2400.0},
+                        {"store": "AwanFS", "op": "PUT", "size": "1GiB", "cores": 4, "concurrency": 64, "status": "not_measured", "reason": "RAM budget"},
+                        {"store": "AwanFS", "op": "Mixed", "size": "64KiB", "cores": 4, "concurrency": 64, "status": "not_measured", "reason": "base unmeasured"},
+                    ],
+                }, fh)
+            with open(os.path.join(mdir, "multistore-s3-extended.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "run_id": "2002",
+                    "generated_utc": "2026-12-07T00:00:00Z",
+                    "machine": {"hostname": "linux-b", "logical_cores": 4, "cpu_model": "Xeon"},
+                    "stores_metadata": stores_meta,
+                    "records": [
+                        {"store": "AwanFS", "op": "PUT", "size": "64KiB", "cores": 4, "concurrency": 64, "status": "not_measured", "reason": "skipped in extended"},
+                        {"store": "AwanFS", "op": "Mixed", "size": "64KiB", "cores": 4, "concurrency": 64, "status": "measured", "mib_per_sec": 260.0, "ops_per_sec": 4160.0},
+                        {"store": "MinIO", "op": "Range GET", "size": "4KiB", "cores": 4, "concurrency": 16, "status": "measured", "mib_per_sec": 30.0, "ops_per_sec": 7680.0},
+                    ],
+                }, fh)
+            with open(os.path.join(mdir, "multistore-s3-part2.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "run_id": "3003",
+                    "generated_utc": "2026-12-07T01:00:00Z",
+                    "machine": {"hostname": "linux-c", "logical_cores": 4, "cpu_model": "Xeon"},
+                    "stores_metadata": stores_meta,
+                    "records": [
+                        {"store": "AwanFS", "op": "PUT", "size": "1GiB", "cores": 4, "concurrency": 64, "status": "measured", "mib_per_sec": 400.0, "ops_per_sec": 400.0},
+                    ],
+                }, fh)
+
+            sources, _, records = ebd._parse_multistore(tmp)
+            self.assertEqual(len(sources), 3)
+            self.assertIn("multistore-1001", sources)
+            self.assertIn("multistore-s3-extended-2002", sources)
+            self.assertIn("multistore-s3-part2-3003", sources)
+            self.assertEqual(sources["multistore-s3-extended-2002"]["source_file"], "measurements/multistore-s3-extended.json")
+            self.assertEqual(sources["multistore-s3-extended-2002"]["run_id"], "2002")
+
+            by_key = {
+                (r["op"], r["size"], r["cores"], r["concurrency"], r["store"]): r
+                for r in records
+            }
+            self.assertEqual(len(records), 4)
+
+            # Existing measured cell must NOT be overwritten by a later not_measured record
+            put_64k = by_key[("PUT", "64KiB", 4, 64, "AwanFS")]
+            self.assertEqual(put_64k["status"], "measured")
+            self.assertAlmostEqual(put_64k["mib_per_sec"], 150.0)
+            self.assertEqual(put_64k["source_id"], "multistore-1001")
+            self.assertEqual(put_64k["run_id"], "1001")
+            self.assertEqual(put_64k["source_file"], "measurements/multistore-s3.json")
+
+            # Measured record in extended file replaces not_measured record in primary
+            mixed_64k = by_key[("Mixed", "64KiB", 4, 64, "AwanFS")]
+            self.assertEqual(mixed_64k["status"], "measured")
+            self.assertAlmostEqual(mixed_64k["mib_per_sec"], 260.0)
+            self.assertEqual(mixed_64k["source_id"], "multistore-s3-extended-2002")
+            self.assertEqual(mixed_64k["run_id"], "2002")
+            self.assertEqual(mixed_64k["source_file"], "measurements/multistore-s3-extended.json")
+
+            put_1g = by_key[("PUT", "1GiB", 4, 64, "AwanFS")]
+            self.assertEqual(put_1g["status"], "measured")
+            self.assertAlmostEqual(put_1g["mib_per_sec"], 400.0)
+            self.assertEqual(put_1g["source_id"], "multistore-s3-part2-3003")
+            self.assertEqual(put_1g["run_id"], "3003")
+            self.assertEqual(put_1g["source_file"], "measurements/multistore-s3-part2.json")
+
+            range_4k = by_key[("Range GET", "4KiB", 4, 16, "MinIO")]
+            self.assertEqual(range_4k["status"], "measured")
+            self.assertEqual(range_4k["source_id"], "multistore-s3-extended-2002")
+
+    def test_check_flag_verifies_output_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "bench-data.js")
+            rc_write = ebd.main([out_path])
+            self.assertEqual(rc_write, 0)
+            self.assertEqual(ebd.main(["--check", out_path]), 0)
+
+            with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write("// stale\n")
+            self.assertEqual(ebd.main(["--check", out_path]), 1)
+            with open(out_path, encoding="utf-8") as fh:
+                self.assertTrue(fh.read().endswith("// stale\n"))
+
+    def test_bench_charts_dynamic_ticks_coverage_and_no_pending_727(self):
+        js_path = os.path.join(ROOT, "docs", "assets", "bench-charts.js")
+        with open(js_path, encoding="utf-8") as fh:
+            js = fh.read()
+        self.assertNotIn("pending #727", js)
+        self.assertIn("measuredTicksForOp", js)
+        self.assertIn("stores measured", js)
+        self.assertIn("not measured in this slice", js)
+
+        css_path = os.path.join(ROOT, "docs", "assets", "bench-charts.css")
+        with open(css_path, encoding="utf-8") as fh:
+            css = fh.read()
+        self.assertIn("awan-coverage-pill", css)
+
+    def test_bench_charts_node_mock_dom_op_switching(self):
+        candidates = []
+        which_node = shutil.which("node")
+        if which_node:
+            candidates.append(which_node)
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.extend(sorted(glob.glob(os.path.join(local_app, "ms-playwright-go", "*", "node.exe"))))
+        nvm_home = os.environ.get("NVM_HOME", "")
+        if nvm_home:
+            candidates.extend(sorted(glob.glob(os.path.join(nvm_home, "v*", "node.exe"))))
+        node_bin = None
+        for cand in candidates:
+            if not cand or not os.path.isfile(cand):
+                continue
+            probe = subprocess.run([cand, "--version"], capture_output=True, text=True, check=False)
+            if probe.returncode == 0:
+                node_bin = cand
+                break
+        if not node_bin:
+            self.skipTest("node executable not available")
+
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const dataPath = process.argv[2];
+const chartsPath = process.argv[3];
+
+function parseAttrs(str) {
+  const attrs = {};
+  const re = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+  let m;
+  while ((m = re.exec(str))) {
+    attrs[m[1]] = m[2] !== undefined ? m[2] : "";
+  }
+  return attrs;
+}
+
+class MockElement {
+  constructor(tag, attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = Object.assign({}, attrs);
+    this.children = [];
+    this.parentNode = null;
+    this._text = "";
+    this.listeners = {};
+    this.value = attrs.value !== undefined ? String(attrs.value) : "";
+    this.style = {
+      _props: {},
+      setProperty(k, v) { this._props[k] = String(v); },
+      getPropertyValue(k) { return this._props[k] || ""; },
+    };
+    const self = this;
+    this.classList = {
+      _set() {
+        return new Set((self.attrs.class || "").split(/\s+/).filter(Boolean));
+      },
+      contains(c) { return this._set().has(c); },
+      add(c) { const s = this._set(); s.add(c); self.attrs.class = Array.from(s).join(" "); },
+      remove(c) { const s = this._set(); s.delete(c); self.attrs.class = Array.from(s).join(" "); },
+      toggle(c, force) {
+        const on = force !== undefined ? !!force : !this.contains(c);
+        if (on) this.add(c); else this.remove(c);
+        return on;
+      },
+    };
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "value") this.value = String(v);
+  }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(evName, target = this) {
+    let cur = target;
+    while (cur) {
+      const fns = cur.listeners[evName] || [];
+      for (const fn of fns) fn.call(cur, { target });
+      cur = cur.parentNode;
+    }
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v);
+  }
+  set innerHTML(html) {
+    this._rawHtml = String(html);
+    this.children = [];
+    this._text = "";
+    const stack = [this];
+    const tokenRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+    const voidTags = new Set(["input", "br", "hr", "img", "meta", "link"]);
+    let m;
+    while ((m = tokenRe.exec(this._rawHtml))) {
+      const top = stack[stack.length - 1];
+      if (m[4]) {
+        top._text += m[4];
+        continue;
+      }
+      const isClose = m[1] === "/";
+      const tag = m[2].toLowerCase();
+      if (isClose) {
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      const attrs = parseAttrs(m[3]);
+      const el = new MockElement(tag, attrs);
+      el.parentNode = top;
+      top.children.push(el);
+      if (!voidTags.has(tag) && !m[3].trim().endsWith("/")) {
+        stack.push(el);
+      }
+    }
+  }
+  get innerHTML() { return this._rawHtml || ""; }
+  matches(selector) {
+    const parts = selector.match(/(\.[a-zA-Z0-9_-]+|\[[^\]]+\]|[a-zA-Z0-9-]+)/g) || [];
+    for (const part of parts) {
+      if (part.startsWith(".")) {
+        if (!this.classList.contains(part.slice(1))) return false;
+      } else if (part.startsWith("[")) {
+        const inner = part.slice(1, -1);
+        const eq = inner.indexOf("=");
+        if (eq === -1) {
+          if (this.getAttribute(inner) === null) return false;
+        } else {
+          const k = inner.slice(0, eq);
+          const v = inner.slice(eq + 1).replace(/^"|"$/g, "");
+          if (this.getAttribute(k) !== v) return false;
+        }
+      } else if (this.tagName !== part.toUpperCase()) {
+        return false;
+      }
+    }
+    return parts.length > 0;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (ch.matches(selector)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+const container = new MockElement("div", { "data-awanfs-bench-explorer": "" });
+const docEl = new MockElement("html", { class: "light" });
+const document = {
+  readyState: "complete",
+  documentElement: docEl,
+  querySelectorAll(sel) { return sel === "[data-awanfs-bench-explorer]" ? [container] : []; },
+  addEventListener() {},
+};
+const window = {};
+const ctx = vm.createContext({ window, document, MutationObserver: undefined, Number, Math, String, Object, Array, Set, isNaN, console });
+vm.runInContext(fs.readFileSync(dataPath, "utf8"), ctx);
+vm.runInContext(fs.readFileSync(chartsPath, "utf8"), ctx);
+
+const ticksFor = (key) => container.querySelectorAll(`[data-slider-tick="${key}"]`).map((b) => b.textContent.trim());
+assert.deepStrictEqual(ticksFor("size"), ["4KiB", "16KiB", "64KiB", "1MiB", "16MiB", "64MiB", "256MiB", "1GiB"]);
+assert.deepStrictEqual(ticksFor("concurrency"), ["1", "8", "16", "64", "256"]);
+assert.deepStrictEqual(ticksFor("cores"), ["1", "2", "4"]);
+assert.strictEqual(container.querySelector("[data-coverage-pill]").textContent.trim(), "7/7 stores measured");
+
+// Select 4KiB and 1 core on PUT, then switch to Mixed: should snap to 64KiB and 4 cores
+const putSize0 = container.querySelector('[data-slider-tick="size"][data-idx="0"]');
+container.dispatch("click", putSize0);
+const putCore0 = container.querySelector('[data-slider-tick="cores"][data-idx="0"]');
+container.dispatch("click", putCore0);
+assert.strictEqual(container.querySelector('[data-slider-badge="size"]').textContent.trim(), "4KiB");
+assert.strictEqual(container.querySelector('[data-slider-badge="cores"]').textContent.trim(), "1");
+
+const mixedBtn = container.querySelector('[data-ctrl="op"][data-val="Mixed"]');
+container.dispatch("click", mixedBtn);
+assert.deepStrictEqual(ticksFor("size"), ["64KiB", "1MiB"]);
+assert.deepStrictEqual(ticksFor("concurrency"), ["8", "16", "32", "64", "128"]);
+assert.deepStrictEqual(ticksFor("cores"), ["4"]);
+assert.strictEqual(container.querySelector('[data-slider-badge="size"]').textContent.trim(), "64KiB");
+assert.strictEqual(container.querySelector('[data-slider-badge="cores"]').textContent.trim(), "4");
+assert.strictEqual(container.querySelector('[data-coverage-pill]').textContent.trim(), "3/7 stores measured");
+assert.ok(!container.innerHTML.includes("pending #727"));
+
+// Select c=32 on Mixed, then switch to Range GET: should snap to measured Range GET ticks
+const mixedC32 = container.querySelector('[data-slider-tick="concurrency"][data-idx="2"]');
+assert.strictEqual(mixedC32.textContent.trim(), "32");
+container.dispatch("click", mixedC32);
+const rangeBtn = container.querySelector('[data-ctrl="op"][data-val="Range GET"]');
+container.dispatch("click", rangeBtn);
+assert.deepStrictEqual(ticksFor("size"), ["4KiB", "64KiB"]);
+assert.deepStrictEqual(ticksFor("concurrency"), ["16", "64"]);
+assert.deepStrictEqual(ticksFor("cores"), ["4"]);
+assert.ok(["16", "64"].includes(container.querySelector('[data-slider-badge="concurrency"]').textContent.trim()));
+assert.ok(!container.innerHTML.includes("pending #727"));
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            harness_path = os.path.join(tmp, "test_charts_dom.js")
+            with open(harness_path, "w", encoding="utf-8") as fh:
+                fh.write(harness)
+            res = subprocess.run(
+                [
+                    node_bin,
+                    harness_path,
+                    os.path.join(ROOT, "docs", "assets", "bench-data.js"),
+                    os.path.join(ROOT, "docs", "assets", "bench-charts.js"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"Node mock DOM test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
 
 
 if __name__ == "__main__":
