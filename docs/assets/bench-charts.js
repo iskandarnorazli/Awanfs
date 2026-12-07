@@ -61,7 +61,10 @@
     return val.toFixed(2);
   }
 
+  var explorerSeq = 0;
+
   function initExplorer(container) {
+    var uid = "awan-exp-" + (++explorerSeq) + "-";
     var data = window.AWANFS_BENCH_DATA;
     if (!data || !data.records) {
       container.innerHTML =
@@ -81,17 +84,37 @@
       storeMap[data.stores[s].id] = data.stores[s];
     }
 
+    function pickDefault(items, preferred) {
+      for (var k = 0; k < items.length; k++) {
+        if (items[k] === preferred) return preferred;
+      }
+      return items[0];
+    }
+
     var state = {
-      op: "PUT",
-      size: "64KiB",
-      concurrency: 64,
-      cores: 4,
+      op: pickDefault(data.dimensions.ops, "PUT"),
+      size: pickDefault(data.dimensions.sizes, "64KiB"),
+      concurrency: pickDefault(data.dimensions.concurrencies, 64),
+      cores: pickDefault(data.dimensions.cores, 4),
       xAxis: "concurrency",
       metric: "mib_per_sec",
       durableOnly: false,
       hiddenStores: Object.create(null),
       hoverIndex: null,
     };
+
+    function sliderDims(ctrlKey) {
+      if (ctrlKey === "size") return data.dimensions.sizes;
+      if (ctrlKey === "concurrency") return data.dimensions.concurrencies;
+      return data.dimensions.cores;
+    }
+
+    function indexInDims(items, val) {
+      for (var k = 0; k < items.length; k++) {
+        if (items[k] === val) return k;
+      }
+      return 0;
+    }
 
     function lookup(op, size, cores, concurrency, store) {
       var key = [op, size, cores, concurrency, store].join("|");
@@ -179,6 +202,72 @@
           );
         })
         .join("");
+    }
+
+    function renderSlider(ctrlKey, label, items, activeVal) {
+      var inputId = uid + ctrlKey;
+      var idx = indexInDims(items, activeVal);
+      var maxIdx = Math.max(0, items.length - 1);
+      var pct = maxIdx > 0 ? (idx * 100) / maxIdx : 0;
+      var ticksHtml = items
+        .map(function (item, i) {
+          var active = i === idx;
+          return (
+            '<button type="button" class="awan-slider-tick' +
+            (active ? " active" : "") +
+            '" data-slider-tick="' +
+            ctrlKey +
+            '" data-idx="' +
+            i +
+            '" aria-pressed="' +
+            (active ? "true" : "false") +
+            '">' +
+            escapeHtml(String(item)) +
+            "</button>"
+          );
+        })
+        .join("");
+
+      return (
+        '<div class="awan-ctrl-group awan-slider-group">' +
+        '<div class="awan-slider-head">' +
+        '<label class="awan-ctrl-label" for="' +
+        escapeHtml(inputId) +
+        '">' +
+        escapeHtml(label) +
+        '<span class="awan-slider-colon" aria-hidden="true">:</span></label>' +
+        '<output class="awan-slider-badge" for="' +
+        escapeHtml(inputId) +
+        '" data-slider-badge="' +
+        ctrlKey +
+        '">' +
+        escapeHtml(String(activeVal)) +
+        "</output>" +
+        "</div>" +
+        '<div class="awan-slider-track-wrap">' +
+        '<input type="range" id="' +
+        escapeHtml(inputId) +
+        '" class="awan-range-input" data-slider="' +
+        ctrlKey +
+        '" min="0" max="' +
+        maxIdx +
+        '" step="1" value="' +
+        idx +
+        '" style="--slider-pct:' +
+        pct.toFixed(2) +
+        '%" aria-label="' +
+        escapeHtml(label) +
+        '" aria-valuetext="' +
+        escapeHtml(String(activeVal)) +
+        '">' +
+        "</div>" +
+        '<div class="awan-slider-ticks" role="group" aria-label="' +
+        escapeHtml(label) +
+        ' steps">' +
+        ticksHtml +
+        "</div>" +
+        "</div>"
+      );
     }
 
     function buildSvgChart(ticks, dark, usedSources) {
@@ -618,7 +707,6 @@
         .join("");
 
       return (
-        '<div class="awan-bars-panel">' +
         '<div class="awan-panel-head">' +
         '<span class="awan-panel-title">Store Comparison: ' +
         escapeHtml(state.op + " " + state.size) +
@@ -632,11 +720,118 @@
         "</div>" +
         '<div class="awan-bar-list">' +
         htmlRows +
-        "</div></div>"
+        "</div>"
       );
     }
 
+    function buildScaffold() {
+      container.innerHTML =
+        '<div class="awan-bench-explorer">' +
+        '<div class="awan-bench-header">' +
+        "<div>" +
+        '<h3 class="awan-bench-title">Interactive Multi-Store Scaling Explorer</h3>' +
+        '<p class="awan-bench-subtitle">Traceable to committed Linux CI measurements (zero synthetic points; unmeasured cells explicitly state <code>not measured</code>).</p>' +
+        "</div>" +
+        '<div class="awan-pill-row awan-segmented" role="group" aria-label="Store durability filter">' +
+        '<button type="button" class="awan-pill" data-durable="all" aria-pressed="true">All 7 Stores</button>' +
+        '<button type="button" class="awan-pill" data-durable="sync" aria-pressed="false">Durable PUT Only</button>' +
+        "</div>" +
+        "</div>" +
+        '<div class="awan-bench-controls">' +
+        '<div class="awan-ctrl-row-cat">' +
+        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Operation</span><div class="awan-pill-row awan-segmented">' +
+        renderPills(data.dimensions.ops, state.op, "op") +
+        "</div></div>" +
+        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Line X-Axis</span><div class="awan-pill-row awan-segmented">' +
+        renderPills(["concurrency", "size", "cores"], state.xAxis, "xAxis", function (a) {
+          return a === "concurrency" ? "Concurrency" : a === "size" ? "Object Size" : "Core Count";
+        }) +
+        "</div></div>" +
+        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Metric</span><div class="awan-pill-row awan-segmented">' +
+        renderPills(["mib_per_sec", "ops_per_sec"], state.metric, "metric", function (m) {
+          return m === "mib_per_sec" ? "MiB/s" : "ops/s";
+        }) +
+        "</div></div>" +
+        "</div>" +
+        '<div class="awan-ctrl-row-sliders">' +
+        renderSlider("size", "Object Size", data.dimensions.sizes, state.size) +
+        renderSlider("concurrency", "Concurrency", data.dimensions.concurrencies, state.concurrency) +
+        renderSlider("cores", "Server Cores", data.dimensions.cores, state.cores) +
+        "</div>" +
+        "</div>" +
+        '<div class="awan-hint-slot"></div>' +
+        '<div class="awan-bench-grid">' +
+        '<div class="awan-chart-panel">' +
+        '<div class="awan-panel-head">' +
+        '<span class="awan-panel-title" data-chart-title></span>' +
+        '<span class="awan-panel-meta" data-chart-meta></span>' +
+        "</div>" +
+        '<div class="awan-svg-wrap"></div>' +
+        '<div class="awan-legend"></div>' +
+        '<div class="awan-readout-slot"></div>' +
+        "</div>" +
+        '<div class="awan-bars-panel"></div>' +
+        "</div>" +
+        '<div class="awan-bench-provenance"></div>' +
+        "</div>";
+    }
+
+    function syncControlStates() {
+      var ctrlBtns = container.querySelectorAll("[data-ctrl]");
+      for (var i = 0; i < ctrlBtns.length; i++) {
+        var btn = ctrlBtns[i];
+        var key = btn.getAttribute("data-ctrl");
+        var rawVal = btn.getAttribute("data-val");
+        var active = String(state[key]) === rawVal;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+
+      var durBtns = container.querySelectorAll("[data-durable]");
+      for (var d = 0; d < durBtns.length; d++) {
+        var db = durBtns[d];
+        var isSync = db.getAttribute("data-durable") === "sync";
+        var dActive = state.durableOnly === isSync;
+        db.classList.toggle("active", dActive);
+        db.setAttribute("aria-pressed", dActive ? "true" : "false");
+      }
+
+      var sliderKeys = ["size", "concurrency", "cores"];
+      for (var sk = 0; sk < sliderKeys.length; sk++) {
+        var sKey = sliderKeys[sk];
+        var dims = sliderDims(sKey);
+        var idx = indexInDims(dims, state[sKey]);
+        var maxIdx = Math.max(0, dims.length - 1);
+        var pct = maxIdx > 0 ? (idx * 100) / maxIdx : 0;
+
+        var inputEl = container.querySelector('[data-slider="' + sKey + '"]');
+        if (inputEl) {
+          if (Number(inputEl.value) !== idx) {
+            inputEl.value = String(idx);
+          }
+          inputEl.style.setProperty("--slider-pct", pct.toFixed(2) + "%");
+          inputEl.setAttribute("aria-valuetext", String(state[sKey]));
+        }
+
+        var badgeEl = container.querySelector('[data-slider-badge="' + sKey + '"]');
+        if (badgeEl) {
+          badgeEl.textContent = String(state[sKey]);
+        }
+
+        var tickBtns = container.querySelectorAll('[data-slider-tick="' + sKey + '"]');
+        for (var tb = 0; tb < tickBtns.length; tb++) {
+          var tBtn = tickBtns[tb];
+          var tIdx = Number(tBtn.getAttribute("data-idx"));
+          var tActive = tIdx === idx;
+          tBtn.classList.toggle("active", tActive);
+          tBtn.setAttribute("aria-pressed", tActive ? "true" : "false");
+        }
+      }
+    }
+
     function render() {
+      syncControlStates();
+
       var dark = isDarkMode();
       var ticks = xTicksForAxis();
       var usedSources = Object.create(null);
@@ -697,152 +892,161 @@
         })
         .join("");
 
-      container.innerHTML =
-        '<div class="awan-bench-explorer">' +
-        '<div class="awan-bench-header">' +
-        "<div>" +
-        '<h3 class="awan-bench-title">Interactive Multi-Store Scaling Explorer</h3>' +
-        '<p class="awan-bench-subtitle">Traceable to committed Linux CI measurements (zero synthetic points; unmeasured cells explicitly state <code>not measured</code>).</p>' +
-        "</div>" +
-        '<div class="awan-pill-row">' +
-        '<button type="button" class="awan-pill' +
-        (!state.durableOnly ? " active" : "") +
-        '" data-durable="all" aria-pressed="' +
-        (!state.durableOnly ? "true" : "false") +
-        '">All 7 Stores</button>' +
-        '<button type="button" class="awan-pill' +
-        (state.durableOnly ? " active" : "") +
-        '" data-durable="sync" aria-pressed="' +
-        (state.durableOnly ? "true" : "false") +
-        '">Durable PUT Only</button>' +
-        "</div>" +
-        "</div>" +
-        '<div class="awan-bench-controls">' +
-        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Operation</span><div class="awan-pill-row">' +
-        renderPills(data.dimensions.ops, state.op, "op") +
-        "</div></div>" +
-        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Object Size</span><div class="awan-pill-row">' +
-        renderPills(data.dimensions.sizes, state.size, "size") +
-        "</div></div>" +
-        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Concurrency</span><div class="awan-pill-row">' +
-        renderPills(data.dimensions.concurrencies, state.concurrency, "concurrency", function (c) {
-          return "c=" + c;
-        }) +
-        "</div></div>" +
-        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Server Cores</span><div class="awan-pill-row">' +
-        renderPills(data.dimensions.cores, state.cores, "cores", function (c) {
-          return c + (c === 1 ? " core" : " cores");
-        }) +
-        "</div></div>" +
-        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Line X-Axis</span><div class="awan-pill-row">' +
-        renderPills(["concurrency", "size", "cores"], state.xAxis, "xAxis", function (a) {
-          return a === "concurrency" ? "Concurrency" : a === "size" ? "Object Size" : "Core Count";
-        }) +
-        "</div></div>" +
-        '<div class="awan-ctrl-group"><span class="awan-ctrl-label">Metric</span><div class="awan-pill-row">' +
-        renderPills(["mib_per_sec", "ops_per_sec"], state.metric, "metric", function (m) {
-          return m === "mib_per_sec" ? "MiB/s" : "ops/s";
-        }) +
-        "</div></div>" +
-        "</div>" +
-        hintHtml +
-        '<div class="awan-bench-grid">' +
-        '<div class="awan-chart-panel">' +
-        '<div class="awan-panel-head">' +
-        '<span class="awan-panel-title">' +
-        escapeHtml(
+      var hintSlot = container.querySelector(".awan-hint-slot");
+      if (hintSlot) hintSlot.innerHTML = hintHtml;
+
+      var chartTitle = container.querySelector("[data-chart-title]");
+      if (chartTitle) {
+        chartTitle.textContent =
           state.op +
-            " Scaling vs " +
-            (state.xAxis === "concurrency"
-              ? "Concurrency (" + state.size + ", " + state.cores + "c)"
-              : state.xAxis === "size"
-              ? "Object Size (c=" + state.concurrency + ", " + state.cores + "c)"
-              : "Core Count (" + state.size + ", c=" + state.concurrency + ")")
-        ) +
-        "</span>" +
-        '<span class="awan-panel-meta">' +
-        escapeHtml(state.metric === "mib_per_sec" ? "MiB/s (higher is better)" : "ops/s (higher is better)") +
-        "</span>" +
-        "</div>" +
-        '<div class="awan-svg-wrap">' +
-        svgHtml +
-        "</div>" +
-        '<div class="awan-legend">' +
-        legendHtml +
-        "</div>" +
-        renderReadout(ticks) +
-        "</div>" +
-        barsHtml +
-        "</div>" +
-        '<div class="awan-bench-provenance">' +
-        "<span>Sources: " +
-        sourceLinks +
-        "</span>" +
-        "<span>Open circles indicate secondary CI runs; unmeasured cells cite #727.</span>" +
-        "</div>" +
-        "</div>";
-
-      // Wire events cleanly
-      var ctrlBtns = container.querySelectorAll("[data-ctrl]");
-      for (var i = 0; i < ctrlBtns.length; i++) {
-        ctrlBtns[i].addEventListener("click", function () {
-          var key = this.getAttribute("data-ctrl");
-          var rawVal = this.getAttribute("data-val");
-          state[key] = key === "concurrency" || key === "cores" ? Number(rawVal) : rawVal;
-          state.hoverIndex = null;
-          render();
-        });
+          " Scaling vs " +
+          (state.xAxis === "concurrency"
+            ? "Concurrency (" + state.size + ", " + state.cores + "c)"
+            : state.xAxis === "size"
+            ? "Object Size (c=" + state.concurrency + ", " + state.cores + "c)"
+            : "Core Count (" + state.size + ", c=" + state.concurrency + ")");
       }
 
-      var durBtns = container.querySelectorAll("[data-durable]");
-      for (var d = 0; d < durBtns.length; d++) {
-        durBtns[d].addEventListener("click", function () {
-          state.durableOnly = this.getAttribute("data-durable") === "sync";
-          render();
-        });
-      }
-
-      var legBtns = container.querySelectorAll("[data-store-toggle]");
-      for (var l = 0; l < legBtns.length; l++) {
-        legBtns[l].addEventListener("click", function () {
-          var sid = this.getAttribute("data-store-toggle");
-          state.hiddenStores[sid] = !state.hiddenStores[sid];
-          render();
-        });
+      var chartMeta = container.querySelector("[data-chart-meta]");
+      if (chartMeta) {
+        chartMeta.textContent =
+          state.metric === "mib_per_sec" ? "MiB/s (higher is better)" : "ops/s (higher is better)";
       }
 
       var svgWrap = container.querySelector(".awan-svg-wrap");
+      if (svgWrap) svgWrap.innerHTML = svgHtml;
+
+      var legendEl = container.querySelector(".awan-legend");
+      if (legendEl) legendEl.innerHTML = legendHtml;
+
+      var readoutSlot = container.querySelector(".awan-readout-slot");
+      if (readoutSlot) readoutSlot.innerHTML = renderReadout(ticks);
+
+      var barsPanel = container.querySelector(".awan-bars-panel");
+      if (barsPanel) barsPanel.innerHTML = barsHtml;
+
+      var provEl = container.querySelector(".awan-bench-provenance");
+      if (provEl) {
+        provEl.innerHTML =
+          "<span>Sources: " +
+          sourceLinks +
+          "</span>" +
+          "<span>Open circles indicate secondary CI runs; unmeasured cells cite #727.</span>";
+      }
+    }
+
+    function findTarget(start, selector) {
+      var node = start;
+      while (node && node !== container) {
+        if (node.matches && node.matches(selector)) return node;
+        node = node.parentNode;
+      }
+      return null;
+    }
+
+    function handleSliderEvent(el) {
+      var key = el.getAttribute("data-slider");
+      var dims = sliderDims(key);
+      var idx = Math.max(0, Math.min(dims.length - 1, Number(el.value)));
+      var nextVal = dims[idx];
+      if (state[key] !== nextVal) {
+        state[key] = nextVal;
+        state.hoverIndex = null;
+        render();
+      } else {
+        syncControlStates();
+      }
+    }
+
+    function bindEvents() {
+      var sliders = container.querySelectorAll("[data-slider]");
+      for (var i = 0; i < sliders.length; i++) {
+        sliders[i].addEventListener("input", function () {
+          handleSliderEvent(this);
+        });
+        sliders[i].addEventListener("change", function () {
+          handleSliderEvent(this);
+        });
+      }
+
+      container.addEventListener("click", function (ev) {
+        var ctrlBtn = findTarget(ev.target, "[data-ctrl]");
+        if (ctrlBtn) {
+          var key = ctrlBtn.getAttribute("data-ctrl");
+          var rawVal = ctrlBtn.getAttribute("data-val");
+          state[key] = key === "concurrency" || key === "cores" ? Number(rawVal) : rawVal;
+          state.hoverIndex = null;
+          render();
+          return;
+        }
+
+        var tickBtn = findTarget(ev.target, "[data-slider-tick]");
+        if (tickBtn) {
+          var sKey = tickBtn.getAttribute("data-slider-tick");
+          var idx = Number(tickBtn.getAttribute("data-idx"));
+          var dims = sliderDims(sKey);
+          if (idx >= 0 && idx < dims.length) {
+            state[sKey] = dims[idx];
+            state.hoverIndex = null;
+            render();
+          }
+          return;
+        }
+
+        var durBtn = findTarget(ev.target, "[data-durable]");
+        if (durBtn) {
+          state.durableOnly = durBtn.getAttribute("data-durable") === "sync";
+          render();
+          return;
+        }
+
+        var legBtn = findTarget(ev.target, "[data-store-toggle]");
+        if (legBtn) {
+          var sid = legBtn.getAttribute("data-store-toggle");
+          state.hiddenStores[sid] = !state.hiddenStores[sid];
+          render();
+          return;
+        }
+
+        var hitCol = findTarget(ev.target, ".awan-hit-col");
+        if (hitCol) {
+          var ticks = xTicksForAxis();
+          var hIdx = Number(hitCol.getAttribute("data-tick-idx"));
+          if (hIdx >= 0 && hIdx < ticks.length) {
+            var tv = ticks[hIdx];
+            if (state.xAxis === "concurrency") state.concurrency = tv;
+            else if (state.xAxis === "size") state.size = tv;
+            else state.cores = tv;
+            state.hoverIndex = null;
+            render();
+          }
+        }
+      });
+
+      var svgWrap = container.querySelector(".awan-svg-wrap");
       if (svgWrap) {
+        svgWrap.addEventListener("mousemove", function (ev) {
+          var hitCol = findTarget(ev.target, ".awan-hit-col");
+          if (!hitCol) return;
+          var idx = Number(hitCol.getAttribute("data-tick-idx"));
+          if (state.hoverIndex !== idx) {
+            state.hoverIndex = idx;
+            var readoutSlot = container.querySelector(".awan-readout-slot");
+            if (readoutSlot) readoutSlot.innerHTML = renderReadout(xTicksForAxis());
+          }
+        });
         svgWrap.addEventListener("mouseleave", function () {
           if (state.hoverIndex !== null) {
             state.hoverIndex = null;
-            var ro = container.querySelector(".awan-readout");
-            if (ro) ro.outerHTML = renderReadout(ticks);
+            var readoutSlot = container.querySelector(".awan-readout-slot");
+            if (readoutSlot) readoutSlot.innerHTML = renderReadout(xTicksForAxis());
           }
-        });
-      }
-      var hitCols = container.querySelectorAll(".awan-hit-col");
-      for (var h = 0; h < hitCols.length; h++) {
-        hitCols[h].addEventListener("mouseenter", function () {
-          var idx = Number(this.getAttribute("data-tick-idx"));
-          if (state.hoverIndex !== idx) {
-            state.hoverIndex = idx;
-            var ro = container.querySelector(".awan-readout");
-            if (ro) ro.outerHTML = renderReadout(ticks);
-          }
-        });
-        hitCols[h].addEventListener("click", function () {
-          var idx = Number(this.getAttribute("data-tick-idx"));
-          var tv = ticks[idx];
-          if (state.xAxis === "concurrency") state.concurrency = tv;
-          else if (state.xAxis === "size") state.size = tv;
-          else state.cores = tv;
-          state.hoverIndex = null;
-          render();
         });
       }
     }
 
+    buildScaffold();
+    bindEvents();
     render();
 
     if (typeof MutationObserver !== "undefined") {

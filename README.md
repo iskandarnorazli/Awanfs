@@ -154,7 +154,7 @@ See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, 
 | **S3 Compatibility** | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) | Feature-by-feature S3 API & server matrix generated from `features.toml` with Ceph test counts. |
 | **Client & Ecosystem** | [`docs/client-compatibility.md`](docs/client-compatibility.md), [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) | Automated compatibility matrices across 10 S3 clients/SDKs, MinIO Mint, and 9 data/backup adapters. |
 | **Migration** | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md), [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) | CI-verified migration guides from MinIO, Garage, SeaweedFS, and RustFS. |
-| **Benchmarks** | [`docs/benchmarks.md`](docs/benchmarks.md) | Nightly MinIO ratio, ARM edge footprint, 16-core comparison, and local benchmarking ([`benchmarks/README.md`](benchmarks/README.md)). |
+| **Benchmarks** | [`docs/benchmarks.md`](docs/benchmarks.md) | Nightly MinIO ratio, ARM edge footprint, interactive multi-store scaling explorer, and local benchmarking ([`benchmarks/README.md`](benchmarks/README.md)). |
 | **Packaging & Specs** | [`PACKAGING.md`](PACKAGING.md), [`FEATURES.md`](FEATURES.md), [`API_SPECIFICATION.md`](API_SPECIFICATION.md), [`TUTORIAL_AND_MIGRATION_GUIDE.md`](TUTORIAL_AND_MIGRATION_GUIDE.md) | Offline vendored tarball (`awanfs-<version>-src.tar.gz`), full feature/setting spec, and API reference. |
 
 ## Settings Index
