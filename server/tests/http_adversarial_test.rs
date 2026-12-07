@@ -1192,6 +1192,93 @@ fn h2_response_complete(raw: &[u8], allow_protocol_error: bool) -> bool {
     saw_headers_end_stream || saw_data_end_stream || (allow_protocol_error && saw_goaway_or_rst)
 }
 
+fn validate_h2_response(
+    raw: &[u8],
+    early_reset: bool,
+    case: &AdversarialCase,
+    idx: usize,
+) -> Result<bool, String> {
+    if contains_subslice(raw, SECRET_MARKER) {
+        return Err(format!("cross-tenant leak detected in HTTP/2 case {}", idx));
+    }
+    if raw.is_empty() && case.allow_protocol_error && early_reset {
+        return Ok(true);
+    }
+
+    let mut pos = 0usize;
+    let mut saw_settings = false;
+    let mut saw_goaway_or_rst = false;
+    let mut status_code: Option<u16> = None;
+
+    while pos < raw.len() {
+        if raw.len() - pos < 9 {
+            return Err(format!(
+                "truncated HTTP/2 frame header at offset {} on case {}",
+                pos, idx
+            ));
+        }
+        let len =
+            ((raw[pos] as usize) << 16) | ((raw[pos + 1] as usize) << 8) | (raw[pos + 2] as usize);
+        let ftype = raw[pos + 3];
+        let _flags = raw[pos + 4];
+        pos += 9;
+        if raw.len() - pos < len {
+            return Err(format!(
+                "truncated HTTP/2 frame payload (type={}, need {}, have {}) on case {}",
+                ftype,
+                len,
+                raw.len() - pos,
+                idx
+            ));
+        }
+        let payload = &raw[pos..pos + len];
+        pos += len;
+
+        match ftype {
+            0x04 => saw_settings = true,
+            0x07 | 0x03 => saw_goaway_or_rst = true,
+            0x01 => {
+                status_code = decode_h2_status(payload);
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_settings {
+        return Err(format!(
+            "expected HTTP/2 server SETTINGS frame on case {}",
+            idx
+        ));
+    }
+    if let Some(code) = status_code {
+        if case.expect_valid {
+            if !(200..=299).contains(&code) {
+                return Err(format!(
+                    "case {} marked valid but got status {}",
+                    idx, code
+                ));
+            }
+        } else if !(400..=599).contains(&code) {
+            return Err(format!(
+                "case {} expected 400..=599 but got status {}",
+                idx, code
+            ));
+        }
+        Ok(false)
+    } else if case.allow_protocol_error && saw_goaway_or_rst {
+        Ok(false)
+    } else if case.allow_protocol_error && early_reset {
+        Ok(true)
+    } else {
+        Err(format!(
+            "case {} returned neither HTTP/2 HEADERS status nor GOAWAY/RST_STREAM (bytes={}: {:02x?})",
+            idx,
+            raw.len(),
+            &raw[..raw.len().min(64)]
+        ))
+    }
+}
+
 async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usize) {
     let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
         .await
@@ -1209,7 +1296,7 @@ async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usi
     let mut raw = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
     let mut half_closed = false;
-    let mut aborted_empty = false;
+    let mut early_reset = false;
     loop {
         let wait = if half_closed { IO_TIMEOUT } else { Duration::from_millis(300) };
         match tokio::time::timeout(wait, stream.read(&mut tmp)).await {
@@ -1220,9 +1307,8 @@ async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usi
                     break;
                 }
             }
-            Ok(Err(e)) if is_early_close_write_err(&e) && !raw.is_empty() => break,
-            Ok(Err(e)) if case.allow_protocol_error && is_early_close_write_err(&e) && raw.is_empty() => {
-                aborted_empty = true;
+            Ok(Err(e)) if is_early_close_write_err(&e) && (!raw.is_empty() || case.allow_protocol_error) => {
+                early_reset = true;
                 break;
             }
             Ok(Err(e)) => panic!("h2 read error on case {}: {}", idx, e),
@@ -1238,78 +1324,10 @@ async fn send_http2_and_check(addr: SocketAddr, case: &AdversarialCase, idx: usi
     }
 
     assert_no_panics("http2");
-    if aborted_empty {
-        assert_health_live(addr, &format!("h2_aborted_empty:{}", idx)).await;
-        return;
-    }
-    assert!(
-        !contains_subslice(&raw, SECRET_MARKER),
-        "cross-tenant leak detected in HTTP/2 case {}",
-        idx
-    );
-
-    let mut pos = 0usize;
-    let mut saw_settings = false;
-    let mut saw_goaway_or_rst = false;
-    let mut status_code: Option<u16> = None;
-
-    while pos < raw.len() {
-        assert!(
-            raw.len() - pos >= 9,
-            "truncated HTTP/2 frame header at offset {} on case {}",
-            pos,
-            idx
-        );
-        let len = ((raw[pos] as usize) << 16) | ((raw[pos + 1] as usize) << 8) | (raw[pos + 2] as usize);
-        let ftype = raw[pos + 3];
-        let _flags = raw[pos + 4];
-        pos += 9;
-        assert!(
-            raw.len() - pos >= len,
-            "truncated HTTP/2 frame payload (type={}, need {}, have {}) on case {}",
-            ftype,
-            len,
-            raw.len() - pos,
-            idx
-        );
-        let payload = &raw[pos..pos + len];
-        pos += len;
-
-        match ftype {
-            0x04 => saw_settings = true,
-            0x07 | 0x03 => saw_goaway_or_rst = true,
-            0x01 => {
-                status_code = decode_h2_status(payload);
-            }
-            _ => {}
-        }
-    }
-
-    assert!(saw_settings, "expected HTTP/2 server SETTINGS frame on case {}", idx);
-    if let Some(code) = status_code {
-        if case.expect_valid {
-            assert!(
-                (200..=299).contains(&code),
-                "case {} marked valid but got status {}",
-                idx,
-                code
-            );
-        } else {
-            assert!(
-                (400..=599).contains(&code),
-                "case {} expected 400..=599 but got status {}",
-                idx,
-                code
-            );
-        }
-    } else {
-        assert!(
-            case.allow_protocol_error && saw_goaway_or_rst,
-            "case {} returned neither HTTP/2 HEADERS status nor GOAWAY/RST_STREAM (bytes={}: {:02x?})",
-            idx,
-            raw.len(),
-            &raw[..raw.len().min(64)]
-        );
+    let need_health_check = validate_h2_response(&raw, early_reset, case, idx)
+        .unwrap_or_else(|e| panic!("{}", e));
+    if need_health_check {
+        assert_health_live(addr, &format!("h2_early_reset:{}", idx)).await;
     }
 }
 
@@ -1447,4 +1465,55 @@ fn http2_unknown_frame_types() {
 #[test]
 fn http2_continuation_floods() {
     run_http2_family(Family::Http2ContinuationFloods);
+}
+
+const SERVER_SETTINGS_FRAME: [u8; 33] = [
+    0x00, 0x00, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xc8, 0x00,
+    0x04, 0x00, 0x10, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x00, 0x00, 0x06, 0x00, 0x00, 0x40,
+    0x00,
+];
+
+#[test]
+fn h2_settings_then_early_reset_requires_health_check_when_protocol_error_allowed() {
+    let case = AdversarialCase::http2(vec![], false, true);
+    let res = validate_h2_response(&SERVER_SETTINGS_FRAME, true, &case, 143);
+    assert_eq!(res, Ok(true));
+}
+
+#[test]
+fn h2_settings_then_clean_eof_still_rejected() {
+    let case = AdversarialCase::http2(vec![], false, true);
+    let res = validate_h2_response(&SERVER_SETTINGS_FRAME, false, &case, 143);
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.contains("returned neither HTTP/2 HEADERS status nor GOAWAY/RST_STREAM")),
+        "expected clean EOF after SETTINGS to be rejected, got {:?}",
+        res
+    );
+}
+
+#[test]
+fn h2_settings_then_early_reset_rejected_when_protocol_error_disallowed() {
+    let case = AdversarialCase::http2(vec![], false, false);
+    let res = validate_h2_response(&SERVER_SETTINGS_FRAME, true, &case, 143);
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.contains("returned neither HTTP/2 HEADERS status nor GOAWAY/RST_STREAM")),
+        "expected early reset to be rejected when protocol error disallowed, got {:?}",
+        res
+    );
+}
+
+#[test]
+fn h2_settings_then_early_reset_with_secret_leak_still_rejected() {
+    let mut raw = SERVER_SETTINGS_FRAME.to_vec();
+    raw.extend_from_slice(SECRET_MARKER);
+    let case = AdversarialCase::http2(vec![], false, true);
+    let res = validate_h2_response(&raw, true, &case, 143);
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.contains("cross-tenant leak detected")),
+        "expected secret leak to be rejected even on early reset, got {:?}",
+        res
+    );
 }
