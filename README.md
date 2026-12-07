@@ -169,6 +169,11 @@ Full table and defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) a
 - **Admin endpoints:** `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`, described in [`docs/admin-openapi.yaml`](docs/admin-openapi.yaml).
 - **Observability & CLI:** `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`), `--help` (`-h`), `--version` (`-V`: `awanfs <version> (<commit>, format <n>, <target>)`; the same facts are the first startup line and the `awanfs_build_info` metric), `awanfs status [--url <URL>] [--json]` (one-screen summary from `/_awanfs/` endpoints; exits 0 ready, 1 not ready, 2 unreachable), `awanfs inspect-volume <data-dir> [--json]` (strictly read-only volume and journal inspection when the server is stopped; refuses while `.awanfs.lock` is held), and on Windows `awanfs service install|uninstall|start|stop|status` (native Windows Service Control Manager integration running as `NT SERVICE\awanfs` with boot auto-start, failure restart recovery, and graceful shutdown; see [`docs/operations.md`](docs/operations.md#windows-service)).
 
+## Contributors
+
+- **Iskandar Norazli** ([@iskandarnorazli](https://github.com/iskandarnorazli)): creator and maintainer
+- **Antigravity**: AI engineering contributor (implementation, testing, verification, benchmarks, and documentation)
+
 ## License
 
 Apache License 2.0: see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Security reports: [`SECURITY.md`](SECURITY.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md).
