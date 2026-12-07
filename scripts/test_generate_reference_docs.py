@@ -66,7 +66,7 @@ SAMPLE_OPENAPI = {
                         "content": {"text/plain": {"schema": {"type": "string", "const": "ready\n"}}},
                     },
                     "503": {
-                        "description": "Not ready.",
+                        "description": "not ready: <reason>",
                         "content": {"text/plain": {"schema": {"type": "string"}}},
                     },
                 },
@@ -252,6 +252,7 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             self.assertIn("/_awanfs/scrub", admin_md)
             self.assertIn("ScrubReport", admin_md)
             self.assertIn("Last pass number.", admin_md)
+            self.assertIn("not ready: &lt;reason&gt;", admin_md)
 
             metrics_md = rendered[Path("docs/reference/metrics.md")]
             for metric_name in (
@@ -324,7 +325,7 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             for env in st.get("env", []):
                 self.assertIn(env, settings_md)
             self.assertIn(st["default"], settings_md)
-            self.assertIn(st["what"], settings_md)
+            self.assertIn(grd.esc_prose(st["what"]), settings_md)
 
         # (b) Admin endpoints and schemas from docs/admin-openapi.yaml
         openapi = json.loads((REPO_ROOT / "docs/admin-openapi.yaml").read_text(encoding="utf-8"))
@@ -405,6 +406,22 @@ class GenerateReferenceDocsTest(unittest.TestCase):
         for rel_path, content in rendered.items():
             self.assertIn(EXPECTED_BANNER, content)
             rde.extract_doc_blocks(content, str(rel_path))
+            for line in content.splitlines():
+                no_code = __import__("re").sub(r"`[^`]*`", "", line).replace("<br>", "")
+                self.assertIsNone(
+                    __import__("re").search(r"<[A-Za-z_][^>]*>", no_code),
+                    f"raw HTML-like tag outside backticks in {rel_path}: {line}",
+                )
+
+        self.assertIn("not ready: &lt;reason&gt;", admin_md)
+        self.assertIn("&lt;version&gt; (&lt;commit&gt;, format &lt;n&gt;, &lt;target&gt;)", settings_md)
+
+    def test_esc_prose_escapes_only_outside_backticks(self):
+        self.assertEqual(grd.esc_prose("not ready: <reason>"), "not ready: &lt;reason&gt;")
+        self.assertEqual(
+            grd.esc_prose("see `<bucket>/<key>` for <object>"),
+            "see `<bucket>/<key>` for &lt;object&gt;",
+        )
 
 
 if __name__ == "__main__":

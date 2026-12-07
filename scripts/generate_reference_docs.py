@@ -101,6 +101,17 @@ def esc(text: str) -> str:
     return str(text).replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
 
 
+def esc_prose(text: str) -> str:
+    cleaned = esc(text)
+    if "`" not in cleaned:
+        return cleaned.replace("<", "&lt;").replace(">", "&gt;")
+    parts = re.split(r"(`[^`]*`)", cleaned)
+    return "".join(
+        part if i % 2 == 1 else part.replace("<", "&lt;").replace(">", "&gt;")
+        for i, part in enumerate(parts)
+    )
+
+
 def _code_list(items: Sequence[str]) -> str:
     if not items:
         return "-"
@@ -281,14 +292,14 @@ def render_settings(root: Path = ROOT) -> str:
             feat_cell = f"[{esc(feat_id)}](../s3-compatibility.md)"
         else:
             feat_cell = esc(feat_id)
-        what = esc(st["what"])
+        what = esc_prose(st["what"])
         notes: List[str] = []
         if st.get("derives"):
-            notes.append("Derives: " + "; ".join(esc(d) for d in st["derives"]))
+            notes.append("Derives: " + "; ".join(esc_prose(d) for d in st["derives"]))
         if st.get("internal"):
-            notes.append("Internal: " + esc(st["internal"]))
+            notes.append("Internal: " + esc_prose(st["internal"]))
         if st.get("untested"):
-            notes.append("Untested: " + esc(st["untested"]))
+            notes.append("Untested: " + esc_prose(st["untested"]))
         notes_cell = "<br>".join(notes) if notes else "-"
         lines.append(
             f"| `{sid}` | {flags} | {env} | {default} | {feat_cell} | {what} | {notes_cell} |"
@@ -327,11 +338,11 @@ def render_admin_api(root: Path = ROOT) -> str:
         "",
         f"{BANNER} Source: [docs/admin-openapi.yaml](../admin-openapi.yaml).",
         "",
-        f"**{esc(info.get('title', 'AwanFS admin endpoints'))}** (OpenAPI {esc(spec.get('openapi', ''))}, version `{esc(info.get('version', ''))}`).",
+        f"**{esc_prose(info.get('title', 'AwanFS admin endpoints'))}** (OpenAPI {esc(spec.get('openapi', ''))}, version `{esc(info.get('version', ''))}`).",
         "",
     ]
     if info.get("description"):
-        lines += [esc(info["description"]), ""]
+        lines += [esc_prose(info["description"]), ""]
 
     lines += [
         "## Endpoints",
@@ -343,7 +354,7 @@ def render_admin_api(root: Path = ROOT) -> str:
         for method, op in methods.items():
             sec = "none" if op.get("security") == [] else "required"
             lines.append(
-                f"| `{method.upper()}` | `{esc(path)}` | {esc(op.get('summary', ''))} | {sec} |"
+                f"| `{method.upper()}` | `{esc(path)}` | {esc_prose(op.get('summary', ''))} | {sec} |"
             )
     lines.append("")
 
@@ -352,7 +363,7 @@ def render_admin_api(root: Path = ROOT) -> str:
             lines += [
                 f"### {method.upper()} {path}",
                 "",
-                esc(op.get("summary", "")),
+                esc_prose(op.get("summary", "")),
                 "",
                 "| Status | Content-Type | Headers | Description | Schema |",
                 "|---|---|---|---|---|",
@@ -364,11 +375,11 @@ def render_admin_api(root: Path = ROOT) -> str:
                     for ctype, cinfo in content.items():
                         schema_txt = _format_schema_type(cinfo.get("schema", {}))
                         lines.append(
-                            f"| `{esc(status)}` | `{esc(ctype)}` | {headers} | {esc(resp.get('description', ''))} | {schema_txt} |"
+                            f"| `{esc(status)}` | `{esc(ctype)}` | {headers} | {esc_prose(resp.get('description', ''))} | {schema_txt} |"
                         )
                 else:
                     lines.append(
-                        f"| `{esc(status)}` | - | {headers} | {esc(resp.get('description', ''))} | - |"
+                        f"| `{esc(status)}` | - | {headers} | {esc_prose(resp.get('description', ''))} | - |"
                     )
             lines.append("")
 
@@ -384,7 +395,7 @@ def render_admin_api(root: Path = ROOT) -> str:
             ]
             for prop_name, prop_def in sdef.get("properties", {}).items():
                 req = "yes" if prop_name in required else "no"
-                desc = esc(prop_def.get("description", "")) or "-"
+                desc = esc_prose(prop_def.get("description", "")) or "-"
                 lines.append(
                     f"| `{esc(prop_name)}` | {_format_schema_type(prop_def)} | {req} | {desc} |"
                 )
@@ -456,7 +467,7 @@ def render_metrics(root: Path = ROOT) -> str:
     ]
     for m in metrics:
         lines.append(
-            f"| `{esc(m['name'])}` | `{esc(m['type'])}` | {m['labels']} | {esc(m['help'])} | `{esc(m['source'])}` |"
+            f"| `{esc(m['name'])}` | `{esc(m['type'])}` | {m['labels']} | {esc_prose(m['help'])} | `{esc(m['source'])}` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -647,7 +658,7 @@ def render_error_codes(root: Path = ROOT) -> str:
     ]
     for c in codes:
         lines.append(
-            f"| `{esc(c['code'])}` | {_format_status(c['status'])} | {esc(c['description'])} |"
+            f"| `{esc(c['code'])}` | {_format_status(c['status'])} | {esc_prose(c['description'])} |"
         )
     lines += [
         "",
@@ -661,7 +672,7 @@ def render_error_codes(root: Path = ROOT) -> str:
     for rc in runtime_codes:
         srcs = ", ".join(f"`{esc(s)}`" for s in rc["sources"])
         lines.append(
-            f"| `{esc(rc['code'])}` | {rc['status']} | {esc(rc['description'])} | {srcs} |"
+            f"| `{esc(rc['code'])}` | {rc['status']} | {esc_prose(rc['description'])} | {srcs} |"
         )
     lines.append("")
     return "\n".join(lines)
