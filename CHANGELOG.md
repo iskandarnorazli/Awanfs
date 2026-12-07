@@ -17,6 +17,7 @@ A release's date is the day its tag is pushed.
 - Windows `awanfs update` now retries transient sharing violations (`os error 32`) during the `.old` binary swap (#764).
 
 ### Changed
+- Replace the six 854x480 architecture walkthrough GIFs in `docs/architecture.md` with crisp 1920x1080 (30 fps, H.264 `yuv420p`, `+faststart`) looping HTML5 `<video>` MP4 animations rendered by `scripts/manim/arch_scenes.py` (#773).
 - Extend `benchmarks/multistore_bench.py`, `benchmarks/core_scaling.py`, and `.github/workflows/bench-multistore.yml` to support `MIXED` (80% GET / 20% PUT), `RANGE_GET` (4 KiB RFC 9110 `Range: bytes=0-4095` HTTP 206), `--merge-inputs` report merging, and parallel per-core CI matrix sweeps (#757).
 - Switch the architecture Manim walkthrough card grid (`main .awan-arch-grid` in `docs/theme/custom.css`) from two columns to a single full-width column (`1fr`) so all six architecture GIFs in `docs/architecture.md` render large and readable (#758).
 - Scope Interactive Multi-Store Scaling Explorer slider and X-axis ticks to measured operations with nearest-tick snapping, show `<N>/<M> stores measured` coverage badges, replace stale `"not measured (pending #727)"` fallbacks with `"not measured in this slice"`, and merge supplementary `measurements/multistore-s3-*.json` files in `scripts/export_bench_data.py` (with `--check`) (#756).
