@@ -150,6 +150,7 @@ impl From<std::io::Error> for ServeError {
 pub(crate) type ReadyCallback = Box<dyn FnOnce(&str) + Send>;
 pub(crate) type LogCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[cfg(windows)]
 pub(crate) struct ServeOptions<'a> {
     pub args: &'a [String],
     pub allocator: &'static str,
@@ -175,6 +176,7 @@ fn apply_sandbox_if_requested(argv: &[String]) -> Result<(), ServeError> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub(crate) fn build_runtime_for_args(
     argv: &[String],
 ) -> Result<(&'static str, usize, &'static str, tokio::runtime::Runtime), ServeError> {
@@ -287,6 +289,7 @@ async fn serve(
     serve_inner(allocator, o, c, Box::pin(wait_for_stop_signal()), None, None).await
 }
 
+#[cfg(windows)]
 pub(crate) async fn serve_with_options(opts: ServeOptions<'_>) -> Result<(), ServeError> {
     let options = s3_server::startup::parse(opts.args.iter().cloned());
     if options.help {
