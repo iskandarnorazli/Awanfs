@@ -51,6 +51,16 @@ DEFAULT_STORES: Tuple[str, ...] = (
     "VersityGW",
 )
 DEFAULT_OPS: Tuple[str, ...] = ("PUT", "GET")
+SUPPORTED_OPS: Tuple[str, ...] = ("PUT", "GET", "Mixed", "Range GET")
+OP_ALIASES: Dict[str, str] = {
+    "PUT": "PUT",
+    "GET": "GET",
+    "MIXED": "Mixed",
+    "RANGE_GET": "Range GET",
+    "RANGE GET": "Range GET",
+    "RANGE-GET": "Range GET",
+}
+RANGE_GET_BYTES = 4 * KIB
 SIZE_MAP: Dict[str, int] = {
     "4KiB": 4 * KIB,
     "16KiB": 16 * KIB,
@@ -100,6 +110,7 @@ class CellRecord:
     wall_sec: Optional[float]
     runs_measured: int
     runs_requested: int
+    run_id: str = ""
 
     @property
     def measured(self) -> bool:
@@ -128,15 +139,14 @@ def parse_stores(spec: str) -> List[str]:
 def parse_ops(spec: str) -> List[str]:
     if not spec or not spec.strip():
         return list(DEFAULT_OPS)
-    by_upper = {op.upper(): op for op in DEFAULT_OPS}
     out: List[str] = []
     for part in spec.split(","):
         token = part.strip().upper()
         if not token:
             continue
-        matched = by_upper.get(token)
+        matched = OP_ALIASES.get(token)
         if matched is None:
-            raise ValueError(f"unknown op {token!r}; expected one of {', '.join(DEFAULT_OPS)}")
+            raise ValueError(f"unknown op {token!r}; expected one of {', '.join(SUPPORTED_OPS)}")
         if matched not in out:
             out.append(matched)
     if not out:
@@ -588,6 +598,196 @@ def _default_auth_for_store(store: str, auth: Optional[cs.S3Auth]) -> cs.S3Auth:
     return cs.default_s3_auth_for(store)
 
 
+def range_objects_for_size(size_bytes: int) -> int:
+    """Bound prefilled objects for Range GET / Python Mixed so large sizes stay inside runner disk."""
+    if size_bytes <= 1 * MIB:
+        return 16
+    if size_bytes <= 64 * MIB:
+        return 4
+    if size_bytes <= 256 * MIB:
+        return 2
+    return 1
+
+
+def _payload_for_size(size_bytes: int, seed: int) -> bytes:
+    if size_bytes <= 1 * MIB:
+        return cs.deterministic_bytes(size_bytes, seed)
+    chunk = cs.deterministic_bytes(1 * MIB, seed)
+    reps, rem = divmod(size_bytes, len(chunk))
+    return chunk * reps + chunk[:rem]
+
+
+def _prefill_keys(
+    host: str,
+    port: int,
+    bucket: str,
+    key_prefix: str,
+    size_bytes: int,
+    n_keys: int,
+    seed: int,
+    auth: Optional[cs.S3Auth] = None,
+    timeout_sec: float = 120.0,
+) -> Optional[str]:
+    """Uploads `n_keys` deterministic objects at `{key_prefix}/{idx:03d}` using SigV4 when auth is given."""
+    signer = cs.SigV4Signer(auth) if auth is not None else None
+    host_hdr = f"{host}:{port}"
+    payload = _payload_for_size(size_bytes, seed)
+    base_headers = {"Content-Length": str(len(payload)), "Connection": "keep-alive"}
+    conn = http.client.HTTPConnection(host, port, timeout=max(15.0, min(timeout_sec, 60.0)))
+    try:
+        for idx in range(n_keys):
+            path = f"/{bucket}/{key_prefix}/{idx:03d}"
+            req_hdrs = cs._make_headers(signer, "PUT", path, host_hdr, base_headers)
+            conn.request("PUT", path, body=payload, headers=req_hdrs)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status not in (200, 201, 204):
+                return f"prefill {key_prefix} HTTP {resp.status}"
+        return None
+    except Exception as e:  # noqa: BLE001
+        return f"prefill {key_prefix} {type(e).__name__}: {e}"
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _run_range_get_phase_with_cpu(
+    host: str,
+    port: int,
+    bucket: str,
+    size_bytes: int,
+    concurrency: int,
+    duration_sec: float,
+    server_pid: Optional[int] = None,
+    shares_cores: bool = False,
+    cli_cores: Optional[Sequence[int]] = None,
+    auth: Optional[cs.S3Auth] = None,
+    seed: int = 42,
+    prefill: bool = True,
+) -> cs.PointResult:
+    """Runs 4 KiB RFC 9110 Range GET (`Range: bytes=0-4095`, HTTP 206) across `concurrency` threads."""
+    if size_bytes <= 0:
+        raise ValueError(f"size_bytes must be >= 1, got {size_bytes}")
+    n_cli_cores = len(cli_cores) if cli_cores else None
+    n_keys = range_objects_for_size(size_bytes)
+    key_prefix = f"bench-range/{size_bytes}"
+    if prefill:
+        err = _prefill_keys(
+            host=host,
+            port=port,
+            bucket=bucket,
+            key_prefix=key_prefix,
+            size_bytes=size_bytes,
+            n_keys=n_keys,
+            seed=seed,
+            auth=auth,
+        )
+        if err:
+            return cs.PointResult(
+                reason=err,
+                shares_cores=shares_cores,
+                client_cores_given=n_cli_cores,
+                concurrency=concurrency,
+            )
+
+    range_end = min(RANGE_GET_BYTES - 1, size_bytes - 1)
+    cpu_0 = cs.process_cpu_times_total(server_pid) if server_pid else None
+    res = cs._run_http_threads(
+        host=host,
+        port=port,
+        concurrency=concurrency,
+        duration_sec=duration_sec,
+        size=size_bytes,
+        request_fn=lambda wid, rc: cs.RequestSpec(
+            "GET", f"{key_prefix}/{(wid + rc) % n_keys:03d}", 0, range_end
+        ),
+        bucket=bucket,
+        auth=auth,
+        validate_get_size=False,
+        label=f"range-get {size_bytes}B c={concurrency}",
+    )
+    cpu_1 = cs.process_cpu_times_total(server_pid) if server_pid else None
+    return cs.aggregate_worker_results(
+        [res],
+        wall_sec=res.wall_sec,
+        server_cpu_before=cpu_0,
+        server_cpu_after=cpu_1,
+        shares_cores=shares_cores,
+        client_cores_given=n_cli_cores,
+        client_procs=1,
+        concurrency=concurrency,
+    )
+
+
+def _run_mixed_phase_with_cpu(
+    host: str,
+    port: int,
+    bucket: str,
+    size_bytes: int,
+    concurrency: int,
+    duration_sec: float,
+    server_pid: Optional[int] = None,
+    shares_cores: bool = False,
+    cli_cores: Optional[Sequence[int]] = None,
+    auth: Optional[cs.S3Auth] = None,
+    seed: int = 42,
+    prefill: bool = True,
+) -> cs.PointResult:
+    """Python fallback for Mixed (80% GET / 20% PUT) when `warp` is not used."""
+    n_cli_cores = len(cli_cores) if cli_cores else None
+    n_keys = range_objects_for_size(size_bytes)
+    key_prefix = f"bench-mixed/{size_bytes}"
+    if prefill:
+        err = _prefill_keys(
+            host=host,
+            port=port,
+            bucket=bucket,
+            key_prefix=key_prefix,
+            size_bytes=size_bytes,
+            n_keys=n_keys,
+            seed=seed,
+            auth=auth,
+        )
+        if err:
+            return cs.PointResult(
+                reason=err,
+                shares_cores=shares_cores,
+                client_cores_given=n_cli_cores,
+                concurrency=concurrency,
+            )
+
+    payload = _payload_for_size(size_bytes, seed + 1)
+    cpu_0 = cs.process_cpu_times_total(server_pid) if server_pid else None
+    res = cs._run_http_threads(
+        host=host,
+        port=port,
+        concurrency=concurrency,
+        duration_sec=duration_sec,
+        size=size_bytes,
+        request_fn=lambda wid, rc: cs.RequestSpec(
+            "PUT" if (rc % 5 == 0) else "GET", f"{key_prefix}/{(wid + rc) % n_keys:03d}"
+        ),
+        payload=payload,
+        bucket=bucket,
+        auth=auth,
+        validate_get_size=True,
+        label=f"mixed {size_bytes}B c={concurrency}",
+    )
+    cpu_1 = cs.process_cpu_times_total(server_pid) if server_pid else None
+    return cs.aggregate_worker_results(
+        [res],
+        wall_sec=res.wall_sec,
+        server_cpu_before=cpu_0,
+        server_cpu_after=cpu_1,
+        shares_cores=shares_cores,
+        client_cores_given=n_cli_cores,
+        client_procs=1,
+        concurrency=concurrency,
+    )
+
+
 def _run_one_cell(
     store: str,
     op: str,
@@ -605,9 +805,63 @@ def _run_one_cell(
     warp_bin: Optional[str],
     seed: int,
     data_root: str,
+    prefill_range: bool = True,
 ) -> cs.PointResult:
-    pattern = "seq-write" if op == "PUT" else "seq-read"
     eff_dur = phase_duration_for_size(size_bytes, duration_sec)
+    if op == "Range GET":
+        return _run_range_get_phase_with_cpu(
+            host=host,
+            port=port,
+            bucket=cs.BUCKET,
+            size_bytes=size_bytes,
+            concurrency=concurrency,
+            duration_sec=eff_dur,
+            server_pid=server_pid,
+            shares_cores=shares_cores,
+            cli_cores=cli_cores,
+            auth=auth,
+            seed=seed,
+            prefill=prefill_range,
+        )
+    if op == "Mixed":
+        if driver == "warp" and warp_bin:
+            return cs._run_warp_phase_with_cpu(
+                warp_bin=warp_bin,
+                host=host,
+                port=port,
+                bucket=cs.BUCKET,
+                op="mixed",
+                size=size_bytes,
+                concurrency=concurrency,
+                duration_sec=eff_dur,
+                server_pid=server_pid,
+                n_cores=n_cores,
+                shares_cores=shares_cores,
+                cli_cores=cli_cores,
+                access_key=auth.access_key,
+                secret_key=auth.secret_key,
+                objects=warp_objects_for_size(size_bytes, concurrency),
+                profile_threads=False,
+                data_root=data_root,
+                get_distrib=80,
+                put_distrib=20,
+            )
+        return _run_mixed_phase_with_cpu(
+            host=host,
+            port=port,
+            bucket=cs.BUCKET,
+            size_bytes=size_bytes,
+            concurrency=concurrency,
+            duration_sec=eff_dur,
+            server_pid=server_pid,
+            shares_cores=shares_cores,
+            cli_cores=cli_cores,
+            auth=auth,
+            seed=seed,
+            prefill=True,
+        )
+
+    pattern = "seq-write" if op == "PUT" else "seq-read"
     if driver == "warp" and warp_bin:
         return cs._run_warp_phase_with_cpu(
             warp_bin=warp_bin,
@@ -746,6 +1000,7 @@ def measure_store_cells(
                                 )
                             continue
 
+            prefilled_range_sizes = set()
             for op, sz_bytes, sz_lbl, conc in eligible:
                 if sz_bytes >= 16 * MIB:
                     live_reason = check_cell_resource_budget(
@@ -780,9 +1035,12 @@ def measure_store_cells(
                         warp_bin=warp_bin,
                         seed=seed,
                         data_root=data_root,
+                        prefill_range=(sz_bytes not in prefilled_range_sizes),
                     )
                 except Exception as e:  # noqa: BLE001
                     pt = cs.PointResult(reason=str(e).strip() or "cell failed", shares_cores=shares_cores, concurrency=conc)
+                if op == "Range GET" and (pt.measured or not (pt.reason or "").startswith("prefill ")):
+                    prefilled_range_sizes.add(sz_bytes)
                 if not pt.measured and proc.poll() is not None:
                     tail = cs._tail_log(log_path)
                     pt.reason = f"{store} exited during {op} {sz_lbl} c={conc} (code {proc.returncode})" + (
@@ -963,12 +1221,20 @@ def render_markdown(payload: Dict[str, object]) -> str:
         f"- **Matrix:** `ops = {', '.join(cfg['ops'])}`, `sizes = {', '.join(cfg['sizes'])}`, `cores = {', '.join(str(c) for c in cfg['cores'])}`, `concurrencies = {', '.join(str(c) for c in cfg['concurrencies'])}`",
         f"- **Protocol & Aggregation:** driver = `{cfg['driver']}`, {cfg['runs']} alternating runs per cell (median reported), base phase = {cfg['duration_sec']}s (scaled up for >=16 MiB), seed = `{cfg['seed']}`, defaults-only per `AGENTS.md`.",
         f"- **Cells:** {summary['measured_cells']}/{summary['total_cells']} measured, {summary['unmeasured_cells']} unmeasured.",
+    ]
+    run_ids = payload.get("run_ids") or []
+    if len(run_ids) > 1:
+        lines.append(f"- **Run IDs:** {', '.join(str(r) for r in run_ids)}")
+    src_cmds = payload.get("commands") or []
+    if len(src_cmds) > 1:
+        lines.append(f"- **Source Commands:** {'; '.join(f'`{c}`' for c in src_cmds)}")
+    lines.extend([
         "",
         "## Store Defaults & Durability",
         "",
         "| Store | Version | Documented Default | PUT waits for sync? | Notes |",
         "|---|---|---|---|---|",
-    ]
+    ])
     for m in stores_meta:
         lines.append(
             f"| {m['store']} | {m['version']} | {_clean_cell_text(str(m['default_durability']))} | "
@@ -1108,6 +1374,7 @@ def run_benchmark(a: argparse.Namespace, cmd_str: str) -> Dict[str, object]:
         if orig_affinity:
             cs.pin_process(os.getpid(), orig_affinity)
 
+    eff_run_id = a.run_id or os.environ.get("GITHUB_RUN_ID", "")
     size_bytes_lookup = dict(sizes)
     records: List[CellRecord] = []
     for store in stores:
@@ -1138,12 +1405,13 @@ def run_benchmark(a: argparse.Namespace, cmd_str: str) -> Dict[str, object]:
                                 wall_sec=agg.wall_sec,
                                 runs_measured=runs_ok,
                                 runs_requested=a.runs,
+                                run_id=eff_run_id,
                             )
                         )
 
     return build_json_report(
         command=cmd_str,
-        run_id=a.run_id or os.environ.get("GITHUB_RUN_ID", ""),
+        run_id=eff_run_id,
         stores=stores,
         ops=ops,
         sizes=sizes,
@@ -1157,11 +1425,185 @@ def run_benchmark(a: argparse.Namespace, cmd_str: str) -> Dict[str, object]:
     )
 
 
+def _canonical_sort_order(values: Sequence[str], preferred: Sequence[str]) -> List[str]:
+    rank = {v: idx for idx, v in enumerate(preferred)}
+    seen = []
+    for v in values:
+        if v not in seen:
+            seen.append(v)
+    return sorted(seen, key=lambda v: (rank.get(v, len(preferred)), v))
+
+
+def _record_from_dict(rec: Dict[str, object], fallback_run_id: str) -> CellRecord:
+    rec_run_id = str(rec.get("run_id") or fallback_run_id or "")
+    return CellRecord(
+        store=str(rec["store"]),
+        op=str(rec["op"]),
+        size=str(rec["size"]),
+        size_bytes=int(rec["size_bytes"]),
+        cores=int(rec["cores"]),
+        concurrency=int(rec["concurrency"]),
+        status=str(rec["status"]),
+        reason=str(rec.get("reason") or ""),
+        ops_per_sec=float(rec["ops_per_sec"]) if rec.get("ops_per_sec") is not None else None,
+        mib_per_sec=float(rec["mib_per_sec"]) if rec.get("mib_per_sec") is not None else None,
+        p50_ms=float(rec["p50_ms"]) if rec.get("p50_ms") is not None else None,
+        p99_ms=float(rec["p99_ms"]) if rec.get("p99_ms") is not None else None,
+        cpu_pct=float(rec["cpu_pct"]) if rec.get("cpu_pct") is not None else None,
+        ops_per_busy_core=float(rec["ops_per_busy_core"]) if rec.get("ops_per_busy_core") is not None else None,
+        shares_cores=bool(rec.get("shares_cores", False)),
+        wall_sec=float(rec["wall_sec"]) if rec.get("wall_sec") is not None else None,
+        runs_measured=int(rec.get("runs_measured", 0)),
+        runs_requested=int(rec.get("runs_requested", 0)),
+        run_id=rec_run_id,
+    )
+
+
+def merge_report_jsons(
+    inputs: Sequence[object],
+    command: str = "",
+    run_id: str = "",
+) -> Dict[str, object]:
+    """Merge two or more multistore JSON payloads/files; measured records win over not_measured."""
+    if not inputs:
+        raise ValueError("merge_report_jsons requires at least one input")
+    payloads: List[Dict[str, object]] = []
+    for item in inputs:
+        if isinstance(item, dict):
+            payloads.append(item)
+        else:
+            with open(os.fspath(item), encoding="utf-8") as fh:
+                payloads.append(json.load(fh))
+
+    merged_map: Dict[Tuple[str, str, str, int, int], CellRecord] = {}
+    commands: List[str] = []
+    run_ids: List[str] = []
+    all_stores: List[str] = []
+    all_ops: List[str] = []
+    all_sizes: Dict[str, int] = {}
+    all_concs: set = set()
+    all_cores: set = set()
+    machine: Optional[Dict[str, object]] = None
+    runs_val = 0
+    dur_val = 0.0
+    driver_val = ""
+    seed_val = 42
+
+    def _add_unique(lst: List[str], val: object) -> None:
+        s = str(val or "").strip()
+        if s and s not in lst:
+            lst.append(s)
+
+    for src in payloads:
+        src_run_id = str(src.get("run_id") or "")
+        _add_unique(run_ids, src_run_id)
+        for rid in src.get("run_ids") or []:
+            _add_unique(run_ids, rid)
+        _add_unique(commands, src.get("command"))
+        for c in src.get("commands") or []:
+            _add_unique(commands, c)
+        if machine is None and isinstance(src.get("machine"), dict):
+            machine = dict(src["machine"])
+        cfg = src.get("config") or {}
+        if isinstance(cfg, dict):
+            for s in cfg.get("stores") or []:
+                _add_unique(all_stores, s)
+            for o in cfg.get("ops") or []:
+                _add_unique(all_ops, o)
+            sz_map = cfg.get("size_bytes") or {}
+            if isinstance(sz_map, dict):
+                for lbl, szb in sz_map.items():
+                    all_sizes.setdefault(str(lbl), int(szb))
+            for c in cfg.get("concurrencies") or []:
+                all_concs.add(int(c))
+            for n in cfg.get("cores") or []:
+                all_cores.add(int(n))
+            if cfg.get("runs"):
+                runs_val = max(runs_val, int(cfg["runs"]))
+            if not dur_val and cfg.get("duration_sec"):
+                dur_val = float(cfg["duration_sec"])
+            if not driver_val and cfg.get("driver"):
+                driver_val = str(cfg["driver"])
+            if "seed" in cfg and cfg["seed"] is not None:
+                seed_val = int(cfg["seed"])
+
+        for raw_rec in src.get("records") or []:
+            rec = _record_from_dict(raw_rec, src_run_id)
+            _add_unique(run_ids, rec.run_id)
+            _add_unique(all_stores, rec.store)
+            _add_unique(all_ops, rec.op)
+            all_sizes.setdefault(rec.size, rec.size_bytes)
+            all_concs.add(rec.concurrency)
+            all_cores.add(rec.cores)
+            key = (rec.store, rec.op, rec.size, rec.cores, rec.concurrency)
+            existing = merged_map.get(key)
+            if existing is None or rec.measured or not existing.measured:
+                merged_map[key] = rec
+
+    ordered_stores = _canonical_sort_order(all_stores, DEFAULT_STORES)
+    ordered_ops = _canonical_sort_order(all_ops, SUPPORTED_OPS)
+    ordered_sizes = sorted(all_sizes.items(), key=lambda kv: (kv[1], kv[0]))
+    ordered_concs = sorted(all_concs)
+    ordered_cores = sorted(all_cores)
+
+    store_rank = {s: i for i, s in enumerate(ordered_stores)}
+    op_rank = {o: i for i, o in enumerate(ordered_ops)}
+    merged_records = sorted(
+        merged_map.values(),
+        key=lambda r: (
+            store_rank.get(r.store, len(ordered_stores)),
+            op_rank.get(r.op, len(ordered_ops)),
+            r.size_bytes,
+            r.cores,
+            r.concurrency,
+        ),
+    )
+
+    eff_cmd = command.strip() or (commands[0] if commands else "")
+    eff_run_id = run_id.strip() or (run_ids[0] if len(run_ids) == 1 else ",".join(run_ids))
+    report = build_json_report(
+        command=eff_cmd,
+        run_id=eff_run_id,
+        stores=ordered_stores,
+        ops=ordered_ops,
+        sizes=ordered_sizes,
+        concurrencies=ordered_concs,
+        cores=ordered_cores,
+        runs=runs_val or 2,
+        duration_sec=dur_val or 2.0,
+        driver=driver_val or "warp",
+        seed=seed_val,
+        records=merged_records,
+    )
+    if machine is not None:
+        report["machine"] = machine
+    report["run_ids"] = run_ids
+    report["commands"] = commands
+    return report
+
+
+def merge_reports(
+    input_paths: Sequence[str],
+    output_md: str = "",
+    json_out: str = "",
+    command: str = "",
+    run_id: str = "",
+) -> Dict[str, object]:
+    """Load, merge, and optionally write unified JSON + Markdown reports."""
+    payload = merge_report_jsons(input_paths, command=command, run_id=run_id)
+    md = render_markdown(payload)
+    if json_out:
+        _write_text_file(json_out, json.dumps(payload, indent=2) + "\n")
+    if output_md:
+        _write_text_file(output_md, md)
+    return payload
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fetch-extra", action="store_true", help="Download pinned HS5 and VersityGW binaries into .tmp/ and exit")
     ap.add_argument("--stores", default=",".join(DEFAULT_STORES), help="Comma-separated store names")
-    ap.add_argument("--ops", default=",".join(DEFAULT_OPS), help="Comma-separated ops (PUT,GET)")
+    ap.add_argument("--ops", default=",".join(DEFAULT_OPS), help="Comma-separated ops (PUT,GET,MIXED,RANGE_GET)")
     ap.add_argument("--sizes", default=",".join(DEFAULT_SIZES), help="Comma-separated sizes (4KiB..1GiB)")
     ap.add_argument("--concurrencies", default=",".join(str(c) for c in DEFAULT_CONCURRENCIES))
     ap.add_argument("--cores", default=",".join(str(c) for c in DEFAULT_CORES))
@@ -1181,6 +1623,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--data-dir", default="", help="Temp root for server data dirs and logs (default: RUNNER_TEMP)")
     ap.add_argument("--max-inflight-mib", type=int, default=0, help="Override estimated in-flight RAM cap in MiB (0 = auto)")
     ap.add_argument("--run-id", default="", help="CI run ID to record in Markdown and JSON")
+    ap.add_argument("--merge-inputs", nargs="+", default=None, help="Merge two or more multistore JSON report files into unified JSON/Markdown")
     ap.add_argument("--output", default="", help="Markdown report path")
     ap.add_argument("--json-out", default="", help="Structured JSON output path")
     return ap
@@ -1217,6 +1660,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1 if failed else 0
 
     cmd_str = "python3 benchmarks/multistore_bench.py" + (" " + " ".join(raw_argv) if raw_argv else "")
+    if a.merge_inputs:
+        eff_run_id = a.run_id or os.environ.get("GITHUB_RUN_ID", "")
+        payload = merge_reports(
+            a.merge_inputs,
+            output_md=a.output,
+            json_out=a.json_out,
+            command=cmd_str,
+            run_id=eff_run_id,
+        )
+        if not a.output:
+            print(render_markdown(payload))
+        return 0
+
     payload = run_benchmark(a, cmd_str)
     md = render_markdown(payload)
 

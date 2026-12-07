@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Changed
+- Extend `benchmarks/multistore_bench.py`, `benchmarks/core_scaling.py`, and `.github/workflows/bench-multistore.yml` to support `MIXED` (80% GET / 20% PUT), `RANGE_GET` (4 KiB RFC 9110 `Range: bytes=0-4095` HTTP 206), `--merge-inputs` report merging, and parallel per-core CI matrix sweeps (#757).
 - Remove the `16-Core Laptop Benchmark` table from `docs/benchmarks.md` (and `16-core comparison` from `README.md`), and convert the Interactive Multi-Store Scaling Explorer's Object Size, Concurrency, and Server Cores controls to accessible stepped `<input type="range">` sliders with live value badges, clickable ticks, and high-contrast light/dark styling (`docs/assets/bench-charts.js`, `docs/assets/bench-charts.css`) (#750).
 - Cleaner `README.md` overview, single-node maturity summary linking S3/client compatibility and MinIO migration guides, live docs links, and updated repository About metadata (#729).
 - Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).

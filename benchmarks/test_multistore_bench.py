@@ -1,8 +1,10 @@
-"""Unit tests for benchmarks/multistore_bench.py (#727)."""
+"""Unit tests for benchmarks/multistore_bench.py (#727, #757)."""
+import http.server
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -385,6 +387,487 @@ class TestExportAndRendering(unittest.TestCase):
                 md = fh.read()
             self.assertIn("(run 424242)", md.splitlines()[0])
             self.assertIn("not measured:", md)
+
+
+class _RangeMockState:
+    def __init__(self, mode="206"):
+        self.mode = mode
+        self.objects = {}
+        self.ranges_seen = []
+        self.lock = threading.Lock()
+
+
+def _start_range_mock_server(mode="206"):
+    state = _RangeMockState(mode=mode)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length)
+            with state.lock:
+                state.objects[self.path] = body
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            with state.lock:
+                data = state.objects.get(self.path)
+                cur_mode = state.mode
+            if data is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            rng = self.headers.get("Range")
+            if rng:
+                with state.lock:
+                    state.ranges_seen.append(rng)
+            if cur_mode == "500":
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if cur_mode == "200" or not rng:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            # Parse bytes=start-end
+            spec = rng.replace("bytes=", "").strip()
+            start_s, end_s = spec.split("-", 1)
+            start = int(start_s)
+            end = min(int(end_s), len(data) - 1)
+            chunk = data[start : end + 1]
+            if cur_mode == "short":
+                chunk = chunk[: max(1, len(chunk) // 2)]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, state
+
+
+class TestExtendedOpsAndMerge757(unittest.TestCase):
+    def test_parse_ops_extended_aliases_and_defaults(self):
+        self.assertEqual(mb.DEFAULT_OPS, ("PUT", "GET"))
+        self.assertEqual(mb.SUPPORTED_OPS, ("PUT", "GET", "Mixed", "Range GET"))
+        self.assertEqual(mb.parse_ops(""), ["PUT", "GET"])
+        self.assertEqual(
+            mb.parse_ops("PUT,GET,MIXED,RANGE_GET"),
+            ["PUT", "GET", "Mixed", "Range GET"],
+        )
+        self.assertEqual(
+            mb.parse_ops("Mixed,Range GET,range-get,range_get"),
+            ["Mixed", "Range GET"],
+        )
+
+    def test_run_one_cell_mixed_dispatches_warp_80_20(self):
+        captured = {}
+
+        def fake_warp(**kwargs):
+            captured.update(kwargs)
+            return mb.cs.PointResult(
+                ops_per_sec=1200.0,
+                mib_per_sec=75.0,
+                p50_ms=1.5,
+                p99_ms=4.2,
+                cpu_pct=150.0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(mb.cs, "_run_warp_phase_with_cpu", side_effect=fake_warp):
+            pt = mb._run_one_cell(
+                store="AwanFS",
+                op="Mixed",
+                size_bytes=64 * mb.KIB,
+                concurrency=16,
+                duration_sec=2.0,
+                host="127.0.0.1",
+                port=19000,
+                server_pid=os.getpid(),
+                n_cores=2,
+                shares_cores=False,
+                cli_cores=[2, 3],
+                auth=mb.cs.S3Auth("minioadmin", "minioadmin"),
+                driver="warp",
+                warp_bin="/fake/warp",
+                seed=42,
+                data_root=tmp,
+            )
+        self.assertTrue(pt.measured)
+        self.assertEqual(captured["op"], "mixed")
+        self.assertEqual(captured["get_distrib"], 80)
+        self.assertEqual(captured["put_distrib"], 20)
+
+    def test_core_scaling_warp_phase_forwards_80_20_and_parses_mixed_json(self):
+        mixed_v2 = json.dumps({
+            "v": 2,
+            "total": {
+                "total_requests": 1000,
+                "total_bytes": 65536000,
+                "total_errors": 0,
+                "throughput_by_client": {
+                    "c1": {"bytes": 65536000, "ops": 1000, "measure_duration_millis": 2000}
+                },
+                "requests_by_client": {
+                    "c1": [{"single_sized_requests": {"requests": 1000, "dur_median_millis": 2.4, "dur_99_millis": 6.8}}]
+                },
+            },
+        })
+        mixed_agg = json.dumps({
+            "type": "mixed",
+            "mixed": True,
+            "mixed_server_stats": {
+                "measure_duration_millis": 2000,
+                "bytes": 65536000.0,
+                "ops": 1000,
+                "errors": 0,
+            },
+            "operations": [
+                {"type": "GET", "skipped": False, "single_sized_requests": {"requests": 800, "dur_median_millis": 2.0, "dur_99_millis": 5.0}},
+                {"type": "PUT", "skipped": False, "single_sized_requests": {"requests": 200, "dur_median_millis": 4.0, "dur_99_millis": 12.0}},
+            ],
+        })
+
+        class FakeProc:
+            def __init__(self, out_fh):
+                self.pid = os.getpid()
+                self._out = out_fh
+
+            def wait(self, timeout=None):
+                self._out.write(mixed_v2.encode("utf-8"))
+                self._out.flush()
+                return 0
+
+        cmds = []
+
+        def fake_spawn(cmd, cores, env=None, stdout=None, stderr=None):
+            cmds.append(list(cmd))
+            return FakeProc(stdout)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(mb.cs, "_spawn_pinned_stdio", side_effect=fake_spawn):
+            pt = mb.cs._run_warp_phase_with_cpu(
+                warp_bin="/fake/warp",
+                host="127.0.0.1",
+                port=19000,
+                bucket=mb.cs.BUCKET,
+                op="mixed",
+                size=64 * mb.KIB,
+                concurrency=16,
+                duration_sec=2.0,
+                server_pid=os.getpid(),
+                n_cores=2,
+                shares_cores=False,
+                cli_cores=[2, 3],
+                access_key="ak",
+                secret_key="sk",
+                objects=256,
+                data_root=tmp,
+                get_distrib=80,
+                put_distrib=20,
+            )
+        self.assertTrue(pt.measured, pt.reason)
+        self.assertEqual(cmds[0][cmds[0].index("--get-distrib") + 1], "80")
+        self.assertEqual(cmds[0][cmds[0].index("--put-distrib") + 1], "20")
+        self.assertAlmostEqual(pt.ops_per_sec, 500.0, places=2)
+        self.assertAlmostEqual(pt.mib_per_sec, 31.25, places=2)
+
+        pt_agg = mb.cs.parse_warp_json(mixed_agg)
+        self.assertTrue(pt_agg.measured, pt_agg.reason)
+        self.assertAlmostEqual(pt_agg.ops_per_sec, 500.0, places=2)
+        self.assertAlmostEqual(pt_agg.p50_ms, 2.4, places=2)
+        self.assertAlmostEqual(pt_agg.p99_ms, 6.4, places=2)
+
+    def test_run_one_cell_mixed_python_fallback_against_local_server(self):
+        server, thread, state = _start_range_mock_server(mode="206")
+        try:
+            port = server.server_address[1]
+            auth = mb.cs.S3Auth("minioadmin", "minioadmin")
+            with tempfile.TemporaryDirectory() as tmp:
+                pt = mb._run_one_cell(
+                    store="AwanFS",
+                    op="Mixed",
+                    size_bytes=4096,
+                    concurrency=2,
+                    duration_sec=0.2,
+                    host="127.0.0.1",
+                    port=port,
+                    server_pid=os.getpid(),
+                    n_cores=1,
+                    shares_cores=False,
+                    cli_cores=[0],
+                    auth=auth,
+                    driver="python",
+                    warp_bin=None,
+                    seed=42,
+                    data_root=tmp,
+                )
+            self.assertTrue(pt.measured, pt.reason)
+            self.assertGreater(pt.ops_per_sec, 0.0)
+            self.assertGreater(pt.mib_per_sec, 0.0)
+            self.assertTrue(any("/bench-mixed/4096/" in k for k in state.objects))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_range_get_phase_against_local_http_server_206_200_500(self):
+        server, thread, state = _start_range_mock_server(mode="206")
+        try:
+            port = server.server_address[1]
+            auth = mb.cs.S3Auth("minioadmin", "minioadmin")
+            with tempfile.TemporaryDirectory() as tmp:
+                pt_ok = mb._run_one_cell(
+                    store="AwanFS",
+                    op="Range GET",
+                    size_bytes=64 * mb.KIB,
+                    concurrency=2,
+                    duration_sec=0.25,
+                    host="127.0.0.1",
+                    port=port,
+                    server_pid=os.getpid(),
+                    n_cores=1,
+                    shares_cores=False,
+                    cli_cores=[0],
+                    auth=auth,
+                    driver="warp",
+                    warp_bin="/fake/warp",
+                    seed=42,
+                    data_root=tmp,
+                )
+                self.assertTrue(pt_ok.measured, pt_ok.reason)
+                self.assertGreater(pt_ok.ops_per_sec, 0.0)
+                self.assertGreater(pt_ok.mib_per_sec, 0.0)
+                self.assertGreaterEqual(pt_ok.p50_ms, 0.0)
+                self.assertGreaterEqual(pt_ok.p99_ms, 0.0)
+                self.assertTrue(state.ranges_seen)
+                self.assertTrue(all(r == "bytes=0-4095" for r in state.ranges_seen))
+
+                # Small object (< 4096) requests exact object range bytes=0-2047
+                state.ranges_seen.clear()
+                pt_small = mb._run_range_get_phase_with_cpu(
+                    host="127.0.0.1",
+                    port=port,
+                    bucket=mb.cs.BUCKET,
+                    size_bytes=2048,
+                    concurrency=1,
+                    duration_sec=0.15,
+                    server_pid=os.getpid(),
+                    shares_cores=False,
+                    cli_cores=[0],
+                    auth=auth,
+                    seed=42,
+                )
+                self.assertTrue(pt_small.measured, pt_small.reason)
+                self.assertTrue(all(r == "bytes=0-2047" for r in state.ranges_seen))
+
+                # Server returning HTTP 200 (ignoring Range) must NOT be treated as measured
+                state.mode = "200"
+                pt_200 = mb._run_range_get_phase_with_cpu(
+                    host="127.0.0.1",
+                    port=port,
+                    bucket=mb.cs.BUCKET,
+                    size_bytes=64 * mb.KIB,
+                    concurrency=1,
+                    duration_sec=0.15,
+                    server_pid=os.getpid(),
+                    shares_cores=False,
+                    cli_cores=[0],
+                    auth=auth,
+                    seed=42,
+                )
+                self.assertFalse(pt_200.measured)
+                self.assertIn("200", pt_200.reason)
+
+                # Server returning HTTP 500 must fail with measured=False
+                state.mode = "500"
+                pt_500 = mb._run_range_get_phase_with_cpu(
+                    host="127.0.0.1",
+                    port=port,
+                    bucket=mb.cs.BUCKET,
+                    size_bytes=64 * mb.KIB,
+                    concurrency=1,
+                    duration_sec=0.15,
+                    server_pid=os.getpid(),
+                    shares_cores=False,
+                    cli_cores=[0],
+                    auth=auth,
+                    seed=42,
+                )
+                self.assertFalse(pt_500.measured)
+                self.assertTrue(pt_500.reason)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_merge_report_jsons_and_cli_precedence(self):
+        rec_c1_measured = mb.CellRecord(
+            store="AwanFS",
+            op="PUT",
+            size="4KiB",
+            size_bytes=4096,
+            cores=1,
+            concurrency=16,
+            status="measured",
+            reason="",
+            ops_per_sec=4000.0,
+            mib_per_sec=15.625,
+            p50_ms=2.0,
+            p99_ms=5.0,
+            cpu_pct=95.0,
+            ops_per_busy_core=4210.5,
+            shares_cores=False,
+            wall_sec=2.0,
+            runs_measured=2,
+            runs_requested=2,
+        )
+        rec_c1_unmeasured_overlap = mb.CellRecord(
+            store="AwanFS",
+            op="PUT",
+            size="4KiB",
+            size_bytes=4096,
+            cores=1,
+            concurrency=16,
+            status="not_measured",
+            reason="timeout in slice B",
+            ops_per_sec=None,
+            mib_per_sec=None,
+            p50_ms=None,
+            p99_ms=None,
+            cpu_pct=None,
+            ops_per_busy_core=None,
+            shares_cores=False,
+            wall_sec=None,
+            runs_measured=0,
+            runs_requested=2,
+        )
+        rec_c2_unmeasured = mb.CellRecord(
+            store="AwanFS",
+            op="Mixed",
+            size="64KiB",
+            size_bytes=65536,
+            cores=2,
+            concurrency=16,
+            status="not_measured",
+            reason="not run in slice A",
+            ops_per_sec=None,
+            mib_per_sec=None,
+            p50_ms=None,
+            p99_ms=None,
+            cpu_pct=None,
+            ops_per_busy_core=None,
+            shares_cores=False,
+            wall_sec=None,
+            runs_measured=0,
+            runs_requested=2,
+        )
+        rec_c2_measured = mb.CellRecord(
+            store="AwanFS",
+            op="Mixed",
+            size="64KiB",
+            size_bytes=65536,
+            cores=2,
+            concurrency=16,
+            status="measured",
+            reason="",
+            ops_per_sec=2500.0,
+            mib_per_sec=156.25,
+            p50_ms=3.0,
+            p99_ms=8.0,
+            cpu_pct=180.0,
+            ops_per_busy_core=1388.9,
+            shares_cores=False,
+            wall_sec=2.0,
+            runs_measured=2,
+            runs_requested=2,
+        )
+        p1 = mb.build_json_report(
+            command="python3 benchmarks/multistore_bench.py --cores 1 --ops PUT",
+            run_id="111001",
+            stores=["AwanFS"],
+            ops=["PUT", "Mixed"],
+            sizes=[("4KiB", 4096), ("64KiB", 65536)],
+            concurrencies=[16],
+            cores=[1, 2],
+            runs=2,
+            duration_sec=2.0,
+            driver="warp",
+            seed=42,
+            records=[rec_c1_measured, rec_c2_unmeasured],
+        )
+        p2 = mb.build_json_report(
+            command="python3 benchmarks/multistore_bench.py --cores 2 --ops Mixed",
+            run_id="222002",
+            stores=["AwanFS"],
+            ops=["PUT", "Mixed"],
+            sizes=[("4KiB", 4096), ("64KiB", 65536)],
+            concurrencies=[16],
+            cores=[1, 2],
+            runs=2,
+            duration_sec=2.0,
+            driver="warp",
+            seed=42,
+            records=[rec_c1_unmeasured_overlap, rec_c2_measured],
+        )
+        # Preserve an explicit per-record run_id override on one record
+        p2["records"][1]["run_id"] = "222999"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in1 = os.path.join(tmp, "core1.json")
+            in2 = os.path.join(tmp, "core2.json")
+            out_md = os.path.join(tmp, "merged.md")
+            out_json = os.path.join(tmp, "merged.json")
+            with open(in1, "w", encoding="utf-8") as fh:
+                json.dump(p1, fh)
+            with open(in2, "w", encoding="utf-8") as fh:
+                json.dump(p2, fh)
+
+            merged = mb.merge_report_jsons([in1, in2])
+            self.assertEqual(merged["summary"]["total_cells"], 2)
+            self.assertEqual(merged["summary"]["measured_cells"], 2)
+            self.assertEqual(merged["summary"]["unmeasured_cells"], 0)
+            self.assertEqual(merged["run_ids"], ["111001", "222002", "222999"])
+            self.assertEqual(len(merged["commands"]), 2)
+
+            by_key = {(r["op"], r["cores"]): r for r in merged["records"]}
+            # Measured wins even when later file has not_measured
+            self.assertEqual(by_key[("PUT", 1)]["status"], "measured")
+            self.assertEqual(by_key[("PUT", 1)]["run_id"], "111001")
+            # Measured wins even when earlier file had not_measured, and explicit per-record run_id preserved
+            self.assertEqual(by_key[("Mixed", 2)]["status"], "measured")
+            self.assertEqual(by_key[("Mixed", 2)]["run_id"], "222999")
+
+            rc = mb.main([
+                "--merge-inputs", in1, in2,
+                "--output", out_md,
+                "--json-out", out_json,
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(out_md))
+            self.assertTrue(os.path.isfile(out_json))
+            with open(out_json, encoding="utf-8") as fh:
+                cli_json = json.load(fh)
+            self.assertEqual(cli_json["summary"]["measured_cells"], 2)
+            with open(out_md, encoding="utf-8") as fh:
+                md_text = fh.read()
+            self.assertIn("Mixed", md_text)
+            self.assertIn("4,000", md_text)
+            self.assertIn("2,500", md_text)
+            self.assertNotIn("\u2014", md_text)
 
 
 if __name__ == "__main__":

@@ -1531,7 +1531,11 @@ def _extract_warp_json_payload(raw_text: str) -> Optional[dict]:
             try:
                 obj, _ = decoder.raw_decode(raw_text, idx)
                 if isinstance(obj, dict) and (
-                    "operations" in obj or "total" in obj or "mixed_server_stats" in obj or "error" in obj
+                    "operations" in obj
+                    or "total" in obj
+                    or "mixed_server_stats" in obj
+                    or "by_op_type" in obj
+                    or "error" in obj
                 ):
                     return obj
             except json.JSONDecodeError:
@@ -1573,6 +1577,8 @@ def parse_warp_json(raw_text: str, server_cpu_pct: Optional[float] = None, concu
         by_host = total_v2.get("throughput_by_host") or total_v2.get("throughput_by_client") or {}
         dur_vals = [float(v.get("measure_duration_millis", 0) or 0) for v in by_host.values() if isinstance(v, dict)]
         dur_s = (max(dur_vals) / 1000.0) if dur_vals and max(dur_vals) > 0 else 0.0
+        if dur_s <= 0 and isinstance(total_v2.get("throughput"), dict):
+            dur_s = float(total_v2["throughput"].get("measure_duration_millis", 0) or 0) / 1000.0
         total_bytes = sum(float(v.get("bytes", 0.0) or 0.0) for v in by_host.values() if isinstance(v, dict))
         total_ops = sum(float(v.get("ops", 0) or 0) for v in by_host.values() if isinstance(v, dict))
         errors = int(total_v2.get("total_errors", 0) or 0)
@@ -1674,6 +1680,8 @@ def _run_warp_phase_with_cpu(
     objects: Optional[int] = None,
     profile_threads: bool = False,
     data_root: Optional[str] = None,
+    get_distrib: int = 70,
+    put_distrib: int = 30,
 ) -> PointResult:
     """Runs one MinIO `warp` phase pinned to `cli_cores` and measures server CPU (#559)."""
     warp_op = _warp_op_for_pattern(op)
@@ -1696,6 +1704,8 @@ def _run_warp_phase_with_cpu(
         duration_sec=duration_sec,
         obj_size=size_str,
         objects=objects,
+        get_distrib=get_distrib,
+        put_distrib=put_distrib,
         benchdata_path=bench_prefix,
     )
     n_cli_cores = len(cli_cores) if cli_cores else None
