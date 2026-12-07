@@ -565,9 +565,14 @@ SERVER_WIDE = "server"
 
 
 def server_flags(root: Path) -> Set[str]:
-    """Flags `server/src/main.rs` compares its arguments with (#494)."""
-    main = root / "server" / "src" / "main.rs"
-    return set(FLAG_RE.findall(main.read_text(encoding="utf-8"))) if main.is_file() else set()
+    """Flags `server/src/main.rs` and `server/src/startup.rs` (#659) compare their arguments
+    with (#494)."""
+    found: Set[str] = set()
+    for name in ("main.rs", "startup.rs"):
+        path = root / "server" / "src" / name
+        if path.is_file():
+            found.update(FLAG_RE.findall(path.read_text(encoding="utf-8")))
+    return found
 
 
 def server_env_vars(root: Path) -> Set[str]:
