@@ -220,3 +220,43 @@ async fn a_put_body_in_many_frames_is_read_into_one_buffer() {
     let got = s.client.get(format!("{}/bkt/frames", s.url)).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], &payload[..]);
 }
+
+#[tokio::test]
+async fn compaction_counts_copied_payload_bytes() {
+    let s = Server::start("compaction").await;
+    let p1 = pattern(64 * 1024, 7);
+    let p2 = pattern(16 * 1024, 8);
+    let p_dead = pattern(32 * 1024, 9);
+
+    for (key, body) in [("live1", &p1), ("dead", &p_dead), ("live2", &p2)] {
+        let res = s.client.put(format!("{}/bkt/{}", s.url, key)).body(body.clone()).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let res = s.client.delete(format!("{}/bkt/dead", s.url)).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    s.state.payload_cache.clear();
+    let before = s.snap();
+    let report = s.state.perform_online_compaction().await.expect("compaction");
+    let d = s.since(&before);
+
+    assert_eq!(report.live_needles_copied, 2, "two live needles copied");
+    assert!(report.dead_needles_reclaimed >= 1, "deleted needle and tombstone reclaimed");
+    assert!(report.volume_removed, "compacted volume removed");
+
+    let copied_payload_bytes: u64 = report.new_locations.values().map(|loc| loc.payload_size).sum();
+    assert_eq!(copied_payload_bytes, (p1.len() + p2.len()) as u64);
+    if report.live_needles_cloned == 0 {
+        assert_eq!(d.payload_copies, 2, "compaction copied two live payloads");
+        assert_eq!(
+            d.payload_copy_bytes, copied_payload_bytes,
+            "compaction payload_copy_bytes should match copied payload bytes"
+        );
+    }
+
+    s.state.payload_cache.clear();
+    let got1 = s.client.get(format!("{}/bkt/live1", s.url)).send().await.unwrap().bytes().await.unwrap();
+    let got2 = s.client.get(format!("{}/bkt/live2", s.url)).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(&got1[..], &p1[..]);
+    assert_eq!(&got2[..], &p2[..]);
+}

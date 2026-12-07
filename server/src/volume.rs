@@ -1965,6 +1965,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                 return Err(e);
             }
             self.work.disk_write(total_len);
+            self.work.payload_copy(hdr.payload_size);
         }
 
         let journaled = self.append_index(

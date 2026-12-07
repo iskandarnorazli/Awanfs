@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Fixed
+- Count copied payload bytes (`work.payload_copy(hdr.payload_size)`) on `VolumeManager::copy_needle_from` fallback copies so `awanfs_payload_copy_bytes_total` and `bench-compaction-cost.yml` reflect payload bytes copied during compaction (#710).
 - Windows `awanfs update` now retries transient sharing violations (`os error 32`) during the `.old` binary swap (#764).
 
 ### Changed
