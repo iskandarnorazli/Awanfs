@@ -540,6 +540,78 @@ html.ayu .awan-bars-panel {
   margin-bottom: 10px;
 }
 
+.awan-panel-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  max-width: 100%;
+}
+
+.awan-coverage-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.3;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #7dd3fc;
+  white-space: nowrap;
+}
+
+.awan-coverage-pill.is-partial {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+html.dark .awan-coverage-pill,
+html.navy .awan-coverage-pill,
+html.coal .awan-coverage-pill,
+html.ayu .awan-coverage-pill {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.42);
+}
+
+html.dark .awan-coverage-pill.is-partial,
+html.navy .awan-coverage-pill.is-partial,
+html.coal .awan-coverage-pill.is-partial,
+html.ayu .awan-coverage-pill.is-partial {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+.awan-coverage-note {
+  margin-bottom: 12px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+html.dark .awan-coverage-note,
+html.navy .awan-coverage-note,
+html.coal .awan-coverage-note,
+html.ayu .awan-coverage-note {
+  background: #16171e;
+  border-color: #2e303b;
+  color: #cbd5e1;
+}
+
+.awan-slider-group.is-single .awan-slider-ticks {
+  justify-content: flex-start;
+}
+
 .awan-panel-title {
   font-size: 0.94rem;
   font-weight: 700;
