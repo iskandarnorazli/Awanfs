@@ -52,7 +52,7 @@ pub fn parse_bucket_logging_status(xml: &str) -> Result<Option<LoggingEnabled>, 
             Ok(Event::Start(e)) => (e.local_name().as_ref().to_string(), false),
             Ok(Event::Empty(e)) => (e.local_name().as_ref().to_string(), true),
             Ok(Event::Text(t)) => {
-                text.push_str(&t.as_ref());
+                text.push_str(t.as_ref());
                 continue;
             }
             Ok(Event::GeneralRef(e)) => {

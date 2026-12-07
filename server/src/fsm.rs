@@ -2139,10 +2139,8 @@ mod expiry_tests {
                                     ..
                                 },
                             ) if age_ok => {
-                                if !is_marker && lock.may_delete(now_sec, false).is_err() {
-                                    Keep
-                                } else if newer_noncurrent_versions
-                                    .is_some_and(|n| newer_noncurrent_count < n)
+                                if (!is_marker && lock.may_delete(now_sec, false).is_err())
+                                    || newer_noncurrent_versions.is_some_and(|n| newer_noncurrent_count < n)
                                 {
                                     Keep
                                 } else if is_marker {

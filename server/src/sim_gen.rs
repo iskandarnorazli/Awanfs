@@ -33,7 +33,7 @@ pub enum StorageOp {
 /// Deterministic volume span for a simulation seed: mixes small rollover-heavy spans with
 /// multi-chunk (>1 MiB `STREAM_CHUNK`) spans.
 pub fn storage_max_span(seed: u64) -> u64 {
-    if seed % 4 == 0 {
+    if seed.is_multiple_of(4) {
         2 * 1024 * 1024
     } else {
         128 * 1024
@@ -284,7 +284,7 @@ pub fn shrink(ops: &[SimOperation], mut still_fails: impl FnMut(&[SimOperation])
 }
 
 fn storage_stream_len(seed: u64, rng: &mut SimRng) -> u32 {
-    if seed % 4 == 0 && rng.below(4) == 0 {
+    if seed.is_multiple_of(4) && rng.below(4) == 0 {
         (1 << 20) + 4096
     } else {
         random_put_len(rng)
@@ -666,7 +666,7 @@ pub enum SimMode {
 
 /// Deterministic 80% guided / 20% unguided routing (`idx % 5 == 0` -> Unguided, else Guided).
 pub const fn sim_mode_for_index(idx: u64) -> SimMode {
-    if idx % 5 == 0 {
+    if idx.is_multiple_of(5) {
         SimMode::Unguided
     } else {
         SimMode::Guided
@@ -1286,9 +1286,9 @@ impl<Op: Clone> GuidedCorpus<Op> {
         if entry.fault_mask == 0 {
             return score.saturating_add(1);
         }
-        for bit in 0..64 {
+        for (bit, &fp_hits) in self.fp_hits.iter().enumerate() {
             if (entry.fault_mask & (1u64 << bit)) != 0 {
-                let hits = self.fp_hits[bit].max(1);
+                let hits = fp_hits.max(1);
                 score = score.saturating_add(1_000_000 / hits);
             }
         }
@@ -1615,11 +1615,9 @@ fn mutate_slice_ops<Op: Clone>(
         if !m.is_empty() && !ops.is_empty() && rng.below(5) < 2 {
             let cut_dst = rng.below(ops.len() as u64) as usize;
             let src_start = rng.below(m.len() as u64) as usize;
-            let max_span = (m.len() - src_start).min(ops.len() - cut_dst).min(8).max(1);
+            let max_span = (m.len() - src_start).min(ops.len() - cut_dst).clamp(1, 8);
             let span = (rng.below(max_span as u64) as usize + 1).min(m.len() - src_start).min(ops.len() - cut_dst);
-            for i in 0..span {
-                ops[cut_dst + i] = m[src_start + i].clone();
-            }
+            ops[cut_dst..(span + cut_dst)].clone_from_slice(&m[src_start..(span + src_start)]);
         }
     }
 

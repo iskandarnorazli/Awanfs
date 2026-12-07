@@ -156,7 +156,7 @@ pub fn parse_lifecycle_xml(xml_str: &str) -> Result<Vec<LifecycleRule>, &'static
                 path.pop();
             }
             Ok(Event::Text(t)) => {
-                text_buf.push_str(&t.as_ref());
+                text_buf.push_str(t.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| "MalformedXML")?;
@@ -177,7 +177,7 @@ pub fn parse_lifecycle_xml(xml_str: &str) -> Result<Vec<LifecycleRule>, &'static
                     if let Some(d) = draft.take() {
                         rules.push(LifecycleRule {
                             id: d.id.unwrap_or_else(|| format!("rule-{}", rules.len() + 1)),
-                            status: d.status.map_or(true, |s| s.trim() == "Enabled"),
+                            status: d.status.is_none_or(|s| s.trim() == "Enabled"),
                             prefix: d.prefix.unwrap_or_default(),
                             expiration_days: d.expiration_days.and_then(|v| v.trim().parse().ok()),
                             abort_multipart_days: d.abort_days.and_then(|v| v.trim().parse().ok()),
@@ -404,6 +404,7 @@ fn current_bucket_lifecycle(
         .map(|rules| Arc::new(legacy_rules_to_config(rules)))
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 async fn sweep_versioned_key_locked(
     state: &S3ServiceState,
     b_id: u32,
@@ -471,16 +472,15 @@ async fn sweep_versioned_key_locked(
                     actions_done += 1;
                 }
             }
-            ExpiryAction::RemoveMarker => {
+            ExpiryAction::RemoveMarker
                 if state
                     .remove_version_commit_locked(b_id, key_str, v, false)
                     .await
-                    .is_ok()
-                {
-                    list.remove(idx);
-                    state.lifecycle.record_expired(0);
-                    actions_done += 1;
-                }
+                    .is_ok() =>
+            {
+                list.remove(idx);
+                state.lifecycle.record_expired(0);
+                actions_done += 1;
             }
             _ => {}
         }

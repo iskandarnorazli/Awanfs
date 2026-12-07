@@ -385,7 +385,7 @@ mod linux_probe {
                     .map_err(|e| format!("write source at {}: {}", ext.src_offset + off, e))?;
                 off += take as u64;
             }
-            if (i + 1) % 500_000 == 0 {
+            if (i + 1).is_multiple_of(500_000) {
                 eprintln!("  populated {}/{} extents...", i + 1, extents.len());
             }
         }
@@ -448,7 +448,7 @@ mod linux_probe {
                     .map_err(|e| format!("write dst_copy: {}", e))?;
                 off += take as u64;
             }
-            if (i + 1) % 500_000 == 0 {
+            if (i + 1).is_multiple_of(500_000) {
                 eprintln!("  copied {}/{} extents...", i + 1, extents.len());
             }
         }
@@ -501,7 +501,7 @@ mod linux_probe {
                     i, ext.src_offset, ext.len, ext.dest_offset, err
                 ));
             }
-            if (i + 1) % 500_000 == 0 {
+            if (i + 1).is_multiple_of(500_000) {
                 eprintln!("  cloned {}/{} extents...", i + 1, extents.len());
             }
         }

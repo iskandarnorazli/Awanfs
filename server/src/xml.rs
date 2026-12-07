@@ -342,6 +342,7 @@ pub fn list_objects_v1_xml(
     out
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 pub fn list_objects_v2_xml(
     bucket: &str,
     prefix: &str,

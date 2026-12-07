@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="AwanFS S3-Compatible Object Storage Daemon in Rust">
+  <defs>
+    <linearGradient id="bg-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#16161a"/>
+      <stop offset="100%" stop-color="#1b1c22"/>
+    </linearGradient>
+    <linearGradient id="heroGrad-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <radialGradient id="glowA-dark" cx="18%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#818cf8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#16161a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB-dark" cx="85%" cy="80%" r="48%">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#16161a" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid-dark" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#334155" stroke-opacity="0.14" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="22" fill="url(#bg-dark)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#grid-dark)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#glowA-dark)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#glowB-dark)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="21.5" fill="none" stroke="#2e303b" stroke-width="1.5"/>
+
+  <!-- Subtle architectural rings -->
+  <circle cx="150" cy="160" r="145" fill="none" stroke="#64748b" stroke-opacity="0.12" stroke-width="1" stroke-dasharray="4 6"/>
+  <circle cx="150" cy="160" r="215" fill="none" stroke="#64748b" stroke-opacity="0.08" stroke-width="1"/>
+
+  <!-- Left brand emblem + headline -->
+  <g transform="translate(52, 54)">
+    <rect x="0" y="0" width="64" height="64" rx="16" fill="#202129" stroke="#2e303b" stroke-width="1.5"/>
+    <path d="M21 41c-4.4 0-8-3.4-8-7.7 0-3.9 2.9-7.1 6.7-7.6C21 19.6 26.2 15.5 32.3 15.5c6.9 0 12.6 5.2 13.3 11.9 3.6.7 6.4 3.8 6.4 7.6 0 4.3-3.5 7.7-7.9 7.7H21z" fill="none" stroke="url(#heroGrad-dark)" stroke-width="2.6" stroke-linejoin="round"/>
+    <path d="M24 34h16M27 39h10" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/>
+
+    <rect x="82" y="14" width="232" height="28" rx="14" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <circle cx="98" cy="28" r="4" fill="#38bdf8"/>
+    <text x="110" y="32.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#7dd3fc">Pure Rust Single-Node S3 Store</text>
+
+    <text x="0" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.2" fill="#f4f4f6">AwanFS</text>
+    <text x="200" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="600" fill="url(#heroGrad-dark)">awanfs</text>
+
+    <text x="0" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="17.5" fill="#a1a1aa">4 KiB WORM needle volumes, 64 B columnar SoA index, and</text>
+    <text x="0" y="175" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="17.5" fill="#a1a1aa">group-commit durability in one static Rust binary.</text>
+
+    <g transform="translate(0, 198)">
+      <rect x="0" y="0" width="132" height="28" rx="14" fill="#22242c" stroke="#2e303b"/>
+      <text x="66" y="18" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#a1a1aa">Apache-2.0</text>
+      <rect x="142" y="0" width="166" height="28" rx="14" fill="#22242c" stroke="#2e303b"/>
+      <text x="225" y="18" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#a1a1aa">Linux · Windows · macOS</text>
+      <rect x="318" y="0" width="170" height="28" rx="14" fill="#22242c" stroke="#2e303b"/>
+      <text x="403" y="18" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#a1a1aa">Docker · Helm · Crates.io</text>
+    </g>
+  </g>
+
+  <!-- Right 2x2 KPI highlight grid -->
+  <g transform="translate(650, 38)">
+    <!-- Card 1 -->
+    <rect x="0" y="0" width="244" height="114" rx="16" fill="#202129" stroke="#2e303b" stroke-width="1.2"/>
+    <text x="18" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8e92a4">64 KiB DURABLE PUT</text>
+    <text x="18" y="72" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="32" font-weight="800" fill="url(#heroGrad-dark)">3.15x</text>
+    <text x="18" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa">156.3 vs 49.7 MiB/s vs MinIO</text>
+
+    <!-- Card 2 -->
+    <rect x="260" y="0" width="244" height="114" rx="16" fill="#202129" stroke="#2e303b" stroke-width="1.2"/>
+    <text x="278" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8e92a4">ARM64 EDGE FOOTPRINT</text>
+    <text x="278" y="72" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="32" font-weight="800" fill="url(#heroGrad-dark)">52.1 MiB</text>
+    <text x="278" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa">Peak RSS @ 64 conns, 4 KiB PUT</text>
+
+    <!-- Card 3 -->
+    <rect x="0" y="130" width="244" height="114" rx="16" fill="#202129" stroke="#2e303b" stroke-width="1.2"/>
+    <text x="18" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8e92a4">S3 CONFORMANCE</text>
+    <text x="18" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="32" font-weight="800" fill="#f4f4f6">683 tests</text>
+    <text x="18" y="226" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa">Ceph s3-tests gated on every PR</text>
+
+    <!-- Card 4 -->
+    <rect x="260" y="130" width="244" height="114" rx="16" fill="#202129" stroke="#2e303b" stroke-width="1.2"/>
+    <text x="278" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8e92a4">STORAGE CORE</text>
+    <text x="278" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="32" font-weight="800" fill="#f4f4f6">4096 B</text>
+    <text x="278" y="226" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa">WORM sector volumes + 64B SoA</text>
+  </g>
+</svg>

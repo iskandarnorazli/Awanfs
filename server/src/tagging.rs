@@ -134,10 +134,10 @@ pub fn parse_tagging_xml(xml: &str, scope: Scope) -> Result<TagSet, Refusal> {
                 let p: Vec<&str> = path.iter().map(String::as_str).collect();
                 match p.as_slice() {
                     ["Tagging", "TagSet", "Tag", "Key"] => {
-                        key.get_or_insert_with(String::new).push_str(&v);
+                        key.get_or_insert_with(String::new).push_str(v);
                     }
                     ["Tagging", "TagSet", "Tag", "Value"] => {
-                        value.get_or_insert_with(String::new).push_str(&v);
+                        value.get_or_insert_with(String::new).push_str(v);
                     }
                     _ if v.trim().is_empty() => {}
                     _ => return Err(MALFORMED_XML),

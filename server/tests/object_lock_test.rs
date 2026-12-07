@@ -93,6 +93,7 @@ fn amz_date(unix_secs: u64) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // Test request builder helper; signature matches all test call sites
 fn signed_req(
     c: &reqwest::Client,
     ak: &str,
@@ -649,7 +650,7 @@ async fn randomized_sequence_never_deletes_version_while_may_delete_refuses() {
 
     // Reference model: vid -> Lock
     let mut model: BTreeMap<String, Lock> = BTreeMap::new();
-    let mut rng = SplitMix64(0x120_0B1EC_7_0001);
+    let mut rng = SplitMix64(0x0001_200B_1EC7_0001);
     let key = "item";
 
     for step_idx in 0..80 {
@@ -684,7 +685,7 @@ async fn randomized_sequence_never_deletes_version_while_may_delete_refuses() {
                         .header("x-amz-object-lock-retain-until-date", iso);
                     lock.retention = Some((mode, until));
                 }
-                if rng.next() % 3 == 0 {
+                if rng.next().is_multiple_of(3) {
                     req = req.header("x-amz-object-lock-legal-hold", "ON");
                     lock.legal_hold = true;
                 }

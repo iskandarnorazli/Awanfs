@@ -38,6 +38,8 @@ pub struct Options {
     pub config_path: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub client_ca: Option<PathBuf>,
+    pub client_cert_mode: Option<String>,
     pub http_port: Option<u16>,
     pub admin_listen: Option<String>,
     pub compaction_mb: Option<u64>,
@@ -83,6 +85,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         config_path: None,
         tls_cert: std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         tls_key: std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        client_ca: std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
         http_port: None,
         admin_listen: std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty()),
         compaction_mb: std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok()),
@@ -141,6 +145,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             o.tls_cert = args.next().map(PathBuf::from);
         } else if arg == "--key" {
             o.tls_key = args.next().map(PathBuf::from);
+        } else if arg == "--client-ca" {
+            o.client_ca = args.next().map(PathBuf::from);
+        } else if arg == "--client-cert" {
+            o.client_cert_mode = args.next();
         } else if arg == "--http-port" {
             o.http_port = args.next().and_then(|p| p.parse().ok());
         } else if arg == "--admin-listen" {
@@ -186,6 +194,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             }
         } else if arg == "--allow-anonymous" {
             o.allow_anonymous = true;
+        } else if arg == "--sandbox" {
+            // Applied in main() before the runtime (#632).
         } else if arg == "--profile" {
             if let Some(p) = args.next() {
                 o.profile_name = p;
@@ -258,6 +268,7 @@ pub struct Checked {
     pub default_bucket_ownership: crate::acl::BucketOwnership,
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
+    pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
     pub profile: Profile,
     pub warnings: Vec<Problem>,
 }
@@ -408,6 +419,34 @@ pub fn check(o: &Options) -> Report {
     }
     // TLS (#30, owner decision 18): with --cert and --key the port serves HTTPS only; plain
     // HTTP needs --http-port.
+    // Client certificates (#360): --client-ca verifies them and maps their URI SANs to users;
+    // both flags need TLS, and --client-cert means nothing without --client-ca.
+    let client_mode: Option<crate::tls::ClientCertMode> = match o.client_cert_mode.as_deref() {
+        None => Some(crate::tls::ClientCertMode::Optional),
+        Some(m) => match m.parse() {
+            Ok(mode) => Some(mode),
+            Err(e) => {
+                errors.push(problem("client-cert", e));
+                None
+            }
+        },
+    };
+    if o.client_cert_mode.is_some() && o.client_ca.is_none() {
+        errors.push(problem("client-cert", "--client-cert needs --client-ca"));
+    }
+    if o.client_ca.is_some() && o.tls_cert.is_none() {
+        errors.push(problem("client-ca", "--client-ca needs TLS (--cert and --key)"));
+    }
+    let client_verifier = match (o.client_ca.as_ref(), o.tls_cert.is_some(), client_mode) {
+        (Some(p), true, Some(mode)) => match crate::tls::ReloadingClientCa::open(p, mode) {
+            Ok(ca) => Some(ca),
+            Err(e) => {
+                errors.push(problem("client-ca", format!("cannot load the client CA: {}", e)));
+                None
+            }
+        },
+        _ => None,
+    };
     let mut tls_failed = false;
     let tls = match (&o.tls_cert, &o.tls_key) {
         (Some(c), Some(k)) => match crate::tls::ReloadingCert::open(c, k) {
@@ -481,6 +520,7 @@ pub fn check(o: &Options) -> Report {
                 default_bucket_ownership: own,
                 reclaim_within,
                 tls,
+                client_verifier,
                 profile,
                 warnings: warnings.clone(),
             })

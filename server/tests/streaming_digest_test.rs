@@ -66,7 +66,7 @@ async fn test_streaming_put_object_computes_digests_during_ingest() {
 
     let bucket = "stream-digest-bucket";
     let key = "streamed-10mb-file.bin";
-    client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
 
     // 10 MiB stream
     let payload = vec![0x37u8; 10 * 1024 * 1024];
@@ -75,7 +75,7 @@ async fn test_streaming_put_object_computes_digests_during_ingest() {
     let (_, _, expected_etag, _, _) = expected_digest.finalize();
 
     let put_res = client
-        .put(&format!("{}/{}/{}", base_url, bucket, key))
+        .put(format!("{}/{}/{}", base_url, bucket, key))
         .body(payload.clone())
         .send()
         .await
@@ -85,7 +85,7 @@ async fn test_streaming_put_object_computes_digests_during_ingest() {
     assert_eq!(etag_header, expected_etag, "Streamed ETag must match computed MD5");
 
     // Fetch back and verify
-    let get_res = client.get(&format!("{}/{}/{}", base_url, bucket, key)).send().await.unwrap();
+    let get_res = client.get(format!("{}/{}/{}", base_url, bucket, key)).send().await.unwrap();
     assert_eq!(get_res.status(), reqwest::StatusCode::OK);
     let fetched = get_res.bytes().await.unwrap();
     assert_eq!(fetched.as_ref(), payload.as_slice());
@@ -104,14 +104,14 @@ async fn test_negative_control_content_md5_tamper_detected() {
 
     let bucket = "tamper-bucket";
     let key = "tampered-file.bin";
-    client.put(&format!("{}/{}", base_url, bucket)).send().await.unwrap();
+    client.put(format!("{}/{}", base_url, bucket)).send().await.unwrap();
 
     let payload = b"Original clean payload data";
     // Provide a tampered Content-MD5 header (base64 of invalid MD5)
     let bad_md5_b64 = "AAAAAAAAAAAAAAAAAAAAAA==";
 
     let put_res = client
-        .put(&format!("{}/{}/{}", base_url, bucket, key))
+        .put(format!("{}/{}/{}", base_url, bucket, key))
         .header("Content-MD5", bad_md5_b64)
         .body(payload.to_vec())
         .send()

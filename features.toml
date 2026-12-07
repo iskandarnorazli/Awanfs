@@ -1966,6 +1966,27 @@ server_tests = [
 ]
 
 [[feature]]
+id = "mtls"
+name = "Client certificates mapped to IAM users (--client-ca, --client-cert, client_cert_uri)"
+status = "done"
+gaps = { fuzz = "not needed: rustls and webpki verify the certificate; x509-parser reads the URI SAN of a certificate rustls already verified", ceph = "not needed: the ceph suite has no client-certificate tests" }
+issue = "#360"
+user_visible = true
+drive = ["mtls"]
+server_tests = [
+  "server/tests/mtls_test.rs::a_mapped_certificate_is_its_user_and_never_more",
+  "server/tests/mtls_test.rs::an_unmapped_certificate_authenticates_nobody",
+  "server/tests/mtls_test.rs::bad_certificates_fail_the_handshake",
+  "server/tests/mtls_test.rs::without_a_certificate_optional_keeps_sigv4_and_anonymous_as_today",
+  "server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate",
+  "server/tests/mtls_test.rs::a_certificate_and_a_signature_must_name_the_same_user",
+  "server/tests/mtls_test.rs::a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not",
+  "server/tests/mtls_test.rs::a_client_cert_uri_names_one_user",
+  "server/tests/mtls_test.rs::the_uri_san_is_read_from_the_certificate",
+  "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary",
+]
+
+[[feature]]
 id = "access-log"
 name = "S3 access log file (--access-log)"
 status = "done"
@@ -2301,6 +2322,35 @@ default = "none"
 feature = "tls"
 what = "TLS private key PEM; goes with --cert"
 test = ["server/tests/tls_test.rs::cert_without_key_stops_the_binary"]
+
+[[setting]]
+id = "client-ca"
+flags = ["--client-ca"]
+env = ["AWANFS_CLIENT_CA"]
+default = "none: no client certificates asked for"
+feature = "mtls"
+what = "PEM CAs that sign client certificates; a verified certificate's URI SAN authenticates as the user with that client_cert_uri; needs --cert and --key"
+derives = ["client CA reload within 60 s of a file change, or on SIGHUP"]
+test = ["server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary", "server/tests/mtls_test.rs::a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not"]
+
+[[setting]]
+id = "client-cert"
+flags = ["--client-cert"]
+env = ["AWANFS_CLIENT_CERT"]
+default = "optional"
+feature = "mtls"
+what = "optional: a presented certificate is verified, none means SigV4 or anonymous; required: a connection without one fails its handshake; needs --client-ca"
+test = ["server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate", "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary"]
+
+[[setting]]
+id = "sandbox"
+flags = ["--sandbox"]
+env = ["AWANFS_SANDBOX"]
+default = "off"
+feature = "server"
+what = "Linux only: Landlock file rules (data dir read-write; config, certificate and key directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount, namespaces), applied before any thread starts"
+derives = ["refused with exit 2 off Linux, without --data-dir, with --otlp-endpoint, or on a kernel without Landlock"]
+test = ["server/tests/sandbox_test.rs::sandbox_refuses_files_and_syscalls_outside_its_rules", "server/tests/sandbox_test.rs::sandbox_needs_a_data_dir_and_refuses_otlp", "server/tests/sandbox_test.rs::sandbox_flag_is_refused_off_linux"]
 
 [[setting]]
 id = "http-port"
@@ -2652,3 +2702,30 @@ test = [
   "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
   "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
 ]
+
+[[setting]]
+id = "update-base-url"
+flags = []
+env = ["AWANFS_UPDATE_BASE_URL"]
+default = "https://github.com/iskandarnorazli/Awanfs/releases"
+feature = "server"
+what = "override the HTTPS base URL for `awanfs update` release metadata and binary downloads"
+test = ["server/tests/update_test.rs::valid_update_latest_with_redirect_and_windows_old_swap"]
+
+[[setting]]
+id = "update-ca-file"
+flags = []
+env = ["AWANFS_UPDATE_CA_FILE"]
+default = "system native root CAs"
+feature = "server"
+what = "PEM root CA bundle path for `awanfs update` TLS verification (private mirrors or local tests)"
+test = ["server/tests/update_test.rs::untrusted_tls_certificate_is_refused"]
+
+[[setting]]
+id = "update-pubkey"
+flags = []
+env = ["AWANFS_UPDATE_PUBKEY"]
+default = "none"
+feature = "server"
+what = "optional Ed25519 public key (64 hex chars, base64, or file path) requiring `.sig` verification during `awanfs update`"
+test = ["server/tests/update_test.rs::ed25519_signature_verification_when_pubkey_configured"]

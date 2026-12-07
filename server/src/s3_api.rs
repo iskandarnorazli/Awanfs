@@ -409,6 +409,7 @@ pub struct ByteRange {
     pub end: u64, // inclusive
 }
 
+#[allow(clippy::result_unit_err)] // Public parser signature asserted with Err(()) by existing tests and fuzzers
 pub fn parse_range_header(header: &str, object_size: u64) -> Result<Option<ByteRange>, ()> {
     let header = header.trim();
     if !header.starts_with("bytes=") {
@@ -1015,6 +1016,15 @@ pub enum DeleteError {
     Internal(String),
 }
 
+type ResolvedAttrTarget = (
+    crate::fsm::KeyState,
+    u64,
+    Option<String>,
+    u64,
+    Option<(String, bool)>,
+    Option<(u64, u16)>,
+);
+
 impl S3ServiceState {
     pub fn new() -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1465,7 +1475,7 @@ impl S3ServiceState {
                     ignored_attr_updates += updates.len() as u64;
                     continue;
                 };
-                updates.sort_by(|a, b| (a.created_at_ns, a.vol_offset).cmp(&(b.created_at_ns, b.vol_offset)));
+                updates.sort_by_key(|a| (a.created_at_ns, a.vol_offset));
                 let mut key_state = if version_store.has(b_id, key) {
                     let entries = version_store
                         .versions(b_id, key)
@@ -2113,9 +2123,7 @@ impl S3ServiceState {
                     }
                     _ => engine.has_room_for(b_id, key.as_bytes()),
                 };
-                if let Err(code) = check {
-                    return Err(code);
-                }
+                check?;
             }
             vs.start(b_id, key, before);
             let dead = vs.apply(b_id, key, ev);
@@ -2416,7 +2424,7 @@ impl S3ServiceState {
     pub fn set_versioning(&self, b_id: u32, status: crate::versions::Versioning) -> std::io::Result<()> {
         let mut bc = self.bucket_configs.lock();
         bc.apply_versioning(b_id, status)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.versioning.write().insert(b_id, status);
         if self.events.has_subscribers() {
             let bucket = bc.load_bucket(b_id).map(|c| c.name.clone()).unwrap_or_default();
@@ -2447,7 +2455,7 @@ impl S3ServiceState {
         let current = ver.get(&b_id).copied().unwrap_or_default();
         let next = crate::fsm::versioning_step(current, requested, has_object_lock).map_err(Ok)?;
         bc.apply_versioning(b_id, next)
-            .map_err(|e| Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+            .map_err(|e| Err(std::io::Error::other(e.to_string())))?;
         ver.insert(b_id, next);
         drop(ver);
         drop(bc);
@@ -2631,7 +2639,19 @@ impl S3ServiceState {
         self.reclaim_dirty_since_ns.store(0, Ordering::Release);
         let pending = self.reclaim_pending_bytes.swap(0, Ordering::AcqRel);
         let keep_due = || {
-            let _ = self.reclaim_dirty_since_ns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(if cur == 0 { since } else { cur.min(since) }));
+            let mut cur = self.reclaim_dirty_since_ns.load(Ordering::Acquire);
+            loop {
+                let next = if cur == 0 { since } else { cur.min(since) };
+                match self.reclaim_dirty_since_ns.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
             self.reclaim_pending_bytes.fetch_add(pending, Ordering::Relaxed);
         };
         let mut youngest_dirty = None;
@@ -2647,8 +2667,7 @@ impl S3ServiceState {
         }
         let Some(last) = youngest_dirty else { return Ok(None) };
         let mut total = CompactionReport::default();
-        loop {
-            let Some(oldest) = self.volume_ids().first().copied() else { break };
+        while let Some(oldest) = self.volume_ids().first().copied() {
             if oldest > last {
                 break;
             }
@@ -2759,6 +2778,7 @@ impl S3ServiceState {
     /// - the copies are synced before the old files are removed;
     /// - only the oldest volume is compacted: a tombstone there can only hide needles in the
     ///   same volume, so dropping it cannot bring a deleted object back after a restart.
+    ///
     /// A volume file that cannot be removed (Windows, while a read still maps it) stays on
     /// disk; replaying it on boot is harmless because every copy is newer.
     pub async fn compact_oldest_volume(&self) -> Result<CompactionReport, VolumeError> {
@@ -2782,7 +2802,7 @@ impl S3ServiceState {
             let old_sync = Arc::clone(&old);
             tokio::task::spawn_blocking(move || old_sync.sync_for_copy())
                 .await
-                .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))??;
+                .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))??;
             let mut needles = Vec::new();
             old.scan_needles(|n| {
                 needles.push((
@@ -2885,7 +2905,7 @@ impl S3ServiceState {
                 self.versions.write().move_offset(b_id, &key, g_old, g_new);
                 if current {
                     if let Err(code) = self.engine.write().update_object_offset(b_id, key.as_bytes(), g_new) {
-                        return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("index error {} while moving {}", code, key))));
+                        return Err(VolumeError::Io(std::io::Error::other(format!("index error {} while moving {}", code, key))));
                     }
                 }
                 self.payload_cache.remove(b_id, g_old);
@@ -2907,7 +2927,7 @@ impl S3ServiceState {
             for vm in written.into_values() {
                 tokio::task::spawn_blocking(move || vm.sync_now())
                     .await
-                    .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))??;
+                    .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))??;
             }
             Ok::<CompactionReport, VolumeError>(report)
         }
@@ -3266,7 +3286,7 @@ impl S3ServiceState {
             }
         })
         .await
-        .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
 
         let (vm, loc, g) = match res {
             Ok(x) => x,
@@ -3680,7 +3700,7 @@ impl S3ServiceState {
         let mut attrs = self.object_attrs(vol_offset, flags)?;
         let mut updates = self.attr_updates.get(b_id, key, target_version_id);
         if !updates.is_empty() {
-            updates.sort_by(|a, b| (a.created_at_ns, a.vol_offset).cmp(&(b.created_at_ns, b.vol_offset)));
+            updates.sort_by_key(|a| (a.created_at_ns, a.vol_offset));
             let mut last_off = u64::MAX;
             for u in updates {
                 if u.vol_offset == last_off {
@@ -3899,17 +3919,7 @@ impl S3ServiceState {
         b_id: u32,
         key: &str,
         vid: Option<&str>,
-    ) -> Result<
-        (
-            crate::fsm::KeyState,
-            u64,
-            Option<String>,
-            u64,
-            Option<(String, bool)>,
-            Option<(u64, u16)>,
-        ),
-        SetAttrError,
-    > {
+    ) -> Result<ResolvedAttrTarget, SetAttrError> {
         if vid.is_some() || self.versions.read().has(b_id, key) {
             let parsed_vid = match vid {
                 Some(s) => match crate::versions::parse_id(s) {
@@ -4405,6 +4415,7 @@ impl S3ServiceState {
     }
 
     /// Reads an entire encrypted object's plaintext bytes (single-part or multipart, <= `STREAM_PUT_MIN`) (#121).
+    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
     pub fn read_encrypted_object_bytes(
         &self,
         b_id: u32,
@@ -4554,7 +4565,7 @@ impl S3ServiceState {
             },
         )
         .await
-        .map_err(|e| VolumeError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
 
         let (vm, loc, g, etag_hi, etag_lo) = match res {
             Ok(x) => x,
@@ -5022,7 +5033,7 @@ impl S3ServiceState {
     pub fn allocate_offset(&self, size: usize) -> u64 {
         let mut off = self.next_vol_offset.write();
         let current = *off;
-        let aligned_size = ((size + 4095) / 4096) * 4096;
+        let aligned_size = size.div_ceil(4096) * 4096;
         *off += aligned_size as u64;
         current
     }
@@ -5354,6 +5365,12 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
         out,
         "# HELP awanfs_scrub_pass_duration_seconds Duration of the last completed background scrub pass in seconds.\n# TYPE awanfs_scrub_pass_duration_seconds gauge\nawanfs_scrub_pass_duration_seconds {:.6}",
         state.scrub.last_pass_duration_seconds()
+    );
+    let uptime_seconds = state.clock.now_ns().saturating_sub(state.started_at_ns) as f64 / 1_000_000_000.0;
+    let _ = writeln!(
+        out,
+        "# HELP awanfs_uptime_seconds Seconds since the server started.\n# TYPE awanfs_uptime_seconds gauge\nawanfs_uptime_seconds {:.3}",
+        uptime_seconds
     );
     out
 }

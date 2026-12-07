@@ -87,7 +87,7 @@ pub fn encode_hex_token(b: &[u8]) -> String {
 
 pub fn decode_hex_token(t: &str) -> Option<Vec<u8>> {
     // Hex digits only: `u8::from_str_radix` also takes a leading `+` (#297).
-    if t.len() % 2 != 0 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !t.len().is_multiple_of(2) || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..t.len()).step_by(2).map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok()).collect()
@@ -130,7 +130,7 @@ fn parse_create_bucket_location(body: &[u8]) -> Result<Option<String>, &'static 
                 }
             }
             Ok(quick_xml::events::Event::Text(e)) if in_location => {
-                text_buf.push_str(&e.as_ref());
+                text_buf.push_str(e.as_ref());
             }
             Ok(quick_xml::events::Event::GeneralRef(e)) if in_location => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e).map_err(|()| "MalformedXML")?;
@@ -530,6 +530,7 @@ pub fn parse_list_objects_query<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
 fn listing_object_owner(
     state: &S3ServiceState,
     b_id: u32,

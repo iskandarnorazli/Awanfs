@@ -1,0 +1,578 @@
+//! Operator CLI subcommands: `awanfs status` and `awanfs inspect-volume` (#660).
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::StatusCode;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use s3_server::scrub::ScrubReport;
+use s3_server::volume::{inspect_data_dir_read_only, DataDirInspection};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+const DEFAULT_STATUS_URL: &str = "http://127.0.0.1:9000";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn print_status_help() {
+    println!(
+        "\
+Usage: awanfs status [OPTIONS]
+
+Print a one-screen health, metrics, volume, memory, and scrub summary of a running AwanFS server.
+
+Options:
+      --url <URL>   Base URL of the server or --admin-listen address (default: http://127.0.0.1:9000)
+      --json        Print the summary as JSON
+  -h, --help        Print this help message and exit
+
+Exit codes:
+  0  Server is reachable and ready
+  1  Server is reachable but not ready
+  2  Server is unreachable or arguments are invalid"
+    );
+}
+
+pub fn print_inspect_volume_help() {
+    println!(
+        "\
+Usage: awanfs inspect-volume <DATA_DIR> [OPTIONS]
+
+Inspect a stopped server's data directory strictly read-only (never writes, creates, or truncates).
+Refuses to run while a server holds <DATA_DIR>/.awanfs.lock.
+
+Options:
+      --json        Print the inspection report as JSON
+  -h, --help        Print this help message and exit"
+    );
+}
+
+#[derive(Debug, Serialize)]
+struct StatusVolumes {
+    count: u64,
+    active_id: u64,
+    used_bytes: u64,
+    free_span_bytes: u64,
+    objects_total: u64,
+    live_bytes: u64,
+    pending_reclaim_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusMemory {
+    budget_bytes: u64,
+    cache_budget_bytes: u64,
+    cache_used_bytes: u64,
+    spill_budget_bytes: u64,
+    bodies_budget_bytes: u64,
+    bodies_in_use_bytes: u64,
+    bodies_rejected_total: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusErrors {
+    corrupt_needles_total: u64,
+    read_checksum_failures_total: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusSummary {
+    url: String,
+    live: bool,
+    ready: bool,
+    reason: Option<String>,
+    version: String,
+    commit: String,
+    format: u32,
+    target: String,
+    profile: String,
+    uptime_seconds: f64,
+    volumes: StatusVolumes,
+    memory: StatusMemory,
+    scrub: ScrubReport,
+    errors: StatusErrors,
+}
+
+struct HttpAnswer {
+    status: StatusCode,
+    profile_header: Option<String>,
+    body: Bytes,
+}
+
+async fn fetch_endpoint(
+    client: &Client<hyper_util::client::legacy::connect::HttpConnector, Empty<Bytes>>,
+    base_url: &str,
+    path: &str,
+) -> Result<HttpAnswer, String> {
+    let full = format!("{}{}", base_url, path);
+    let uri: hyper::Uri = full
+        .parse()
+        .map_err(|e| format!("invalid URL {}: {}", full, e))?;
+    let req = hyper::Request::get(uri)
+        .body(Empty::new())
+        .map_err(|e| format!("failed to build request for {}: {}", full, e))?;
+    let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.request(req))
+        .await
+        .map_err(|_| format!("timed out connecting to {}", full))?
+        .map_err(|e| format!("cannot connect to {}: {}", full, e))?;
+    let status = resp.status();
+    let profile_header = resp
+        .headers()
+        .get("x-awanfs-profile")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let collected = tokio::time::timeout(REQUEST_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| format!("timed out reading response from {}", full))?
+        .map_err(|e| format!("error reading response from {}: {}", full, e))?;
+    Ok(HttpAnswer {
+        status,
+        profile_header,
+        body: collected.to_bytes(),
+    })
+}
+
+fn parse_labels(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let Some((k, after_eq)) = rest.split_once('=') else {
+            break;
+        };
+        let key = k.trim().trim_start_matches(',').trim();
+        let after_eq = after_eq.trim_start();
+        if let Some(quoted) = after_eq.strip_prefix('"') {
+            if let Some((val, tail)) = quoted.split_once('"') {
+                out.insert(key.to_string(), val.to_string());
+                rest = tail.trim_start_matches(',').trim();
+                continue;
+            }
+        }
+        break;
+    }
+    out
+}
+
+struct ParsedMetrics {
+    gauges: HashMap<String, f64>,
+    version: String,
+    commit: String,
+    format: u32,
+    target: String,
+    profile: Option<String>,
+}
+
+fn parse_prometheus_metrics(text: &str) -> ParsedMetrics {
+    let mut parsed = ParsedMetrics {
+        gauges: HashMap::new(),
+        version: "unknown".to_string(),
+        commit: "unknown".to_string(),
+        format: 0,
+        target: "unknown".to_string(),
+        profile: None,
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((series, val_str)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(val) = val_str.trim().parse::<f64>() else {
+            continue;
+        };
+        if let Some((name, rest)) = series.split_once('{') {
+            let labels_str = rest.strip_suffix('}').unwrap_or(rest);
+            let labels = parse_labels(labels_str);
+            if name == "awanfs_build_info" {
+                if let Some(v) = labels.get("version") {
+                    parsed.version = v.clone();
+                }
+                if let Some(c) = labels.get("commit") {
+                    parsed.commit = c.clone();
+                }
+                if let Some(f) = labels.get("format").and_then(|s| s.parse::<u32>().ok()) {
+                    parsed.format = f;
+                }
+                if let Some(t) = labels.get("target") {
+                    parsed.target = t.clone();
+                }
+            } else if name == "awanfs_profile" {
+                if let Some(p) = labels.get("profile") {
+                    parsed.profile = Some(p.clone());
+                }
+            }
+        } else {
+            parsed.gauges.insert(series.to_string(), val);
+        }
+    }
+    parsed
+}
+
+fn gauge_u64(m: &ParsedMetrics, name: &str) -> u64 {
+    m.gauges
+        .get(name)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u64)
+        .unwrap_or(0)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB ({} B)", b / GIB, bytes)
+    } else if b >= MIB {
+        format!("{:.2} MiB ({} B)", b / MIB, bytes)
+    } else if b >= KIB {
+        format!("{:.1} KiB ({} B)", b / KIB, bytes)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn format_uptime(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "unknown".to_string();
+    }
+    let total = secs.floor() as u64;
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3600;
+    let mins = (total % 3600) / 60;
+    let rem_s = secs - ((days * 86_400 + hours * 3600 + mins * 60) as f64);
+    if days > 0 {
+        format!("{}d {}h {}m {:.0}s", days, hours, mins, rem_s)
+    } else if hours > 0 {
+        format!("{}h {}m {:.0}s", hours, mins, rem_s)
+    } else if mins > 0 {
+        format!("{}m {:.1}s", mins, rem_s)
+    } else {
+        format!("{:.1}s", secs)
+    }
+}
+
+fn print_status_human(s: &StatusSummary) {
+    let state_line = if s.ready {
+        format!("ready (live={})", s.live)
+    } else {
+        let why = s.reason.as_deref().unwrap_or("unknown");
+        format!("not ready: {} (live={})", why, s.live)
+    };
+    println!("AwanFS Status ({})", s.url);
+    println!("  State:   {}", state_line);
+    println!(
+        "  Version: {} ({}, format {}, {}, profile {})",
+        s.version, s.commit, s.format, s.target, s.profile
+    );
+    println!("  Uptime:  {}", format_uptime(s.uptime_seconds));
+    println!(
+        "  Volumes: {} open (active #{}), {} used, {} free span",
+        s.volumes.count,
+        s.volumes.active_id,
+        format_bytes(s.volumes.used_bytes),
+        format_bytes(s.volumes.free_span_bytes)
+    );
+    println!(
+        "  Objects: {} live ({}), {} pending reclaim",
+        s.volumes.objects_total,
+        format_bytes(s.volumes.live_bytes),
+        format_bytes(s.volumes.pending_reclaim_bytes)
+    );
+    println!(
+        "  Memory:  budget {} | cache {} / {} | spill {} | bodies {} / {} (rejected {})",
+        format_bytes(s.memory.budget_bytes),
+        format_bytes(s.memory.cache_used_bytes),
+        format_bytes(s.memory.cache_budget_bytes),
+        format_bytes(s.memory.spill_budget_bytes),
+        format_bytes(s.memory.bodies_in_use_bytes),
+        format_bytes(s.memory.bodies_budget_bytes),
+        s.memory.bodies_rejected_total
+    );
+    println!(
+        "  Scrub:   pass {}, checked {} (good {}, bad {}), duration {:.3}s | corrupt_needles={}, checksum_failures={}",
+        s.scrub.pass,
+        s.scrub.checked,
+        s.scrub.good,
+        s.scrub.bad,
+        s.scrub.duration_seconds,
+        s.errors.corrupt_needles_total,
+        s.errors.read_checksum_failures_total
+    );
+    for bad in &s.scrub.bad_needles {
+        println!(
+            "    bad needle: volume={} offset={} key={:?} error={}",
+            bad.volume_id, bad.offset, bad.key, bad.error
+        );
+    }
+}
+
+pub fn run_status(args: &[String]) -> i32 {
+    let mut url = DEFAULT_STATUS_URL.to_string();
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_status_help();
+                return 0;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--url" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("--url requires a value");
+                    return 2;
+                };
+                url = v.trim_end_matches('/').to_string();
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option for status: {}", other);
+                return 2;
+            }
+        }
+    }
+
+    let parsed_uri: hyper::Uri = match url.parse() {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("invalid --url {:?}: {}", url, e);
+            return 2;
+        }
+    };
+    if parsed_uri.scheme_str() != Some("http") {
+        eprintln!(
+            "unsupported URL scheme in {:?}: status requires an http:// URL",
+            url
+        );
+        return 2;
+    }
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to initialize async runtime: {}", e);
+            return 2;
+        }
+    };
+
+    let res = rt.block_on(async {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
+        let ready_res = fetch_endpoint(&client, &url, "/_awanfs/health/ready").await;
+        let live_res = fetch_endpoint(&client, &url, "/_awanfs/health/live").await;
+        let ready_ans = match (ready_res, live_res) {
+            (Err(e_ready), Err(_)) => return Err(e_ready),
+            (Err(e_ready), Ok(_)) => return Err(e_ready),
+            (Ok(r), l) => (r, l.ok()),
+        };
+
+        let metrics_ans = fetch_endpoint(&client, &url, "/_awanfs/metrics").await.ok();
+        let scrub_ans = fetch_endpoint(&client, &url, "/_awanfs/scrub").await.ok();
+
+        let (ready_http, live_http) = ready_ans;
+        let live = live_http
+            .as_ref()
+            .is_some_and(|a| a.status == StatusCode::OK);
+        let ready = ready_http.status == StatusCode::OK;
+        let reason = if ready {
+            None
+        } else {
+            let txt = String::from_utf8_lossy(&ready_http.body).trim().to_string();
+            let stripped = txt.strip_prefix("not ready: ").unwrap_or(&txt).trim().to_string();
+            Some(if stripped.is_empty() {
+                format!("HTTP {}", ready_http.status.as_u16())
+            } else {
+                stripped
+            })
+        };
+
+        let metrics_text = metrics_ans
+            .as_ref()
+            .filter(|a| a.status == StatusCode::OK)
+            .map(|a| String::from_utf8_lossy(&a.body).to_string())
+            .unwrap_or_default();
+        let pm = parse_prometheus_metrics(&metrics_text);
+
+        let scrub = scrub_ans
+            .as_ref()
+            .filter(|a| a.status == StatusCode::OK)
+            .and_then(|a| serde_json::from_slice::<ScrubReport>(&a.body).ok())
+            .unwrap_or_default();
+
+        let profile = pm
+            .profile
+            .clone()
+            .or_else(|| ready_http.profile_header.clone())
+            .or_else(|| live_http.and_then(|a| a.profile_header))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let uptime_seconds = pm
+            .gauges
+            .get("awanfs_uptime_seconds")
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        Ok(StatusSummary {
+            url: url.clone(),
+            live,
+            ready,
+            reason,
+            version: pm.version.clone(),
+            commit: pm.commit.clone(),
+            format: pm.format,
+            target: pm.target.clone(),
+            profile,
+            uptime_seconds,
+            volumes: StatusVolumes {
+                count: gauge_u64(&pm, "awanfs_volumes_open"),
+                active_id: gauge_u64(&pm, "awanfs_active_volume_id"),
+                used_bytes: gauge_u64(&pm, "awanfs_volume_used_bytes"),
+                free_span_bytes: gauge_u64(&pm, "awanfs_volume_free_span_bytes"),
+                objects_total: gauge_u64(&pm, "awanfs_objects_total"),
+                live_bytes: gauge_u64(&pm, "awanfs_bytes_total"),
+                pending_reclaim_bytes: gauge_u64(&pm, "awanfs_bytes_pending_reclaim"),
+            },
+            memory: StatusMemory {
+                budget_bytes: gauge_u64(&pm, "awanfs_memory_budget_bytes"),
+                cache_budget_bytes: gauge_u64(&pm, "awanfs_memory_budget_cache_bytes"),
+                cache_used_bytes: gauge_u64(&pm, "awanfs_payload_cache_bytes"),
+                spill_budget_bytes: gauge_u64(&pm, "awanfs_memory_budget_spill_bytes"),
+                bodies_budget_bytes: gauge_u64(&pm, "awanfs_memory_budget_bodies_bytes"),
+                bodies_in_use_bytes: gauge_u64(&pm, "awanfs_memory_bodies_in_use_bytes"),
+                bodies_rejected_total: gauge_u64(&pm, "awanfs_memory_bodies_rejected_total"),
+            },
+            scrub,
+            errors: StatusErrors {
+                corrupt_needles_total: gauge_u64(&pm, "awanfs_corrupt_needles_total"),
+                read_checksum_failures_total: gauge_u64(&pm, "awanfs_read_checksum_failures_total"),
+            },
+        })
+    });
+
+    match res {
+        Err(e) => {
+            eprintln!("status unreachable: {}", e);
+            2
+        }
+        Ok(summary) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print_status_human(&summary);
+            }
+            if summary.ready {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn print_inspect_human(report: &DataDirInspection) {
+    println!("Data directory: {}", report.data_dir);
+    if report.volumes.is_empty() {
+        println!("  (no volume_NNNN.dat files found)");
+        return;
+    }
+    for v in &report.volumes {
+        println!(
+            "  volume_{:04}.dat: format={} size={} used={} needles={} (live={}, dead={}) live_bytes={} (payload={}) dead_bytes={} gaps={}",
+            v.volume_id,
+            v.format_version,
+            format_bytes(v.size_bytes),
+            format_bytes(v.used_bytes),
+            v.needle_count,
+            v.live_needles,
+            v.dead_needles,
+            format_bytes(v.live_bytes),
+            format_bytes(v.live_payload_bytes),
+            format_bytes(v.dead_bytes),
+            v.gaps
+        );
+        println!(
+            "    journal volume_{:04}.idx: state={} exists={} size={} records={} torn_bytes={} unjournaled_needles={}",
+            v.volume_id,
+            v.journal_state,
+            v.journal_exists,
+            format_bytes(v.journal_size_bytes),
+            v.journal_records,
+            v.journal_torn_bytes,
+            v.journal_unjournaled_needles
+        );
+    }
+    println!(
+        "  Totals: volumes={} size={} used={} needles={} (live={}, dead={}) live_bytes={} (payload={}) dead_bytes={}",
+        report.totals.volume_count,
+        format_bytes(report.totals.size_bytes),
+        format_bytes(report.totals.used_bytes),
+        report.totals.needle_count,
+        report.totals.live_needles,
+        report.totals.dead_needles,
+        format_bytes(report.totals.live_bytes),
+        format_bytes(report.totals.live_payload_bytes),
+        format_bytes(report.totals.dead_bytes)
+    );
+}
+
+pub fn run_inspect_volume(args: &[String]) -> i32 {
+    let mut data_dir: Option<String> = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_inspect_volume_help();
+                return 0;
+            }
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                eprintln!("unknown option for inspect-volume: {}", other);
+                return 2;
+            }
+            pos => {
+                if data_dir.is_some() {
+                    eprintln!("unexpected extra argument for inspect-volume: {}", pos);
+                    return 2;
+                }
+                data_dir = Some(pos.to_string());
+            }
+        }
+    }
+
+    let Some(dir) = data_dir else {
+        eprintln!("inspect-volume requires <DATA_DIR>");
+        return 2;
+    };
+
+    match inspect_data_dir_read_only(Path::new(&dir)) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print_inspect_human(&report);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("inspect-volume failed: {}", e);
+            1
+        }
+    }
+}

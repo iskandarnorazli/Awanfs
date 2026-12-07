@@ -64,7 +64,7 @@ async fn requests_in_flight_finish_and_survive_a_restart() {
     for i in 0..20 {
         let res = c.get(format!("http://{}/gs-bkt/o{}", handle.local_addr, i)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "o{}", i);
-        assert!(&res.bytes().await.unwrap()[..] == &body(i)[..]);
+        assert!(res.bytes().await.unwrap()[..] == body(i)[..]);
     }
 }
 

@@ -159,7 +159,7 @@ pub fn parse_lifecycle_config_xml(xml: &str) -> Result<LifecycleConfig, Refusal>
                 }
             }
             Ok(Event::Text(t)) => {
-                text_buf.push_str(&t.as_ref());
+                text_buf.push_str(t.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
                 crate::request_xml::append_xml_general_ref(&mut text_buf, &e)
@@ -663,7 +663,7 @@ fn parse_expiration(e: ExpirationDraft) -> Result<Expiration, Refusal> {
 }
 
 fn is_leap_year(y: u32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
 }
 
 fn days_in_month(y: u32, m: u32) -> u32 {

@@ -225,7 +225,7 @@ fn a_config_readable_by_others_is_refused() {
     let dir = temp_dir("perm");
     let p = write_config(&dir, CONFIG);
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let err = Iam::load(&p).err().expect("refused");
+    let err = Iam::load(&p).expect_err("refused");
     assert!(err.contains("chmod 600"), "{}", err);
 }
 
@@ -354,7 +354,7 @@ account = """#] {
     // Colons and line breaks in name, account, or id are rejected (buckets.manifest safety).
     for bad_char in [":", "\n", "\r"] {
         for field in ["name", "account", "id"] {
-            let mut toml_fields = format!("name = \"safe\"\n");
+            let mut toml_fields = "name = \"safe\"\n".to_string();
             if field == "name" {
                 toml_fields = format!("name = {:?}\n", format!("a{}b", bad_char));
             } else {

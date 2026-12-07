@@ -745,6 +745,15 @@ def check_registry(
     if mint_tests or verify_mint_literals:
         problems.extend(_check_suite_coverage("mint", feats, "mint", mint_tests, verify_mint_literals))
 
+    # docs/s3-compatibility.md is rendered from this registry (#667); a stale page fails here.
+    if (root / "scripts" / "render_s3_compat.py").is_file():
+        sys.path.insert(0, str(root / "scripts"))
+        import render_s3_compat
+
+        why = render_s3_compat.stale(root)
+        if why:
+            problems.append(why)
+
     return problems
 
 

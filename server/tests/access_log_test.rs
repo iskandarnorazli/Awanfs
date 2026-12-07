@@ -79,7 +79,7 @@ async fn put_get_and_a_denied_request_write_three_access_log_lines() {
         assert_eq!(f[5], requester, "{:?}", f);
         assert_eq!(f[7], op);
         assert_eq!(f[8], "obj");
-        assert!(f.iter().any(|x| *x == status), "status {} in {:?}", status, f);
+        assert!(f.contains(&status), "status {} in {:?}", status, f);
     }
     assert!(got[2].contains(" 403 AccessDenied "), "the denied line names its error: {}", got[2]);
     assert!(got[0].contains("SigV4 - AuthHeader"), "{}", got[0]);

@@ -24,6 +24,7 @@ pub enum FileKind {
 }
 
 /// One file of a volume.
+#[allow(clippy::len_without_is_empty)] // VolFile::len performs fallible I/O returning io::Result<u64>
 pub trait VolFile: Send + Sync + 'static {
     /// A sector-aligned write at a sector-aligned offset (the data file's needles).
     fn write_aligned_at(&self, offset: u64, buf: &[u8]) -> io::Result<()>;

@@ -27,6 +27,7 @@ fn amz_date(secs: u64) -> String {
     format!("{}{:02}{}T{}{}{}Z", &t[7..11], m, &t[0..2], &t[12..14], &t[15..17], &t[18..20])
 }
 
+#[allow(clippy::too_many_arguments)] // Test request builder helper; signature matches all test call sites
 fn signed_headers(
     c: &reqwest::Client,
     ak: &str,
