@@ -149,23 +149,32 @@ def polish_and_check() -> int:
             dist_files.add(os.path.relpath(os.path.join(root, f), DIST_DIR).replace("\\", "/"))
 
     def resolve_repo_or_chapter(raw_path: str, suffix: str, rel_dir: str):
-        # Chapter mapping (handles uppercase/root include paths and docs/ prefix inside README.md)
-        clean = raw_path[3:] if raw_path.startswith("../") else raw_path
-        clean_stripped = clean[2:] if clean.startswith("./") else clean
-        if clean_stripped in CHAPTER_MAP:
-            return f"{CHAPTER_MAP[clean_stripped]}{suffix}"
+        depth = len([p for p in rel_dir.split("/") if p]) if rel_dir else 0
+        chapter_prefix = "../" * depth
+        docs_rel = posixpath.normpath(posixpath.join("docs", rel_dir, raw_path))
+        if docs_rel.startswith("../"):
+            return None
 
-        if raw_path.startswith("../"):
-            repo_cand = raw_path[3:]
-        elif raw_path.startswith("/Awanfs/docs/"):
+        # Chapter mapping (handles uppercase/root include paths and docs/ prefix inside README.md)
+        stripped = raw_path
+        while stripped.startswith(("../", "./")):
+            stripped = stripped[3:] if stripped.startswith("../") else stripped[2:]
+
+        for cand_key in (docs_rel, stripped):
+            if cand_key in CHAPTER_MAP:
+                return f"{chapter_prefix}{CHAPTER_MAP[cand_key]}{suffix}"
+
+        if raw_path.startswith("/Awanfs/docs/"):
             repo_cand = raw_path[len("/Awanfs/docs/") :]
         elif raw_path.startswith("/Awanfs/"):
             repo_cand = raw_path[len("/Awanfs/") :]
+        elif raw_path.startswith("../"):
+            repo_cand = docs_rel
         else:
             repo_cand = posixpath.normpath(posixpath.join(rel_dir, raw_path))
         cand = repo_cand[2:] if repo_cand.startswith("./") else repo_cand
         cand = cand.rstrip("/")
-        if not cand:
+        if not cand or cand == ".":
             return None
         if cand in tracked_files or os.path.isfile(os.path.join(ROOT, cand)):
             return f"{REPO_URL}/blob/main/{cand}{suffix}"
@@ -181,11 +190,14 @@ def polish_and_check() -> int:
     for page in sorted(glob.glob(os.path.join(docs_dir, "**", "*.html"), recursive=True)):
         name = os.path.relpath(page, docs_dir).replace("\\", "/")
         rel_dir = posixpath.dirname(name)
-        txt = open(page, encoding="utf-8", errors="replace").read()
+        with open(page, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
 
+        depth = len([p for p in rel_dir.split("/") if p]) if rel_dir else 0
+        home_href = "../" * (depth + 1)
         # Inject Home pill link (with crisp home icon for mobile) into mdBook right-buttons bar
         home_btn = (
-            '<a href="../" class="awan-home-link" aria-label="Home" title="Landing page">'
+            f'<a href="{home_href}" class="awan-home-link" aria-label="Home" title="Landing page">'
             '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">'
             '<path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>'
             '<span>Home</span></a>'
@@ -248,17 +260,16 @@ def polish_and_check() -> int:
                 raw_path, suffix = split_suffix(target)
                 if not raw_path:
                     return hm.group(0)
-                if not raw_path.startswith("../"):
-                    if raw_path.startswith("/Awanfs/docs/"):
-                        cand = raw_path[len("/Awanfs/docs/") :]
-                    elif raw_path.startswith("/Awanfs/"):
-                        cand = raw_path[len("/Awanfs/") :]
-                    elif raw_path.startswith("/"):
-                        cand = raw_path.lstrip("/")
-                    else:
-                        cand = posixpath.normpath(posixpath.join(rel_dir, raw_path))
-                    if cand in docs_files and raw_path not in CHAPTER_MAP:
-                        return hm.group(0)
+                if raw_path.startswith("/Awanfs/docs/"):
+                    cand = raw_path[len("/Awanfs/docs/") :]
+                elif raw_path.startswith("/Awanfs/"):
+                    cand = raw_path[len("/Awanfs/") :]
+                elif raw_path.startswith("/"):
+                    cand = raw_path.lstrip("/")
+                else:
+                    cand = posixpath.normpath(posixpath.join(rel_dir, raw_path))
+                if not cand.startswith("../") and cand in docs_files and raw_path not in CHAPTER_MAP:
+                    return hm.group(0)
                 new_url = resolve_repo_or_chapter(raw_path, suffix, rel_dir)
                 if new_url:
                     rewritten += 1
@@ -270,7 +281,8 @@ def polish_and_check() -> int:
         if name != "404.html":
             txt = MAIN_RE.sub(rewrite_main, txt)
 
-        open(page, "w", encoding="utf-8", newline="\n").write(txt)
+        with open(page, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(txt)
 
     # Strict audit of ALL internal hrefs and local src/srcset across site-dist/
     broken = []
@@ -283,7 +295,8 @@ def polish_and_check() -> int:
         is_docs_sub = name.startswith("docs/")
         if name == "docs/404.html":
             continue
-        txt = open(page, encoding="utf-8", errors="replace").read()
+        with open(page, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
 
         if name == "index.html":
             for fav in re.findall(r'<link[^>]+rel="(?:icon|stylesheet)"[^>]+href="([^"]+)"', txt):
@@ -336,7 +349,8 @@ def polish_and_check() -> int:
     if not os.path.isfile(bench_js):
         broken.append(("assets/bench-data.js", "MISSING", "assets/bench-data.js"))
     else:
-        raw_js = open(bench_js, encoding="utf-8", errors="replace").read()
+        with open(bench_js, encoding="utf-8", errors="replace") as fh:
+            raw_js = fh.read()
         prefix = "window.AWANFS_BENCH_DATA = "
         idx = raw_js.find(prefix)
         if idx < 0:
