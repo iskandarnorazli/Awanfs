@@ -12,13 +12,18 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Fixed
+- Windows `awanfs update` now retries transient sharing violations (`os error 32`) during the `.old` binary swap (#764).
+
 ### Changed
+- Switch the architecture Manim walkthrough card grid (`main .awan-arch-grid` in `docs/theme/custom.css`) from two columns to a single full-width column (`1fr`) so all six architecture GIFs in `docs/architecture.md` render large and readable (#758).
 - Scope Interactive Multi-Store Scaling Explorer slider and X-axis ticks to measured operations with nearest-tick snapping, show `<N>/<M> stores measured` coverage badges, replace stale `"not measured (pending #727)"` fallbacks with `"not measured in this slice"`, and merge supplementary `measurements/multistore-s3-*.json` files in `scripts/export_bench_data.py` (with `--check`) (#756).
 - Remove the `16-Core Laptop Benchmark` table from `docs/benchmarks.md` (and `16-core comparison` from `README.md`), and convert the Interactive Multi-Store Scaling Explorer's Object Size, Concurrency, and Server Cores controls to accessible stepped `<input type="range">` sliders with live value badges, clickable ticks, and high-contrast light/dark styling (`docs/assets/bench-charts.js`, `docs/assets/bench-charts.css`) (#750).
 - Cleaner `README.md` overview, single-node maturity summary linking S3/client compatibility and MinIO migration guides, live docs links, and updated repository About metadata (#729).
 - Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).
 
 ### Added
+- Automated documentation example runner and marker validator (`scripts/run_doc_examples.py`, `scripts/test_run_doc_examples.py`) plus the `Docs examples` CI workflow (`.github/workflows/docs-examples.yml`), marking every fenced block in `README.md` and `docs/*.md` as `run` or `norun: <reason>` and fixing the Go and Rust client examples in `docs/clients.md` (#666).
 - `docs/how-to/backup.md`: back up a running server with a filesystem snapshot; CI snapshots
   btrfs under writes, checks the restore, and verifies a corrupted restore fails (#674).
 - Standalone binary self-update (`awanfs update [--check] [--version vX.Y.Z] [--force]`): checks GitHub Releases over HTTPS (`hyper` + `tokio-rustls` + `rustls-native-certs`), verifies SHA-256 (and optional Ed25519 `.sig` via `AWANFS_UPDATE_PUBKEY`), smoke-checks `<new-bin> --version`, guards package-managed (`.deb`/`.rpm`) and container installs unless `--force`, never auto-restarts daemons, and swaps atomically on Unix or via `.old` on Windows (#714).

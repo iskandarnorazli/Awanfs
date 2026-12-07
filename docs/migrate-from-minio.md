@@ -27,7 +27,7 @@ Every command in the runnable migration block below is executed verbatim by [`sc
 
 1. Start AwanFS with matching SigV4 credentials and, if your source bucket uses SSE-S3, a `0600` master key file:
 
-   ```bash
+   ```bash norun: writes /etc/awanfs/master.key and starts blocking foreground server
    head -c 32 /dev/urandom | xxd -p -c 64 > /etc/awanfs/master.key
    chmod 600 /etc/awanfs/master.key
    AWANFS_ACCESS_KEY=minioadmin AWANFS_SECRET_KEY=minioadmin \
@@ -36,7 +36,7 @@ Every command in the runnable migration block below is executed verbatim by [`sc
 
 2. Configure `rclone` remotes (`rclone.conf`) for MinIO and AwanFS:
 
-   ```ini
+   ```ini norun: rclone configuration snippet
    [minio]
    type = s3
    provider = Minio
@@ -58,7 +58,7 @@ Every command in the runnable migration block below is executed verbatim by [`sc
 
 3. Export your endpoints, credentials, and bucket names (keep `SRC_BUCKET` and `DST_BUCKET` identical when migrating bucket policies verbatim):
 
-   ```bash
+   ```bash norun: sets environment variables for two-server MinIO migration (verified in minio-migration.yml)
    export AWS_ACCESS_KEY_ID=minioadmin
    export AWS_SECRET_ACCESS_KEY=minioadmin
    export AWS_DEFAULT_REGION=us-east-1
@@ -75,7 +75,7 @@ Every command in the runnable migration block below is executed verbatim by [`sc
 Run the commands below to create the destination bucket, enable versioning and SSE-S3 default encryption, sync objects and metadata with `rclone sync --metadata`, copy object tag sets, and transfer the bucket policy and lifecycle rules (omit the policy or lifecycle commands if your source bucket does not have them):
 
 <!-- awanfs:migrate-block:start -->
-```bash
+```bash norun: requires second MinIO server and rclone (verified in minio-migration.yml)
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api create-bucket --bucket "$DST_BUCKET"
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-versioning --bucket "$DST_BUCKET" --versioning-configuration Status=Enabled
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-encryption --bucket "$DST_BUCKET" --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
@@ -98,7 +98,7 @@ aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-lifecycle-configuration -
 
 If you already use the MinIO Client (`mc`), you can replace `rclone sync --metadata` with `mc mirror --preserve`:
 
-```bash
+```bash norun: requires second MinIO server and mc
 mc alias set minio "$MINIO_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
 mc alias set awanfs "$AWANFS_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
 mc mirror --preserve "minio/$SRC_BUCKET" "awanfs/$DST_BUCKET"

@@ -33,14 +33,14 @@ AwanFS does not call external cloud KMS endpoints over the network; remap cloud 
 - **Remap to AwanFS SSE-S3 (`AES256`):** Start `awanfs` with `--sse-master-key-file /etc/awanfs/master.key` (mode `0600`) and enable bucket default `AES256` encryption on `$DST_BUCKET` (shown in Phase 1 below).
 - **Remap AWS KMS CMK ARNs to AwanFS SSE-KMS (`aws:kms`):** Create a `0600` TOML key file mapping a local key ID to a 256-bit key (64 hex characters or 44 base64 characters) and start `awanfs` with `--sse-kms-keys-file /etc/awanfs/kms-keys.toml`:
 
-  ```toml
+  ```toml norun: SSE-KMS key file configuration snippet
   [keys]
   "prod-data-key" = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
   ```
 
   Then set the destination bucket's default encryption to reference the local key ID instead of the AWS ARN (`arn:aws:kms:<region>:<account>:key/<uuid>`):
 
-  ```bash
+  ```bash norun: requires live KMS-configured server and $DST_BUCKET (verified in cloud-migration-cutover.yml)
   aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-encryption --bucket "$DST_BUCKET" \
     --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"prod-data-key"}}]}'
   ```
@@ -65,7 +65,7 @@ To avoid unnecessary cloud egress and API charges during migration:
 
 1. Start AwanFS with your destination SigV4 credentials and a `0600` master key file (or `--sse-kms-keys-file` if using `aws:kms`):
 
-   ```bash
+   ```bash norun: writes /etc/awanfs/master.key and starts blocking foreground server
    head -c 32 /dev/urandom | xxd -p -c 64 > /etc/awanfs/master.key
    chmod 600 /etc/awanfs/master.key
    AWANFS_ACCESS_KEY=awanfsadmin AWANFS_SECRET_KEY=awanfsadminsecret \
@@ -74,7 +74,7 @@ To avoid unnecessary cloud egress and API charges during migration:
 
 2. Install `aws` CLI v2 and `rclone >= 1.65`. Configure `rclone.conf` with a `[cloud]` remote matching your source provider and an `[awanfs]` remote:
 
-   ```ini
+   ```ini norun: rclone provider configuration snippets
    # Pick ONE [cloud] configuration matching your provider:
 
    # --- AWS S3 ---
@@ -137,7 +137,7 @@ To avoid unnecessary cloud egress and API charges during migration:
 
 3. Export connection variables for both source cloud S3 and destination AwanFS (keep `SRC_BUCKET` and `DST_BUCKET` identical when transferring bucket policies without ARN edits):
 
-   ```bash
+   ```bash norun: placeholder credentials for cloud S3 provider (verified in cloud-migration-cutover.yml)
    export SRC_ENDPOINT=https://s3.<region>.amazonaws.com
    export SRC_REGION=<region>
    export SRC_ACCESS_KEY_ID=<source-access-key>
@@ -161,7 +161,7 @@ To avoid unnecessary cloud egress and API charges during migration:
 Create the destination bucket, enable versioning and SSE-S3 default encryption (or substitute the `aws:kms` encryption command above if remapping KMS keys), and run the initial bulk `rclone sync --metadata --fast-list` pass while production applications continue reading and writing against the cloud bucket. Repeat Phase 1 as many times as needed to shrink the final delta window.
 
 <!-- awanfs:cutover-phase1:start -->
-```bash
+```bash norun: requires second source S3 server and rclone (verified in cloud-migration-cutover.yml)
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api create-bucket --bucket "$DST_BUCKET"
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-versioning --bucket "$DST_BUCKET" --versioning-configuration Status=Enabled
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-encryption --bucket "$DST_BUCKET" --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
@@ -175,7 +175,7 @@ rclone sync --metadata --fast-list "cloud:$SRC_BUCKET" "awanfs:$DST_BUCKET"
 2. **Run the final delta sync and transfer bucket policy/lifecycle rules:** `--delete-during` removes keys deleted from the source since Phase 1, and `--metadata` captures all new and overwritten objects with their updated headers and user metadata. (Omit the policy or lifecycle commands if your source provider or bucket does not use them, and strip any `Transition` rules first.)
 
 <!-- awanfs:cutover-phase2:start -->
-```bash
+```bash norun: requires second source S3 server and rclone (verified in cloud-migration-cutover.yml)
 rclone sync --metadata --delete-during --fast-list "cloud:$SRC_BUCKET" "awanfs:$DST_BUCKET"
 AWS_ACCESS_KEY_ID="$SRC_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SRC_SECRET_ACCESS_KEY" AWS_DEFAULT_REGION="$SRC_REGION" aws --endpoint-url "$SRC_ENDPOINT" s3api get-bucket-policy --bucket "$SRC_BUCKET" --query Policy --output text > "${WORK_DIR:-.}/cloud-policy.json"
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-policy --bucket "$DST_BUCKET" --policy "file://${WORK_DIR:-.}/cloud-policy.json"
@@ -191,7 +191,7 @@ If your workload uses S3 object tags (`GetObjectTagging` / `PutObjectTagging`), 
 Before changing any application endpoint or DNS record, verify that key sets match (including deleted keys removed on AwanFS), byte lengths match, single-part MD5 ETags match, and `Content-Type`, `Cache-Control`, and `x-amz-meta-*` user metadata match:
 
 <!-- awanfs:cutover-verify:start -->
-```bash
+```bash norun: requires second source S3 server and rclone (verified in cloud-migration-cutover.yml)
 rclone check --size-only --fast-list "cloud:$SRC_BUCKET" "awanfs:$DST_BUCKET"
 AWS_ACCESS_KEY_ID="$SRC_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SRC_SECRET_ACCESS_KEY" AWS_DEFAULT_REGION="$SRC_REGION" aws --endpoint-url "$SRC_ENDPOINT" s3api list-objects-v2 --bucket "$SRC_BUCKET" --query 'Contents[].Key' --output text | tr '\t' '\n' | while IFS= read -r key; do \
   [ -n "$key" ] && [ "$key" != "None" ] || continue; \
@@ -214,7 +214,7 @@ done
 - **After switching traffic to AwanFS:**
   1. Pause new writes on AwanFS (or put applications briefly in read-only mode) so no further divergence occurs.
   2. Back-sync objects written to AwanFS during the cutover window back to the source cloud bucket without deleting existing cloud history:
-     ```bash
+     ```bash norun: rollback command requiring second cloud S3 remote and rclone
      rclone copy --metadata --fast-list "awanfs:$DST_BUCKET" "cloud:$SRC_BUCKET"
      ```
   3. Switch application endpoints / DNS back to the cloud S3 endpoint and remove the temporary deny-write policy on the cloud bucket.

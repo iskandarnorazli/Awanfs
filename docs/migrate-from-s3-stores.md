@@ -21,14 +21,14 @@ Every command in the per-store runnable blocks below is executed verbatim by [`s
 
 1. Start AwanFS with your destination SigV4 credentials ([Configuration](configuration.md)):
 
-   ```bash
+   ```bash norun: starts blocking foreground server against /var/lib/awanfs
    AWANFS_ACCESS_KEY=awanfsadmin AWANFS_SECRET_KEY=awanfsadminsecret \
      awanfs --port 9000 --data-dir /var/lib/awanfs
    ```
 
 2. Install `aws` CLI v2 and `rclone >= 1.65` (older `1.60` builds dropped headers on `--metadata`; `rclone` reserves `tier`, `mtime`, and `btime` as system metadata names). Configure `rclone.conf` for your source store and AwanFS:
 
-   ```ini
+   ```ini norun: rclone configuration snippet for Garage, SeaweedFS, RustFS, and AwanFS
    [garage]
    type = s3
    provider = Other
@@ -68,7 +68,7 @@ Every command in the per-store runnable blocks below is executed verbatim by [`s
 
 3. Export your destination AwanFS settings and working directory:
 
-   ```bash
+   ```bash norun: sets environment variables for two-server store migration (verified in store-migrations.yml)
    export AWS_ACCESS_KEY_ID=awanfsadmin
    export AWS_SECRET_ACCESS_KEY=awanfsadminsecret
    export AWS_DEFAULT_REGION=us-east-1
@@ -101,7 +101,7 @@ Every command in the per-store runnable blocks below is executed verbatim by [`s
 
 Export Garage connection variables before running the block:
 
-```bash
+```bash norun: placeholder credentials for Garage server (verified in store-migrations.yml)
 export GARAGE_ENDPOINT=http://127.0.0.1:3900
 export GARAGE_REGION=garage
 export GARAGE_ACCESS_KEY_ID=GK...
@@ -109,7 +109,7 @@ export GARAGE_SECRET_ACCESS_KEY=...
 ```
 
 <!-- awanfs:migrate-garage:start -->
-```bash
+```bash norun: requires live Garage server and rclone (verified in store-migrations.yml)
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api create-bucket --bucket "$DST_BUCKET"
 rclone sync --metadata "garage:$SRC_BUCKET" "awanfs:$DST_BUCKET"
 AWS_ACCESS_KEY_ID="$GARAGE_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$GARAGE_SECRET_ACCESS_KEY" AWS_DEFAULT_REGION="$GARAGE_REGION" aws --endpoint-url "$GARAGE_ENDPOINT" s3api get-bucket-lifecycle-configuration --bucket "$SRC_BUCKET" --output json > "${WORK_DIR:-.}/garage-lifecycle.json"
@@ -143,7 +143,7 @@ Omit the lifecycle commands if your source Garage bucket has no lifecycle rules 
 
 Export SeaweedFS connection variables before running the block:
 
-```bash
+```bash norun: sets environment variables for SeaweedFS migration (verified in store-migrations.yml)
 export SEAWEEDFS_ENDPOINT=http://127.0.0.1:8333
 export SEAWEEDFS_REGION=us-east-1
 export SEAWEEDFS_ACCESS_KEY_ID=seaweedadmin
@@ -151,7 +151,7 @@ export SEAWEEDFS_SECRET_ACCESS_KEY=seaweedadminsecret
 ```
 
 <!-- awanfs:migrate-seaweedfs:start -->
-```bash
+```bash norun: requires live SeaweedFS server and rclone (verified in store-migrations.yml)
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api create-bucket --bucket "$DST_BUCKET"
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-versioning --bucket "$DST_BUCKET" --versioning-configuration Status=Enabled
 rclone sync --metadata "seaweedfs:$SRC_BUCKET" "awanfs:$DST_BUCKET"
@@ -191,7 +191,7 @@ aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-lifecycle-configuration -
 
 Export RustFS connection variables before running the block:
 
-```bash
+```bash norun: sets environment variables for RustFS migration (verified in store-migrations.yml)
 export RUSTFS_ENDPOINT=http://127.0.0.1:9000
 export RUSTFS_REGION=us-east-1
 export RUSTFS_ACCESS_KEY_ID=rustfsadmin
@@ -199,7 +199,7 @@ export RUSTFS_SECRET_ACCESS_KEY=rustfsadminsecret
 ```
 
 <!-- awanfs:migrate-rustfs:start -->
-```bash
+```bash norun: requires live RustFS server and rclone (verified in store-migrations.yml)
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api create-bucket --bucket "$DST_BUCKET"
 aws --endpoint-url "$AWANFS_ENDPOINT" s3api put-bucket-versioning --bucket "$DST_BUCKET" --versioning-configuration Status=Enabled
 rclone sync --metadata "rustfs:$SRC_BUCKET" "awanfs:$DST_BUCKET"

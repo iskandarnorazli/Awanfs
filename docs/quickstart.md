@@ -6,13 +6,13 @@
 
 Build the release binary from the repository root:
 
-```bash
+```bash run id=quickstart-build needs=repo os=linux timeout=600
 cargo build --locked --release --manifest-path server/Cargo.toml
 ```
 
 Release binaries are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) for each `v*` tag, one per target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and `aarch64-apple-darwin`), each with a `.sha256` file. No release has been published yet. In git, `dist/` tracks only [`dist/SHA256SUMS.txt`](../dist/SHA256SUMS.txt); on Windows, [`scripts/build_release_matrix.py`](../scripts/build_release_matrix.py) compiles the Windows release binary and `cargo check`s the three Linux targets into `dist/`:
 
-```bash
+```bash norun: cross-target release builder requires Linux cross targets and writes dist/
 python scripts/build_release_matrix.py
 ```
 
@@ -24,13 +24,13 @@ Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY
 
 In terminal 1, start the server:
 
-```bash
+```bash norun: blocking foreground server command; run_doc_examples.py manages server lifetime
 AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
 ```
 
 In terminal 2 (with `hello.txt` in your working directory), create a [`buckets`](../features.toml#L847) target and round-trip an [`objects`](../features.toml#L930) payload:
 
-```bash
+```bash run id=quickstart-linux-cli needs=server os=linux
 export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
@@ -40,13 +40,13 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 
 In terminal 1, start the server:
 
-```powershell
+```powershell norun: blocking foreground server command; run_doc_examples.py manages server lifetime
 $env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\server\target\release\awanfs.exe --port 9000 --data-dir .\s3-data
 ```
 
 In terminal 2 (with `hello.txt` in your working directory), create a bucket and round-trip `hello.txt`:
 
-```powershell
+```powershell run id=quickstart-windows-cli needs=server os=windows
 $env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AWS_DEFAULT_REGION="us-east-1"; aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
@@ -56,7 +56,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 
 If you need a sample `hello.txt`, want to check [`health`](../features.toml#L1060) readiness, or want to verify and clean up after the quickstart (also exercised by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
 
-```bash
+```bash run id=quickstart-linux-verify needs=server os=linux
 curl -sf http://127.0.0.1:9000/_awanfs/health/ready
 echo "hello awanfs" > hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
@@ -65,7 +65,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3 rm s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 rb s3://quickstart-bkt
 ```
 
-```powershell
+```powershell run id=quickstart-windows-verify needs=server os=windows
 Invoke-RestMethod http://127.0.0.1:9000/_awanfs/health/ready
 "hello awanfs" | Set-Content -NoNewline hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
@@ -101,7 +101,7 @@ See [`FEATURES.md`](../FEATURES.md) for live suite coverage and [`API_SPECIFICAT
 
 Run all Rust unit and integration tests:
 
-```bash
+```bash run id=quickstart-cargo-test needs=repo os=linux timeout=900
 cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
 ```
 
