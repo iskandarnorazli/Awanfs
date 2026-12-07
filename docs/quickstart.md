@@ -28,9 +28,10 @@ In terminal 1, start the server:
 AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
 ```
 
-In terminal 2 (with `hello.txt` in your working directory), create a [`buckets`](../features.toml#L847) target and round-trip an [`objects`](../features.toml#L930) payload:
+In terminal 2, create a [`buckets`](../features.toml#L847) target, write `hello.txt`, and round-trip an [`objects`](../features.toml#L930) payload:
 
 ```bash run id=quickstart-linux-cli needs=server os=linux
+printf 'hello awanfs\n' > hello.txt
 export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
@@ -44,9 +45,10 @@ In terminal 1, start the server:
 $env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\server\target\release\awanfs.exe --port 9000 --data-dir .\s3-data
 ```
 
-In terminal 2 (with `hello.txt` in your working directory), create a bucket and round-trip `hello.txt`:
+In terminal 2, create a bucket, write `hello.txt`, and round-trip the payload:
 
 ```powershell run id=quickstart-windows-cli needs=server os=windows
+"hello awanfs" | Set-Content -NoNewline hello.txt
 $env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AWS_DEFAULT_REGION="us-east-1"; aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
@@ -54,11 +56,10 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 
 ### Health Check, Verification, and Cleanup (Optional)
 
-If you need a sample `hello.txt`, want to check [`health`](../features.toml#L1060) readiness, or want to verify and clean up after the quickstart (also exercised by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
+If you want to check [`health`](../features.toml#L1060) readiness, list the uploaded object, or verify and clean up after the quickstart (also exercised by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
 
 ```bash run id=quickstart-linux-verify needs=server os=linux
 curl -sf http://127.0.0.1:9000/_awanfs/health/ready
-echo "hello awanfs" > hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
 cmp -s hello.txt hello.out
 aws --endpoint-url http://127.0.0.1:9000 s3 rm s3://quickstart-bkt/hello.txt
@@ -67,7 +68,6 @@ aws --endpoint-url http://127.0.0.1:9000 s3 rb s3://quickstart-bkt
 
 ```powershell run id=quickstart-windows-verify needs=server os=windows
 Invoke-RestMethod http://127.0.0.1:9000/_awanfs/health/ready
-"hello awanfs" | Set-Content -NoNewline hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://quickstart-bkt/
 fc.exe /b hello.txt hello.out
 aws --endpoint-url http://127.0.0.1:9000 s3 rm s3://quickstart-bkt/hello.txt

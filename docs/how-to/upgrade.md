@@ -64,9 +64,41 @@ docker compose -f deploy/compose/docker-compose.yml pull awanfs
 docker compose -f deploy/compose/docker-compose.yml up -d awanfs
 ```
 
+For standalone `docker` containers (without Compose), pull the target tag, stop and remove the old container, and start a new one against the same persistent volume and credentials:
+
+```bash norun: requires container daemon and published GHCR image tag
+docker pull ghcr.io/iskandarnorazli/awanfs:<tag>
+docker stop awanfs
+docker rm awanfs
+docker run -d --name awanfs --restart unless-stopped \
+  -p 9000:9000 \
+  -v awanfs-data:/data \
+  -e AWANFS_ACCESS_KEY=s3admin \
+  -e AWANFS_SECRET_KEY=s3secret \
+  ghcr.io/iskandarnorazli/awanfs:<tag>
+```
+
 ### Source builds
 
-Rebuild the release binary (`cargo build --locked --release --manifest-path server/Cargo.toml`), stop the running process cleanly, replace the binary (`install -m 0755`), and start the service again.
+Rebuild the release binary, stop the running service cleanly, replace the installed executable, and start the service again.
+
+Linux (systemd):
+
+```bash norun: requires source checkout, Rust toolchain, root privileges, and systemd host
+cargo build --locked --release --manifest-path server/Cargo.toml
+sudo systemctl stop awanfs
+sudo install -m 0755 ./server/target/release/awanfs /usr/local/bin/awanfs
+sudo systemctl start awanfs
+```
+
+Windows (Administrator PowerShell):
+
+```powershell norun: requires source checkout, Rust toolchain, and elevated Administrator PowerShell
+cargo build --locked --release --manifest-path server/Cargo.toml
+& "C:\Program Files\awanfs\awanfs.exe" service stop
+Copy-Item .\server\target\release\awanfs.exe "C:\Program Files\awanfs\awanfs.exe" -Force
+& "C:\Program Files\awanfs\awanfs.exe" service start
+```
 
 ## 4. Upgrading from a Pre-#412 Build
 
@@ -75,5 +107,25 @@ If you are upgrading from a build older than `#412`: either stop the old server 
 ## 5. Downgrade and Rollback Caveats
 
 - Never downgrade directly across a stored format bump (`format <n>` printed by `awanfs --version`): an older binary cannot read volumes or manifests written in a newer format.
-- To roll back after an upgrade that bumped `FORMAT_VERSION` or changed persisted state, stop the server, restore the pre-upgrade filesystem snapshot (see [Backup and Restore](backup.md)), reinstall the previous binary version, and start the service.
+- To roll back within the same `FORMAT_VERSION`, stop the service cleanly, downgrade the binary or package, inspect the volumes read-only while stopped, and start the service:
+
+```bash norun: example binary and package rollback commands (requires target version and privileges)
+# Standalone binary rollback:
+sudo systemctl stop awanfs
+awanfs update --version vX.Y.Z --force
+sudo -u awanfs awanfs inspect-volume /var/lib/awanfs
+sudo systemctl start awanfs
+
+# Debian / Ubuntu (.deb) rollback:
+sudo systemctl stop awanfs
+sudo apt install --allow-downgrades ./awanfs_<prev-version>_amd64.deb
+sudo systemctl start awanfs
+
+# Fedora / RHEL (.rpm) rollback:
+sudo systemctl stop awanfs
+sudo dnf downgrade ./awanfs-<prev-version>.x86_64.rpm
+sudo systemctl start awanfs
+```
+
+- To roll back after an upgrade that bumped `FORMAT_VERSION` or changed persisted state: stop the server (`sudo systemctl stop awanfs` or `.\awanfs.exe service stop`), restore your pre-upgrade filesystem snapshot and external config/key archive following [Backup and Restore](backup.md), verify the restored directory offline with `awanfs inspect-volume <data-dir>`, reinstall the previous binary version, and start the service.
 - Verify health after any upgrade or rollback with `awanfs status --url http://127.0.0.1:9000` (or your `--admin-listen` address) and `GET /_awanfs/health/ready`.

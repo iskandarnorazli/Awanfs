@@ -1,0 +1,29 @@
+# Documentation Task Trial (After #669)
+
+- **How it was run:** Two fresh read-only `research` subagent sessions (`2026-12-07`) restricted strictly to `README.md`, `docs/**/*.md`, and `docs/admin-openapi.yaml` (zero access to `server/`, `scripts/`, `features.toml`, `ARCHITECTURE.md`, `FORMAT.md`, `measurements/`, `benchmarks/`, or `awanfs`/`cargo` binaries). An agent session reading only the published docs acts as a proxy for a human reader (`benchmarks/docs_task_trial.md`).
+- **Pre-polish check on `d7e6f37` (PRs 1-4):** `4 done, 6 partial, 0 not done` (exposed PowerShell 5.1 `.NET 6` RNG incompatibility in `docs/how-to/encryption.md`, external systemd unit path in `docs/how-to/services.md`, missing config/key backup and restore ordering in `docs/how-to/backup.md`, missing source/Docker/rollback commands in `docs/how-to/upgrade.md`, and missing PUT error codes plus log correlation options in `docs/how-to/troubleshooting.md` / `docs/reference/error-codes.md`).
+- **Final commit tested (PR 5 fixes):** `d7e6f37 + PR 5 doc fixes (#669)`
+- **Summary:** **10 done, 0 partial, 0 not done**.
+
+## Summary Comparison (Before vs After)
+
+| Stage | Commit / Scope | Done | Partial | Not done | Key change |
+|---|---|---:|---:|---:|---|
+| Before | `ef2d6a1` (baseline) | 4 | 6 | 0 | Scattered/prose-only TLS, SSE, lifecycle, systemd, upgrade, troubleshooting |
+| Intermediate (PRs 1-4) | `d7e6f37` | 4 | 6 | 0 | Tutorial, 8 how-tos, generated reference, explanation, 4-quadrant `SUMMARY.md` |
+| After (PR 5 fixes) | `#669` complete | 10 | 0 | 0 | Fixed all 6 remaining gaps identified by the `d7e6f37` reader trial |
+
+## Results (After)
+
+| # | Task | Result | Commands / flags found in docs | Errors / gaps hit before success | Pages read |
+|---:|---|---|---|---|---|
+| 1 | Start a server | `done` | `cargo build --locked --release --manifest-path server/Cargo.toml`; Linux & Windows env/CLI startup flags (`--port`, `--data-dir`, `--listen`, `--config`, `--allow-anonymous`, `--profile`, `--durability`), note on pending release installers | None | `README.md`, `docs/quickstart.md`, `docs/tutorial.md`, `docs/configuration.md`, `docs/reference/settings.md` |
+| 2 | Store and fetch an object | `done` | `printf 'hello awanfs\n' > hello.txt` / `Set-Content -NoNewline`, `aws --endpoint-url ... s3 mb`, `s3 cp` up & down, `cmp -s` / `fc.exe /b`; SDK snippets in `docs/clients.md` | None | `README.md`, `docs/quickstart.md`, `docs/tutorial.md`, `docs/clients.md` |
+| 3 | Enable TLS | `done` | `openssl req -x509 ... -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"`; `chmod 600` / `icacls`; `--cert`/`--key`/`--http-port`/`--client-ca`/`--client-cert`; `curl -sf --cacert ... /_awanfs/health/ready`, `AWS_CA_BUNDLE`, `aws --ca-bundle` | None | `docs/how-to/tls.md`, `docs/tutorial.md`, `docs/configuration.md`, `docs/reference/settings.md` |
+| 4 | Enable SSE-S3 | `done` | Linux `python3 -c 'import secrets; ...'` + `chmod 600`; Windows PS 5.1/7+ `RandomNumberGenerator::Create()` + `BitConverter` + `icacls`; `--sse-master-key-file`; `put-bucket-encryption AES256`, `put-object --server-side-encryption AES256`, `head-object`, `get-object`, `CopyObject` key rotation | None | `docs/how-to/encryption.md`, `docs/operations.md`, `docs/reference/settings.md` |
+| 5 | Set a lifecycle rule | `done` | Complete `lifecycle.json` (`Filter.And` `Prefix` + `Tags`, `Expiration.Days`, `NoncurrentVersionExpiration`, `AbortIncompleteMultipartUpload`); `put-bucket-lifecycle-configuration`, `get-bucket-lifecycle-configuration`, `delete-bucket-lifecycle`, `--lifecycle-day-seconds` | None | `docs/how-to/lifecycle.md`, `docs/configuration.md`, `docs/reference/metrics.md` |
+| 6 | Run as a service | `done` | Linux systemd inline unit, `/etc/awanfs/awanfs.env` (`0600`), `User=awanfs`/`LoadCredential=` note, `systemctl daemon-reload/enable --now/status/restart/stop`, `journalctl`; Windows `init-config --profile production` UTF-8 no-BOM write, `.\awanfs.exe service install/start/status/stop/uninstall` | None | `docs/how-to/services.md`, `docs/operations.md`, `README.md` |
+| 7 | Back up | `done` | Live snapshots (`btrfs subvolume snapshot -r`/`send`, LVM `lvcreate`/`mount -o ro`/`tar`, ZFS `snapshot`/`send`, Windows VSS `Win32_ShadowCopy` on `C:\` + `mklink` + `robocopy`); external config/TLS/SSE backup via `tar` (Linux) and `Copy-Item` (Windows) | None | `docs/how-to/backup.md`, `docs/operations.md`, `docs/how-to/encryption.md` |
+| 8 | Restore | `done` | Stop service; restore data dir + external config/TLS/SSE keys; restore Unix `chown`/`chmod 600` and Windows `icacls` data/key ACLs; offline `awanfs inspect-volume <data-dir>`; start service; verify via `awanfs status`, `curl -sf .../_awanfs/health/ready` (HTTP & TLS), `aws s3 ls`/`cp` | None | `docs/how-to/backup.md`, `docs/how-to/services.md`, `docs/operations.md` |
+| 9 | Upgrade | `done` | `awanfs --version` (`format <n>`), pre-upgrade snapshot, `awanfs update` (`--check`/`--version`/`--force`), `.deb` (`apt`), `.rpm` (`dnf`), Docker Compose & standalone `docker pull`/`stop`/`rm`/`run`, Linux & Windows source rebuild upgrades, pre-`#412` `--verify-payloads-at-boot`, concrete downgrade & snapshot rollback steps | None | `docs/how-to/upgrade.md`, `docs/operations.md`, `docs/how-to/backup.md`, `docs/reference/settings.md` |
+| 10 | Find why a PUT is refused | `done` | `awanfs check-config`; HTTP/XML matrix (`403`, `400`, `404 NoSuchBucket`/`NoSuchUpload`, `409`, `412 PreconditionFailed`, `408 RequestTimeout`, `500 InternalError`, `501 NotImplemented`, `503 SlowDown`); `/_awanfs/metrics` query (`awanfs_memory_bodies*`), `awanfs status`, `/_awanfs/health/ready`; `<RequestId>` case-insensitive `grep -i` (`journalctl`, `docker logs`), Windows `Select-String`, `--access-log`, `--otlp-endpoint` | None | `docs/how-to/troubleshooting.md`, `docs/reference/error-codes.md`, `docs/reference/metrics.md`, `docs/reference/admin-api.md`, `docs/how-to/memory-and-durability.md` |
