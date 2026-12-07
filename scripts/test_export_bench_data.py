@@ -82,14 +82,14 @@ class TestExportBenchData(unittest.TestCase):
         # Range GET from ci-full-matrix (run 43537255399) and ratio_2026-11-13 (run 43400978818)
         range_ci = next(
             r for r in recs
-            if r["op"] == "Range GET" and r["size"] == "64KiB" and r["cores"] == 4 and r["concurrency"] == 64 and r["store"] == "RustFS"
+            if r["op"] == "Range GET" and r["size"] == "64KiB" and r["cores"] == 4 and r["concurrency"] == 64 and r["store"] == "RustFS" and r["source_id"] == "ci-full-43537255399"
         )
         self.assertEqual(range_ci["run_id"], "43537255399")
         self.assertAlmostEqual(range_ci["mib_per_sec"], 16.6, places=2)
 
         range_ratio = next(
             r for r in recs
-            if r["op"] == "Range GET" and r["size"] == "4KiB" and r["cores"] == 4 and r["concurrency"] == 16 and r["store"] == "AwanFS"
+            if r["op"] == "Range GET" and r["size"] == "4KiB" and r["cores"] == 4 and r["concurrency"] == 16 and r["store"] == "AwanFS" and r["source_id"] == "ratio-43400978818"
         )
         self.assertEqual(range_ratio["run_id"], "43400978818")
         self.assertAlmostEqual(range_ratio["mib_per_sec"], 33.70, places=2)
@@ -115,6 +115,61 @@ class TestExportBenchData(unittest.TestCase):
             with open(full_path, encoding="utf-8") as fh:
                 txt = fh.read()
             self.assertIn(src["run_id"], txt, f"Run ID {src['run_id']} not found in {src['source_file']}")
+
+    def test_extended_sources_use_single_run_urls_without_commas(self):
+        payload = ebd.build_dataset(ROOT)
+        for sid, src in payload["sources"].items():
+            self.assertNotIn(",", src["run_id"], f"Source {sid} run_id must be a single run ID: {src['run_id']}")
+            self.assertNotIn(",", src["run_url"], f"Source {sid} run_url must not contain commas: {src['run_url']}")
+            self.assertRegex(
+                src["run_url"],
+                r"^https://github\.com/iskandarnorazli/Awanfs/actions/runs/\d+$",
+                f"Source {sid} has invalid run_url: {src['run_url']}",
+            )
+            self.assertEqual(src["run_url"], f"{ebd.REPO_RUNS_URL}/{src['run_id']}")
+
+        ext_recs = [
+            r for r in payload["records"]
+            if r["source_file"] == "measurements/multistore-s3-extended.json"
+        ]
+        self.assertEqual(len(ext_recs), 1638)
+        for rec in ext_recs:
+            expected_run = "47752826217" if rec["op"] in ("PUT", "GET") else "47752830982"
+            self.assertEqual(rec["run_id"], expected_run)
+            self.assertEqual(payload["sources"][rec["source_id"]]["run_id"], expected_run)
+            self.assertEqual(
+                payload["sources"][rec["source_id"]]["run_url"],
+                f"{ebd.REPO_RUNS_URL}/{expected_run}",
+            )
+
+    def test_measured_multistore_records_come_after_legacy_while_unmeasured_come_before(self):
+        payload = ebd.build_dataset(ROOT)
+        recs = payload["records"]
+
+        # Simulate bench-charts.js last-wins index build
+        last_by_key = {}
+        for rec in recs:
+            key = (rec["op"], rec["size"], rec["cores"], rec["concurrency"], rec["store"])
+            last_by_key[key] = rec
+
+        # Extended Dec 7 measured 7-store Mixed & Range GET must win over Nov 13/14 legacy rows
+        self.assertEqual(last_by_key[("Mixed", "64KiB", 4, 64, "AwanFS")]["run_id"], "47752830982")
+        self.assertEqual(last_by_key[("Range GET", "64KiB", 4, 64, "RustFS")]["run_id"], "47752830982")
+        self.assertEqual(last_by_key[("Range GET", "4KiB", 4, 16, "AwanFS")]["run_id"], "47752830982")
+
+        # Unmeasured multistore cells must appear before any measured legacy rows (e.g. AwanFS C=256 / Mixed C=128)
+        first_legacy_idx = next(
+            i for i, r in enumerate(recs)
+            if r["source_file"] != "measurements/multistore-s3.json"
+            and r["source_file"] != "measurements/multistore-s3-extended.json"
+        )
+        unmeasured_ms_indices = [
+            i for i, r in enumerate(recs)
+            if r["source_file"] in ("measurements/multistore-s3.json", "measurements/multistore-s3-extended.json")
+            and r["status"] != "measured"
+        ]
+        self.assertTrue(unmeasured_ms_indices)
+        self.assertLess(max(unmeasured_ms_indices), first_legacy_idx)
 
     def test_hero_bars_trace_to_ratio_and_edge_reports(self):
         payload = ebd.build_dataset(ROOT)
@@ -470,11 +525,11 @@ vm.runInContext(fs.readFileSync(chartsPath, "utf8"), ctx);
 
 const ticksFor = (key) => container.querySelectorAll(`[data-slider-tick="${key}"]`).map((b) => b.textContent.trim());
 assert.deepStrictEqual(ticksFor("size"), ["4KiB", "16KiB", "64KiB", "1MiB", "16MiB", "64MiB", "256MiB", "1GiB"]);
-assert.deepStrictEqual(ticksFor("concurrency"), ["1", "8", "16", "64", "256"]);
+assert.deepStrictEqual(ticksFor("concurrency"), ["1", "8", "16", "32", "64", "256"]);
 assert.deepStrictEqual(ticksFor("cores"), ["1", "2", "4"]);
 assert.strictEqual(container.querySelector("[data-coverage-pill]").textContent.trim(), "7/7 stores measured");
 
-// Select 4KiB and 1 core on PUT, then switch to Mixed: should snap to 64KiB and 4 cores
+// Select 4KiB and 1 core on PUT, then switch to Mixed: 4KiB and 1 core stay valid across 7-store #757 data
 const putSize0 = container.querySelector('[data-slider-tick="size"][data-idx="0"]');
 container.dispatch("click", putSize0);
 const putCore0 = container.querySelector('[data-slider-tick="cores"][data-idx="0"]');
@@ -484,24 +539,28 @@ assert.strictEqual(container.querySelector('[data-slider-badge="cores"]').textCo
 
 const mixedBtn = container.querySelector('[data-ctrl="op"][data-val="Mixed"]');
 container.dispatch("click", mixedBtn);
-assert.deepStrictEqual(ticksFor("size"), ["64KiB", "1MiB"]);
-assert.deepStrictEqual(ticksFor("concurrency"), ["8", "16", "32", "64", "128"]);
-assert.deepStrictEqual(ticksFor("cores"), ["4"]);
-assert.strictEqual(container.querySelector('[data-slider-badge="size"]').textContent.trim(), "64KiB");
-assert.strictEqual(container.querySelector('[data-slider-badge="cores"]').textContent.trim(), "4");
-assert.strictEqual(container.querySelector('[data-coverage-pill]').textContent.trim(), "3/7 stores measured");
+assert.deepStrictEqual(ticksFor("size"), ["4KiB", "16KiB", "64KiB", "1MiB", "16MiB"]);
+assert.deepStrictEqual(ticksFor("concurrency"), ["1", "8", "16", "32", "64", "128"]);
+assert.deepStrictEqual(ticksFor("cores"), ["1", "2", "4"]);
+assert.strictEqual(container.querySelector('[data-slider-badge="size"]').textContent.trim(), "4KiB");
+assert.strictEqual(container.querySelector('[data-slider-badge="cores"]').textContent.trim(), "1");
+assert.strictEqual(container.querySelector('[data-coverage-pill]').textContent.trim(), "7/7 stores measured");
 assert.ok(!container.innerHTML.includes("pending #727"));
+assert.ok(container.querySelector(".awan-bench-provenance").innerHTML.includes("runs/47752830982"));
+assert.ok(!container.querySelector(".awan-bench-provenance").innerHTML.includes("47752826217,47752830982"));
 
-// Select c=32 on Mixed, then switch to Range GET: should snap to measured Range GET ticks
-const mixedC32 = container.querySelector('[data-slider-tick="concurrency"][data-idx="2"]');
+// Select c=32 on Mixed, then switch to Range GET: c=32 remains valid across all 7 stores
+const mixedC32 = container.querySelector('[data-slider-tick="concurrency"][data-idx="3"]');
 assert.strictEqual(mixedC32.textContent.trim(), "32");
 container.dispatch("click", mixedC32);
 const rangeBtn = container.querySelector('[data-ctrl="op"][data-val="Range GET"]');
 container.dispatch("click", rangeBtn);
-assert.deepStrictEqual(ticksFor("size"), ["4KiB", "64KiB"]);
-assert.deepStrictEqual(ticksFor("concurrency"), ["16", "64"]);
-assert.deepStrictEqual(ticksFor("cores"), ["4"]);
-assert.ok(["16", "64"].includes(container.querySelector('[data-slider-badge="concurrency"]').textContent.trim()));
+assert.deepStrictEqual(ticksFor("size"), ["4KiB", "16KiB", "64KiB", "1MiB", "16MiB"]);
+assert.deepStrictEqual(ticksFor("concurrency"), ["1", "8", "16", "32", "64"]);
+assert.deepStrictEqual(ticksFor("cores"), ["1", "2", "4"]);
+assert.strictEqual(container.querySelector('[data-slider-badge="concurrency"]').textContent.trim(), "32");
+assert.strictEqual(container.querySelector('[data-coverage-pill]').textContent.trim(), "7/7 stores measured");
+assert.ok(container.querySelector(".awan-bench-provenance").innerHTML.includes("runs/47752830982"));
 assert.ok(!container.innerHTML.includes("pending #727"));
 """
         with tempfile.TemporaryDirectory() as tmp:

@@ -67,26 +67,33 @@ def _parse_multistore(root):
         with open(path, encoding="utf-8") as fh:
             raw = json.load(fh)
 
-        run_id = str(raw["run_id"])
-        source_id = f"multistore-{run_id}" if path == primary_path else f"{path.stem}-{run_id}"
-        if source_id in sources:
-            source_id = f"{path.stem}-{run_id}"
-
+        file_run_id = str(raw["run_id"]).split(",")[0].strip()
         machine = raw.get("machine", {})
         machine_label = (
             f"{machine.get('hostname', 'linux')} "
             f"({machine.get('logical_cores', 4)} CPUs, {machine.get('cpu_model', 'x86_64')})"
         )
+        base_description = (
+            raw.get("description")
+            or "7-store single-node matrix (warp, 2 alternating runs, median, defaults only)"
+        )
+        generated_utc = raw.get("generated_utc", "")
 
-        sources[source_id] = {
-            "source_file": rel_path,
-            "run_id": run_id,
-            "run_url": f"{REPO_RUNS_URL}/{run_id}",
-            "machine": machine_label,
-            "generated_utc": raw.get("generated_utc", ""),
-            "description": raw.get("description")
-            or "7-store single-node matrix (warp, 2 alternating runs, median, defaults only)",
-        }
+        def _ensure_source(single_run_id):
+            sid = f"multistore-{single_run_id}" if path == primary_path else f"{path.stem}-{single_run_id}"
+            existing_src = sources.get(sid)
+            if existing_src is not None and existing_src["source_file"] != rel_path:
+                sid = f"{path.stem}-{single_run_id}"
+            if sid not in sources:
+                sources[sid] = {
+                    "source_file": rel_path,
+                    "run_id": single_run_id,
+                    "run_url": f"{REPO_RUNS_URL}/{single_run_id}",
+                    "machine": machine_label,
+                    "generated_utc": generated_utc,
+                    "description": base_description,
+                }
+            return sid
 
         for meta in raw.get("stores_metadata", []):
             sid = meta["store"]
@@ -106,10 +113,15 @@ def _parse_multistore(root):
                 "dash": palette["dash"],
             })
 
-        for rec in raw.get("records", []):
+        recs_list = raw.get("records", [])
+        if not recs_list:
+            _ensure_source(file_run_id)
+        for rec in recs_list:
             measured = rec.get("status") == "measured"
             cores_val = int(rec["cores"])
             conc_val = int(rec["concurrency"])
+            rec_run_id = str(rec.get("run_id") or raw["run_id"]).split(",")[0].strip()
+            source_id = _ensure_source(rec_run_id)
             normalized = {
                 "store": rec["store"],
                 "op": rec["op"],
@@ -124,7 +136,7 @@ def _parse_multistore(root):
                 "p99_ms": rec.get("p99_ms") if measured else None,
                 "cpu_pct": rec.get("cpu_pct") if measured else None,
                 "source_id": source_id,
-                "run_id": run_id,
+                "run_id": rec_run_id,
                 "source_file": rel_path,
                 "workload_note": "",
             }
@@ -456,7 +468,9 @@ def build_dataset(root=ROOT):
     sources.update(ci_sources)
     sources.update(alloc_sources)
 
-    records = ms_records + ratio_records + ci_records + alloc_records
+    ms_unmeasured = [r for r in ms_records if r["status"] != "measured"]
+    ms_measured = [r for r in ms_records if r["status"] == "measured"]
+    records = ms_unmeasured + ratio_records + ci_records + alloc_records + ms_measured
 
     return {
         "schema_version": 1,

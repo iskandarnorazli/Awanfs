@@ -11,7 +11,7 @@ on:
         description: "Comma-separated stores"
         default: "AwanFS,MinIO,RustFS,Garage,SeaweedFS,HS5,VersityGW"
       ops:
-        description: "Comma-separated ops (PUT,GET)"
+        description: "Comma-separated ops (PUT,GET,MIXED,RANGE_GET)"
         default: "PUT,GET"
       sizes:
         description: "Comma-separated object sizes"
@@ -44,10 +44,48 @@ env:
   VERSITYGW_TAG: v1.11.0
 
 jobs:
+  plan:
+    name: Plan core matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      cores_matrix: ${{ steps.set-matrix.outputs.cores }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Compute core matrix
+        id: set-matrix
+        shell: python
+        env:
+          CORES_INPUT: ${{ inputs.cores }}
+        run: |
+          import json, os
+          raw = (os.environ.get("CORES_INPUT") or "").strip() or "1,2,4"
+          cores = []
+          for part in raw.split(","):
+              tok = part.strip()
+              if not tok:
+                  continue
+              val = int(tok)
+              if val < 1:
+                  raise ValueError(f"core count must be >= 1, got {val}")
+              if val not in cores:
+                  cores.append(val)
+          if not cores:
+              cores = [1, 2, 4]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"cores={json.dumps(cores)}\n")
+
   multistore:
-    name: Multi-store S3 (ubuntu-latest)
+    name: Multi-store S3 (${{ matrix.core }} core, ubuntu-latest)
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        core: ${{ fromJson(needs.plan.outputs.cores_matrix) }}
     defaults:
       run:
         shell: bash
@@ -158,27 +196,28 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
         run: |
-          rm -f "${{ runner.temp }}/multistore-s3.md" "${{ runner.temp }}/multistore-s3.json"
+          mkdir -p bench-out
+          rm -f "bench-out/multistore-core-${{ matrix.core }}.md" "bench-out/multistore-core-${{ matrix.core }}.json"
           python3 -u benchmarks/multistore_bench.py \
             --stores "${{ inputs.stores || 'AwanFS,MinIO,RustFS,Garage,SeaweedFS,HS5,VersityGW' }}" \
             --ops "${{ inputs.ops || 'PUT,GET' }}" \
             --sizes "${{ inputs.sizes || '4KiB,16KiB,64KiB,1MiB,16MiB,64MiB,256MiB,1GiB' }}" \
             --concurrencies "${{ inputs.concurrencies || '1,16,64' }}" \
-            --cores "${{ inputs.cores || '1,2,4' }}" \
+            --cores "${{ matrix.core }}" \
             --runs "${{ inputs.runs || '2' }}" \
             --duration "${{ inputs.duration || '2' }}" \
             --driver warp \
             --warp-bin ".tmp/warp/warp" \
             --data-dir "${{ runner.temp }}" \
             --run-id "${{ github.run_id }}" \
-            --output $RUNNER_TEMP/multistore-s3.md \
-            --json-out $RUNNER_TEMP/multistore-s3.json
+            --output bench-out/multistore-core-${{matrix.core}}.md \
+            --json-out "bench-out/multistore-core-${{ matrix.core }}.json"
 
       - name: Publish report to job summary
         if: always()
         run: |
-          if [ -s "${{ runner.temp }}/multistore-s3.md" ]; then
-            cat "${{ runner.temp }}/multistore-s3.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "bench-out/multistore-core-${{ matrix.core }}.md" ]; then
+            cat "bench-out/multistore-core-${{ matrix.core }}.md" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "this run measured nothing" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -186,8 +225,63 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: multistore-s3-report
+          name: multistore-s3-core-${{ matrix.core }}
           path: |
-            ${{ runner.temp }}/multistore-s3.md
-            ${{ runner.temp }}/multistore-s3.json
+            bench-out/multistore-core-${{ matrix.core }}.md
+            bench-out/multistore-core-${{ matrix.core }}.json
+          if-no-files-found: warn
+
+  merge:
+    name: Merge multi-store S3 reports
+    needs: multistore
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: multistore-s3-core-*
+          path: bench-in
+
+      - name: Merge per-core reports
+        run: |
+          mkdir -p bench-out
+          rm -f bench-out/multistore-s3.md bench-out/multistore-s3.json
+          shopt -s globstar nullglob
+          inputs=(bench-in/**/multistore-core-*.json)
+          if [ "${#inputs[@]}" -eq 0 ]; then
+            echo "No per-core JSON reports found to merge."
+            exit 0
+          fi
+          python3 benchmarks/multistore_bench.py \
+            --merge-inputs "${inputs[@]}" \
+            --run-id "${{ github.run_id }}" \
+            --output bench-out/multistore-s3.md \
+            --json-out bench-out/multistore-s3.json
+
+      - name: Publish merged report to job summary
+        if: always()
+        run: |
+          if [ -s bench-out/multistore-s3.md ]; then
+            cat bench-out/multistore-s3.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "this run measured nothing" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: multistore-s3-merged
+          path: |
+            bench-out/multistore-s3.md
+            bench-out/multistore-s3.json
           if-no-files-found: warn
