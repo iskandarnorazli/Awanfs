@@ -3,6 +3,7 @@ links to GitHub, and verify 0 broken internal links or local assets (#623).
 """
 import glob
 import html as html_lib
+import json
 import os
 import posixpath
 import re
@@ -285,10 +286,10 @@ def polish_and_check() -> int:
         txt = open(page, encoding="utf-8", errors="replace").read()
 
         if name == "index.html":
-            for fav in re.findall(r'<link[^>]+rel="icon"[^>]+href="([^"]+)"', txt):
+            for fav in re.findall(r'<link[^>]+rel="(?:icon|stylesheet)"[^>]+href="([^"]+)"', txt):
                 checked_assets += 1
                 if fav not in dist_files:
-                    broken.append((name, f"ICON:{fav}", fav))
+                    broken.append((name, f"LINK:{fav}", fav))
         for raw_asset in SRC_RE.findall(txt):
             asset = html_lib.unescape(raw_asset).strip().split()[0]
             if not asset or asset.startswith(("http://", "https://", "data:")):
@@ -330,6 +331,23 @@ def polish_and_check() -> int:
                 cand = cand + "/index.html"
             if cand not in dist_files:
                 broken.append((name, target, cand))
+
+    bench_js = os.path.join(DIST_DIR, "assets", "bench-data.js")
+    if not os.path.isfile(bench_js):
+        broken.append(("assets/bench-data.js", "MISSING", "assets/bench-data.js"))
+    else:
+        raw_js = open(bench_js, encoding="utf-8", errors="replace").read()
+        prefix = "window.AWANFS_BENCH_DATA = "
+        idx = raw_js.find(prefix)
+        if idx < 0:
+            broken.append(("assets/bench-data.js", "BAD_PREFIX", "window.AWANFS_BENCH_DATA"))
+        else:
+            try:
+                payload = json.loads(raw_js[idx + len(prefix):].strip().rstrip(";"))
+                if "multistore-47664674400" not in payload.get("sources", {}) or not payload.get("records"):
+                    broken.append(("assets/bench-data.js", "BAD_KEYS", "multistore-47664674400"))
+            except ValueError as exc:
+                broken.append(("assets/bench-data.js", f"INVALID_JSON:{exc}", "assets/bench-data.js"))
 
     print(
         f"Assembled site-dist/: rewrote {rewritten} hrefs; checked {checked_links} internal links "

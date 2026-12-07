@@ -9,39 +9,39 @@
   <rect x="0.75" y="0.75" width="1078.5" height="318.5" rx="19.5" fill="none" stroke="#2e303b" stroke-width="1.5"/>
 
   <text x="36" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="800" fill="#f4f4f6">Memory Footprint (Lower Peak RSS is Better)</text>
-  <text x="36" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#8e92a4">Measured Peak RSS on ARM64 Edge (run 45902220481) and 4-CPU Linux ratio suite (run 43400978818)</text>
+  <text x="36" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#b4b6c2">Measured Peak RSS on ARM64 Edge (run 45902220481) and 4-CPU Linux ratio suite (run 43400978818)</text>
   <line x1="36" y1="76" x2="1044" y2="76" stroke="#2e303b" stroke-width="1"/>
 
   
   <g transform="translate(0, 92)">
     <text x="36" y="15" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f4f4f6">AwanFS ARM64 Edge</text>
-    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">4 KiB PUT · 256 MiB budget</text>
+    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b4b6c2">4 KiB PUT · 256 MiB budget</text>
     <rect x="330" y="6" width="56" height="22" rx="11" fill="url(#memGrad-dark)"/>
     <text x="398" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f4f4f6">52.1 MiB</text>
   </g>
 
   <g transform="translate(0, 140)">
     <text x="36" y="15" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f4f4f6">AwanFS ARM64 Edge</text>
-    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">4 KiB GET · 256 MiB budget</text>
+    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b4b6c2">4 KiB GET · 256 MiB budget</text>
     <rect x="330" y="6" width="56" height="22" rx="11" fill="url(#memGrad-dark)"/>
     <text x="398" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f4f4f6">53.6 MiB</text>
   </g>
 
   <g transform="translate(0, 188)">
     <text x="36" y="15" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f4f4f6">AwanFS 4-CPU Linux</text>
-    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">Ratio suite peak RSS (all 6 workloads)</text>
+    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b4b6c2">Ratio suite peak RSS (all 6 workloads)</text>
     <rect x="330" y="6" width="109" height="22" rx="11" fill="url(#memGrad-dark)"/>
     <text x="451" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f4f4f6">117.0 MiB</text>
   </g>
 
   <g transform="translate(0, 236)">
     <text x="36" y="15" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f4f4f6">MinIO 4-CPU Linux</text>
-    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">Ratio suite peak RSS (all 6 workloads)</text>
-    <rect x="330" y="6" width="520" height="22" rx="11" fill="#2a2d38"/>
-    <text x="862" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#a1a1aa">559.8 MiB (4.8x higher)</text>
+    <text x="36" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b4b6c2">Ratio suite peak RSS (all 6 workloads)</text>
+    <rect x="330" y="6" width="520" height="22" rx="11" fill="#94a3b8" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="862" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f4f4f6">559.8 MiB (4.8x higher)</text>
   </g>
 
 
   <line x1="36" y1="286" x2="1044" y2="286" stroke="#2e303b" stroke-width="1"/>
-  <text x="36" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8e92a4">Note: Peak RSS on ratio suite includes OS-reclaimable mapped volume file pages; edge run uses --memory-budget 256MiB.</text>
+  <text x="36" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b4b6c2">Note: Peak RSS on ratio suite includes OS-reclaimable mapped volume file pages; edge run uses --memory-budget 256MiB.</text>
 </svg>
