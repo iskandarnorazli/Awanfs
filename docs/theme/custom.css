@@ -257,6 +257,81 @@ main .awan-bench-explorer {
   margin: 20px 0 28px;
 }
 
+/* Architecture Manim walkthrough cards (Light & Dark themes, desktop + 390px mobile) */
+main .awan-arch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  margin: 18px 0 32px;
+}
+main .awan-arch-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border-radius: var(--awan-radius-lg);
+  border: 1px solid var(--awan-border, var(--table-border-color));
+  background: var(--quote-bg);
+  box-shadow: 0 8px 24px -16px rgba(15, 23, 42, 0.25);
+}
+html.navy main .awan-arch-card,
+html.coal main .awan-arch-card,
+html.ayu main .awan-arch-card {
+  background: #1b1d26;
+  box-shadow: 0 12px 28px -18px rgba(0, 0, 0, 0.65);
+}
+main .awan-arch-card-head h3 {
+  margin: 0 0 6px;
+  font-size: 1.02rem;
+  line-height: 1.3;
+  color: var(--fg);
+}
+main .awan-arch-card-head p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--sidebar-fg);
+}
+main .awan-arch-frame {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: #0f172a;
+}
+main .awan-arch-frame img {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0;
+  border-radius: 0;
+}
+main .awan-arch-card-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+main .awan-arch-card-links a {
+  color: var(--links);
+  text-decoration: none;
+}
+main .awan-arch-card-links a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 760px) {
+  main .awan-arch-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  main .awan-arch-card {
+    padding: 13px;
+  }
+}
+
 /* Mobile header cleanup so title never truncates awkwardly */
 @media (max-width: 640px) {
   .menu-title { font-size: 1.05rem; }
