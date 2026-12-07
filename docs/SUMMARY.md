@@ -4,6 +4,7 @@
 
 # Get Started
 
+- [Tutorial: First Secured Server](tutorial.md)
 - [Quickstart & Testing](quickstart.md)
 - [Clients & SDKs](clients.md)
 
