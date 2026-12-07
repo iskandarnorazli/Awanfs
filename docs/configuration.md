@@ -18,7 +18,7 @@ For SSE-S3 and SSE-KMS key files, rotation, health/metrics endpoints, and loggin
 - Requests are checked with AWS Signature Version 4, in the `Authorization` header or as a presigned URL, against `AWANFS_ACCESS_KEY`/`AWANFS_SECRET_KEY`. A body whose SHA-256 differs from `x-amz-content-sha256` is refused.
 - `--allow-ssec-over-http` (or `AWANFS_ALLOW_SSEC_OVER_HTTP=1`) permits SSE-C customer-provided key headers over plain HTTP, for use behind a TLS-terminating proxy or in plain-HTTP conformance suites. Off by default: SSE-C headers over plain HTTP return `400 InvalidRequest` unless TLS is enabled (`--cert`/`--key`). When enabled, startup prints `SSE-C over plain HTTP: allowed` (#543).
 - Several users with policies: `--config awanfs.toml` (or `AWANFS_CONFIG`). The file holds secrets, so on Unix the server refuses it unless only its owner can read it (`chmod 600`). Each user has an AWS-style policy (Effect Allow/Deny, Action and Resource with `*` and `?`; Condition, Principal and NotAction are refused rather than ignored) and belongs to an `account` (defaulting to `name`, so two users with the same `account` share bucket/object ownership, and removing a user leaves account-owned data intact). Optional `id` (defaults to SHA-256 of `name`), `display_name`, and `email` fields identify the user in S3 responses and test configs. Explicit Deny wins. The file reloads within 60 s of a change, or on SIGHUP. The `AWANFS_ACCESS_KEY` pair, if set, acts as the `"root"` account.
-  ```toml
+  ```toml norun: IAM user configuration snippet
   [[users]]
   name = "reader"
   account = "team-a" # optional; defaults to name

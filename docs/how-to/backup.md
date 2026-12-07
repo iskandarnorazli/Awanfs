@@ -32,7 +32,7 @@ files: objects encrypted with SSE-S3 or SSE-KMS cannot be read without them.
 
 The data directory must be a subvolume: `btrfs subvolume create /srv/awanfs/data`.
 
-```sh
+```sh norun: requires btrfs/LVM/ZFS/VSS snapshot environment (tested in backup.yml)
 # Back up, while the server runs:
 sudo btrfs subvolume snapshot -r /srv/awanfs/data /srv/awanfs/backup-$(date +%Y%m%d-%H%M)
 # Ship it elsewhere (optional):
@@ -49,7 +49,7 @@ sudo systemctl start awanfs
 The data directory is on its own logical volume, here `vg0/awanfs`, with free space in the
 volume group for the snapshot's changes.
 
-```sh
+```sh norun: requires btrfs/LVM/ZFS/VSS snapshot environment (tested in backup.yml)
 sudo lvcreate --snapshot --size 10G --name awanfs-backup vg0/awanfs
 sudo mkdir -p /mnt/awanfs-backup && sudo mount -o ro /dev/vg0/awanfs-backup /mnt/awanfs-backup
 sudo tar -C /mnt/awanfs-backup -cf /backups/awanfs-$(date +%Y%m%d-%H%M).tar .
@@ -63,7 +63,7 @@ it. On XFS, mount the snapshot with `-o ro,nouuid`.
 
 The data directory is its own dataset, here `tank/awanfs`.
 
-```sh
+```sh norun: requires btrfs/LVM/ZFS/VSS snapshot environment (tested in backup.yml)
 sudo zfs snapshot tank/awanfs@backup-$(date +%Y%m%d-%H%M)
 sudo zfs send tank/awanfs@backup-20261205-1200 | ssh backup-host 'zfs receive pool/awanfs'
 # Restore (stops the server first; rolls the dataset back to the snapshot):
@@ -81,7 +81,7 @@ snapshot.
 
 From an elevated PowerShell on Windows Server, with the data directory on `D:`:
 
-```powershell
+```powershell norun: requires btrfs/LVM/ZFS/VSS snapshot environment (tested in backup.yml)
 $s = (Get-WmiObject -List Win32_ShadowCopy).Create("D:\", "ClientAccessible")
 $copy = Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $s.ShadowID }
 cmd /c mklink /d C:\awanfs-shadow "$($copy.DeviceObject)\"

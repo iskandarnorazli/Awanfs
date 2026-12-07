@@ -87,17 +87,17 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12) for numbered des
 
 Install the release binary for your machine, checked against its `.sha256` (#668):
 
-```bash
+```bash norun: no GitHub release published yet
 curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.sh | sh
 ```
 
-```powershell
+```powershell norun: no GitHub release published yet
 irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex
 ```
 
 `install.sh` takes `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (Linux, glibc instead of the static musl build), `--force` and `--systemd` (Linux, as root: the unit, the `awanfs` user and `/etc/awanfs/awanfs.env` with new keys); `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR` and `AWANFS_INSTALL_FORCE=1`. Standalone binaries can later check and install newer releases with `awanfs update [--check] [--version vX.Y.Z] [--force]` ([`docs/operations.md`](docs/operations.md#self-update)). No release is published yet: until the first one, install from crates.io (`cargo install awanfs`, once published) or build from source:
 
-```bash
+```bash norun: awanfs crate not published on crates.io yet
 cargo install awanfs
 # or build from this checkout:
 cargo build --locked --release --manifest-path server/Cargo.toml
@@ -107,11 +107,11 @@ Listens on `127.0.0.1:9000` with `group` durability by default. Once built, star
 
 ### Linux (bash)
 
-```bash
+```bash norun: blocking foreground server command; run_doc_examples.py manages server lifetime
 AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
 ```
 
-```bash
+```bash run id=readme-quickstart-linux needs=server os=linux
 export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
@@ -119,11 +119,11 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 
 ### Windows (PowerShell)
 
-```powershell
+```powershell norun: blocking foreground server command; run_doc_examples.py manages server lifetime
 $env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\server\target\release\awanfs.exe --port 9000 --data-dir .\s3-data
 ```
 
-```powershell
+```powershell run id=readme-quickstart-windows needs=server os=windows
 $env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AWS_DEFAULT_REGION="us-east-1"; aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
@@ -133,7 +133,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 
 Debian, Ubuntu and Fedora packages (from a release's assets; #655) install `/usr/bin/awanfs`, the systemd unit, an `awanfs` user, `/var/lib/awanfs` and a commented `/etc/awanfs/awanfs.toml`. Replace that config's example users and secrets before you start the service; it is not started for you:
 
-```bash
+```bash norun: requires published .deb/.rpm packages, root, interactive editor, and systemd
 sudo apt install ./awanfs_0.1.0_amd64.deb        # or ..._arm64.deb
 sudo dnf install ./awanfs-0.1.0.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs

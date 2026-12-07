@@ -20,6 +20,7 @@ A release's date is the day its tag is pushed.
 - Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).
 
 ### Added
+- Automated documentation example runner and marker validator (`scripts/run_doc_examples.py`, `scripts/test_run_doc_examples.py`) plus the `Docs examples` CI workflow (`.github/workflows/docs-examples.yml`), marking every fenced block in `README.md` and `docs/*.md` as `run` or `norun: <reason>` and fixing the Go and Rust client examples in `docs/clients.md` (#666).
 - `docs/how-to/backup.md`: back up a running server with a filesystem snapshot; CI snapshots
   btrfs under writes, checks the restore, and verifies a corrupted restore fails (#674).
 - Standalone binary self-update (`awanfs update [--check] [--version vX.Y.Z] [--force]`): checks GitHub Releases over HTTPS (`hyper` + `tokio-rustls` + `rustls-native-certs`), verifies SHA-256 (and optional Ed25519 `.sig` via `AWANFS_UPDATE_PUBKEY`), smoke-checks `<new-bin> --version`, guards package-managed (`.deb`/`.rpm`) and container installs unless `--force`, never auto-restarts daemons, and swaps atomically on Unix or via `.old` on Windows (#714).
