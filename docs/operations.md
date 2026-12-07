@@ -2,92 +2,19 @@
 
 ## Docker and Docker Compose
 
-Build and run directly with Docker:
-
-```bash norun: docker build and foreground container run (verified in docker.yml)
-docker build -t awanfs .
-docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 \
-  -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=mykey -e AWANFS_SECRET_KEY=mysecret awanfs
-```
-
-[`Dockerfile`](../Dockerfile) (built by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) compiles `awanfs`, runs it on `gcr.io/distroless/cc-debian12` as `10001:10001` (no shell or package manager; all writes stay under `/data`), sets `ENV AWANFS_LISTEN=0.0.0.0`, and invokes `ENTRYPOINT ["/usr/local/bin/awanfs", "--port", "9000", "--data-dir", "/data"]`:
-
-```yaml norun: Docker Compose configuration snippet
-services:
-  awanfs:
-    build: .
-    container_name: awanfs
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    ports:
-      - "9000:9000"
-    environment:
-      - AWANFS_ACCESS_KEY=s3admin
-      - AWANFS_SECRET_KEY=s3secret
-    volumes:
-      - awanfs_data:/data
-    restart: unless-stopped
-
-volumes:
-  awanfs_data:
-```
-
-Pass `--build` on first run or pull a tagged image if published by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml). Because the distroless image has no shell or `curl`, probe `http://127.0.0.1:9000/_awanfs/health/ready` from the host or orchestrator rather than an in-container `CMD-SHELL` healthcheck. Note: [`Dockerfile`](../Dockerfile) hardcodes `--port 9000 --data-dir /data` via `ENTRYPOINT`, so `S3_PORT` / `S3_DATA_DIR` are overridden unless `--entrypoint` is replaced.
+Run the hardened Distroless container image (`gcr.io/distroless/cc-debian12`, UID/GID `10001:10001`) or launch the bundled AwanFS + Prometheus + Grafana stack ([`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml)) using [Run in Docker and Monitor](how-to/docker-and-monitoring.md).
 
 ## Linux `systemd` Service
 
-Install `awanfs` to `/usr/local/bin/awanfs`, copy [`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) to `/etc/systemd/system/awanfs.service`, and create `/etc/awanfs/awanfs.env` (`chmod 0600`) with:
-
-```ini norun: systemd environment file snippet
-AWANFS_ACCESS_KEY=s3admin
-AWANFS_SECRET_KEY=s3secret
-# AWANFS_LISTEN=0.0.0.0
-# AWANFS_DURABILITY=group
-```
-
-[`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) runs the binary as a hardened service with `DynamicUser=yes`, `StateDirectory=awanfs`, `ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs`, `TimeoutStopSec=45`, and `LimitNOFILE=65536`. Both Docker and `systemd` stop with SIGTERM, which finishes requests in flight and syncs before exit.
+Install `awanfs`, configure `/etc/awanfs/awanfs.env` (`chmod 0600`), and enable [`deploy/systemd/awanfs.service`](../deploy/systemd/awanfs.service) by following [System Services: Linux `systemd`](how-to/services.md#linux-systemd-service).
 
 ## Windows Service
 
-From an elevated Administrator PowerShell or Command Prompt, register and manage AwanFS as a native Windows service:
-
-```powershell norun: requires elevated Administrator privileges and Windows SCM registration (verified in windows-service.yml)
-awanfs.exe service install --port 9000 --data-dir C:\ProgramData\awanfs\data --config C:\ProgramData\awanfs\awanfs.toml
-awanfs.exe service start
-awanfs.exe service status
-awanfs.exe service stop
-awanfs.exe service uninstall
-```
-
-`service install` forwards all server flags (`--port`, `--listen`, `--data-dir`, `--config`, `--cert`, `--key`, `--durability`, `--allow-anonymous`, and any other `awanfs` options, resolving relative paths to absolute paths), registers service `awanfs` under the `NT SERVICE\awanfs` virtual account with `AutoStart` at boot and `Restart` recovery on failure, creates `%ProgramData%\awanfs\logs`, and grants `NT SERVICE\awanfs` read/write ACLs on `%ProgramData%\awanfs\logs` and `--data-dir` plus read ACLs on `--config`, `--cert`, `--key`, `--client-ca`, and SSE key files. Any `AWANFS_*` / `S3_*` environment variables present at install time (such as `AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`) are persisted for the service.
-
-Service lifecycle events, listening addresses, errors, and `"clean shutdown"` are written to `%ProgramData%\awanfs\logs\awanfs-service.log` and the Windows Event Log (`Application`, source `awanfs`). `service uninstall` stops and removes the SCM registration while leaving `--data-dir` and logs intact.
-
-On Linux and macOS, `awanfs service ...` prints `awanfs service is only supported on Windows` and exits `2`.
+Register, start, stop, and inspect the native `NT SERVICE\awanfs` Windows Service with `awanfs.exe service install|start|status|stop|uninstall` using [System Services: Windows Service](how-to/services.md#windows-service).
 
 ## Self-Update
 
-Standalone binaries installed via `install.sh`, `install.ps1`, or release tarballs can check for and install updates over HTTPS (`#714`):
-
-```bash norun: requires published GitHub release and replaces running binary
-awanfs update --check
-awanfs update
-awanfs update --version v0.2.0
-```
-
-`awanfs update` performs these checks before replacing the running binary:
-
-1. **Package and container guards:** Unless `--force` is passed, `awanfs update` refuses to overwrite binaries owned by `.deb` (`dpkg -S`), `.rpm` (`rpm -qf`), `/usr/bin/awanfs`, or running inside a container (`/.dockerenv`, `/run/.containerenv`, `container`, or container cgroups), printing the matching `apt`, `dnf`, or `docker pull` command instead.
-2. **TLS and SHA-256 verification:** Downloads the release binary for the binary's compiled target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, or `aarch64-apple-darwin`) and its `.sha256` file over HTTPS using system root CAs (`rustls-native-certs`). Refuses HTTP URLs and HTTP redirects, and aborts with the original binary untouched on any checksum mismatch.
-3. **Optional Ed25519 signature verification:** When `AWANFS_UPDATE_PUBKEY` is set (64 hex chars, base64, or a file path), `awanfs update` also downloads `<asset>.sig` and verifies the Ed25519 signature over the downloaded binary before installing.
-4. **Smoke check and atomic swap:** Runs `<new-bin> --version` on the staging file before swapping. On Unix it sets mode `0755` and atomically renames over the target executable; on Windows it moves the current executable to `<exe>.old`, moves the verified binary into place, and cleans `.old` best-effort.
-5. **No automatic daemon restart:** `awanfs update` never restarts a running service or daemon automatically; after replacing the binary, restart the service manually (`sudo systemctl restart awanfs` on Linux, or `awanfs service stop` followed by `awanfs service start` on Windows).
-
-Optional environment overrides: `AWANFS_UPDATE_BASE_URL` (override release base URL for private mirrors), `AWANFS_UPDATE_CA_FILE` (PEM root CA file for TLS), and `AWANFS_UPDATE_PUBKEY` (require Ed25519 `.sig` verification).
+Check for and install checksum-verified (and optionally Ed25519-verified) standalone binary updates with `awanfs update` using [Upgrade and Roll Back](how-to/upgrade.md).
 
 ## Stopping
 
@@ -99,17 +26,11 @@ Take a filesystem snapshot of the data directory while the server runs (btrfs, L
 
 ## Health, Metrics, Logs, and Traces
 
-- Health probes and scrub report, without authentication: `GET /_awanfs/health/live` (200 while the process serves), `GET /_awanfs/health/ready` (200, or 503 with the reason), and `GET /_awanfs/scrub` (JSON report of the latest background scrub pass counts and any bad needles). `_` cannot appear in a bucket name, so these paths never shadow a bucket. Every admin endpoint, its answers and the scrub report's fields are in [`admin-openapi.yaml`](admin-openapi.yaml) (OpenAPI 3.1, checked against the router by a test, #661).
-- Prometheus metrics, without authentication: `GET /_awanfs/metrics` (requests and latency per S3 operation, bytes in and out, volume use, payload cache hits, the disk and copy counters from [`server/src/work.rs`](../server/src/work.rs), integrity counters `awanfs_read_checksum_failures_total`, `awanfs_corrupt_needles_total`, and `awanfs_scrub_pass_duration_seconds`, and `awanfs_log_lines_dropped_total`: the per-request log on stderr is written by a background thread, so a stderr nobody reads costs log lines, counted there, and never stalls requests).
-- To keep these endpoints off the S3 ports, start with `--admin-listen 127.0.0.1:9001` (or `AWANFS_ADMIN_LISTEN`): `/_awanfs/` is then served only on that plain-HTTP address, and the S3 ports answer it with 404. On stop, readiness turns to 503 there while S3 requests finish, then it closes (#631).
-- Dashboards and alerts: [`deploy/grafana/awanfs-dashboard.json`](../deploy/grafana/awanfs-dashboard.json) (Grafana) and [`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml) (Prometheus rules), both built on `/_awanfs/metrics`.
-- Access log (off by default): `--access-log <file>` or `--access-log -` for stdout (or `AWANFS_ACCESS_LOG`) writes one line per request in the Amazon S3 server access log format: requester access key, operation, bucket, key, status, error code, bytes, time, request ID. It is written by a background thread through a bounded 4,096-line queue, so a slow or full log target never stalls requests: lines that do not fit are dropped and counted in `awanfs_log_lines_dropped_total`. It is a log, not an audit record.
-- Traces (off by default): `--otlp-endpoint http://collector:4318` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) exports a span per request, with child spans for volume writes and syncs, over OTLP/HTTP JSON to Tempo, Jaeger or an OpenTelemetry Collector. A W3C `traceparent` header continues the caller's trace.
+Configure `/_awanfs/health/*`, `/_awanfs/metrics`, `/_awanfs/scrub`, `--admin-listen`, `--access-log`, `--otlp-endpoint`, Grafana dashboards, and Prometheus alert rules via [Docker and Monitoring](how-to/docker-and-monitoring.md), and see [Admin HTTP API](reference/admin-api.md) and [Prometheus Metrics](reference/metrics.md) for full schemas.
 
 ## Encryption Keys and Rotation
 
-- `--sse-master-key-file <path>` (or `AWANFS_SSE_MASTER_KEY_FILE=<path>`) loads one or more 256-bit local master keys (one 64-hex or 44-char base64 key per non-empty line, `#` starts a comment; a file of exactly 32 raw bytes is read as a single legacy key; duplicate keys are refused at startup) used to wrap per-object SSE-S3 DEKs (`x-amz-server-side-encryption: AES256` and `/?encryption` bucket default encryption). New writes use the first key and store an 8-byte key fingerprint bound in the wrap AAD (`TAG_SSE` mode 2 version 2, #598). To rotate the master key without downtime, prepend the new key as the first line while keeping the old key below it across a restart (so existing v1 and v2 objects remain readable while new writes use the new key), and remove the old key only after no object still uses it (re-encrypt by copying objects with `CopyObject` before retiring the old key). Without `--sse-master-key-file`, requests that require SSE-S3 return `501 NotImplemented` (#121). On Unix the file must be mode `600` (`chmod 600 <path>`): the server refuses to start when group or others can read it, as it does for `--sse-kms-keys-file` (#602).
-- `--sse-kms-keys-file <path>` (or `AWANFS_SSE_KMS_KEYS_FILE=<path>`) loads named 256-bit local KMS keys from a TOML `[keys]` table (`"key-id" = "<64 hex or 44-char base64>"`) used to wrap per-object SSE-KMS DEKs (`x-amz-server-side-encryption: aws:kms` and `/?encryption` bucket default `aws:kms` encryption). Without it, requests that require SSE-KMS return `501 NotImplemented` (#121).
+Generate 256-bit local master keys (`--sse-master-key-file`, `--sse-kms-keys-file`), enable bucket default encryption, and rotate keys without downtime by following [Encryption Setup and Key Rotation](how-to/encryption.md).
 
 ## Storage Internals and Module Index
 
