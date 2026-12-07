@@ -1,12 +1,22 @@
 /* AwanFS mdBook theme overrides (ElysiaJS docs feel, pure CSS, zero Node/npm) */
 
 :root {
-  --content-max-width: 1020px;
+  --content-max-width: 960px;
   --awan-accent-1: #0ea5e9;
   --awan-accent-2: #6366f1;
   --awan-accent-3: #f97316;
   --awan-radius-md: 12px;
   --awan-radius-lg: 14px;
+}
+
+.nav-chapters {
+  min-width: 48px;
+  max-width: 52px;
+}
+@media (min-width: 1080px) {
+  .content {
+    padding-inline: 68px;
+  }
 }
 
 body {
