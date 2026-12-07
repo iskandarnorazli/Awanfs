@@ -58,6 +58,9 @@ A release's date is the day its tag is pushed.
 - Container image uses `gcr.io/distroless/cc-debian12` (UID 10001, no shell or package
   manager) and passes smoke tests under `--read-only --cap-drop=ALL` (#630).
 
+### Fixed
+- Count copied payload bytes (`work.payload_copy(hdr.payload_size)`) on `VolumeManager::copy_needle_from` fallback copies so `awanfs_payload_copy_bytes_total` and `bench-compaction-cost.yml` reflect payload bytes copied during compaction (#710).
+
 ## [0.1.0]
 
 The first numbered release. Stored format version 3 (`FORMAT.md`); there is no older
