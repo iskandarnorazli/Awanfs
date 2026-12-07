@@ -1,11 +1,13 @@
-"""Manim architecture animation generator for AwanFS documentation (#751).
+"""Manim architecture animation generator for AwanFS documentation (#751, #754).
 
-Renders 4 looping 854x480 @ 15fps GIFs into docs/assets/ without LaTeX or
+Renders looping 854x480 @ 15fps GIFs into docs/assets/ without LaTeX or
 committed build caches:
   - docs/assets/arch-write-path.gif
   - docs/assets/arch-columnar-index.gif
   - docs/assets/arch-multipart-extents.gif
   - docs/assets/arch-recovery-compaction.gif
+  - docs/assets/arch-vs-vendors.gif
+  - docs/assets/arch-footprint-comparison.gif
 
 Usage:
     uv run --python 3.12 --with manim --with pillow python scripts/manim/arch_scenes.py
@@ -22,6 +24,7 @@ from manim import (
     FadeIn,
     FadeOut,
     GrowArrow,
+    GrowFromEdge,
     Indicate,
     LEFT,
     RIGHT,
@@ -477,11 +480,261 @@ class RecoveryCompactionScene(Scene):
         self.wait(1.0)
 
 
+class VendorComparisonScene(Scene):
+    """Side-by-side S3 Architecture Comparison (64 KiB PUT & Cold GET)."""
+
+    def construct(self):
+        self.camera.background_color = BG_SLATE
+        header = make_header(
+            "How AwanFS Differs from Other S3 Vendors",
+            "Durable 64 KiB PUT & Cold GET across 3 storage architectures",
+        )
+        self.add(header)
+
+        columns_spec = [
+            {
+                "x": -4.40,
+                "stroke": CORAL,
+                "fill": CARD_DARK,
+                "title": "File-Per-Object / Erasure",
+                "sub": "MinIO / RustFS / VersityGW",
+                "sub_color": TEXT_MUTED,
+                "steps": [
+                    ("1. Path hash + dir walk", BORDER_SLATE, CARD_BG, TEXT_WHITE),
+                    ("2. Temp file + sidecar meta", BORDER_SLATE, CARD_BG, TEXT_WHITE),
+                    ("3. Multi fsync() per PUT", CORAL, "#4c0519", CORAL),
+                    ("4. Rename + GET open/stat", BORDER_SLATE, CARD_BG, TEXT_WHITE),
+                ],
+                "badge": "Multiple fsync() & inode walks",
+                "badge_color": CORAL,
+                "highlight_idx": 2,
+            },
+            {
+                "x": 0.0,
+                "stroke": AMBER,
+                "fill": CARD_DARK,
+                "title": "Multi-Daemon / External KV",
+                "sub": "SeaweedFS / Garage",
+                "sub_color": TEXT_MUTED,
+                "steps": [
+                    ("1. S3 gateway HTTP parse", BORDER_SLATE, CARD_BG, TEXT_WHITE),
+                    ("2. Master / LMDB-KV lookup", BORDER_SLATE, CARD_BG, TEXT_WHITE),
+                    ("3. Network / IPC volume hop", AMBER, "#451a03", AMBER),
+                    ("4. Volume write + 2-hop GET", BORDER_SLATE, CARD_BG, TEXT_WHITE),
+                ],
+                "badge": "Extra KV & RPC/IPC hop",
+                "badge_color": AMBER,
+                "highlight_idx": 2,
+            },
+            {
+                "x": 4.40,
+                "stroke": EMERALD,
+                "fill": "#0d1f1e",
+                "title": "AwanFS (Single Binary)",
+                "sub": "WORM Needle + 64B SoA Index",
+                "sub_color": CYAN,
+                "steps": [
+                    ("1. Atomic fetch_add offset", CYAN, CARD_BG, TEXT_WHITE),
+                    ("2. 4 KiB-aligned append", CYAN, CARD_BG, TEXT_WHITE),
+                    ("3. 1 batched group fdatasync", EMERALD, "#064e3b", EMERALD),
+                    ("4. Cold GET: 1 direct pread()", CYAN, "#0c4a6e", TEXT_WHITE),
+                ],
+                "badge": "0 dir walks · batched sync",
+                "badge_color": EMERALD,
+                "highlight_idx": 2,
+            },
+        ]
+
+        col_groups = []
+        col_steps = []
+        col_badges = []
+        for spec in columns_spec:
+            panel = make_box(4.12, 4.10, stroke=spec["stroke"], fill=spec["fill"])
+            panel.move_to([spec["x"], 0.10, 0])
+            ctitle = Text(spec["title"], font=FONT_SANS, font_size=15, weight="BOLD", color=spec["stroke"])
+            ctitle.next_to(panel.get_top(), DOWN, buff=0.16)
+            csub = Text(spec["sub"], font=FONT_MONO, font_size=11, color=spec["sub_color"])
+            csub.next_to(ctitle, DOWN, buff=0.08)
+
+            steps_grp = VGroup()
+            for label, s_stroke, s_fill, t_color in spec["steps"]:
+                sbox = make_box(3.72, 0.56, stroke=s_stroke, fill=s_fill, stroke_width=1.6, radius=0.08)
+                stxt = Text(label, font=FONT_MONO, font_size=11, weight="BOLD" if t_color != TEXT_WHITE else "NORMAL", color=t_color)
+                stxt.move_to(sbox)
+                steps_grp.add(VGroup(sbox, stxt))
+            steps_grp.arrange(DOWN, buff=0.12)
+            steps_grp.next_to(csub, DOWN, buff=0.18)
+
+            badge_box = make_box(3.72, 0.42, stroke=spec["badge_color"], fill=CARD_BG, stroke_width=1.5, radius=0.08)
+            badge_box.next_to(panel.get_bottom(), UP, buff=0.15)
+            badge_txt = Text(spec["badge"], font=FONT_MONO, font_size=11, weight="BOLD", color=spec["badge_color"])
+            badge_txt.move_to(badge_box)
+            badge_grp = VGroup(badge_box, badge_txt)
+
+            col_groups.append(VGroup(panel, ctitle, csub))
+            col_steps.append(steps_grp)
+            col_badges.append(badge_grp)
+
+        foot_box = make_box(12.92, 0.96, stroke=CYAN, fill=CARD_BG, radius=0.12)
+        foot_box.move_to([0.0, -2.72, 0])
+        foot_t1 = Text(
+            "Measured Synced 64 KiB PUT:  3.15x vs MinIO (run 43400978818)  |  262.3 MiB/s @ c=64, 4c (run 47664674400)",
+            font=FONT_MONO,
+            font_size=12,
+            weight="BOLD",
+            color=EMERALD,
+        )
+        foot_t2 = Text(
+            "Default group-commit durability: PUT waits for fdatasync() before 200 OK; 1 pread() syscall on cold GET",
+            font=FONT_SANS,
+            font_size=12,
+            color=TEXT_MUTED,
+        )
+        foot_t1.move_to(foot_box.get_center() + UP * 0.20)
+        foot_t2.move_to(foot_box.get_center() + DOWN * 0.20)
+        foot_grp = VGroup(foot_box, foot_t1, foot_t2)
+
+        for cg, sg, bg in zip(col_groups, col_steps, col_badges):
+            self.play(FadeIn(cg), run_time=0.35)
+            self.play(FadeIn(sg[0]), FadeIn(sg[1]), FadeIn(sg[2]), FadeIn(sg[3]), lag_ratio=0.18, run_time=0.65)
+            self.play(FadeIn(bg), run_time=0.25)
+
+        self.play(
+            Indicate(col_steps[0][2][1], color=CORAL),
+            Indicate(col_steps[1][2][1], color=AMBER),
+            Indicate(col_steps[2][2][1], color=EMERALD),
+            Indicate(col_steps[2][3][1], color=CYAN),
+            run_time=0.75,
+        )
+        self.play(FadeIn(foot_grp), run_time=0.55)
+        self.play(Indicate(foot_t1, color=EMERALD), run_time=0.45)
+        self.wait(1.0)
+
+
+class FootprintComparisonScene(Scene):
+    """Measured Binary & Distroless Container Footprint Comparison."""
+
+    def _build_bar_panel(self, title: str, subtitle: str, center_x: float, border: str, rows: list[tuple[str, float, str, str]], max_val: float):
+        panel = make_box(6.24, 3.85, stroke=border, fill=CARD_DARK)
+        panel.move_to([center_x, 0.25, 0])
+        ptitle = Text(title, font=FONT_SANS, font_size=16, weight="BOLD", color=border)
+        ptitle.next_to(panel.get_top(), DOWN, buff=0.18)
+        psub = Text(subtitle, font=FONT_MONO, font_size=10, color=TEXT_MUTED)
+        psub.next_to(ptitle, DOWN, buff=0.07)
+
+        max_bar_w = 2.85
+        bar_h = 0.42
+        row_y_start = 0.92
+        row_step = 0.72
+        bar_left_x = center_x - 1.46
+
+        label_mobs = VGroup()
+        bar_mobs = VGroup()
+        val_mobs = VGroup()
+
+        for idx, (store, val_mib, byte_note, col) in enumerate(rows):
+            y = row_y_start - idx * row_step
+            lbl = Text(store, font=FONT_SANS, font_size=13, weight="BOLD" if store == "AwanFS" else "NORMAL", color=EMERALD if store == "AwanFS" else TEXT_WHITE)
+            lbl.move_to([center_x - 2.32, y, 0])
+            label_mobs.add(lbl)
+
+            track = make_box(max_bar_w, bar_h, stroke=BORDER_SLATE, fill=CARD_BG, stroke_width=1.0, radius=0.06)
+            track.move_to([bar_left_x + max_bar_w / 2.0, y, 0])
+            label_mobs.add(track)
+
+            bar_w = max(0.16, max_bar_w * (val_mib / max_val))
+            bar = make_box(bar_w, bar_h, stroke=col, fill=col, stroke_width=1.0, radius=0.06)
+            bar.move_to([bar_left_x + bar_w / 2.0, y, 0])
+            bar_mobs.add(bar)
+
+            label_str = f"{val_mib:.1f} MiB ({byte_note})" if byte_note else f"{val_mib:.1f} MiB"
+            vtxt = Text(label_str, font=FONT_MONO, font_size=11 if byte_note else 12, weight="BOLD" if store == "AwanFS" else "NORMAL", color=EMERALD if store == "AwanFS" else TEXT_WHITE)
+            vtxt.move_to([bar_left_x + bar_w + 0.12 + vtxt.width / 2.0, y, 0])
+            val_mobs.add(vtxt)
+
+        return VGroup(panel, ptitle, psub), label_mobs, bar_mobs, val_mobs
+
+    def construct(self):
+        self.camera.background_color = BG_SLATE
+        header = make_header(
+            "Single-Binary & Container Footprint (Measured)",
+            "Exact release binary & distroless container sizes from DX run 47694190287",
+        )
+        self.add(header)
+
+        bin_rows = [
+            ("AwanFS", 12.4, "Win 10.4 MiB", EMERALD),
+            ("SeaweedFS", 46.4, "", CYAN),
+            ("Garage", 66.2, "", AMBER),
+            ("RustFS", 116.8, "", CORAL),
+        ]
+        img_rows = [
+            ("AwanFS", 13.4, "distroless", EMERALD),
+            ("Garage", 26.4, "", CYAN),
+            ("RustFS", 128.6, "", AMBER),
+            ("SeaweedFS", 269.6, "", CORAL),
+        ]
+
+        l_frame, l_labels, l_bars, l_vals = self._build_bar_panel(
+            "Linux Release Binary (MiB)",
+            "13,047,608 B (AwanFS) vs 122,476,523 B (RustFS)",
+            -3.28,
+            CYAN,
+            bin_rows,
+            116.8,
+        )
+        r_frame, r_labels, r_bars, r_vals = self._build_bar_panel(
+            "Linux Container Image (MiB)",
+            "14,068,643 B (AwanFS) vs 282,730,192 B (SeaweedFS)",
+            3.28,
+            EMERALD,
+            img_rows,
+            269.6,
+        )
+
+        why_box = make_box(12.80, 1.15, stroke=EMERALD, fill=CARD_BG, radius=0.12)
+        why_box.move_to([0.0, -2.55, 0])
+        why_t1 = Text(
+            "Why 12.4 MiB binary / 13.4 MiB image?  (9.4x smaller binary vs RustFS · 20.1x smaller image vs SeaweedFS)",
+            font=FONT_SANS,
+            font_size=14,
+            weight="BOLD",
+            color=EMERALD,
+        )
+        why_t2 = Text(
+            "Single static Rust binary · Zero GC · Zero embedded RocksDB/C++ DB or web console bloat · 64B ObjectMeta SoA",
+            font=FONT_MONO,
+            font_size=11,
+            color=TEXT_WHITE,
+        )
+        why_t1.move_to(why_box.get_center() + UP * 0.22)
+        why_t2.move_to(why_box.get_center() + DOWN * 0.22)
+        why_grp = VGroup(why_box, why_t1, why_t2)
+
+        self.play(FadeIn(l_frame), FadeIn(l_labels), FadeIn(r_frame), FadeIn(r_labels), run_time=0.6)
+        self.play(
+            *[GrowFromEdge(b, LEFT) for b in l_bars],
+            FadeIn(l_vals),
+            run_time=0.85,
+        )
+        self.play(
+            *[GrowFromEdge(b, LEFT) for b in r_bars],
+            FadeIn(r_vals),
+            run_time=0.85,
+        )
+        self.play(Indicate(l_bars[0], color=EMERALD), Indicate(r_bars[0], color=EMERALD), run_time=0.55)
+        self.play(FadeIn(why_grp), run_time=0.55)
+        self.play(Indicate(why_t1, color=EMERALD), run_time=0.45)
+        self.wait(1.0)
+
+
 SCENES = {
     "arch-write-path.gif": WritePathScene,
     "arch-columnar-index.gif": ColumnarIndexScene,
     "arch-multipart-extents.gif": MultipartExtentsScene,
     "arch-recovery-compaction.gif": RecoveryCompactionScene,
+    "arch-vs-vendors.gif": VendorComparisonScene,
+    "arch-footprint-comparison.gif": FootprintComparisonScene,
 }
 
 
