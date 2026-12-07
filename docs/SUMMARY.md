@@ -11,6 +11,7 @@
 
 - [Configuration](configuration.md)
 - [Operations & Deployment](operations.md)
+  - [Backup & Restore](how-to/backup.md)
 - [Migrate from MinIO](migrate-from-minio.md)
 - [Migrate from Garage, SeaweedFS & RustFS](migrate-from-s3-stores.md)
 - [Migrate from Cloud S3 (AWS S3, R2, B2, Spaces, Wasabi)](migrate-from-cloud-s3.md)

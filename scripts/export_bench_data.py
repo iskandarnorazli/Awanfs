@@ -5,8 +5,10 @@ value traces programmatically to a file and CI run ID (zero hand-typed data).
 
     python3 scripts/export_bench_data.py
 """
+import argparse
 import json
 import os
+from pathlib import Path
 import re
 import sys
 
@@ -48,69 +50,90 @@ def _extract_run_id(text, fallback_label):
 
 
 def _parse_multistore(root):
-    rel_path = "measurements/multistore-s3.json"
-    full_path = os.path.join(root, rel_path)
-    with open(full_path, encoding="utf-8") as fh:
-        raw = json.load(fh)
+    root_path = Path(root)
+    primary_path = root_path / "measurements" / "multistore-s3.json"
+    if not primary_path.is_file():
+        raise FileNotFoundError(f"Missing required multistore file: {primary_path}")
+    extra_paths = sorted((root_path / "measurements").glob("multistore-s3-*.json"))
+    files = [primary_path] + extra_paths
 
-    run_id = str(raw["run_id"])
-    source_id = f"multistore-{run_id}"
-    machine = raw.get("machine", {})
-    machine_label = (
-        f"{machine.get('hostname', 'linux')} "
-        f"({machine.get('logical_cores', 4)} CPUs, {machine.get('cpu_model', 'x86_64')})"
-    )
+    sources = {}
+    stores = []
+    seen_stores = set()
+    merged_records = {}
 
-    sources = {
-        source_id: {
+    for path in files:
+        rel_path = f"measurements/{path.name}"
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+
+        run_id = str(raw["run_id"])
+        source_id = f"multistore-{run_id}" if path == primary_path else f"{path.stem}-{run_id}"
+        if source_id in sources:
+            source_id = f"{path.stem}-{run_id}"
+
+        machine = raw.get("machine", {})
+        machine_label = (
+            f"{machine.get('hostname', 'linux')} "
+            f"({machine.get('logical_cores', 4)} CPUs, {machine.get('cpu_model', 'x86_64')})"
+        )
+
+        sources[source_id] = {
             "source_file": rel_path,
             "run_id": run_id,
             "run_url": f"{REPO_RUNS_URL}/{run_id}",
             "machine": machine_label,
             "generated_utc": raw.get("generated_utc", ""),
-            "description": "7-store single-node matrix (warp, 2 alternating runs, median, defaults only)",
+            "description": raw.get("description")
+            or "7-store single-node matrix (warp, 2 alternating runs, median, defaults only)",
         }
-    }
 
-    stores = []
-    for meta in raw.get("stores_metadata", []):
-        sid = meta["store"]
-        palette = STORE_COLORS.get(sid, {"light": "#334155", "dark": "#cbd5e1", "dash": ""})
-        stores.append({
-            "id": sid,
-            "version": meta.get("version", ""),
-            "default_durability": meta.get("default_durability", ""),
-            "put_waits_for_sync": bool(meta.get("put_waits_for_sync", False)),
-            "put_waits_for_sync_label": meta.get("put_waits_for_sync_label", ""),
-            "notes": meta.get("notes", ""),
-            "color_light": palette["light"],
-            "color_dark": palette["dark"],
-            "dash": palette["dash"],
-        })
+        for meta in raw.get("stores_metadata", []):
+            sid = meta["store"]
+            if sid in seen_stores:
+                continue
+            seen_stores.add(sid)
+            palette = STORE_COLORS.get(sid, {"light": "#334155", "dark": "#cbd5e1", "dash": ""})
+            stores.append({
+                "id": sid,
+                "version": meta.get("version", ""),
+                "default_durability": meta.get("default_durability", ""),
+                "put_waits_for_sync": bool(meta.get("put_waits_for_sync", False)),
+                "put_waits_for_sync_label": meta.get("put_waits_for_sync_label", ""),
+                "notes": meta.get("notes", ""),
+                "color_light": palette["light"],
+                "color_dark": palette["dark"],
+                "dash": palette["dash"],
+            })
 
-    records = []
-    for rec in raw.get("records", []):
-        measured = rec.get("status") == "measured"
-        records.append({
-            "store": rec["store"],
-            "op": rec["op"],
-            "size": rec["size"],
-            "cores": int(rec["cores"]),
-            "concurrency": int(rec["concurrency"]),
-            "status": "measured" if measured else "not_measured",
-            "reason": "" if measured else (rec.get("reason") or "not measured (pending #727)"),
-            "mib_per_sec": rec.get("mib_per_sec") if measured else None,
-            "ops_per_sec": rec.get("ops_per_sec") if measured else None,
-            "p50_ms": rec.get("p50_ms") if measured else None,
-            "p99_ms": rec.get("p99_ms") if measured else None,
-            "cpu_pct": rec.get("cpu_pct") if measured else None,
-            "source_id": source_id,
-            "run_id": run_id,
-            "source_file": rel_path,
-            "workload_note": "",
-        })
+        for rec in raw.get("records", []):
+            measured = rec.get("status") == "measured"
+            cores_val = int(rec["cores"])
+            conc_val = int(rec["concurrency"])
+            normalized = {
+                "store": rec["store"],
+                "op": rec["op"],
+                "size": rec["size"],
+                "cores": cores_val,
+                "concurrency": conc_val,
+                "status": "measured" if measured else "not_measured",
+                "reason": "" if measured else (rec.get("reason") or "not measured in this slice"),
+                "mib_per_sec": rec.get("mib_per_sec") if measured else None,
+                "ops_per_sec": rec.get("ops_per_sec") if measured else None,
+                "p50_ms": rec.get("p50_ms") if measured else None,
+                "p99_ms": rec.get("p99_ms") if measured else None,
+                "cpu_pct": rec.get("cpu_pct") if measured else None,
+                "source_id": source_id,
+                "run_id": run_id,
+                "source_file": rel_path,
+                "workload_note": "",
+            }
+            key = (normalized["op"], normalized["size"], cores_val, conc_val, normalized["store"])
+            existing = merged_records.get(key)
+            if existing is None or (normalized["status"] == "measured"):
+                merged_records[key] = normalized
 
-    return sources, stores, records
+    return sources, stores, list(merged_records.values())
 
 
 def _parse_ratio_md(root):
@@ -385,6 +408,41 @@ def _parse_edge_footprint_md(root):
     return rows
 
 
+def _size_bytes(label):
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTP]i?B|B)\s*$", str(label), re.IGNORECASE)
+    if not m:
+        return (1, 0, str(label))
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+    mult = {
+        "b": 1,
+        "kb": 1000,
+        "kib": 1024,
+        "mb": 1000**2,
+        "mib": 1024**2,
+        "gb": 1000**3,
+        "gib": 1024**3,
+        "tb": 1000**4,
+        "tib": 1024**4,
+    }.get(unit, 1)
+    return (0, int(num * mult), str(label))
+
+
+def _ordered_dimensions(records):
+    base_ops = ["PUT", "GET", "Mixed", "Range GET"]
+    extra_ops = sorted({r["op"] for r in records if r["op"] not in base_ops})
+    base_sizes = {"4KiB", "16KiB", "64KiB", "1MiB", "16MiB", "64MiB", "256MiB", "1GiB"}
+    all_sizes = sorted(base_sizes | {r["size"] for r in records}, key=_size_bytes)
+    all_concs = sorted({1, 8, 16, 32, 64, 128, 256} | {int(r["concurrency"]) for r in records})
+    all_cores = sorted({1, 2, 4} | {int(r["cores"]) for r in records})
+    return {
+        "ops": base_ops + extra_ops,
+        "sizes": all_sizes,
+        "concurrencies": all_concs,
+        "cores": all_cores,
+    }
+
+
 def build_dataset(root=ROOT):
     ms_sources, stores, ms_records = _parse_multistore(root)
     ratio_sources, ratio_records, hero_ratio_bars = _parse_ratio_md(root)
@@ -402,12 +460,7 @@ def build_dataset(root=ROOT):
 
     return {
         "schema_version": 1,
-        "dimensions": {
-            "ops": ["PUT", "GET", "Mixed", "Range GET"],
-            "sizes": ["4KiB", "16KiB", "64KiB", "1MiB", "16MiB", "64MiB", "256MiB", "1GiB"],
-            "concurrencies": [1, 8, 16, 32, 64, 128, 256],
-            "cores": [1, 2, 4],
-        },
+        "dimensions": _ordered_dimensions(records),
         "stores": stores,
         "sources": sources,
         "records": records,
@@ -426,14 +479,33 @@ def render_js(dataset):
 
 
 def main(argv=None):
-    out_path = argv[0] if argv else DEFAULT_OUT
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("out_path", nargs="?", default=DEFAULT_OUT, help="Output JS path")
+    ap.add_argument("--check", action="store_true", help="Verify output matches committed file without writing")
+    args = ap.parse_args(argv)
+
+    out_path = args.out_path
     dataset = build_dataset(ROOT)
     js_text = render_js(dataset)
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(js_text)
     measured = sum(1 for r in dataset["records"] if r["status"] == "measured")
     unmeasured = sum(1 for r in dataset["records"] if r["status"] != "measured")
+
+    if args.check:
+        if not os.path.isfile(out_path):
+            print(f"OUT OF DATE: {out_path} is missing", file=sys.stderr)
+            return 1
+        with open(out_path, encoding="utf-8") as fh:
+            actual = fh.read()
+        if actual != js_text:
+            print(f"OUT OF DATE: {out_path} differs from exporter output; run python3 scripts/export_bench_data.py", file=sys.stderr)
+            return 1
+        print(f"OK: {out_path} matches exporter ({len(dataset['records'])} records: {measured} measured, {unmeasured} not_measured)")
+        return 0
+
+    parent = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(js_text)
     print(f"Exported {len(dataset['records'])} records ({measured} measured, {unmeasured} not_measured) to {out_path}")
     return 0
 

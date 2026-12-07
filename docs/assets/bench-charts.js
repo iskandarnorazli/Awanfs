@@ -84,6 +84,46 @@
       storeMap[data.stores[s].id] = data.stores[s];
     }
 
+    var measuredByOp = Object.create(null);
+    for (var rIdx = 0; rIdx < data.records.length; rIdx++) {
+      var mRec = data.records[rIdx];
+      if (mRec.status !== "measured") continue;
+      if (!measuredByOp[mRec.op]) {
+        measuredByOp[mRec.op] = {
+          size: Object.create(null),
+          concurrency: Object.create(null),
+          cores: Object.create(null),
+        };
+      }
+      measuredByOp[mRec.op].size[String(mRec.size)] = true;
+      measuredByOp[mRec.op].concurrency[String(mRec.concurrency)] = true;
+      measuredByOp[mRec.op].cores[String(mRec.cores)] = true;
+    }
+
+    function dimSpec(dimName) {
+      if (dimName === "size" || dimName === "sizes") {
+        return { field: "size", list: data.dimensions.sizes };
+      }
+      if (dimName === "concurrency" || dimName === "concurrencies") {
+        return { field: "concurrency", list: data.dimensions.concurrencies };
+      }
+      return { field: "cores", list: data.dimensions.cores };
+    }
+
+    function measuredTicksForOp(op, dimName) {
+      var spec = dimSpec(dimName);
+      var opEntry = measuredByOp[op];
+      if (!opEntry) return spec.list;
+      var bucket = opEntry[spec.field];
+      var filtered = [];
+      for (var k = 0; k < spec.list.length; k++) {
+        if (bucket[String(spec.list[k])]) {
+          filtered.push(spec.list[k]);
+        }
+      }
+      return filtered.length > 0 ? filtered : spec.list;
+    }
+
     function pickDefault(items, preferred) {
       for (var k = 0; k < items.length; k++) {
         if (items[k] === preferred) return preferred;
@@ -104,9 +144,7 @@
     };
 
     function sliderDims(ctrlKey) {
-      if (ctrlKey === "size") return data.dimensions.sizes;
-      if (ctrlKey === "concurrency") return data.dimensions.concurrencies;
-      return data.dimensions.cores;
+      return measuredTicksForOp(state.op, ctrlKey);
     }
 
     function indexInDims(items, val) {
@@ -115,6 +153,56 @@
       }
       return 0;
     }
+
+    function nearestTick(ticks, currentVal, allDims) {
+      if (!ticks || ticks.length === 0) return currentVal;
+      for (var i = 0; i < ticks.length; i++) {
+        if (ticks[i] === currentVal) return currentVal;
+      }
+      if (typeof ticks[0] === "number") {
+        var targetNum = Number(currentVal);
+        var bestNum = ticks[0];
+        var bestDist = Math.abs(ticks[0] - targetNum);
+        for (var j = 1; j < ticks.length; j++) {
+          var dist = Math.abs(ticks[j] - targetNum);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestNum = ticks[j];
+          }
+        }
+        return bestNum;
+      }
+      var curIdx = -1;
+      for (var c = 0; c < allDims.length; c++) {
+        if (allDims[c] === currentVal) {
+          curIdx = c;
+          break;
+        }
+      }
+      if (curIdx === -1) return ticks[0];
+      var bestStr = ticks[0];
+      var bestIdxDist = Math.abs(indexInDims(allDims, ticks[0]) - curIdx);
+      for (var m = 1; m < ticks.length; m++) {
+        var idxDist = Math.abs(indexInDims(allDims, ticks[m]) - curIdx);
+        if (idxDist < bestIdxDist) {
+          bestIdxDist = idxDist;
+          bestStr = ticks[m];
+        }
+      }
+      return bestStr;
+    }
+
+    function snapStateToOp(op) {
+      state.size = nearestTick(measuredTicksForOp(op, "sizes"), state.size, data.dimensions.sizes);
+      state.concurrency = nearestTick(
+        measuredTicksForOp(op, "concurrencies"),
+        state.concurrency,
+        data.dimensions.concurrencies
+      );
+      state.cores = nearestTick(measuredTicksForOp(op, "cores"), state.cores, data.dimensions.cores);
+    }
+
+    snapStateToOp(state.op);
 
     function lookup(op, size, cores, concurrency, store) {
       var key = [op, size, cores, concurrency, store].join("|");
@@ -126,7 +214,7 @@
         cores: cores,
         concurrency: concurrency,
         status: "not_measured",
-        reason: "not measured (pending #727)",
+        reason: "not measured in this slice",
         mib_per_sec: null,
         ops_per_sec: null,
         p50_ms: null,
@@ -152,9 +240,7 @@
     }
 
     function xTicksForAxis() {
-      if (state.xAxis === "concurrency") return data.dimensions.concurrencies;
-      if (state.xAxis === "size") return data.dimensions.sizes;
-      return data.dimensions.cores;
+      return measuredTicksForOp(state.op, state.xAxis);
     }
 
     function recordForTick(storeId, tickVal) {
@@ -204,12 +290,8 @@
         .join("");
     }
 
-    function renderSlider(ctrlKey, label, items, activeVal) {
-      var inputId = uid + ctrlKey;
-      var idx = indexInDims(items, activeVal);
-      var maxIdx = Math.max(0, items.length - 1);
-      var pct = maxIdx > 0 ? (idx * 100) / maxIdx : 0;
-      var ticksHtml = items
+    function renderSliderTicksHtml(ctrlKey, items, idx) {
+      return items
         .map(function (item, i) {
           var active = i === idx;
           return (
@@ -227,9 +309,22 @@
           );
         })
         .join("");
+    }
+
+    function renderSlider(ctrlKey, label, items, activeVal) {
+      var inputId = uid + ctrlKey;
+      var idx = indexInDims(items, activeVal);
+      var maxIdx = Math.max(0, items.length - 1);
+      var pct = maxIdx > 0 ? (idx * 100) / maxIdx : 0;
+      var ticksHtml = renderSliderTicksHtml(ctrlKey, items, idx);
+      var ticksSig = items.join("|");
 
       return (
-        '<div class="awan-ctrl-group awan-slider-group">' +
+        '<div class="awan-ctrl-group awan-slider-group' +
+        (items.length <= 1 ? " is-single" : "") +
+        '" data-slider-group="' +
+        ctrlKey +
+        '">' +
         '<div class="awan-slider-head">' +
         '<label class="awan-ctrl-label" for="' +
         escapeHtml(inputId) +
@@ -261,7 +356,11 @@
         escapeHtml(String(activeVal)) +
         '">' +
         "</div>" +
-        '<div class="awan-slider-ticks" role="group" aria-label="' +
+        '<div class="awan-slider-ticks" data-slider-ticks="' +
+        ctrlKey +
+        '" data-ticks-sig="' +
+        escapeHtml(ticksSig) +
+        '" role="group" aria-label="' +
         escapeHtml(label) +
         ' steps">' +
         ticksHtml +
@@ -539,7 +638,7 @@
             (padT + plotH / 2 + 5) +
             '" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="' +
             labelFill +
-            '">not measured for this slice (pending #727)</text>'
+            '">not measured in this slice</text>'
         );
       }
 
@@ -651,7 +750,7 @@
             var reason =
               rec.status === "measured"
                 ? "not measured for " + state.metric + " (see MiB/s)"
-                : rec.reason || "not measured (pending #727)";
+                : rec.reason || "not measured in this slice";
             return (
               '<div class="awan-store-row">' +
               '<div class="awan-store-head">' +
@@ -706,22 +805,39 @@
         })
         .join("");
 
-      return (
-        '<div class="awan-panel-head">' +
-        '<span class="awan-panel-title">Store Comparison: ' +
-        escapeHtml(state.op + " " + state.size) +
-        "</span>" +
-        '<span class="awan-panel-meta">c=' +
-        escapeHtml(state.concurrency) +
-        " · " +
-        escapeHtml(state.cores) +
-        (state.cores === 1 ? " core" : " cores") +
-        "</span>" +
-        "</div>" +
-        '<div class="awan-bar-list">' +
-        htmlRows +
-        "</div>"
-      );
+      var measuredCount = 0;
+      for (var c = 0; c < rows.length; c++) {
+        if (rows[c].val !== null) measuredCount++;
+      }
+      var totalCount = rows.length;
+      var partial = measuredCount < totalCount;
+
+      return {
+        measuredCount: measuredCount,
+        totalCount: totalCount,
+        html:
+          '<div class="awan-panel-head">' +
+          '<span class="awan-panel-title">Store Comparison: ' +
+          escapeHtml(state.op + " " + state.size) +
+          "</span>" +
+          '<div class="awan-panel-badges">' +
+          '<span class="awan-coverage-pill' +
+          (partial ? " is-partial" : "") +
+          '" data-coverage-pill>' +
+          escapeHtml(measuredCount + "/" + totalCount + " stores measured") +
+          "</span>" +
+          '<span class="awan-panel-meta">c=' +
+          escapeHtml(state.concurrency) +
+          " · " +
+          escapeHtml(state.cores) +
+          (state.cores === 1 ? " core" : " cores") +
+          "</span>" +
+          "</div>" +
+          "</div>" +
+          '<div class="awan-bar-list">' +
+          htmlRows +
+          "</div>",
+      };
     }
 
     function buildScaffold() {
@@ -754,9 +870,9 @@
         "</div></div>" +
         "</div>" +
         '<div class="awan-ctrl-row-sliders">' +
-        renderSlider("size", "Object Size", data.dimensions.sizes, state.size) +
-        renderSlider("concurrency", "Concurrency", data.dimensions.concurrencies, state.concurrency) +
-        renderSlider("cores", "Server Cores", data.dimensions.cores, state.cores) +
+        renderSlider("size", "Object Size", sliderDims("size"), state.size) +
+        renderSlider("concurrency", "Concurrency", sliderDims("concurrency"), state.concurrency) +
+        renderSlider("cores", "Server Cores", sliderDims("cores"), state.cores) +
         "</div>" +
         "</div>" +
         '<div class="awan-hint-slot"></div>' +
@@ -804,11 +920,21 @@
         var maxIdx = Math.max(0, dims.length - 1);
         var pct = maxIdx > 0 ? (idx * 100) / maxIdx : 0;
 
+        var groupEl = container.querySelector('[data-slider-group="' + sKey + '"]');
+        if (groupEl) {
+          groupEl.classList.toggle("is-single", dims.length <= 1);
+        }
+
         var inputEl = container.querySelector('[data-slider="' + sKey + '"]');
         if (inputEl) {
+          inputEl.min = "0";
+          inputEl.max = String(maxIdx);
+          inputEl.setAttribute("min", "0");
+          inputEl.setAttribute("max", String(maxIdx));
           if (Number(inputEl.value) !== idx) {
             inputEl.value = String(idx);
           }
+          inputEl.setAttribute("value", String(idx));
           inputEl.style.setProperty("--slider-pct", pct.toFixed(2) + "%");
           inputEl.setAttribute("aria-valuetext", String(state[sKey]));
         }
@@ -818,13 +944,20 @@
           badgeEl.textContent = String(state[sKey]);
         }
 
-        var tickBtns = container.querySelectorAll('[data-slider-tick="' + sKey + '"]');
-        for (var tb = 0; tb < tickBtns.length; tb++) {
-          var tBtn = tickBtns[tb];
-          var tIdx = Number(tBtn.getAttribute("data-idx"));
-          var tActive = tIdx === idx;
-          tBtn.classList.toggle("active", tActive);
-          tBtn.setAttribute("aria-pressed", tActive ? "true" : "false");
+        var ticksWrap = container.querySelector('[data-slider-ticks="' + sKey + '"]');
+        var nextSig = dims.join("|");
+        if (ticksWrap && ticksWrap.getAttribute("data-ticks-sig") !== nextSig) {
+          ticksWrap.innerHTML = renderSliderTicksHtml(sKey, dims, idx);
+          ticksWrap.setAttribute("data-ticks-sig", nextSig);
+        } else {
+          var tickBtns = container.querySelectorAll('[data-slider-tick="' + sKey + '"]');
+          for (var tb = 0; tb < tickBtns.length; tb++) {
+            var tBtn = tickBtns[tb];
+            var tIdx = Number(tBtn.getAttribute("data-idx"));
+            var tActive = tIdx === idx;
+            tBtn.classList.toggle("active", tActive);
+            tBtn.setAttribute("aria-pressed", tActive ? "true" : "false");
+          }
         }
       }
     }
@@ -836,7 +969,7 @@
       var ticks = xTicksForAxis();
       var usedSources = Object.create(null);
       var svgHtml = buildSvgChart(ticks, dark, usedSources);
-      var barsHtml = renderBarsPanel(dark, usedSources);
+      var barsRes = renderBarsPanel(dark, usedSources);
 
       var sourceKeys = Object.keys(usedSources);
       if (sourceKeys.length === 0) {
@@ -860,12 +993,31 @@
         .join(" · ");
 
       var hintHtml = "";
-      if (state.op === "Mixed") {
-        hintHtml =
-          '<div class="awan-bench-subtitle" style="margin-bottom:12px;">Committed Mixed (80% GET / 20% PUT) data: 4 cores, 64 KiB (C=8, 16, 32, 64, 128) and 1 MiB (C=64) across AwanFS, MinIO, RustFS. Other combinations render <code>not measured</code> (#727).</div>';
-      } else if (state.op === "Range GET") {
-        hintHtml =
-          '<div class="awan-bench-subtitle" style="margin-bottom:12px;">Committed Range GET (4 KiB partial read) data: 4 cores, 4 KiB at C=16 (AwanFS, MinIO) and 64 KiB at C=64 (AwanFS, MinIO, RustFS). Other combinations render <code>not measured</code> (#727).</div>';
+      var allStoreCount = data.stores.length;
+      if (barsRes.measuredCount < allStoreCount) {
+        var sliceDesc =
+          state.op === "Mixed"
+            ? "Committed Mixed (80% GET / 20% PUT) report slice covers " +
+              barsRes.measuredCount +
+              "/" +
+              barsRes.totalCount +
+              " stores here; sliders are scoped to measured steps."
+            : state.op === "Range GET"
+            ? "Committed Range GET (4 KiB partial read) report slice covers " +
+              barsRes.measuredCount +
+              "/" +
+              barsRes.totalCount +
+              " stores here; sliders are scoped to measured steps."
+            : barsRes.measuredCount === 0
+            ? "0/" +
+              barsRes.totalCount +
+              " stores measured in this slice; see per-store skip reasons below."
+            : "Showing " +
+              barsRes.measuredCount +
+              "/" +
+              barsRes.totalCount +
+              " stores measured in this slice; unmeasured stores list their exact skip reason below.";
+        hintHtml = '<div class="awan-coverage-note">' + escapeHtml(sliceDesc) + "</div>";
       }
 
       var legendHtml = data.stores
@@ -923,7 +1075,7 @@
       if (readoutSlot) readoutSlot.innerHTML = renderReadout(ticks);
 
       var barsPanel = container.querySelector(".awan-bars-panel");
-      if (barsPanel) barsPanel.innerHTML = barsHtml;
+      if (barsPanel) barsPanel.innerHTML = barsRes.html;
 
       var provEl = container.querySelector(".awan-bench-provenance");
       if (provEl) {
@@ -931,7 +1083,7 @@
           "<span>Sources: " +
           sourceLinks +
           "</span>" +
-          "<span>Open circles indicate secondary CI runs; unmeasured cells cite #727.</span>";
+          "<span>Open circles indicate secondary CI runs; unmeasured cells show exact skip reasons or <code>not measured in this slice</code>.</span>";
       }
     }
 
@@ -959,15 +1111,14 @@
     }
 
     function bindEvents() {
-      var sliders = container.querySelectorAll("[data-slider]");
-      for (var i = 0; i < sliders.length; i++) {
-        sliders[i].addEventListener("input", function () {
-          handleSliderEvent(this);
-        });
-        sliders[i].addEventListener("change", function () {
-          handleSliderEvent(this);
-        });
-      }
+      container.addEventListener("input", function (ev) {
+        var sliderEl = findTarget(ev.target, "[data-slider]");
+        if (sliderEl) handleSliderEvent(sliderEl);
+      });
+      container.addEventListener("change", function (ev) {
+        var sliderEl = findTarget(ev.target, "[data-slider]");
+        if (sliderEl) handleSliderEvent(sliderEl);
+      });
 
       container.addEventListener("click", function (ev) {
         var ctrlBtn = findTarget(ev.target, "[data-ctrl]");
@@ -975,6 +1126,9 @@
           var key = ctrlBtn.getAttribute("data-ctrl");
           var rawVal = ctrlBtn.getAttribute("data-val");
           state[key] = key === "concurrency" || key === "cores" ? Number(rawVal) : rawVal;
+          if (key === "op") {
+            snapStateToOp(state.op);
+          }
           state.hoverIndex = null;
           render();
           return;
