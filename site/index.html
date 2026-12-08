@@ -651,7 +651,7 @@
         <div class="hero">
           <a href="docs/" class="hero-badge">
             <span class="hero-dot"></span>
-            <span>v0.1.0 · Pure-Rust Single-Node S3 Storage · Apache-2.0</span>
+            <span>v0.1.1 · Pure-Rust Single-Node S3 Storage · Apache-2.0</span>
           </a>
           <h1>Ergonomic S3 Storage, Built for <span class="grad-text">Edge &amp; Durable Speed</span></h1>
           <p class="hero-sub">
@@ -686,7 +686,7 @@
             <div class="feat-icon">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
             </div>
-            <h3>683 Ceph S3-Tests</h3>
+            <h3>688 Ceph S3-Tests</h3>
             <p>Versioning, Object Lock, Lifecycle, multipart streaming, ACLs, bucket policies, and SSE-S3/KMS/C.</p>
           </div>
           <div class="feat-item">
@@ -866,10 +866,9 @@ curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install
 # Windows PowerShell
 irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex</code></pre>
 
-          <pre class="code-panel" data-panel="cargo"><code># Build from source (or cargo install awanfs once first release is published)
-cargo build --locked --release --manifest-path server/Cargo.toml
+          <pre class="code-panel" data-panel="cargo"><code>cargo install awanfs
 AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
-  ./server/target/release/awanfs --port 9000 --data-dir ./s3_data</code></pre>
+  awanfs --port 9000 --data-dir ./s3_data</code></pre>
 
           <pre class="code-panel" data-panel="docker"><code>docker run -d --read-only --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 \
   -p 9000:9000 -v awanfs-data:/data \

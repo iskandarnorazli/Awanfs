@@ -136,8 +136,8 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 Debian, Ubuntu and Fedora packages (from a release's assets; #655) install `/usr/bin/awanfs`, the systemd unit, an `awanfs` user, `/var/lib/awanfs` and a commented `/etc/awanfs/awanfs.toml`. Replace that config's example users and secrets before you start the service; it is not started for you:
 
 ```bash norun: requires published .deb/.rpm packages, root, interactive editor, and systemd
-sudo apt install ./awanfs_0.1.0_amd64.deb        # or ..._arm64.deb
-sudo dnf install ./awanfs-0.1.0.x86_64.rpm       # or ...aarch64.rpm
+sudo apt install ./awanfs_0.1.1_amd64.deb        # or ..._arm64.deb
+sudo dnf install ./awanfs-0.1.1.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 ```
 
