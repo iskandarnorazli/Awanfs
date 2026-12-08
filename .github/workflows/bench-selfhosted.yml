@@ -37,8 +37,6 @@ on:
         # _rss_ceiling_source: AwanFS median peak RSS was 1210.5 MiB (1192.8..1217.2 MiB on get_10g) in run 44257320568 (3 rounds on LAPTOP-6RBIQUM5); ceiling set to 2500 MiB (~2.07x).
         description: "Fail if AwanFS median peak RSS exceeds this (MiB)"
         default: "2500"
-  schedule:
-    - cron: "17 18 * * 6" # Sunday 02:17 in Malaysia; skipped if the runner is offline
 
 permissions:
   contents: read

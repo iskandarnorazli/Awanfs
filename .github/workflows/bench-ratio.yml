@@ -6,8 +6,6 @@ name: Nightly MinIO ratio
 # It never gates a pull request; PRs that change the check itself run it once.
 
 on:
-  schedule:
-    - cron: "17 19 * * *" # 03:17 in Malaysia
   workflow_dispatch:
   pull_request:
     paths:
