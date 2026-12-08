@@ -754,6 +754,13 @@ def check_registry(
         if why:
             problems.append(why)
 
+    if registry_path is None and (root / "server" / "Cargo.toml").is_file():
+        server_reg = root / "server" / "features.toml"
+        if not server_reg.is_file():
+            problems.append("missing server/features.toml (must match features.toml for cargo package)")
+        elif server_reg.read_text(encoding="utf-8") != reg_path.read_text(encoding="utf-8"):
+            problems.append("server/features.toml differs from features.toml; copy features.toml to server/features.toml")
+
     return problems
 
 

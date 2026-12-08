@@ -7,6 +7,8 @@ name: Release
 on:
   pull_request:
     paths:
+      - "features.toml"
+      - "server/features.toml"
       - "server/Cargo.toml"
       - "server/build.rs"
       - ".github/workflows/release.yml"
@@ -157,8 +159,9 @@ jobs:
           path: out/*
 
   packages:
-    # .deb and .rpm for amd64 and arm64 (#655), from the gnu binaries the build jobs made and
-    # smoke-tested. nFPM config: packaging/nfpm.yaml; build: packaging/build.sh.
+    # .deb and .rpm for amd64 and arm64 (#655), from the static musl binaries the build jobs made
+    # and smoke-tested (avoids glibc version coupling across distros such as Debian 12 vs Ubuntu 24.04).
+    # nFPM config: packaging/nfpm.yaml; build: packaging/build.sh.
     name: Packages (.deb, .rpm)
     if: github.event_name != 'pull_request'
     needs: build
@@ -170,7 +173,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: awanfs-*-unknown-linux-gnu
+          pattern: awanfs-*-unknown-linux-musl
           path: bins
           merge-multiple: true
       - name: nfpm and rpm
@@ -182,16 +185,16 @@ jobs:
       - name: Build the packages
         run: |
           set -euo pipefail
-          chmod +x bins/awanfs-x86_64-unknown-linux-gnu bins/awanfs-aarch64-unknown-linux-gnu
-          version=$(bins/awanfs-x86_64-unknown-linux-gnu --version | sed -n 's/^awanfs \([0-9][0-9.]*\).*/\1/p')
+          chmod +x bins/awanfs-x86_64-unknown-linux-musl bins/awanfs-aarch64-unknown-linux-musl
+          version=$(bins/awanfs-x86_64-unknown-linux-musl --version | sed -n 's/^awanfs \([0-9][0-9.]*\).*/\1/p')
           echo "version from --version: $version"
-          sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-gnu amd64 dist
+          sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-musl amd64 dist
           # The arm64 binary does not run here; same commit, same version.
-          sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-gnu arm64 dist "$version"
+          sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-musl arm64 dist "$version"
           # Release 2 of the same version, with a shipped config that differs: for the upgrade
           # test only, never published.
-          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-gnu amd64 upgrade
-          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-gnu arm64 upgrade "$version"
+          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-x86_64-unknown-linux-musl amd64 upgrade
+          PKG_RELEASE=2 sh packaging/build.sh bins/awanfs-aarch64-unknown-linux-musl arm64 upgrade "$version"
           for f in dist/*.deb; do echo "== dpkg-deb -I $f"; dpkg-deb -I "$f"; done
           for f in dist/*.rpm; do echo "== rpm -qpi $f"; rpm -qpi "$f"; rpm -qpc "$f"; done
           (cd dist && sha256sum -c ./*.sha256)
@@ -285,6 +288,7 @@ jobs:
         run: python3 scripts/check_release_version.py "$GITHUB_REF_NAME" --notes release-notes.md
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: awanfs-*
           path: dist
           merge-multiple: true
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
