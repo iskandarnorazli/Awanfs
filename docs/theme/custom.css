@@ -72,10 +72,10 @@ html.navy, html.coal, html.ayu {
 }
 
 /* Top atmospheric glow on page */
-.page {
+.page-wrapper > .page {
   position: relative;
 }
-.page::before {
+.page-wrapper > .page::before {
   content: "";
   position: absolute;
   top: 0;
@@ -169,11 +169,17 @@ main pre {
   overflow-x: auto;
 }
 main pre > code {
+  display: block;
+  margin: 0 !important;
+  position: static !important;
   background: transparent !important;
   border-radius: var(--awan-radius-lg);
   padding: 16px 18px !important;
   font-size: 0.88em;
   line-height: 1.55;
+}
+main pre > code::before {
+  content: none !important;
 }
 main :not(pre) > code {
   background: var(--awan-inline-bg, var(--quote-bg));
