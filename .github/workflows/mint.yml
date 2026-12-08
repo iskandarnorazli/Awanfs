@@ -4,8 +4,6 @@ name: MinIO Mint
 # Fails only when a test in tests/mint/passing.txt stops passing; the report lists new passes to add.
 
 on:
-  schedule:
-    - cron: "17 21 * * *"
   workflow_dispatch:
   pull_request:
 

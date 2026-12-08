@@ -4,8 +4,6 @@ name: ceph s3-tests
 # tests/s3tests/passing.txt stops passing; the report lists new passes to add.
 
 on:
-  schedule:
-    - cron: "37 20 * * *"
   workflow_dispatch:
   # Every pull request, so the job always reports and can be a required check (owner,
   # 2026-11-17). Batch #216 changed handlers with no s3-tests run before merge, and the nightly

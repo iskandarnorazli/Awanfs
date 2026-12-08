@@ -1,7 +1,7 @@
 name: Fuzz
 
 # cargo-fuzz targets for the request parsers (#48): 60 s each on pull requests that touch a
-# parser, 10 minutes each nightly. A crash fails the job and its input is uploaded; add it to
+# parser, 10 minutes each weekly. A crash fails the job and its input is uploaded; add it to
 # server/fuzz/corpus/<target>/ with the fix. server/fuzz has no Cargo.lock: libfuzzer-sys is
 # resolved here.
 
@@ -46,7 +46,7 @@ on:
       - "server/fuzz/**"
       - ".github/workflows/fuzz.yml"
   schedule:
-    - cron: "47 19 * * *"
+    - cron: "47 19 * * 0"
   workflow_dispatch:
 
 permissions:

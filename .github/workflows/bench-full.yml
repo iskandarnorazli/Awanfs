@@ -9,8 +9,6 @@ name: Nightly full benchmark matrix
 # run's own file so a run that measures nothing reports nothing.
 
 on:
-  schedule:
-    - cron: "17 20 * * *" # 04:17 in Malaysia, an hour after the ratio check
   workflow_dispatch:
   pull_request:
     paths:

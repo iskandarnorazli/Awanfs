@@ -2,7 +2,7 @@ name: Nightly storage simulation
 
 on:
   schedule:
-    - cron: "23 20 * * *"
+    - cron: "23 20 * * 0"
   workflow_dispatch:
     inputs:
       seeds:
