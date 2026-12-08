@@ -66,7 +66,7 @@ SAMPLE_OPENAPI = {
                         "content": {"text/plain": {"schema": {"type": "string", "const": "ready\n"}}},
                     },
                     "503": {
-                        "description": "Not ready.",
+                        "description": "not ready: <reason>",
                         "content": {"text/plain": {"schema": {"type": "string"}}},
                     },
                 },
@@ -140,6 +140,33 @@ impl S3ErrorCode {
 """
 
 SAMPLE_S3_API_RS = """
+pub fn bad_request(code: &str, msg: &str, resource: &str) -> Response<ResponseBody> {
+    Response::builder().status(StatusCode::BAD_REQUEST).body(s3_error_xml(code, msg, resource, "r"))
+}
+
+pub fn slow_down_with_req_id(resource: &str, msg: &str, req_id: &str) -> Response<ResponseBody> {
+    let xml = s3_error_xml("SlowDown", msg, resource, req_id);
+    Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(xml)
+}
+
+pub fn entity_too_large(resource: &str) -> Response<ResponseBody> {
+    let xml = s3_error_xml("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size.", resource, "r");
+    Response::builder().status(StatusCode::BAD_REQUEST).body(xml)
+}
+
+pub fn request_timeout_response(resource: &str) -> Response<ResponseBody> {
+    let xml = s3_error_xml("RequestTimeout", "Your socket connection to the server was not read from or written to within the timeout period.", resource, "r");
+    Response::builder().status(StatusCode::REQUEST_TIMEOUT).body(xml)
+}
+
+pub fn handle_req(key: &str) {
+    let _ = bad_request("BadDigest", "The checksum you specified did not match what we received.", key);
+    let _ = bad_request("InvalidRequest", "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.", key);
+    let _ = slow_down_with_req_id(key, "Please reduce your request rate; in-flight body memory budget exhausted.", "req");
+    let _ = s3_error_xml("NotImplemented", "The requested sub-resource is not implemented.", key, "r");
+    let _ = Response::builder().status(StatusCode::NOT_IMPLEMENTED);
+}
+
 pub fn render_metrics() -> String {
     out.push_str("# HELP awanfs_objects_total Current live objects across all buckets.\\n# TYPE awanfs_objects_total gauge\\n");
     let gauges: &[(&str, &str, &str, u64)] = &[
@@ -225,6 +252,7 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             self.assertIn("/_awanfs/scrub", admin_md)
             self.assertIn("ScrubReport", admin_md)
             self.assertIn("Last pass number.", admin_md)
+            self.assertIn("not ready: &lt;reason&gt;", admin_md)
 
             metrics_md = rendered[Path("docs/reference/metrics.md")]
             for metric_name in (
@@ -245,6 +273,16 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             self.assertIn("404", errors_md)
             self.assertIn("The specified bucket does not exist.", errors_md)
             self.assertIn("SignatureDoesNotMatch", errors_md)
+            self.assertIn("## HTTP and handler XML error codes extracted from `server/src/`", errors_md)
+            for code, status in (
+                ("BadDigest", "400 Bad Request"),
+                ("EntityTooLarge", "400 Bad Request"),
+                ("InvalidRequest", "400 Bad Request"),
+                ("RequestTimeout", "408 Request Timeout"),
+                ("NotImplemented", "501 Not Implemented"),
+                ("SlowDown", "503 Service Unavailable"),
+            ):
+                self.assertIn(f"| `{code}` | `{status}` |", errors_md)
 
             for rel_path, content in rendered.items():
                 self.assertIn(EXPECTED_BANNER, content, f"{rel_path} missing banner")
@@ -255,7 +293,20 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             grd.write_all(root)
             self.assertEqual(grd.main(["--check", "--root", str(root)]), 0)
 
-            # Negative control: hand-edit one generated file -> --check must exit 1
+            # Negative control 1: removing a runtime error code from server/src/ removes it from generated output
+            s3_api_path = root / "server" / "src" / "s3_api.rs"
+            s3_api_orig = s3_api_path.read_text(encoding="utf-8")
+            s3_api_path.write_text(
+                s3_api_orig.replace('"RequestTimeout"', '"OtherRemovedCode"'),
+                encoding="utf-8",
+            )
+            mutated_errors_md = grd.render_error_codes(root)
+            self.assertNotIn("`RequestTimeout`", mutated_errors_md)
+            self.assertEqual(grd.main(["--check", "--root", str(root)]), 1)
+            s3_api_path.write_text(s3_api_orig, encoding="utf-8")
+            self.assertEqual(grd.main(["--check", "--root", str(root)]), 0)
+
+            # Negative control 2: hand-edit one generated file -> --check must exit 1
             err_file = root / "docs" / "reference" / "error-codes.md"
             err_file.write_text(err_file.read_text(encoding="utf-8") + "\nhand edit\n", encoding="utf-8")
             self.assertEqual(grd.main(["--check", "--root", str(root)]), 1)
@@ -274,7 +325,7 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             for env in st.get("env", []):
                 self.assertIn(env, settings_md)
             self.assertIn(st["default"], settings_md)
-            self.assertIn(st["what"], settings_md)
+            self.assertIn(grd.esc_prose(st["what"]), settings_md)
 
         # (b) Admin endpoints and schemas from docs/admin-openapi.yaml
         openapi = json.loads((REPO_ROOT / "docs/admin-openapi.yaml").read_text(encoding="utf-8"))
@@ -340,9 +391,37 @@ class GenerateReferenceDocsTest(unittest.TestCase):
         ):
             self.assertIn(code, errors_md)
 
+        # (e) Runtime handler XML error codes extracted from server/src/
+        self.assertIn("## HTTP and handler XML error codes extracted from `server/src/`", errors_md)
+        for code, status in (
+            ("BadDigest", "400 Bad Request"),
+            ("EntityTooLarge", "400 Bad Request"),
+            ("InvalidRequest", "400 Bad Request"),
+            ("RequestTimeout", "408 Request Timeout"),
+            ("NotImplemented", "501 Not Implemented"),
+            ("SlowDown", "503 Service Unavailable"),
+        ):
+            self.assertIn(f"| `{code}` | `{status}` |", errors_md)
+
         for rel_path, content in rendered.items():
             self.assertIn(EXPECTED_BANNER, content)
             rde.extract_doc_blocks(content, str(rel_path))
+            for line in content.splitlines():
+                no_code = __import__("re").sub(r"`[^`]*`", "", line).replace("<br>", "")
+                self.assertIsNone(
+                    __import__("re").search(r"<[A-Za-z_][^>]*>", no_code),
+                    f"raw HTML-like tag outside backticks in {rel_path}: {line}",
+                )
+
+        self.assertIn("not ready: &lt;reason&gt;", admin_md)
+        self.assertIn("&lt;version&gt; (&lt;commit&gt;, format &lt;n&gt;, &lt;target&gt;)", settings_md)
+
+    def test_esc_prose_escapes_only_outside_backticks(self):
+        self.assertEqual(grd.esc_prose("not ready: <reason>"), "not ready: &lt;reason&gt;")
+        self.assertEqual(
+            grd.esc_prose("see `<bucket>/<key>` for <object>"),
+            "see `<bucket>/<key>` for &lt;object&gt;",
+        )
 
 
 if __name__ == "__main__":

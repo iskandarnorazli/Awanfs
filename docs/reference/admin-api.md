@@ -30,7 +30,7 @@ Readiness: 200 when the server can take writes, else 503 with the reason.
 | Status | Content-Type | Headers | Description | Schema |
 |---|---|---|---|---|
 | `200` | `text/plain` | `x-awanfs-profile` | The text "ready". | string (`'ready\n'`) |
-| `503` | `text/plain` | `x-awanfs-profile` | "not ready: <reason>", for example while recovering or when no volume is open. | string (`/^not ready:/`) |
+| `503` | `text/plain` | `x-awanfs-profile` | "not ready: &lt;reason&gt;", for example while recovering or when no volume is open. | string (`/^not ready:/`) |
 
 ### GET /_awanfs/metrics
 

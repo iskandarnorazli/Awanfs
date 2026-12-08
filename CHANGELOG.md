@@ -17,6 +17,7 @@ A release's date is the day its tag is pushed.
 - Windows `awanfs update` now retries transient sharing violations (`os error 32`) during the `.old` binary swap (#764).
 
 ### Changed
+- Overhaul documentation into Diataxis Tutorial, How-to guides, generated Reference (`settings.md`, `admin-api.md`, `metrics.md`, and runtime handler/enum `error-codes.md`), and Explanation pages, bringing the 10-task docs-only reader trial from `4 done / 6 partial` to `10 done / 0 partial` (`measurements/2026-12-07-docs-task-trial-after.md`) (#669).
 - Replace the six 854x480 architecture walkthrough GIFs in `docs/architecture.md` with crisp 1920x1080 (30 fps, H.264 `yuv420p`, `+faststart`) looping HTML5 `<video>` MP4 animations rendered by `scripts/manim/arch_scenes.py` (#773).
 - Extend `benchmarks/multistore_bench.py`, `benchmarks/core_scaling.py`, and `.github/workflows/bench-multistore.yml` to support `MIXED` (80% GET / 20% PUT), `RANGE_GET` (4 KiB RFC 9110 `Range: bytes=0-4095` HTTP 206), `--merge-inputs` report merging, and parallel per-core CI matrix sweeps (#757).
 - Switch the architecture Manim walkthrough card grid (`main .awan-arch-grid` in `docs/theme/custom.css`) from two columns to a single full-width column (`1fr`) so all six architecture GIFs in `docs/architecture.md` render large and readable (#758).

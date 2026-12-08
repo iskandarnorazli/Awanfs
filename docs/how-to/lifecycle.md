@@ -69,6 +69,8 @@ For automated tests only, `--lifecycle-day-seconds <n>` shortens a lifecycle day
 
 ## 4. Apply, Read Back, and Remove Lifecycle Rules
 
+Set `<endpoint>` to `http://127.0.0.1:9000` (or your server URL) when creating the bucket and applying lifecycle rules.
+
 ### Linux (bash)
 
 ```bash run id=howto-lifecycle-linux needs=server os=linux

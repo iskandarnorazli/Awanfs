@@ -24,21 +24,83 @@ sudo chmod 0600 /etc/awanfs/awanfs.env
 
 ### 2. Install the systemd unit and start the service
 
-Copy [`deploy/systemd/awanfs.service`](../../deploy/systemd/awanfs.service) to `/etc/systemd/system/awanfs.service`. The repository unit file configures:
+Write `/etc/systemd/system/awanfs.service` (kept in [`deploy/systemd/awanfs.service`](../../deploy/systemd/awanfs.service)):
+
+```bash norun: requires root privileges and systemd host
+cat <<'EOF' | sudo tee /etc/systemd/system/awanfs.service >/dev/null
+# AwanFS S3 server as a systemd service (#49).
+# Install: copy awanfs to /usr/local/bin, this file to /etc/systemd/system/, and put the keys
+# in /etc/awanfs/awanfs.env (mode 0600):
+#   AWANFS_ACCESS_KEY=...
+#   AWANFS_SECRET_KEY=...
+#   # AWANFS_LISTEN=0.0.0.0     (default 127.0.0.1)
+#   # AWANFS_DURABILITY=group   (group, fast or strict)
+# then: systemctl daemon-reload && systemctl enable --now awanfs
+
+[Unit]
+Description=AwanFS S3-compatible object store
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/awanfs/awanfs.env
+ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs
+# SIGTERM starts the graceful shutdown: no new connections, requests in flight finish (up to
+# 30 s), every volume is synced, exit 0.
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=2
+
+DynamicUser=yes
+StateDirectory=awanfs
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+The unit file configures:
 
 - `DynamicUser=yes` and `StateDirectory=awanfs` (`/var/lib/awanfs`, mode `0700`)
-- `EnvironmentFile=/etc/awanfs/awanfs.env`
+- `EnvironmentFile=/etc/awanfs/awanfs.env` (read by systemd as `root` before dropping privileges)
 - `ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs`
 - `KillSignal=SIGTERM` and `TimeoutStopSec=45` (so in-flight requests drain for up to 30 s and volumes sync cleanly before exit)
 - `LimitNOFILE=65536` and systemd filesystem/syscall sandboxing
 
-Enable, start, and inspect the service:
+Note on `DynamicUser=yes` and `0600` external files: `DynamicUser=yes` assigns an ephemeral non-root UID on each start, so `awanfs` cannot open `root`-owned `0600` files passed to `--config`, `--key`, `--sse-master-key-file`, or `--sse-kms-keys-file`. When `ExecStart` points at `0600` secret files, either switch from `DynamicUser=yes` to a dedicated system `awanfs` user (`User=awanfs`, `Group=awanfs`, and `sudo chown awanfs:awanfs /etc/awanfs/*.key /etc/awanfs/awanfs.toml`), or keep `DynamicUser=yes` and pass them with systemd `LoadCredential=` under `%CREDENTIALS_DIRECTORY%`.
+
+Enable, start, stop, restart, and inspect the service:
 
 ```bash norun: requires root privileges and systemd host
-sudo cp deploy/systemd/awanfs.service /etc/systemd/system/awanfs.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now awanfs
 sudo systemctl status awanfs
+sudo systemctl restart awanfs
+sudo systemctl stop awanfs
 sudo journalctl -u awanfs -f
 ```
 
@@ -48,23 +110,23 @@ On Windows, `awanfs.exe service` registers and controls a native Windows Service
 
 ### 1. Prepare configuration or environment variables
 
-Generate a starter configuration file (optional if you pass `AWANFS_ACCESS_KEY` / `AWANFS_SECRET_KEY` environment variables instead):
+Generate a BOM-less UTF-8 starter configuration file (optional if you pass `AWANFS_ACCESS_KEY` / `AWANFS_SECRET_KEY` environment variables instead):
 
 ```powershell norun: requires Administrator PowerShell to write under C:\ProgramData\awanfs
 New-Item -ItemType Directory -Force -Path C:\ProgramData\awanfs\data | Out-Null
-.\awanfs.exe init-config --profile production | Set-Content -Encoding utf8 C:\ProgramData\awanfs\awanfs.toml
+[System.IO.File]::WriteAllLines("C:\ProgramData\awanfs\awanfs.toml", (.\awanfs.exe init-config --profile production), (New-Object System.Text.UTF8Encoding $false))
 ```
 
 ### 2. Register, start, and manage the service
 
-`service install` forwards every server flag (`--port`, `--listen`, `--data-dir`, `--config`, `--cert`, `--key`, `--client-ca`, `--durability`, `--sse-master-key-file`, `--allow-anonymous`, and any other `awanfs` options), resolving relative paths to absolute paths:
+`service install` forwards every server flag (`--port`, `--listen`, `--data-dir`, `--config`, `--cert`, `--key`, `--client-ca`, `--durability`, `--sse-master-key-file`, `--allow-anonymous`, and any other `awanfs` options), resolving relative paths to absolute paths. Add `--profile production` once `--cert` and `--key` TLS files are configured (production mode refuses to start without TLS):
 
 ```powershell norun: requires elevated Administrator privileges and Windows SCM registration (verified in windows-service.yml)
-awanfs.exe service install --port 9000 --data-dir C:\ProgramData\awanfs\data --config C:\ProgramData\awanfs\awanfs.toml
-awanfs.exe service start
-awanfs.exe service status
-awanfs.exe service stop
-awanfs.exe service uninstall
+.\awanfs.exe service install --port 9000 --data-dir C:\ProgramData\awanfs\data --config C:\ProgramData\awanfs\awanfs.toml
+.\awanfs.exe service start
+.\awanfs.exe service status
+.\awanfs.exe service stop
+.\awanfs.exe service uninstall
 ```
 
 What `service install` sets up automatically:

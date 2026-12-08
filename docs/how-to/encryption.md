@@ -8,29 +8,32 @@ For customer-provided encryption keys (SSE-C), pass `x-amz-server-side-encryptio
 
 ### SSE-S3 master key file (`--sse-master-key-file`)
 
-`--sse-master-key-file` (`AWANFS_SSE_MASTER_KEY_FILE`) accepts one 64-character hex or 44-character base64 256-bit key per non-empty line (lines starting with `#` are comments; a file of exactly 32 raw bytes is also accepted as a single legacy key). Duplicate keys in the file are refused at startup.
+`--sse-master-key-file` (`AWANFS_SSE_MASTER_KEY_FILE`) accepts three 256-bit key formats: `64` hex characters per line, `44`-character base64 (for 256 bits) per line (with `#` comments and blank lines allowed), or `32` raw bytes as a single legacy key file. Duplicate keys in the file are refused at startup.
 
-On Linux or macOS, generate a key file and lock its permissions to owner-only (`0600`):
+On Linux or macOS, create `/etc/awanfs`, generate a key file, and lock its permissions to owner-only (`0600`):
 
 ```bash norun: generates local SSE-S3 master key file on Unix
-python3 -c 'import secrets; print(secrets.token_hex(32))' > /etc/awanfs/master.key
-chmod 600 /etc/awanfs/master.key
+sudo mkdir -p /etc/awanfs
+python3 -c 'import secrets; print(secrets.token_hex(32))' | sudo tee /etc/awanfs/master.key >/dev/null
+sudo chmod 600 /etc/awanfs/master.key
 ```
 
 You can also generate the 64-character hex string with `head -c 32 /dev/urandom | xxd -p -c 64`. On Unix, `awanfs` refuses to start if `--sse-master-key-file` or `--sse-kms-keys-file` is readable or writable by group or others.
 
-On Windows (PowerShell), generate a 256-bit hex key using the OS cryptographic RNG and restrict NTFS permissions to the current administrator and the Windows service account (`NT SERVICE\awanfs`):
+On Windows (PowerShell 5.1 and PowerShell 7+), generate a 256-bit hex key using the OS cryptographic RNG and restrict NTFS permissions to the current administrator and the Windows service account (`NT SERVICE\awanfs`):
 
 ```powershell norun: requires Administrator PowerShell to write under C:\ProgramData\awanfs
 New-Item -ItemType Directory -Force -Path C:\ProgramData\awanfs | Out-Null
-$bytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
-[System.Convert]::ToHexString($bytes).ToLowerInvariant() | Set-Content -Encoding ascii -Path C:\ProgramData\awanfs\master.key
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+$rng.GetBytes($bytes)
+[System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant() | Set-Content -Encoding ascii -Path C:\ProgramData\awanfs\master.key
 icacls C:\ProgramData\awanfs\master.key /inheritance:r /grant:r "$($env:USERNAME):(R)" "NT SERVICE\awanfs:(R)"
 ```
 
 ### SSE-KMS keys file (`--sse-kms-keys-file`)
 
-`--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`) reads a TOML `[keys]` table mapping key IDs to 256-bit keys (64 hex characters or 44-character base64):
+`--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`) reads a TOML `[keys]` table mapping key IDs to 256-bit keys (`64` hex characters or `44`-character base64 for 256 bits):
 
 ```toml norun: SSE-KMS local key store example
 [keys]
@@ -42,13 +45,21 @@ Lock permissions on Linux/macOS with `chmod 600 /etc/awanfs/kms-keys.toml` (or `
 
 ## 2. Start `awanfs` with Key Files
 
-Pass either or both key flags at startup:
+Pass either or both key flags at startup.
+
+On Linux or macOS:
 
 ```bash norun: blocking foreground server with SSE-S3 and SSE-KMS enabled
 AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret \
   awanfs --data-dir /var/lib/awanfs \
   --sse-master-key-file /etc/awanfs/master.key \
   --sse-kms-keys-file /etc/awanfs/kms-keys.toml
+```
+
+On Windows (PowerShell):
+
+```powershell norun: blocking foreground server with SSE-S3 and SSE-KMS enabled on Windows
+$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\awanfs.exe --data-dir C:\ProgramData\awanfs\data --sse-master-key-file C:\ProgramData\awanfs\master.key --sse-kms-keys-file C:\ProgramData\awanfs\kms-keys.toml
 ```
 
 Without `--sse-master-key-file`, requests requiring SSE-S3 (`AES256`) return `501 NotImplemented`. Without `--sse-kms-keys-file`, requests requiring SSE-KMS (`aws:kms`) return `501 NotImplemented`.
@@ -63,9 +74,12 @@ aws --endpoint-url http://127.0.0.1:9000 s3api put-bucket-encryption --bucket ap
   '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
 ```
 
-For `aws:kms` bucket default encryption or per-object writes, specify `SSEAlgorithm: "aws:kms"` and a `KMSMasterKeyID` matching `[keys]` in `--sse-kms-keys-file`:
+For `aws:kms` bucket default encryption or per-object writes, specify `SSEAlgorithm: "aws:kms"` and a `KMSMasterKeyID` matching `[keys]` in `--sse-kms-keys-file` (creating sample input files first):
 
 ```bash norun: example per-object SSE-S3 and SSE-KMS uploads
+printf 'sample-sse-s3' > item1.bin
+printf 'sample-sse-kms' > item2.bin
+
 aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket app-data --key item1.bin --body item1.bin \
   --server-side-encryption AES256
 
@@ -100,9 +114,12 @@ Each SSE-S3 object stores a random per-object DEK wrapped under the primary mast
 
 ## 5. Verify SSE-S3 End to End
 
+Replace `<endpoint>` with `http://127.0.0.1:9000` (or your SSE-enabled server URL; the doc runner substitutes the local SSE test server URL automatically).
+
 ### Linux (bash)
 
 ```bash run id=howto-sse-linux needs=sse os=linux
+printf 'hello awanfs\n' > hello.txt
 export AWS_ACCESS_KEY_ID=s3admin
 export AWS_SECRET_ACCESS_KEY=s3secret
 export AWS_DEFAULT_REGION=us-east-1
@@ -129,6 +146,7 @@ aws --endpoint-url <endpoint> s3 rb s3://sse-guide-bkt
 ### Windows (PowerShell)
 
 ```powershell run id=howto-sse-windows needs=sse os=windows
+"hello awanfs" | Set-Content -NoNewline hello.txt
 $env:AWS_ACCESS_KEY_ID = "s3admin"
 $env:AWS_SECRET_ACCESS_KEY = "s3secret"
 $env:AWS_DEFAULT_REGION = "us-east-1"

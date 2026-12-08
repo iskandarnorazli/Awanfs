@@ -14,16 +14,28 @@ openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -node
 chmod 600 key.pem
 ```
 
-For production, obtain a certificate chain (`fullchain.pem`) and private key (`privkey.pem`) from your internal CA or ACME client, and keep key permissions restricted to the service owner (`chmod 600` on Linux/macOS, or owner-only read ACLs on Windows).
+For production, obtain a certificate chain (`fullchain.pem`) and private key (`privkey.pem`) from your internal CA or ACME client, and keep key permissions restricted to the service owner (`chmod 600` on Linux/macOS, or owner-only read ACLs on Windows):
+
+```powershell norun: restricts TLS private key NTFS ACLs on Windows
+icacls key.pem /inheritance:r /grant:r "$($env:USERNAME):(R)"
+```
 
 ## 2. Start `awanfs` with HTTPS
 
-Pass `--cert` (`AWANFS_TLS_CERT`) and `--key` (`AWANFS_TLS_KEY`) to serve HTTPS on `--port` (default `9000`):
+Pass `--cert` (`AWANFS_TLS_CERT`) and `--key` (`AWANFS_TLS_KEY`) to serve HTTPS on `--port` (default `9000`).
+
+On Linux or macOS:
 
 ```bash norun: blocking foreground server command
 AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret \
   awanfs --listen 0.0.0.0 --port 9000 --data-dir /var/lib/awanfs \
   --cert /etc/awanfs/cert.pem --key /etc/awanfs/key.pem
+```
+
+On Windows (PowerShell):
+
+```powershell norun: blocking foreground server command on Windows
+$env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\awanfs.exe --listen 0.0.0.0 --port 9000 --data-dir C:\ProgramData\awanfs\data --cert C:\ProgramData\awanfs\cert.pem --key C:\ProgramData\awanfs\key.pem
 ```
 
 Once `--cert` and `--key` are set, `--port` accepts TLS connections only and rejects plain HTTP. To keep a plain HTTP listener open on another port while migrating clients, pass `--http-port <port>`:
@@ -84,11 +96,12 @@ If a renewed file is malformed or unreadable at reload time, `awanfs` logs the e
 
 ## 5. Verify TLS End to End
 
-With `awanfs` running with `--cert ../cert.pem --key ../key.pem`, verify readiness and round-trip an object over HTTPS:
+Replace `<endpoint>` with `https://127.0.0.1:9000` (or your server URL; the CI doc runner substitutes the local TLS server URL and generates `../cert.pem` in the parent of the block's working directory, whereas local runs pass the path where you created `cert.pem`, such as `./cert.pem` or `/etc/awanfs/cert.pem`). Verify readiness and round-trip an object over HTTPS:
 
 ### Linux (bash)
 
 ```bash run id=howto-tls-linux needs=tls os=linux
+printf 'hello awanfs\n' > hello.txt
 export AWS_ACCESS_KEY_ID=s3admin
 export AWS_SECRET_ACCESS_KEY=s3secret
 export AWS_DEFAULT_REGION=us-east-1
@@ -106,6 +119,7 @@ aws --endpoint-url <endpoint> s3 rb s3://tls-guide-bkt
 ### Windows (PowerShell)
 
 ```powershell run id=howto-tls-windows needs=tls os=windows
+"hello awanfs" | Set-Content -NoNewline hello.txt
 $env:AWS_ACCESS_KEY_ID = "s3admin"
 $env:AWS_SECRET_ACCESS_KEY = "s3secret"
 $env:AWS_DEFAULT_REGION = "us-east-1"

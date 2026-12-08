@@ -51,9 +51,65 @@ STATUS_CODE_MAP: Dict[str, Tuple[int, str]] = {
     "SERVICE_UNAVAILABLE": (503, "Service Unavailable"),
 }
 
+NUMERIC_STATUS_MAP: Dict[int, str] = {
+    num: f"{num} {reason}" for num, reason in STATUS_CODE_MAP.values()
+}
+
+
+def _strip_cfg_test_items(text: str) -> str:
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    for m in re.finditer(r"#\[cfg\(test\)\]", text):
+        if m.start() < pos:
+            continue
+        out.append(text[pos : m.start()])
+        cur = m.end()
+        in_str = False
+        esc = False
+        depth = 0
+        saw_brace = False
+        while cur < n:
+            ch = text[cur]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+                saw_brace = True
+            elif ch == "}":
+                depth -= 1
+                if saw_brace and depth == 0:
+                    cur += 1
+                    break
+            elif ch == ";" and not saw_brace:
+                cur += 1
+                break
+            cur += 1
+        pos = cur
+    out.append(text[pos:])
+    return "".join(out)
+
 
 def esc(text: str) -> str:
     return str(text).replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
+
+
+def esc_prose(text: str) -> str:
+    cleaned = esc(text)
+    if "`" not in cleaned:
+        return cleaned.replace("<", "&lt;").replace(">", "&gt;")
+    parts = re.split(r"(`[^`]*`)", cleaned)
+    return "".join(
+        part if i % 2 == 1 else part.replace("<", "&lt;").replace(">", "&gt;")
+        for i, part in enumerate(parts)
+    )
 
 
 def _code_list(items: Sequence[str]) -> str:
@@ -236,14 +292,14 @@ def render_settings(root: Path = ROOT) -> str:
             feat_cell = f"[{esc(feat_id)}](../s3-compatibility.md)"
         else:
             feat_cell = esc(feat_id)
-        what = esc(st["what"])
+        what = esc_prose(st["what"])
         notes: List[str] = []
         if st.get("derives"):
-            notes.append("Derives: " + "; ".join(esc(d) for d in st["derives"]))
+            notes.append("Derives: " + "; ".join(esc_prose(d) for d in st["derives"]))
         if st.get("internal"):
-            notes.append("Internal: " + esc(st["internal"]))
+            notes.append("Internal: " + esc_prose(st["internal"]))
         if st.get("untested"):
-            notes.append("Untested: " + esc(st["untested"]))
+            notes.append("Untested: " + esc_prose(st["untested"]))
         notes_cell = "<br>".join(notes) if notes else "-"
         lines.append(
             f"| `{sid}` | {flags} | {env} | {default} | {feat_cell} | {what} | {notes_cell} |"
@@ -282,11 +338,11 @@ def render_admin_api(root: Path = ROOT) -> str:
         "",
         f"{BANNER} Source: [docs/admin-openapi.yaml](../admin-openapi.yaml).",
         "",
-        f"**{esc(info.get('title', 'AwanFS admin endpoints'))}** (OpenAPI {esc(spec.get('openapi', ''))}, version `{esc(info.get('version', ''))}`).",
+        f"**{esc_prose(info.get('title', 'AwanFS admin endpoints'))}** (OpenAPI {esc(spec.get('openapi', ''))}, version `{esc(info.get('version', ''))}`).",
         "",
     ]
     if info.get("description"):
-        lines += [esc(info["description"]), ""]
+        lines += [esc_prose(info["description"]), ""]
 
     lines += [
         "## Endpoints",
@@ -298,7 +354,7 @@ def render_admin_api(root: Path = ROOT) -> str:
         for method, op in methods.items():
             sec = "none" if op.get("security") == [] else "required"
             lines.append(
-                f"| `{method.upper()}` | `{esc(path)}` | {esc(op.get('summary', ''))} | {sec} |"
+                f"| `{method.upper()}` | `{esc(path)}` | {esc_prose(op.get('summary', ''))} | {sec} |"
             )
     lines.append("")
 
@@ -307,7 +363,7 @@ def render_admin_api(root: Path = ROOT) -> str:
             lines += [
                 f"### {method.upper()} {path}",
                 "",
-                esc(op.get("summary", "")),
+                esc_prose(op.get("summary", "")),
                 "",
                 "| Status | Content-Type | Headers | Description | Schema |",
                 "|---|---|---|---|---|",
@@ -319,11 +375,11 @@ def render_admin_api(root: Path = ROOT) -> str:
                     for ctype, cinfo in content.items():
                         schema_txt = _format_schema_type(cinfo.get("schema", {}))
                         lines.append(
-                            f"| `{esc(status)}` | `{esc(ctype)}` | {headers} | {esc(resp.get('description', ''))} | {schema_txt} |"
+                            f"| `{esc(status)}` | `{esc(ctype)}` | {headers} | {esc_prose(resp.get('description', ''))} | {schema_txt} |"
                         )
                 else:
                     lines.append(
-                        f"| `{esc(status)}` | - | {headers} | {esc(resp.get('description', ''))} | - |"
+                        f"| `{esc(status)}` | - | {headers} | {esc_prose(resp.get('description', ''))} | - |"
                     )
             lines.append("")
 
@@ -339,7 +395,7 @@ def render_admin_api(root: Path = ROOT) -> str:
             ]
             for prop_name, prop_def in sdef.get("properties", {}).items():
                 req = "yes" if prop_name in required else "no"
-                desc = esc(prop_def.get("description", "")) or "-"
+                desc = esc_prose(prop_def.get("description", "")) or "-"
                 lines.append(
                     f"| `{esc(prop_name)}` | {_format_schema_type(prop_def)} | {req} | {desc} |"
                 )
@@ -411,7 +467,7 @@ def render_metrics(root: Path = ROOT) -> str:
     ]
     for m in metrics:
         lines.append(
-            f"| `{esc(m['name'])}` | `{esc(m['type'])}` | {m['labels']} | {esc(m['help'])} | `{esc(m['source'])}` |"
+            f"| `{esc(m['name'])}` | `{esc(m['type'])}` | {m['labels']} | {esc_prose(m['help'])} | `{esc(m['source'])}` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -480,12 +536,120 @@ def parse_error_codes(error_rs_path: Path) -> List[dict]:
     return rows
 
 
+def parse_runtime_error_codes(
+    src_dir: Path,
+    enum_codes: Optional[Sequence[str]] = None,
+) -> List[dict]:
+    if enum_codes is None:
+        err_rs = src_dir / "error.rs"
+        enum_set = {c["code"] for c in parse_error_codes(err_rs)} if err_rs.is_file() else set()
+    else:
+        enum_set = set(enum_codes)
+
+    found: Dict[str, dict] = {}
+
+    def record(code: str, status_num: Optional[int], desc: str, rel: str) -> None:
+        if code in enum_set:
+            return
+        entry = found.setdefault(code, {"statuses": set(), "descs": [], "sources": set()})
+        if status_num is not None:
+            entry["statuses"].add(status_num)
+        clean_desc = _unquote_rust_str(f'"{desc}"') if desc else ""
+        if clean_desc and clean_desc != code and clean_desc not in entry["descs"]:
+            entry["descs"].append(clean_desc)
+        entry["sources"].add(rel)
+
+    for rs_path in sorted(src_dir.rglob("*.rs")):
+        if rs_path.name == "fsm.rs":
+            continue
+        raw = rs_path.read_text(encoding="utf-8")
+        prod = _strip_rust_comments(_strip_cfg_test_items(raw))
+        rel = f"server/src/{rs_path.relative_to(src_dir).as_posix()}"
+
+        for m in re.finditer(r'\bbad_request\(\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', prod):
+            record(m.group(1), 400, m.group(2), rel)
+
+        for m in re.finditer(
+            r'\bxml_error\(\s*StatusCode::([A-Z0-9_]+)\s*,\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"',
+            prod,
+        ):
+            st_pair = STATUS_CODE_MAP.get(m.group(1))
+            record(m.group(2), st_pair[0] if st_pair else None, m.group(3), rel)
+
+        for m in re.finditer(
+            r'\brefuse(?:_because)?\(\s*"([A-Za-z0-9_.]+)"\s*,\s*(\d{3})(?:\s*,\s*"((?:[^"\\]|\\.)*)")?',
+            prod,
+        ):
+            record(m.group(1), int(m.group(2)), m.group(3) or "", rel)
+
+        for m in re.finditer(r'\{[^\{\}]{0,220}\bcode:\s*"([A-Za-z0-9_.]+)"[^\{\}]{0,220}\}', prod, re.DOTALL):
+            blk = m.group(0)
+            st_m = re.search(r'\bstatus:\s*(\d{3})\b', blk)
+            if not st_m:
+                continue
+            why_m = re.search(r'\bwhy:\s*"((?:[^"\\]|\\.)*)"', blk)
+            record(m.group(1), int(st_m.group(1)), why_m.group(1) if why_m else "", rel)
+
+        for m in re.finditer(
+            r'SseHeaderError::with_status\(\s*(\d{3})\s*,\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"',
+            prod,
+        ):
+            record(m.group(2), int(m.group(1)), m.group(3), rel)
+
+        for m in re.finditer(
+            r'SseHeaderError::bad\(\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"',
+            prod,
+        ):
+            record(m.group(1), 400, m.group(2), rel)
+
+        for m in re.finditer(r'ClassifyRefusal::NotImplemented\(\s*"((?:[^"\\]|\\.)*)"', prod):
+            record("NotImplemented", 501, m.group(1), rel)
+
+        for m in re.finditer(
+            r'\bslow_down_(?:response|with_req_id)\([^,]+,\s*"((?:[^"\\]|\\.)*)"',
+            prod,
+        ):
+            record("SlowDown", 503, m.group(1), rel)
+
+        for m in re.finditer(
+            r'\bs3_error_xml\(\s*"([A-Za-z0-9_.]+)"\s*,\s*(?:"((?:[^"\\]|\\.)*)"|[^,]+)',
+            prod,
+        ):
+            code = m.group(1)
+            desc = m.group(2) or ""
+            window = prod[m.end() : m.end() + 400]
+            st_m = re.search(r'\.status\(\s*StatusCode::([A-Z0-9_]+)\s*\)', window)
+            st_pair = STATUS_CODE_MAP.get(st_m.group(1)) if st_m else None
+            record(code, st_pair[0] if st_pair else None, desc, rel)
+
+    rows: List[dict] = []
+    for code in sorted(found):
+        info = found[code]
+        status_cells = [
+            f"`{NUMERIC_STATUS_MAP.get(num, str(num))}`"
+            for num in sorted(info["statuses"])
+        ]
+        rows.append(
+            {
+                "code": code,
+                "status": ", ".join(status_cells) if status_cells else "-",
+                "description": info["descs"][0] if info["descs"] else "-",
+                "sources": sorted(info["sources"]),
+            }
+        )
+    return rows
+
+
 def render_error_codes(root: Path = ROOT) -> str:
     codes = parse_error_codes(root / "server" / "src" / "error.rs")
+    runtime_codes = parse_runtime_error_codes(
+        root / "server" / "src",
+        enum_codes=[c["code"] for c in codes],
+    )
     lines = [
         "# S3 error codes",
         "",
-        f"{BANNER} Source: `server/src/error.rs`.",
+        f"{BANNER} Sources: `server/src/error.rs`, `server/src/`.",
         "",
         f"{len(codes)} XML error codes defined by `S3ErrorCode`.",
         "",
@@ -494,7 +658,21 @@ def render_error_codes(root: Path = ROOT) -> str:
     ]
     for c in codes:
         lines.append(
-            f"| `{esc(c['code'])}` | {_format_status(c['status'])} | {esc(c['description'])} |"
+            f"| `{esc(c['code'])}` | {_format_status(c['status'])} | {esc_prose(c['description'])} |"
+        )
+    lines += [
+        "",
+        "## HTTP and handler XML error codes extracted from `server/src/`",
+        "",
+        f"{len(runtime_codes)} additional XML error codes returned directly by request handlers and parsers.",
+        "",
+        "| Error code | HTTP status | Description | Source |",
+        "|---|---|---|---|",
+    ]
+    for rc in runtime_codes:
+        srcs = ", ".join(f"`{esc(s)}`" for s in rc["sources"])
+        lines.append(
+            f"| `{esc(rc['code'])}` | {rc['status']} | {esc_prose(rc['description'])} | {srcs} |"
         )
     lines.append("")
     return "\n".join(lines)
