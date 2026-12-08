@@ -4,7 +4,7 @@ This tutorial takes you from an empty directory to a running, TLS-secured AwanFS
 
 ## Step 1: Obtain `awanfs`
 
-You can build `awanfs` from source today, run it inside a container, or install a tagged release binary once releases are published.
+You can build `awanfs` from source today, run it inside a container, or install a tagged release binary from GitHub Releases.
 
 ### Build from source (works on this checkout)
 
@@ -25,13 +25,13 @@ docker build -t awanfs .
 docker run --rm -p 9000:9000 -v awanfs-data:/data -e AWANFS_ACCESS_KEY=s3admin -e AWANFS_SECRET_KEY=s3secret awanfs
 ```
 
-Tagged GitHub releases are not published yet; once a `v*` release is tagged, the standalone installer scripts fetch the matching archive and verify its `.sha256` checksum:
+Or install a tagged release directly with the standalone installer scripts, which fetch the matching archive and verify its `.sha256` checksum:
 
-```bash norun: no GitHub release published yet
+```bash norun: downloads and installs release binary from GitHub
 curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.sh | sh
 ```
 
-```powershell norun: no GitHub release published yet
+```powershell norun: downloads and installs release binary from GitHub
 irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex
 ```
 

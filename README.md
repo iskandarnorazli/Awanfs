@@ -87,17 +87,17 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12) for numbered des
 
 Install the release binary for your machine, checked against its `.sha256` (#668):
 
-```bash norun: no GitHub release published yet
+```bash norun: downloads and installs release binary from GitHub
 curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.sh | sh
 ```
 
-```powershell norun: no GitHub release published yet
+```powershell norun: downloads and installs release binary from GitHub
 irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex
 ```
 
-`install.sh` takes `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (Linux, glibc instead of the static musl build), `--force` and `--systemd` (Linux, as root: the unit, the `awanfs` user and `/etc/awanfs/awanfs.env` with new keys); `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR` and `AWANFS_INSTALL_FORCE=1`. Standalone binaries can later check and install newer releases with `awanfs update [--check] [--version vX.Y.Z] [--force]` ([`docs/operations.md`](docs/operations.md#self-update)). No release is published yet: until the first one, install from crates.io (`cargo install awanfs`, once published) or build from source:
+`install.sh` takes `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (Linux, glibc instead of the static musl build), `--force` and `--systemd` (Linux, as root: the unit, the `awanfs` user and `/etc/awanfs/awanfs.env` with new keys); `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR` and `AWANFS_INSTALL_FORCE=1`. Standalone binaries can later check and install newer releases with `awanfs update [--check] [--version vX.Y.Z] [--force]` ([`docs/operations.md`](docs/operations.md#self-update)). Or install from crates.io or build from source:
 
-```bash norun: awanfs crate not published on crates.io yet
+```bash norun: installs from crates.io or builds release binary (covered in quickstart.md)
 cargo install awanfs
 # or build from this checkout:
 cargo build --locked --release --manifest-path server/Cargo.toml

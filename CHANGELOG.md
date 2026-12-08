@@ -12,6 +12,15 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Fixed
+- Bundle `server/features.toml` inside the published crate and package `.deb`/`.rpm` installers from the static `musl` Linux binaries (fixing `debian:12` `arm64` glibc compatibility), while restricting GitHub Release downloads to `awanfs-*` artifacts (#788).
+- Update `Dockerfile` to copy `server/features.toml` into `/src/server/`, trigger Docker CI on server manifest/registry changes, and fall back to `:latest` in the upgrade check if `origin/main`'s Dockerfile fails to build (#792).
+
+### Security
+- Update `serde_json` (`1.0.154` -> `1.0.157`, resolving `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`) across all tracked lockfiles (`server/Cargo.lock`, `tests/clients/rust-sdk/Cargo.lock`, `tests/ecosystem/object-store/Cargo.lock`) and update yanked `pin-project-lite` (`0.2.17` -> `0.2.19`) in `server/Cargo.lock` (#790).
+
 ## [0.1.0] - 2026-12-08
 
 The first numbered release. Stored format version 3 (`FORMAT.md`); there is no older

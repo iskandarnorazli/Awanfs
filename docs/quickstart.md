@@ -10,7 +10,7 @@ Build the release binary from the repository root:
 cargo build --locked --release --manifest-path server/Cargo.toml
 ```
 
-Release binaries are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) for each `v*` tag, one per target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and `aarch64-apple-darwin`), each with a `.sha256` file. No release has been published yet. In git, `dist/` tracks only [`dist/SHA256SUMS.txt`](../dist/SHA256SUMS.txt); on Windows, [`scripts/build_release_matrix.py`](../scripts/build_release_matrix.py) compiles the Windows release binary and `cargo check`s the three Linux targets into `dist/`:
+Release binaries are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) for each `v*` tag, one per target (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and `aarch64-apple-darwin`), each with a `.sha256` file. Published releases are available on [GitHub Releases](https://github.com/iskandarnorazli/Awanfs/releases). In git, `dist/` tracks only [`dist/SHA256SUMS.txt`](../dist/SHA256SUMS.txt); on Windows, [`scripts/build_release_matrix.py`](../scripts/build_release_matrix.py) compiles the Windows release binary and `cargo check`s the three Linux targets into `dist/`:
 
 ```bash norun: cross-target release builder requires Linux cross targets and writes dist/
 python scripts/build_release_matrix.py
