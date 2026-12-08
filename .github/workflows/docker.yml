@@ -12,6 +12,9 @@ on:
       - ".dockerignore"
       - "deploy/**"
       - ".github/workflows/docker.yml"
+      - "server/Cargo.toml"
+      - "server/features.toml"
+      - "server/src/startup.rs"
   push:
     tags: [ "v*" ]
   workflow_dispatch:
