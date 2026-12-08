@@ -1,0 +1,2731 @@
+# AwanFS feature registry (#277): every feature mapped to all tests that prove it.
+# `done` means every ceph test the feature owns is in tests/s3tests/passing.txt, or is listed under
+# [feature.waits_on] with the unfinished feature it needs; scripts/features.py check enforces it.
+# Seeded from tests/s3tests/conformance_map.py, .claude/skills/verify-awanfs/features/README.md,
+# server/tests/, and server/fuzz/. Read by scripts/features.py and tests/s3tests/conformance_map.py.
+
+[[feature]]
+id = "sigv2"
+name = "SigV2 request signing (AWS Signature Version 2)"
+status = "out-of-scope"
+issue = "out of scope"
+area = "sigv2"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/pull/232"
+ceph = [
+  "mark:auth_aws2",
+  "re:_aws2$",
+  "test_s3::test_cors_presigned_get_object_v2",
+  "test_s3::test_cors_presigned_get_object_tenant_v2",
+  "test_s3::test_cors_presigned_put_object_v2",
+  "test_s3::test_cors_presigned_put_object_tenant_v2",
+]
+mint = [
+  "minio-go: testComposeMultipleSources::ComposeObject(destination, sourceList)",
+  "minio-go: testComposeObjectErrorCasesWrapper::ComposeObject(destination, sourceList)",
+  "minio-go: testCopyObjectV2::CopyObject(destination, source)",
+  "minio-go: testFGetObjectContextV2::FGetObject(ctx, bucketName, objectName,fileName)",
+  "minio-go: testFPutObjectContextV2::FPutObjectContext(ctx, bucketName, objectName, fileName, opts)",
+  "minio-go: testFPutObjectV2::FPutObject(bucketName, objectName, fileName, opts)",
+  "minio-go: testFunctionalV2::MakeBucket(bucketName, location)",
+  "minio-go: testGetObjectClosedTwiceV2::MakeBucket(bucketName, region)",
+  "minio-go: testGetObjectContextV2::GetObject(ctx, bucketName, objectName)",
+  "minio-go: testGetObjectReadAtFunctionalV2::GetObject(bucketName, objectName)",
+  "minio-go: testGetObjectReadSeekFunctionalV2::GetObject(bucketName, objectName)",
+  "minio-go: testMakeBucketErrorV2::MakeBucket(bucketName, region)",
+  "minio-go: testMakeBucketRegionsV2::MakeBucket(bucketName, region)",
+  "minio-go: testPutObject0ByteV2::PutObject(bucketName, objectName, reader, size, opts)",
+  "minio-go: testPutObjectContextV2::PutObject(ctx, bucketName, objectName, reader, size, opts)",
+  "minio-go: testPutObjectMetadataNonUSASCIIV2::PutObject(bucketName, objectName, reader, size, opts)",
+  "minio-go: testPutObjectNoLengthV2::PutObject(bucketName, objectName, reader, size, opts)",
+  "minio-go: testPutObjectsUnknownV2::PutObject(bucketName, objectName, reader,size,opts)",
+  "minio-go: testUserMetadataCopyingWrapper::CopyObject(destination, source)",
+]
+# Each suite test has a SigV4 version (#433, tests/s3tests/PORTED.md): the 15 with no older test are ported here.
+server_tests = [
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_authorization_invalid_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_authorization_invalid_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_ua_empty_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_ua_none_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_ua_empty_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_ua_none_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_invalid_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_empty_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_none_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_before_epoch_aws2",
+  "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_after_end_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_invalid_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_empty_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_none_aws2",
+  "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_before_epoch_aws2",
+  "server/tests/sigv2_ports_test.rs::the_test_signer_formats_dates_like_aws",
+  "server/tests/auth_test.rs::a_changed_signature_or_secret_is_refused",
+  "server/tests/auth_test.rs::unknown_access_key_and_skewed_clock_are_refused",
+]
+
+[feature.ported]
+"test_s3::test_cors_presigned_get_object_v2" = "test_s3::test_cors_presigned_get_object"
+"test_s3::test_cors_presigned_get_object_tenant_v2" = "test_s3::test_cors_presigned_get_object_tenant"
+"test_s3::test_cors_presigned_put_object_v2" = "test_s3::test_cors_presigned_put_object"
+"test_s3::test_cors_presigned_put_object_tenant_v2" = "test_s3::test_cors_presigned_put_object_tenant"
+"test_headers::test_object_create_bad_md5_invalid_garbage_aws2" = "server/tests/s3_details_test.rs::content_md5_rejects_non_canonical_base64"
+"test_headers::test_object_create_bad_contentlength_mismatch_below_aws2" = "server/tests/streaming_put_test.rs::a_streamed_chunked_body_shorter_or_longer_than_declared_is_refused_and_releases_stream"
+"test_headers::test_object_create_bad_authorization_incorrect_aws2" = "server/tests/auth_test.rs::a_changed_signature_or_secret_is_refused"
+"test_headers::test_object_create_bad_authorization_invalid_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_authorization_invalid_aws2"
+"test_headers::test_object_create_bad_ua_empty_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_ua_empty_aws2"
+"test_headers::test_object_create_bad_ua_none_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_ua_none_aws2"
+"test_headers::test_object_create_bad_date_invalid_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_invalid_aws2"
+"test_headers::test_object_create_bad_date_empty_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_empty_aws2"
+"test_headers::test_object_create_bad_date_none_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_none_aws2"
+"test_headers::test_object_create_bad_date_before_today_aws2" = "server/tests/auth_test.rs::unknown_access_key_and_skewed_clock_are_refused"
+"test_headers::test_object_create_bad_date_before_epoch_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_before_epoch_aws2"
+"test_headers::test_object_create_bad_date_after_end_aws2" = "server/tests/sigv2_ports_test.rs::test_object_create_bad_date_after_end_aws2"
+"test_headers::test_bucket_create_bad_authorization_invalid_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_authorization_invalid_aws2"
+"test_headers::test_bucket_create_bad_ua_empty_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_ua_empty_aws2"
+"test_headers::test_bucket_create_bad_ua_none_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_ua_none_aws2"
+"test_headers::test_bucket_create_bad_date_invalid_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_invalid_aws2"
+"test_headers::test_bucket_create_bad_date_empty_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_empty_aws2"
+"test_headers::test_bucket_create_bad_date_none_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_none_aws2"
+"test_headers::test_bucket_create_bad_date_before_today_aws2" = "server/tests/auth_test.rs::unknown_access_key_and_skewed_clock_are_refused"
+"test_headers::test_bucket_create_bad_date_after_today_aws2" = "server/tests/auth_test.rs::unknown_access_key_and_skewed_clock_are_refused"
+"test_headers::test_bucket_create_bad_date_before_epoch_aws2" = "server/tests/sigv2_ports_test.rs::test_bucket_create_bad_date_before_epoch_aws2"
+
+[[feature]]
+id = "request-headers-unsendable"
+name = "Missing Content-Length header over botocore/urllib3 (unsendable by client)"
+status = "out-of-scope"
+issue = "out of scope"
+area = "request-headers-unsendable"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/160#issuecomment-6998463532"
+ceph = ["test_headers::test_object_create_bad_contentlength_none"]
+
+[[feature]]
+id = "request-headers"
+name = "HTTP request header validation (Content-MD5, Content-Length, Content-Type, Expect)"
+status = "partial"
+issue = "#160"
+area = "request-headers"
+design_section = "3"
+operations = ["PutObject (headers)", "CreateBucket (headers)"]
+ceph = ["re:^test_headers::(?!.*_aws2$)(?!test_object_create_bad_contentlength_none$).+"]
+server_tests = [
+  "server/tests/s3_details_test.rs::expect_100_continue_valid_and_rejected_before_body",
+  "server/tests/s3_details_test.rs::other_expect_values_are_not_refused",
+  "server/tests/s3_details_test.rs::put_object_without_content_length_returns_411",
+  "server/tests/s3_details_test.rs::content_md5_rejects_non_canonical_base64",
+  "server/tests/parser_robustness_test.rs::range_header_agrees_with_the_rfc_reference",
+  "server/tests/parser_robustness_test.rs::no_parser_panics_on_generated_input",
+  "server/tests/parser_robustness_test.rs::s3_target_handles_non_ascii_host_and_requires_dot_separator",
+  "server/tests/parser_robustness_test.rs::iso8601_rejects_malformed_and_invalid_calendar_dates",
+  "server/tests/parser_robustness_test.rs::parse_s3_target_leading_slash_key_fuzz_regression",
+  "server/tests/parser_robustness_test.rs::parse_s3_target_vhost_slash_in_host_does_not_yield_slash_bucket",
+  "server/tests/operation_table_test.rs::unknown_subresources_answer_501_and_store_nothing",
+  "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_empty",
+  "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_none",
+  "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_empty",
+  "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_none",
+]
+moved = [
+  { test = "test_headers::test_object_create_bad_contentlength_none", to = "request-headers-unsendable", decision = "https://github.com/iskandarnorazli/Awanfs/issues/160#issuecomment-6998463532" },
+]
+
+[feature.ported]
+"test_headers::test_object_create_bad_authorization_empty" = "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_empty"
+"test_headers::test_object_create_bad_authorization_none" = "server/tests/s3tests_ports_test.rs::test_object_create_bad_authorization_none"
+"test_headers::test_bucket_create_bad_authorization_empty" = "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_empty"
+"test_headers::test_bucket_create_bad_authorization_none" = "server/tests/s3tests_ports_test.rs::test_bucket_create_bad_authorization_none"
+
+[[feature]]
+id = "rgw-only"
+name = "Ceph RGW-specific extensions (usage headers, unordered listing, tenants, torrents)"
+status = "out-of-scope"
+issue = "#163"
+area = "rgw-only"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/163#issuecomment-6871114522"
+ceph = [
+  "test_s3::test_account_usage",
+  "test_s3::test_head_bucket_usage",
+  "test_s3::test_bucket_list_unordered",
+  "test_s3::test_bucket_listv2_unordered",
+  "test_s3::test_bucket_head_extended",
+  "test_s3::test_object_raw_get_x_amz_expires_not_expired_tenant",
+  "test_s3::test_object_presigned_put_object_with_acl_tenant",
+  "test_s3::test_cors_presigned_get_object_tenant",
+  "test_s3::test_cors_presigned_put_object_tenant",
+  "test_s3::test_bucket_policy_different_tenant",
+  "test_s3::test_bucket_policy_tenanted_bucket",
+  "test_s3::test_get_object_torrent",
+]
+
+[[feature]]
+id = "anonymous-bucket-gone"
+name = "Anonymous DELETE on non-existent bucket (authorization precedence)"
+status = "planned"
+issue = "#122"
+area = "anonymous-bucket-gone"
+design_section = "5"
+ceph = ["test_s3::test_object_delete_key_bucket_gone"]
+
+[[feature]]
+id = "anonymous-cors"
+name = "Anonymous GET CORS response on public-read buckets"
+status = "planned"
+issue = "#122"
+area = "anonymous-cors"
+design_section = "5"
+ceph = ["test_s3::test_cors_origin_response", "test_s3::test_cors_origin_wildcard"]
+
+[[feature]]
+id = "bucket-logging"
+name = "Bucket server access logging (the setting and its checks; no log delivery yet)"
+status = "partial"
+issue = "#153"
+area = "bucket-logging"
+design_section = "8.4"
+operations = ["PutBucketLogging", "GetBucketLogging"]
+server_tests = [
+  "server/tests/bucket_logging_test.rs::logging_is_set_checked_read_back_and_removed",
+  "server/tests/bucket_logging_test.rs::every_wrong_part_of_the_target_policy_is_access_denied",
+  "server/tests/bucket_logging_test.rs::a_logging_service_statement_grants_no_client_request",
+  "server/tests/bucket_logging_test.rs::only_the_owner_sets_logging_and_another_account_may_log_here_when_allowed",
+  "server/tests/bucket_logging_test.rs::the_setting_and_its_removal_survive_a_restart",
+]
+ceph = [
+  "mark:bucket_logging",
+  "mark:bucket_logging_cleanup",
+  "mark:fails_without_logging_rollover",
+  "re:logging",
+]
+
+[[feature]]
+id = "storage-classes"
+name = "Storage classes, lifecycle transitions, and cloud tier restore"
+status = "out-of-scope"
+issue = "#162"
+area = "storage-classes"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/162#issuecomment-6871114176"
+ceph = [
+  "test_s3::test_lifecycle_transition_set_invalid_date",
+  "test_s3::test_lifecycle_transition",
+  "test_s3::test_lifecycle_transition_single_rule_multi_trans",
+  "test_s3::test_lifecycle_set_noncurrent_transition",
+  "test_s3::test_lifecycle_noncur_transition",
+  "test_s3::test_lifecycle_plain_null_version_current_transition",
+  "test_s3::test_lifecycle_cloud_transition",
+  "test_s3::test_lifecycle_cloud_multiple_transition",
+  "test_s3::test_lifecycle_noncur_cloud_transition",
+  "test_s3::test_lifecycle_cloud_transition_large_obj",
+  "test_s3::test_lifecycle_cloud_transition_target_by_bucket",
+  "test_s3::test_lifecycle_cloud_transition_target_by_bucket_multiple_buckets",
+  "test_s3::test_restore_object_temporary",
+  "test_s3::test_restore_object_permanent",
+  "test_s3::test_read_through",
+  "test_s3::test_restore_noncur_obj",
+  "test_s3::test_list_objects_restore_status",
+  "test_s3::test_list_object_versions_restore_status",
+  "test_s3::test_lifecycle_transition_encrypted",
+]
+mint = [
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api head-object --bucket awscli-mint-test-bucket --key datafile-1-kB-copy",
+  "mc::test_put_object_with_storage_class",
+  "mc::test_put_object_with_storage_class_error",
+  "minio-go: testStorageClassInvalidMetadataPutObject::testStorageClassInvalidMetadataPutObject()",
+  "minio-go: testStorageClassMetadataCopyObject::testStorageClassMetadataCopyObject()",
+  "minio-go: testStorageClassMetadataPutObject::testStorageClassMetadataPutObject()",
+]
+
+[[feature]]
+id = "encryption"
+name = "Server-side encryption (SSE-C, SSE-S3, SSE-KMS, bucket default encryption)"
+status = "done"
+issue = "#121"
+area = "encryption"
+design_section = "8.2"
+operations = [
+  "PutObject (SSE)",
+  "GetObject (SSE)",
+  "CopyObject (SSE)",
+  "PutBucketEncryption",
+  "GetBucketEncryption",
+  "DeleteBucketEncryption",
+]
+ceph = ["re:^test_s3::(?!.*transition).*(sse|encrypt|kms|_enc_|_enc$|noenc)"]
+mint = [
+  "minio-go: testEncryptedSSES3ToSSES3CopyObject::CopyObject(destination, source)",
+  "minio-go: testEncryptedSSES3ToUnencryptedCopyObject::CopyObject(destination, source)",
+  "minio-go: testSSES3EncryptedGetObjectReadAtFunctional::GetObject(bucketName, objectName)",
+  "minio-go: testSSES3EncryptedGetObjectReadSeekFunctional::GetObject(bucketName, objectName)",
+  "minio-go: testSSES3EncryptedToSSES3CopyObjectPart::CopyObjectPart(destination, source)",
+  "minio-go: testSSES3EncryptedToUnencryptedCopyPart::CopyObjectPart(destination, source)",
+  "minio-go: testSSES3EncryptionFPut::FPutEncryptedObject(bucketName, objectName, filePath, contentType, sse)",
+  "minio-go: testSSES3EncryptionPutGet::PutEncryptedObject(bucketName, objectName, reader, sse)",
+  "minio-go: testUnencryptedToSSES3CopyObject::CopyObject(destination, source)",
+  "minio-go: testUnencryptedToSSES3CopyObjectPart::CopyObjectPart(destination, source)",
+  "minio-java::deleteBucketEncryption()",
+  "minio-java::getBucketEncryption()",
+  "minio-java::setBucketEncryption()",
+  "minio-js::Get encryption of a bucket:",
+  "minio-js::Get encryption on a bucket:",
+  "minio-js::Put an object to check for default encryption bucket:",
+  "minio-js::Remove encryption on a bucket:",
+  "minio-js::Set Encryption on a bucket:",
+  "minio-js::Stat of an object to check for default encryption applied on a bucket:",
+]
+drive = ["encryption"]
+fuzz = ["sse_headers", "sse_payload"]
+server_tests = [
+  "server/tests/sse_c_test.rs::header_conflicts_and_malformed_ssec_are_refused",
+  "server/tests/sse_c_test.rs::single_part_ssec_roundtrip_all_boundaries_and_errors",
+  "server/tests/sse_c_test.rs::plaintext_and_customer_key_never_appear_on_disk_or_in_logs",
+  "server/tests/sse_c_test.rs::range_get_touches_only_overlapped_chunks",
+  "server/tests/sse_c_test.rs::multipart_ssec_resend_distinct_nonce_sparse_parts_and_fsm_refusals",
+  "server/tests/sse_c_test.rs::copy_object_and_upload_part_copy_matrix_including_streamed_and_self_copy",
+  "server/tests/sse_c_test.rs::restart_recovery_compaction_and_zstd_skip_preserve_ssec",
+  "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request",
+  "server/tests/sse_c_proptest.rs::decrypt_encrypt_roundtrip_and_arbitrary_ranges",
+  "server/tests/sse_c_proptest.rs::bit_flip_truncation_and_chunk_swap_always_fail",
+  "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
+  "server/tests/sse_s3_test.rs::bucket_encryption_put_get_delete_validation_and_restart",
+  "server/tests/sse_s3_test.rs::sse_s3_explicit_and_default_single_part_roundtrip_etag_and_ranges",
+  "server/tests/sse_s3_test.rs::sse_s3_plaintext_never_on_disk_or_logs_and_wrong_master_key_refused",
+  "server/tests/sse_s3_test.rs::sse_s3_multipart_explicit_default_and_fsm_refusals",
+  "server/tests/sse_s3_test.rs::sse_s3_copy_and_upload_part_copy_matrix_including_streamed_and_self_copy",
+  "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request",
+  "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
+  "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
+  "server/tests/sse_kms_test.rs::sse_kms_explicit_default_and_context_roundtrip_opaque_etag_and_ranges",
+  "server/tests/sse_kms_test.rs::sse_kms_plaintext_and_keys_never_on_disk_tampered_context_or_missing_key_fails_closed",
+  "server/tests/sse_kms_test.rs::sse_kms_multipart_explicit_default_key_headers_and_fsm_refusals",
+  "server/tests/sse_kms_test.rs::sse_kms_copy_and_upload_part_copy_matrix_including_key_rotation_and_streamed",
+  "server/tests/sse_kms_test.rs::test_sse_kms_post_object_authenticated_request",
+  "server/tests/sse_kms_test.rs::test_sse_kms_default_post_object_authenticated_request",
+  "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
+]
+
+[feature.ported]
+"test_s3::test_encryption_sse_c_post_object_authenticated_request" = "server/tests/sse_c_test.rs::test_encryption_sse_c_post_object_authenticated_request"
+"test_s3::test_sse_s3_default_post_object_authenticated_request" = "server/tests/sse_s3_test.rs::test_sse_s3_default_post_object_authenticated_request"
+"test_s3::test_sse_kms_post_object_authenticated_request" = "server/tests/sse_kms_test.rs::test_sse_kms_post_object_authenticated_request"
+"test_s3::test_sse_kms_default_post_object_authenticated_request" = "server/tests/sse_kms_test.rs::test_sse_kms_default_post_object_authenticated_request"
+
+[[feature]]
+id = "lifecycle"
+name = "Bucket lifecycle configuration and expiration sweep"
+status = "done"
+issue = "#118"
+area = "lifecycle"
+design_section = "8.3"
+operations = ["PutBucketLifecycleConfiguration", "GetBucketLifecycleConfiguration", "DeleteBucketLifecycle", "GetBucketLifecycle", "PutBucketLifecycle"]
+ceph = ["re:^test_s3::test_lifecycle_(?!.*(transition|cloud))", "test_s3::test_lifecyclev2_expiration", "test_s3::test_delete_marker_expiration"]
+mint = [
+  "minio-java::deleteBucketLifecycle()",
+  "minio-java::getBucketLifecycle()",
+  "minio-java::setBucketLifecycle()",
+  "minio-js::Remove lifecycle config of a bucket",
+  "minio-js::Set lifecycle config of a bucket",
+  "minio-js::Set lifecycle config on a bucket:",
+]
+server_tests = [
+  "server/tests/lifecycle_conformance_test.rs::lifecycle_validation_errors_roundtrip_and_restart_persistence",
+  "server/tests/lifecycle_conformance_test.rs::lifecycle_filters_date_disabled_header_and_tags",
+  "server/tests/lifecycle_conformance_test.rs::lifecycle_versioned_noncurrent_delete_marker_and_restart",
+  "server/tests/lifecycle_conformance_test.rs::lifecycle_property_never_deletes_locked_version_or_premature_object",
+  "server/tests/lifecycle_conformance_test.rs::lifecycle_aborts_incomplete_multipart_uploads",
+  "server/tests/lifecycle_conformance_test.rs::lifecycle_rereads_state_tags_and_rules_under_key_lock",
+  "server/tests/lifecycle_test.rs::test_lifecycle_xml_roundtrip_and_deletion",
+  "server/tests/lifecycle_test.rs::test_prefix_scoped_expiration_and_negative_control",
+  "server/tests/lifecycle_test.rs::test_stale_multipart_abort_sweep",
+  "server/tests/scheduler_test.rs::scheduler_runs_one_at_a_time_and_stops_cleanly",
+  "server/tests/scheduler_test.rs::panicking_or_failing_task_is_retried_and_does_not_stop_others",
+  "server/tests/scheduler_test.rs::property_random_interleavings_match_fsm_oracle",
+  "server/tests/scheduler_test.rs::incomplete_multipart_cleanup_respects_clock_and_budget",
+  "server/tests/clock_and_dates_test.rs::no_system_time_now_outside_clock_rs",
+  "server/tests/clock_and_dates_test.rs::system_clock_and_manual_clock_work",
+  "server/tests/parser_robustness_test.rs::a_rule_id_and_prefix_keep_their_whitespace_through_the_serialiser",
+  "server/tests/parser_robustness_test.rs::lifecycle_xml_round_trips_through_its_serialiser",
+]
+drive = ["lifecycle"]
+fuzz = ["lifecycle_xml", "lifecycle_config_xml"]
+
+[[feature]]
+id = "object-lock"
+name = "S3 Object Lock, governance/compliance retention, and legal hold"
+status = "done"
+issue = "#120"
+area = "object-lock"
+design_section = "8.1"
+operations = [
+  "PutObjectLockConfiguration",
+  "GetObjectLockConfiguration",
+  "PutObjectRetention",
+  "GetObjectRetention",
+  "PutObjectLegalHold",
+  "GetObjectLegalHold",
+]
+ceph = ["re:^test_s3::test_object_lock_"]
+mint = [
+  "minio-java::disableObjectLegalHold()",
+  "minio-java::enableObjectLegalHold()",
+  "minio-java::getObjectLockConfiguration()",
+  "minio-java::getObjectRetention()",
+  "minio-java::isObjectLegalHoldEnabled()",
+  "minio-java::setObjectLockConfiguration()",
+  "minio-java::setObjectRetention()",
+  "minio-js::Check if bucket with object lock can be created:",
+  "minio-js::Get and verify lock config on a bucket after reset/update:",
+  "minio-js::Get lock config on a bucket:",
+  "minio-js::Set lock config on a bucket:",
+  "minio-js::Update or replace lock config on a bucket:",
+  "minio-js::getObjectLegalHold(bucketName, objectName, setOpts={})",
+  "minio-js::getObjectRetention(bucketName, objectName, getOpts)",
+  "minio-js::putObjectRetention(bucketName, objectName, putOpts)",
+  "minio-js::setObjectLegalHold(bucketName, objectName, setOpts={})",
+  "minio-py:test_make_bucket_default_region::make_bucket(bucket_name, location, object_lock)",
+  "minio-py:test_negative_make_bucket_invalid_name::make_bucket(bucket_name, location, object_lock)",
+  "versioning::/mint/build/versioning/legalhold.go:87: main.testLockingLegalhold",
+]
+server_tests = [
+  "server/tests/object_lock_test.rs::bucket_lock_config_enable_after_create_and_suspend_refused",
+  "server/tests/object_lock_test.rs::retention_legal_hold_headers_iso8601_md5_copy_and_multipart",
+  "server/tests/object_lock_test.rs::bypass_governance_permission_and_compliance_immutability",
+  "server/tests/object_lock_test.rs::lock_survives_compaction_and_restart_and_blocks_lifecycle",
+  "server/tests/object_lock_test.rs::batch_delete_objects_reports_version_id_in_errors_and_delete_marker_keeps_version",
+  "server/tests/object_lock_test.rs::randomized_sequence_never_deletes_version_while_may_delete_refuses",
+  "server/tests/object_lock_test.rs::pre_versioning_null_object_supports_put_and_get_lock_without_version_id",
+  "server/tests/object_lock_test.rs::grep_guard_no_retention_comparisons_outside_fsm_rs",
+]
+drive = ["lock"]
+fuzz = ["object_lock_xml"]
+
+[[feature]]
+id = "post-object"
+name = "Browser POST object form uploads (multipart/form-data)"
+status = "partial"
+issue = "#119"
+area = "post-object"
+design_section = "7.3"
+operations = ["PostObject"]
+ceph = ["re:^test_s3::test_post_object_"]
+mint = [
+  "aws-sdk-ruby::presignedPost(bucket_name,file_name,expires_in_sec,max_byte_size)",
+  "minio-go: testPresignedPostPolicy::PresignedPostPolicy(policy)",
+  "minio-go: testPresignedPostPolicyEmptyFileName::PresignedPostPolicy(policy)",
+  "minio-go: testPresignedPostPolicyWrongFile::PresignedPostPolicy(policy)",
+  "minio-java::getPresignedPostFormData()",
+  "minio-js::presignedPostPolicy(postPolicy)",
+  "minio-js::presignedPostPolicy(postPolicy, cb)",
+  "minio-py:test_presigned_post_policy",
+]
+# The suite signs every POST form with SigV2; each test has a SigV4 port (#119, tests/s3tests/PORTED.md).
+server_tests = [
+  "server/tests/post_object_suite_test.rs::test_post_object_anonymous_request",
+  "server/tests/post_object_suite_test.rs::test_post_object_authenticated_request",
+  "server/tests/post_object_suite_test.rs::test_post_object_authenticated_no_content_type",
+  "server/tests/post_object_suite_test.rs::test_post_object_authenticated_request_bad_access_key",
+  "server/tests/post_object_suite_test.rs::test_post_object_set_success_code",
+  "server/tests/post_object_suite_test.rs::test_post_object_set_invalid_success_code",
+  "server/tests/post_object_suite_test.rs::test_post_object_upload_larger_than_chunk",
+  "server/tests/post_object_suite_test.rs::test_post_object_set_key_from_filename",
+  "server/tests/post_object_suite_test.rs::test_post_object_ignored_header",
+  "server/tests/post_object_suite_test.rs::test_post_object_case_insensitive_condition_fields",
+  "server/tests/post_object_suite_test.rs::test_post_object_escaped_field_values",
+  "server/tests/post_object_suite_test.rs::test_post_object_success_redirect_action",
+  "server/tests/post_object_suite_test.rs::test_post_object_invalid_signature",
+  "server/tests/post_object_suite_test.rs::test_post_object_invalid_access_key",
+  "server/tests/post_object_suite_test.rs::test_post_object_invalid_date_format",
+  "server/tests/post_object_suite_test.rs::test_post_object_no_key_specified",
+  "server/tests/post_object_suite_test.rs::test_post_object_missing_signature",
+  "server/tests/post_object_suite_test.rs::test_post_object_missing_policy_condition",
+  "server/tests/post_object_suite_test.rs::test_post_object_user_specified_header",
+  "server/tests/post_object_suite_test.rs::test_post_object_request_missing_policy_specified_field",
+  "server/tests/post_object_suite_test.rs::test_post_object_condition_is_case_sensitive",
+  "server/tests/post_object_suite_test.rs::test_post_object_expires_is_case_sensitive",
+  "server/tests/post_object_suite_test.rs::test_post_object_expired_policy",
+  "server/tests/post_object_suite_test.rs::test_post_object_wrong_bucket",
+  "server/tests/post_object_suite_test.rs::test_post_object_invalid_request_field_value",
+  "server/tests/post_object_suite_test.rs::test_post_object_missing_expires_condition",
+  "server/tests/post_object_suite_test.rs::test_post_object_missing_conditions_list",
+  "server/tests/post_object_suite_test.rs::test_post_object_upload_size_limit_exceeded",
+  "server/tests/post_object_suite_test.rs::test_post_object_missing_content_length_argument",
+  "server/tests/post_object_suite_test.rs::test_post_object_invalid_content_length_argument",
+  "server/tests/post_object_suite_test.rs::test_post_object_upload_size_below_minimum",
+  "server/tests/post_object_suite_test.rs::test_post_object_upload_size_rgw_chunk_size_bug",
+  "server/tests/post_object_suite_test.rs::test_post_object_empty_conditions",
+  "server/tests/post_object_suite_test.rs::test_post_object_tags_anonymous_request",
+  "server/tests/post_object_suite_test.rs::test_post_object_tags_authenticated_request",
+  "server/tests/post_object_suite_test.rs::test_post_object_upload_checksum",
+  "server/tests/post_object_suite_test.rs::a_sigv2_signed_form_is_refused",
+  "server/tests/post_object_suite_test.rs::an_unsigned_form_needs_anonymous_access",
+  "server/tests/post_object_suite_test.rs::a_streamed_file_that_does_not_end_at_its_predicted_size_leaves_no_object",
+  "server/tests/post_object_suite_test.rs::a_streamed_file_above_the_range_is_refused_before_storing",
+  "server/tests/post_object_suite_test.rs::a_field_after_the_file_is_malformed",
+  "server/tests/post_object_suite_test.rs::a_post_to_a_bucket_without_a_form_is_method_not_allowed",
+  "server/tests/post_object_suite_test.rs::a_form_shorter_than_its_content_length_does_not_hold_the_budget",
+  "server/tests/post_object_suite_test.rs::a_form_without_a_crlf_after_its_closing_delimiter_is_stored",
+  "server/tests/post_object_suite_test.rs::a_form_with_a_file_above_5_gib_is_refused_before_reading_it",
+  "server/tests/post_object_suite_test.rs::a_form_that_trickles_its_fields_gets_408",
+]
+drive = ["post"]
+fuzz = ["form_upload", "post_policy"]
+
+[feature.ported]
+"test_s3::test_post_object_anonymous_request" = "server/tests/post_object_suite_test.rs::test_post_object_anonymous_request"
+"test_s3::test_post_object_authenticated_no_content_type" = "server/tests/post_object_suite_test.rs::test_post_object_authenticated_no_content_type"
+"test_s3::test_post_object_authenticated_request" = "server/tests/post_object_suite_test.rs::test_post_object_authenticated_request"
+"test_s3::test_post_object_authenticated_request_bad_access_key" = "server/tests/post_object_suite_test.rs::test_post_object_authenticated_request_bad_access_key"
+"test_s3::test_post_object_case_insensitive_condition_fields" = "server/tests/post_object_suite_test.rs::test_post_object_case_insensitive_condition_fields"
+"test_s3::test_post_object_condition_is_case_sensitive" = "server/tests/post_object_suite_test.rs::test_post_object_condition_is_case_sensitive"
+"test_s3::test_post_object_empty_conditions" = "server/tests/post_object_suite_test.rs::test_post_object_empty_conditions"
+"test_s3::test_post_object_escaped_field_values" = "server/tests/post_object_suite_test.rs::test_post_object_escaped_field_values"
+"test_s3::test_post_object_expired_policy" = "server/tests/post_object_suite_test.rs::test_post_object_expired_policy"
+"test_s3::test_post_object_expires_is_case_sensitive" = "server/tests/post_object_suite_test.rs::test_post_object_expires_is_case_sensitive"
+"test_s3::test_post_object_ignored_header" = "server/tests/post_object_suite_test.rs::test_post_object_ignored_header"
+"test_s3::test_post_object_invalid_access_key" = "server/tests/post_object_suite_test.rs::test_post_object_invalid_access_key"
+"test_s3::test_post_object_invalid_content_length_argument" = "server/tests/post_object_suite_test.rs::test_post_object_invalid_content_length_argument"
+"test_s3::test_post_object_invalid_date_format" = "server/tests/post_object_suite_test.rs::test_post_object_invalid_date_format"
+"test_s3::test_post_object_invalid_request_field_value" = "server/tests/post_object_suite_test.rs::test_post_object_invalid_request_field_value"
+"test_s3::test_post_object_invalid_signature" = "server/tests/post_object_suite_test.rs::test_post_object_invalid_signature"
+"test_s3::test_post_object_missing_conditions_list" = "server/tests/post_object_suite_test.rs::test_post_object_missing_conditions_list"
+"test_s3::test_post_object_missing_content_length_argument" = "server/tests/post_object_suite_test.rs::test_post_object_missing_content_length_argument"
+"test_s3::test_post_object_missing_expires_condition" = "server/tests/post_object_suite_test.rs::test_post_object_missing_expires_condition"
+"test_s3::test_post_object_missing_policy_condition" = "server/tests/post_object_suite_test.rs::test_post_object_missing_policy_condition"
+"test_s3::test_post_object_missing_signature" = "server/tests/post_object_suite_test.rs::test_post_object_missing_signature"
+"test_s3::test_post_object_no_key_specified" = "server/tests/post_object_suite_test.rs::test_post_object_no_key_specified"
+"test_s3::test_post_object_request_missing_policy_specified_field" = "server/tests/post_object_suite_test.rs::test_post_object_request_missing_policy_specified_field"
+"test_s3::test_post_object_set_invalid_success_code" = "server/tests/post_object_suite_test.rs::test_post_object_set_invalid_success_code"
+"test_s3::test_post_object_set_key_from_filename" = "server/tests/post_object_suite_test.rs::test_post_object_set_key_from_filename"
+"test_s3::test_post_object_set_success_code" = "server/tests/post_object_suite_test.rs::test_post_object_set_success_code"
+"test_s3::test_post_object_success_redirect_action" = "server/tests/post_object_suite_test.rs::test_post_object_success_redirect_action"
+"test_s3::test_post_object_tags_anonymous_request" = "server/tests/post_object_suite_test.rs::test_post_object_tags_anonymous_request"
+"test_s3::test_post_object_tags_authenticated_request" = "server/tests/post_object_suite_test.rs::test_post_object_tags_authenticated_request"
+"test_s3::test_post_object_upload_checksum" = "server/tests/post_object_suite_test.rs::test_post_object_upload_checksum"
+"test_s3::test_post_object_upload_larger_than_chunk" = "server/tests/post_object_suite_test.rs::test_post_object_upload_larger_than_chunk"
+"test_s3::test_post_object_upload_size_below_minimum" = "server/tests/post_object_suite_test.rs::test_post_object_upload_size_below_minimum"
+"test_s3::test_post_object_upload_size_limit_exceeded" = "server/tests/post_object_suite_test.rs::test_post_object_upload_size_limit_exceeded"
+"test_s3::test_post_object_upload_size_rgw_chunk_size_bug" = "server/tests/post_object_suite_test.rs::test_post_object_upload_size_rgw_chunk_size_bug"
+"test_s3::test_post_object_user_specified_header" = "server/tests/post_object_suite_test.rs::test_post_object_user_specified_header"
+"test_s3::test_post_object_wrong_bucket" = "server/tests/post_object_suite_test.rs::test_post_object_wrong_bucket"
+
+[[feature]]
+id = "cors"
+name = "Bucket CORS: configuration, preflight, response headers"
+status = "done"
+issue = "#116"
+area = "cors"
+design_section = "7.2"
+operations = [
+  "PutBucketCors",
+  "GetBucketCors",
+  "DeleteBucketCors",
+  "OPTIONS preflight",
+  "CorsPreflight",
+]
+ceph = [
+  "test_s3::test_set_cors",
+  "test_s3::test_cors_header_option",
+  "test_s3::test_cors_presigned_get_object",
+  "test_s3::test_cors_presigned_put_object",
+  "test_s3::test_cors_presigned_put_object_with_acl",
+  "test_s3::test_cors_presigned_put_object_tenant_with_acl",
+]
+mint = [
+  "re:^minio-go: testCors(_|::)",
+  "minio-go: testCorsSetGetDelete::SetBucketCors(bucketName, cors)",
+  "minio-java::deleteBucketCors()",
+  "minio-java::getBucketCors()",
+  "minio-java::setBucketCors()",
+]
+server_tests = [
+  "server/tests/cors_test.rs::test_set_cors",
+  "server/tests/cors_test.rs::test_cors_origin_response",
+  "server/tests/cors_test.rs::test_cors_origin_wildcard",
+  "server/tests/cors_test.rs::test_cors_header_option_and_expose",
+  "server/tests/cors_test.rs::test_cors_presigned_and_unauthenticated_options",
+  "server/tests/cors_test.rs::test_cors_restart_persistence",
+]
+drive = ["cors"]
+fuzz = ["cors_xml"]
+moved = [
+  { test = "test_s3::test_cors_origin_response", to = "anonymous-cors", decision = "https://github.com/iskandarnorazli/Awanfs/issues/116#issuecomment-6999372853" },
+  { test = "test_s3::test_cors_origin_wildcard", to = "anonymous-cors", decision = "https://github.com/iskandarnorazli/Awanfs/issues/116#issuecomment-6999372853" },
+]
+
+[[feature]]
+id = "checksums"
+name = "Additional object and multipart checksums (CRC32, CRC32C, CRC64NVME, SHA1, SHA256)"
+status = "done"
+issue = "#117"
+area = "checksums"
+design_section = "7.1"
+operations = [
+  "PutObject (x-amz-checksum-*)",
+  "UploadPart (x-amz-checksum-*)",
+  "CompleteMultipartUpload (checksum)",
+  "GetObject (x-amz-checksum-mode)",
+  "HeadObject (x-amz-checksum-mode)",
+]
+ceph = [
+  "test_s3::test_object_checksum_sha256",
+  "test_s3::test_object_checksum_crc64nvme",
+  "test_s3::test_multipart_checksum_sha256",
+  "test_s3::test_multipart_reupload_checksum_and_etag",
+  "test_s3::test_multipart_use_cksum_helper_sha256",
+  "test_s3::test_multipart_use_cksum_helper_crc64nvme",
+  "test_s3::test_multipart_use_cksum_helper_crc32",
+  "test_s3::test_multipart_use_cksum_helper_crc32c",
+  "test_s3::test_multipart_use_cksum_helper_sha1",
+  "test_s3::test_get_multipart_checksum_object_attributes",
+  "test_s3::test_get_checksum_object_attributes",
+]
+mint = [
+  "minio-go: testPutMultipartObjectWithChecksums::PutObject(bucketName, objectName, reader,size, opts)",
+  "minio-go: testPutObjectWithAutomaticChecksums::PutObject(bucketName, objectName, reader,size, opts)",
+  "minio-go: testPutObjectWithChecksums::PutObject(bucketName, objectName, reader, size, opts)",
+  "minio-go: testTrailingChecksums::PutObject(bucketName, objectName, reader,size, opts)",
+]
+server_tests = [
+  "server/tests/checksum_test.rs::put_get_head_all_five_checksum_algorithms_and_restart_persistence",
+  "server/tests/checksum_test.rs::put_checksum_mismatch_returns_400_bad_digest_buffered_and_streamed",
+  "server/tests/checksum_test.rs::multipart_checksum_and_get_object_attributes_parts",
+  "server/tests/checksum_test.rs::range_get_omits_checksum_headers_while_whole_get_includes_them",
+  "server/tests/checksum_test.rs::complete_multipart_returns_checksum_in_xml_and_supports_full_object_crc32",
+  "server/tests/checksum_test.rs::get_object_part_number_returns_part_checksum_and_type",
+  "server/tests/checksum_test.rs::put_object_invalid_checksum_header_returns_400_bad_digest",
+  "server/tests/streaming_digest_test.rs::test_equivalence_hardware_simd_and_software_fallback",
+  "server/tests/streaming_digest_test.rs::test_streaming_put_object_computes_digests_during_ingest",
+  "server/tests/streaming_digest_test.rs::test_negative_control_content_md5_tamper_detected",
+  "server/tests/streaming_digest_test.rs::test_crc32c_implementation_path",
+]
+drive = ["checksums"]
+fuzz = ["attrs_values"]
+
+[[feature]]
+id = "object-attributes-api"
+name = "GetObjectAttributes API (ETag, Checksum, ObjectParts, StorageClass, ObjectSize)"
+status = "done"
+issue = "#117"
+area = "object-attributes-api"
+design_section = "7.1"
+operations = ["GetObjectAttributes"]
+ceph = [
+  "test_s3::test_get_multipart_object_attributes",
+  "test_s3::test_get_paginated_multipart_object_attributes",
+  "test_s3::test_get_single_multipart_object_attributes",
+  "test_s3::test_get_versioned_object_attributes",
+  "test_s3::test_get_object_attributes",
+]
+mint = [
+  "minio-go: testGetObjectAttributes::GetObjectAttributes(ctx, bucketName, objectName, opts)",
+  "minio-go: testGetObjectAttributesErrorCases::GetObjectAttributes(ctx, bucketName, objectName, opts)",
+  "minio-go: testPutObjectWithTrailingChecksums::GetObjectAttributes(...)",
+  "minio-java::getObjectAttributes()",
+]
+server_tests = [
+  "server/tests/checksum_test.rs::put_get_head_all_five_checksum_algorithms_and_restart_persistence",
+  "server/tests/checksum_test.rs::multipart_checksum_and_get_object_attributes_parts",
+]
+drive = ["checksums"]
+fuzz = ["object_attributes_header"]
+
+[[feature]]
+id = "tagging"
+name = "Object and bucket tagging"
+status = "done"
+issue = "#115"
+area = "tagging"
+design_section = "6.2"
+operations = [
+  "PutObjectTagging",
+  "GetObjectTagging",
+  "DeleteObjectTagging",
+  "PutBucketTagging",
+  "GetBucketTagging",
+  "DeleteBucketTagging",
+]
+ceph = [
+  "test_s3::test_set_bucket_tagging",
+  "test_s3::test_set_multipart_tagging",
+  "test_s3::test_get_obj_tagging",
+  "test_s3::test_get_obj_head_tagging",
+  "test_s3::test_put_max_tags",
+  "test_s3::test_put_excess_tags",
+  "test_s3::test_put_max_kvsize_tags",
+  "test_s3::test_put_excess_key_tags",
+  "test_s3::test_put_excess_val_tags",
+  "test_s3::test_put_modify_tags",
+  "test_s3::test_put_delete_tags",
+  "test_s3::test_put_obj_with_tags",
+  "test_s3::test_get_tags_acl_public",
+  "test_s3::test_put_tags_acl_public",
+  "test_s3::test_delete_tags_obj_public",
+  "test_s3::test_bucket_policy_get_obj_existing_tag",
+  "test_s3::test_bucket_policy_get_obj_tagging_existing_tag",
+  "test_s3::test_bucket_policy_put_obj_tagging_existing_tag",
+  "test_s3::test_bucket_policy_put_obj_copy_source",
+  "test_s3::test_bucket_policy_put_obj_copy_source_meta",
+  "test_s3::test_bucket_policy_put_obj_acl",
+  "test_s3::test_bucket_policy_put_obj_request_obj_tag",
+  "test_s3::test_bucket_policy_get_obj_acl_existing_tag",
+]
+mint = [
+  "minio-go: testGetBucketTagging::GetBucketTagging(bucketName)",
+  "minio-go: testObjectTaggingWithVersioning::{Get,Set,Remove}ObjectTagging()",
+  "minio-go: testRemoveBucketTagging::RemoveBucketTagging(bucketName)",
+  "minio-go: testSetBucketTagging::SetBucketTagging(bucketName, tags)",
+  "minio-java::deleteBucketTags()",
+  "minio-java::deleteObjectTags()",
+  "minio-java::getBucketTags()",
+  "minio-java::getObjectTags()",
+  "minio-java::setBucketTags()",
+  "minio-java::setObjectTags()",
+  "minio-js::Get tags on an object",
+  "minio-js::Set tags on a bucket",
+  "minio-js::Set tags on an object",
+  "minio-js::getObjectTagging  object",
+  "minio-js::remove Tags on an object",
+  "minio-js::removeObjectTagging on an object",
+  "minio-js::setObjectTagging  object",
+  "versioning::testPutObjectWithTaggingAndMetadata",
+  "versioning::testTagging",
+]
+server_tests = [
+  "server/tests/tagging_test.rs::test_put_get_modify_delete_object_tagging",
+  "server/tests/tagging_test.rs::test_put_object_with_x_amz_tagging_header",
+  "server/tests/tagging_test.rs::test_tagging_limits_and_errors",
+  "server/tests/tagging_test.rs::test_versioned_object_tagging",
+  "server/tests/tagging_test.rs::test_tagging_restart_persistence",
+  "server/tests/tagging_test.rs::test_copy_object_tagging_directive",
+  "server/tests/tagging_test.rs::test_multipart_upload_tagging",
+  "server/tests/tagging_test.rs::test_get_object_tagging_sorted_by_key",
+  "server/tests/tagging_test.rs::test_bucket_tagging_put_get_delete_and_404_when_unset",
+  "server/tests/s3tests_ports_test.rs::test_bucket_policy_put_obj_request_obj_tag",
+]
+drive = ["tagging"]
+fuzz = ["tagging_xml"]
+
+# Ported in #644 because the upstream suite registers the x-amz-tagging hook on client
+# while sending PutObject with alt_client.
+[feature.ported]
+"test_s3::test_bucket_policy_put_obj_request_obj_tag" = "server/tests/s3tests_ports_test.rs::test_bucket_policy_put_obj_request_obj_tag"
+
+[[feature]]
+id = "policy"
+name = "Bucket policies, policy status, and Public Access Block"
+status = "partial"
+issue = "#122"
+area = "policy"
+design_section = "5"
+operations = [
+  "PutBucketPolicy",
+  "GetBucketPolicy",
+  "DeleteBucketPolicy",
+  "GetBucketPolicyStatus",
+  "PutPublicAccessBlock",
+  "GetPublicAccessBlock",
+  "DeletePublicAccessBlock",
+]
+ceph = [
+  "test_s3::test_bucket_policy",
+  "test_s3::test_bucketv2_policy",
+  "test_s3::test_bucket_policy_deny_self_denied_policy",
+  "test_s3::test_bucket_policy_deny_self_denied_policy_confirm_header",
+  "test_s3::test_bucket_policy_acl",
+  "test_s3::test_bucketv2_policy_acl",
+  "test_s3::test_bucket_policy_multipart",
+  "test_s3::test_bucket_policy_another_bucket",
+  "test_s3::test_bucketv2_policy_another_bucket",
+  "test_s3::test_bucket_policy_set_condition_operator_end_with_IfExists",
+  "test_s3::test_set_get_del_bucket_policy",
+  "test_s3::test_bucket_policy_upload_part_copy",
+  "test_s3::test_bucket_policy_put_obj_grant",
+  "test_s3::test_get_bucket_policy_status",
+  "test_s3::test_get_public_acl_bucket_policy_status",
+  "test_s3::test_get_authpublic_acl_bucket_policy_status",
+  "test_s3::test_get_publicpolicy_acl_bucket_policy_status",
+  "test_s3::test_get_nonpublicpolicy_acl_bucket_policy_status",
+  "test_s3::test_get_nonpublicpolicy_principal_bucket_policy_status",
+  "test_s3::test_bucket_policy_allow_notprincipal",
+  "test_s3::test_get_undefined_public_block",
+  "test_s3::test_get_public_block_deny_bucket_policy",
+  "test_s3::test_put_public_block",
+  "test_s3::test_block_public_put_bucket_acls",
+  "test_s3::test_block_public_object_canned_acls",
+  "test_s3::test_block_public_policy",
+  "test_s3::test_block_public_policy_with_principal",
+  "test_s3::test_block_public_restrict_public_buckets",
+  "test_s3::test_ignore_public_acls",
+  "test_s3::test_put_get_delete_public_block",
+  "test_s3::test_multipart_upload_on_a_bucket_with_policy",
+  "test_s3::test_head_object_404_with_policy_prefix",
+]
+mint = [
+  "re:^minio-go: testFunctional::",
+  "minio-java::deleteBucketPolicy()",
+  "minio-java::getBucketPolicy()",
+  "minio-java::setBucketPolicy()",
+  "minio-js::getBucketPolicy(bucketName, cb)",
+  "minio-js::setBucketPolicy(bucketName, bucketPolicy, cb)",
+]
+server_tests = [
+  "server/tests/access_control_test.rs::bucket_policy_crud_exact_bytes_and_validation",
+  "server/tests/access_control_test.rs::policy_conditions_operators_and_keys",
+  "server/tests/access_control_test.rs::ownership_controls_pab_expected_owner_anonymous_and_100_continue",
+  "server/tests/access_control_test.rs::policy_and_acl_live_update_and_restart_round_trip",
+  "server/tests/access_ported_test.rs::test_bucket_policy_set_condition_operator_end_with_if_exists",
+  "server/tests/policy_differential_test.rs::differential_100k_policy_and_authz_against_reference",
+]
+drive = ["access"]
+fuzz = ["bucket_policy"]
+
+[feature.ported]
+"test_s3::test_bucket_policy_set_condition_operator_end_with_IfExists" = "server/tests/access_ported_test.rs::test_bucket_policy_set_condition_operator_end_with_if_exists"
+
+[[feature]]
+id = "acl-ownership"
+name = "Bucket/object ACLs and Object Ownership Controls"
+status = "partial"
+issue = "#122"
+area = "acl-ownership"
+design_section = "5"
+operations = [
+  "PutBucketAcl",
+  "GetBucketAcl",
+  "PutObjectAcl",
+  "GetObjectAcl",
+  "PutBucketOwnershipControls",
+  "GetBucketOwnershipControls",
+  "DeleteBucketOwnershipControls",
+]
+ceph = [
+  "test_s3::test_bucket_listv2_fetchowner_notempty",
+  "test_s3::test_bucket_listv2_fetchowner_defaultempty",
+  "test_s3::test_bucket_listv2_fetchowner_empty",
+  "test_s3::test_bucket_concurrent_set_canned_acl",
+  "test_s3::test_expected_bucket_owner",
+  "test_s3::test_object_raw_get_bucket_acl",
+  "test_s3::test_object_raw_get_object_acl",
+  "test_s3::test_object_put_acl_mtime",
+  "test_s3::test_object_raw_authenticated_bucket_acl",
+  "test_s3::test_object_raw_authenticated_object_acl",
+  "test_s3::test_object_presigned_put_object_with_acl",
+  "test_s3::test_bucket_create_exists_nonowner",
+  "test_s3::test_bucket_recreate_overwrite_acl",
+  "test_s3::test_bucket_recreate_new_acl",
+  "test_s3::test_bucket_acl_default",
+  "test_s3::test_bucket_acl_canned_during_create",
+  "test_s3::test_bucket_acl_canned",
+  "test_s3::test_bucket_acl_canned_publicreadwrite",
+  "test_s3::test_bucket_acl_canned_authenticatedread",
+  "test_s3::test_put_bucket_acl_grant_group_read",
+  "test_s3::test_object_acl_default",
+  "test_s3::test_object_acl_canned_during_create",
+  "test_s3::test_object_acl_canned",
+  "test_s3::test_object_acl_canned_publicreadwrite",
+  "test_s3::test_object_acl_canned_authenticatedread",
+  "test_s3::test_object_acl_canned_bucketownerread",
+  "test_s3::test_object_acl_canned_bucketownerfullcontrol",
+  "test_s3::test_object_acl_full_control_verify_owner",
+  "test_s3::test_object_acl_full_control_verify_attributes",
+  "test_s3::test_bucket_acl_canned_private_to_private",
+  "test_s3::test_object_acl",
+  "test_s3::test_object_acl_write",
+  "test_s3::test_object_acl_writeacp",
+  "test_s3::test_object_acl_read",
+  "test_s3::test_object_acl_readacp",
+  "test_s3::test_bucket_acl_grant_userid_fullcontrol",
+  "test_s3::test_bucket_acl_grant_userid_read",
+  "test_s3::test_bucket_acl_grant_userid_readacp",
+  "test_s3::test_bucket_acl_grant_userid_write",
+  "test_s3::test_bucket_acl_grant_userid_writeacp",
+  "test_s3::test_bucket_acl_grant_nonexist_user",
+  "test_s3::test_object_header_acl_grants",
+  "test_s3::test_bucket_header_acl_grants",
+  "test_s3::test_bucket_acl_grant_email",
+  "test_s3::test_bucket_acl_grant_email_not_exist",
+  "test_s3::test_bucket_acl_revoke_all",
+  "test_s3::test_access_bucket_private_object_private",
+  "test_s3::test_access_bucket_private_objectv2_private",
+  "test_s3::test_access_bucket_private_object_publicread",
+  "test_s3::test_access_bucket_private_objectv2_publicread",
+  "test_s3::test_access_bucket_private_object_publicreadwrite",
+  "test_s3::test_access_bucket_private_objectv2_publicreadwrite",
+  "test_s3::test_access_bucket_publicread_object_private",
+  "test_s3::test_access_bucket_publicread_object_publicread",
+  "test_s3::test_access_bucket_publicread_object_publicreadwrite",
+  "test_s3::test_access_bucket_publicreadwrite_object_private",
+  "test_s3::test_access_bucket_publicreadwrite_object_publicread",
+  "test_s3::test_access_bucket_publicreadwrite_object_publicreadwrite",
+  "test_s3::test_object_copy_not_owned_bucket",
+  "test_s3::test_object_copy_not_owned_object_bucket",
+  "test_s3::test_object_copy_canned_acl",
+  "test_s3::test_list_multipart_upload_owner",
+  "test_s3::test_versioned_object_acl",
+  "test_s3::test_versioned_object_acl_no_version_specified",
+  "test_s3::test_create_bucket_no_ownership_controls",
+  "test_s3::test_create_bucket_bucket_owner_enforced",
+  "test_s3::test_create_bucket_bucket_owner_preferred",
+  "test_s3::test_create_bucket_object_writer",
+  "test_s3::test_put_bucket_ownership_bucket_owner_enforced",
+  "test_s3::test_put_bucket_ownership_bucket_owner_preferred",
+  "test_s3::test_put_bucket_ownership_object_writer",
+  "test_s3::test_bucket_create_delete_bucket_ownership",
+]
+mint = [
+  "minio-go: testGetObjectACLContext::GetObjectACL(ctx, bucketName, objectName)",
+  "minio-java::getObjectAcl()",
+]
+server_tests = [
+  "server/tests/access_control_test.rs::acl_canned_headers_xml_email_and_mtime",
+  "server/tests/access_control_test.rs::ownership_controls_pab_expected_owner_anonymous_and_100_continue",
+  "server/tests/access_control_test.rs::policy_and_acl_live_update_and_restart_round_trip",
+]
+drive = ["access"]
+fuzz = ["acl_xml"]
+
+[[feature]]
+id = "conditional"
+name = "Conditional GET, HEAD, PUT, CopyObject, and DELETE (If-Match, If-None-Match, dates)"
+status = "done"
+issue = "#112"
+area = "conditional"
+design_section = "6.3"
+operations = [
+  "GetObject (conditional)",
+  "HeadObject (conditional)",
+  "PutObject (conditional)",
+  "CopyObject (conditional)",
+  "CompleteMultipartUpload (conditional)",
+  "DeleteObject (conditional)",
+  "DeleteObjects (conditional)",
+]
+ceph = [
+  "test_s3::test_get_object_ifmatch_good",
+  "test_s3::test_get_object_ifmatch_failed",
+  "test_s3::test_get_object_ifnonematch_good",
+  "test_s3::test_get_object_ifnonematch_failed",
+  "test_s3::test_get_object_ifmodifiedsince_good",
+  "test_s3::test_get_object_ifmodifiedsince_failed",
+  "test_s3::test_get_object_ifunmodifiedsince_good",
+  "test_s3::test_get_object_ifunmodifiedsince_failed",
+  "test_s3::test_put_object_ifmatch_good",
+  "test_s3::test_put_object_ifmatch_failed",
+  "test_s3::test_put_object_ifmatch_overwrite_existed_good",
+  "test_s3::test_put_object_ifmatch_nonexisted_failed",
+  "test_s3::test_put_object_ifnonmatch_good",
+  "test_s3::test_put_object_ifnonmatch_failed",
+  "test_s3::test_put_object_ifnonmatch_nonexisted_good",
+  "test_s3::test_put_object_ifnonmatch_overwrite_existed_failed",
+  "test_s3::test_atomic_conditional_write_1mb",
+  "test_s3::test_atomic_dual_conditional_write_1mb",
+  "test_s3::test_copy_object_ifmatch_good",
+  "test_s3::test_copy_object_ifmatch_failed",
+  "test_s3::test_copy_object_ifnonematch_good",
+  "test_s3::test_copy_object_ifnonematch_failed",
+  "test_s3::test_put_object_if_match",
+  "test_s3::test_multipart_put_object_if_match",
+  "test_s3::test_put_current_object_if_none_match",
+  "test_s3::test_multipart_put_current_object_if_none_match",
+  "test_s3::test_put_current_object_if_match",
+  "test_s3::test_multipart_put_current_object_if_match",
+  "test_s3::test_put_object_current_if_match",
+  "test_s3::test_delete_object_if_match",
+  "test_s3::test_delete_object_current_if_match",
+  "test_s3::test_delete_object_version_if_match",
+  "test_s3::test_delete_object_if_match_last_modified_time",
+  "test_s3::test_delete_object_current_if_match_last_modified_time",
+  "test_s3::test_delete_object_version_if_match_last_modified_time",
+  "test_s3::test_delete_object_if_match_size",
+  "test_s3::test_delete_object_current_if_match_size",
+  "test_s3::test_delete_object_version_if_match_size",
+  "test_s3::test_delete_objects_if_match",
+  "test_s3::test_delete_objects_current_if_match",
+  "test_s3::test_delete_objects_version_if_match",
+  "test_s3::test_delete_objects_if_match_last_modified_time",
+  "test_s3::test_delete_objects_current_if_match_last_modified_time",
+  "test_s3::test_delete_objects_version_if_match_last_modified_time",
+  "test_s3::test_delete_objects_if_match_size",
+  "test_s3::test_delete_objects_current_if_match_size",
+  "test_s3::test_delete_objects_version_if_match_size",
+]
+mint = [
+  "minio-go: testGetObjectModified::GetObject(bucketName, objectName)",
+  "minio-js::copyObject(bucketName, objectName, srcObject, conditions, cb)",
+  "minio-py:test_copy_object_etag_match",
+  "minio-py:test_copy_object_modified_since",
+  "minio-py:test_copy_object_negative_etag_match",
+  "minio-py:test_copy_object_unmodified_since",
+]
+server_tests = [
+  "server/tests/precondition_test.rs::get_and_head_exhaustive_table_and_headers",
+  "server/tests/precondition_test.rs::conditional_304_and_412_read_zero_payload_bytes",
+  "server/tests/precondition_test.rs::copy_object_conditional_headers",
+  "server/tests/precondition_test.rs::versioned_get_and_head_respect_preconditions",
+  "server/tests/edge_cases_test.rs::test_if_none_match_atomic_mutex_contention",
+  "server/tests/conditional_writes_test.rs::put_if_match_and_if_none_match_semantics_and_headers",
+  "server/tests/conditional_writes_test.rs::versioned_put_treats_delete_marker_as_absent",
+  "server/tests/conditional_writes_test.rs::complete_multipart_conditional_headers_unversioned_and_versioned",
+  "server/tests/conditional_writes_test.rs::concurrent_if_none_match_star_100_rounds_one_winner_per_round",
+  "server/tests/conditional_writes_test.rs::concurrent_cas_if_match_writers_one_winner_and_survives_kill_restart",
+  "server/tests/conditional_writes_test.rs::failed_condition_writes_nothing_and_leaves_state_and_versions_untouched",
+  "server/tests/conditional_writes_test.rs::streamed_put_condition_decided_at_commit_not_body_start",
+  "server/tests/conditional_writes_test.rs::conditional_delete_and_delete_objects_by_etag_mtime_size_and_version",
+  "server/tests/conditional_writes_test.rs::copy_object_destination_preconditions_evaluated_under_key_lock",
+]
+drive = ["objects", "conditional"]
+fuzz = ["precondition_headers"]
+
+[[feature]]
+id = "multipart"
+name = "Multipart uploads (Create, UploadPart, Complete, Abort, ListParts, ListMultipartUploads)"
+status = "partial"
+issue = "#111"
+area = "multipart"
+design_section = "6.4"
+operations = [
+  "CreateMultipartUpload",
+  "UploadPart",
+  "UploadPartCopy",
+  "CompleteMultipartUpload",
+  "AbortMultipartUpload",
+  "ListParts",
+  "ListMultipartUploads",
+]
+ceph = [
+  "test_s3::test_object_copy_versioning_multipart_upload",
+  "test_s3::test_multipart_upload_empty",
+  "test_s3::test_multipart_upload_complete_without_create",
+  "test_s3::test_multipart_upload_small",
+  "test_s3::test_multipart_copy_small",
+  "test_s3::test_multipart_copy_invalid_range",
+  "test_s3::test_multipart_copy_improper_range",
+  "test_s3::test_multipart_copy_without_range",
+  "test_s3::test_multipart_copy_special_names",
+  "test_s3::test_multipart_upload",
+  "test_s3::test_multipart_copy_versioned",
+  "test_s3::test_multipart_upload_resend_part",
+  "test_s3::test_multipart_upload_multiple_sizes",
+  "test_s3::test_multipart_copy_multiple_sizes",
+  "test_s3::test_multipart_upload_size_too_small",
+  "test_s3::test_multipart_upload_contents",
+  "test_s3::test_multipart_upload_overwrite_existing_object",
+  "test_s3::test_abort_multipart_upload",
+  "test_s3::test_abort_multipart_upload_not_found",
+  "test_s3::test_list_multipart_upload",
+  "test_s3::test_multipart_upload_missing_part",
+  "test_s3::test_multipart_upload_incorrect_etag",
+  "test_s3::test_multipart_get_part",
+  "test_s3::test_multipart_single_get_part",
+  "test_s3::test_non_multipart_get_part",
+  "test_s3::test_atomic_multipart_upload_write",
+  "test_s3::test_multipart_resend_first_finishes_last",
+  "test_s3::test_versioning_obj_create_overwrite_multipart",
+  "test_s3::test_versioning_bucket_multipart_upload_return_version_id",
+  "test_s3::test_upload_part_copy_percent_encoded_key",
+]
+mint = [
+  "aws-sdk-php::createMultipartUpload ( array $params = [] )",
+  "aws-sdk-php::listMultipartUploads ( array $params = [] )",
+  "aws-sdk-php::uploadPart ( array $params = [] )",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api create-multipart-upload --bucket awscli-mint-test-bucket --key awscli-mint-test-bucket-object",
+  "minio-go: testFPutObjectMultipart::FPutObject(bucketName, objectName, fileName, opts)",
+  "minio-java::composeObject()",
+  "minio-js::Clean up temp directory part files",
+  "minio-js::Create a local file of 100 MB and split",
+  "minio-js::Remove Composed target Object::",
+  "minio-js::Remove Object Parts from Bucket::",
+  "minio-js::Upload parts to Bucket",
+  "minio-js::composeObject(destObjConfig, sourceObjList, cb)::",
+  "minio-js::listIncompleteUploads(bucketName, prefix, recursive)",
+  "minio-js::removeIncompleteUploads(bucketName, prefix)",
+  "s3cmd::test_get_object_multipart",
+  "s3cmd::test_put_object_multipart",
+]
+server_tests = [
+  "server/tests/multipart_complete_test.rs::a_failed_complete_can_be_retried",
+  "server/tests/multipart_conformance_test.rs::complete_multipart_xml_and_part_validation",
+  "server/tests/multipart_conformance_test.rs::upload_part_copy_range_preconditions_and_errors",
+  "server/tests/multipart_conformance_test.rs::get_and_head_with_part_number",
+  "server/tests/multipart_conformance_test.rs::list_parts_and_list_multipart_uploads_pagination",
+  "server/tests/multipart_conformance_test.rs::complete_multipart_is_idempotent_and_abort_after_complete_is_no_such_upload",
+  "server/tests/multipart_conformance_test.rs::complete_multipart_preserves_create_metadata_and_content_type",
+  "server/tests/multipart_conformance_test.rs::complete_multipart_resend_same_part_number_finishes_last",
+  "server/tests/multipart_conformance_test.rs::complete_multipart_versioning_return_version_id",
+  "server/tests/multipart_conformance_test.rs::cli_help_documents_allow_small_parts",
+  "server/tests/multipart_conformance_test.rs::cli_default_rejects_small_parts_and_flag_allows_them",
+  "server/tests/multipart_sigv4_test.rs::test_multipart_lifecycle_out_of_order_and_composite_etag",
+  "server/tests/multipart_sigv4_test.rs::test_multipart_negative_controls_and_abort",
+  "server/tests/multipart_zero_copy_test.rs::test_multipart_zero_copy_range_gets_and_boundary_crossing",
+  "server/tests/part_write_error_test.rs::a_part_that_cannot_be_staged_is_a_500_not_a_200",
+  "server/tests/staged_mpu_test.rs::test_16_parallel_workers_staged_multipart_upload",
+  "server/tests/staged_mpu_test.rs::test_negative_control_abort_cleans_staged_parts",
+  "server/tests/streaming_part_test.rs::a_large_part_is_written_in_pieces",
+  "server/tests/streaming_part_test.rs::a_failed_reupload_of_a_part_keeps_the_earlier_part",
+  "server/tests/streaming_part_test.rs::concurrent_streamed_parts_and_hash_mismatch_cleanup",
+  "server/tests/upload_id_restart_test.rs::a_new_upload_after_a_restart_does_not_touch_a_completed_object",
+  "server/tests/upload_part_copy_test.rs::a_part_with_a_copy_source_is_refused_and_stores_nothing",
+  "server/tests/test_boto3_compat.py::test_06_multipart_upload_workflow",
+]
+drive = ["multipart"]
+fuzz = ["request_xml"]
+
+[[feature]]
+id = "object-metadata"
+name = "Object metadata, standard headers, copy directives, and response overrides"
+status = "done"
+issue = "#152"
+area = "object-metadata"
+design_section = "4"
+operations = [
+  "PutObject (metadata)",
+  "HeadObject (metadata)",
+  "GetObject (response-*)",
+  "CopyObject (x-amz-metadata-directive)",
+]
+ceph = [
+  "test_s3::test_object_write_cache_control",
+  "test_s3::test_object_write_expires",
+  "test_s3::test_object_set_get_metadata_none_to_good",
+  "test_s3::test_object_set_get_metadata_none_to_empty",
+  "test_s3::test_object_set_get_metadata_overwrite_to_empty",
+  "test_s3::test_object_set_get_unicode_metadata",
+  "test_s3::test_object_metadata_replaced_on_put",
+  "test_s3::test_object_raw_response_headers",
+  "test_s3::test_object_content_encoding_aws_chunked",
+  "test_s3::test_object_copy_verify_contenttype",
+  "test_s3::test_object_copy_to_itself_with_metadata",
+  "test_s3::test_object_copy_retaining_metadata",
+  "test_s3::test_object_copy_replacing_metadata",
+]
+mint = [
+  "aws-sdk-go-v2::testObjectMetadata",
+  "minio-go: testPutObjectWithContentLanguage::PutObject(bucketName, objectName, reader, size, opts)",
+  "minio-go: testPutObjectWithMetadata::PutObject(bucketName, objectName, reader,size, opts)",
+  "minio-go: testUserMetadataCopyingWrapper::ComposeObject(destination, sources)",
+  "minio-js::fPutObject(bucketName, objectName, filePath, metaData)",
+  "minio-js::fPutObject(bucketName, objectName, filePath, metaData, callback)",
+  "minio-js::initiateNewMultipartUpload(bucketName, objectName, metaData, cb)",
+  "minio-js::putObject(bucketName, objectName, stream, metaData)",
+  "minio-js::putObject(bucketName, objectName, stream, metaData, cb)",
+  "minio-js::putObject(bucketName, objectName, stream, metadata, cb)",
+  "minio-js::putObject(bucketName, objectName, stream, size, metaData, callback)",
+  "minio-py:test_copy_object_with_metadata",
+  "minio-py:test_fput_object_with_content_type",
+]
+server_tests = [
+  "server/tests/metadata_test.rs::all_standard_metadata_headers_round_trip_on_get_and_head",
+  "server/tests/metadata_test.rs::user_metadata_lower_cased_exact_and_empty_values",
+  "server/tests/metadata_test.rs::user_metadata_rejects_crlf_and_over_2kib_metadata_too_large",
+  "server/tests/metadata_test.rs::response_overrides_on_get_and_head_and_anon_refusal",
+  "server/tests/metadata_test.rs::metadata_survives_compaction_and_restart",
+  "server/tests/metadata_test.rs::prop_no_crlf_injection_and_exact_roundtrip_plus_aws_chunked_literal_encoding",
+  "server/tests/metadata_test.rs::non_ascii_user_metadata_bytes_come_back_as_they_were_sent",
+  "server/tests/attributes_test.rs::content_type_survives_a_restart_and_compaction",
+  "server/tests/attributes_test.rs::an_object_sent_without_content_type_has_no_block_and_the_default_type",
+  "server/tests/attributes_test.rs::copy_keeps_the_source_content_type_and_replace_takes_the_requests",
+]
+drive = ["metadata"]
+fuzz = ["attrs_block", "attrs_values", "iso8601"]
+
+[[feature]]
+id = "anonymous-and-presigned"
+name = "Anonymous access and presigned URLs (X-Amz-Expires)"
+status = "partial"
+issue = "#122"
+area = "anonymous-and-presigned"
+design_section = "5"
+operations = ["GetObject (presigned)", "PutObject (presigned)", "Anonymous requests"]
+ceph = [
+  "test_s3::test_bucket_list_objects_anonymous",
+  "test_s3::test_bucket_listv2_objects_anonymous",
+  "test_s3::test_bucket_list_objects_anonymous_fail",
+  "test_s3::test_bucket_listv2_objects_anonymous_fail",
+  "test_s3::test_object_raw_get",
+  "test_s3::test_object_raw_get_bucket_gone",
+  "test_s3::test_object_raw_get_object_gone",
+  "test_s3::test_object_raw_authenticated",
+  "test_s3::test_object_raw_authenticated_bucket_gone",
+  "test_s3::test_object_raw_authenticated_object_gone",
+  "test_s3::test_object_raw_get_x_amz_expires_not_expired",
+  "test_s3::test_object_raw_get_x_amz_expires_out_range_zero",
+  "test_s3::test_object_raw_get_x_amz_expires_out_max_range",
+  "test_s3::test_object_raw_get_x_amz_expires_out_positive_range",
+  "test_s3::test_object_anon_put",
+  "test_s3::test_object_anon_put_write_access",
+  "test_s3::test_object_put_authenticated",
+  "test_s3::test_object_raw_put_authenticated_expired",
+  "test_s3::test_list_buckets_anonymous",
+]
+mint = [
+  "aws-sdk-go-v2::PresignedPut",
+  "aws-sdk-ruby::presignedGet(bucket_name,file_name)",
+  "aws-sdk-ruby::presignedPut(bucket_name,file_name)",
+  "minio-java::getPresignedObjectUrl()",
+  "minio-js::presignedGetObject(bucketName, objectName, 1000, respHeaders, requestDate, cb)",
+  "minio-js::presignedGetObject(bucketName, objectName, cb)",
+  "minio-js::presignedGetObject(bucketName, objectName, expires)",
+  "minio-js::presignedGetObject(bucketName, objectName, expires, cb)",
+  "minio-js::presignedGetObject(bucketName, objectName, expires, respHeaders, cb)",
+  "minio-js::presignedGetObject(bucketName, objectName, respHeaders, cb)",
+  "minio-js::presignedPutObject(bucketName, objectName)",
+  "minio-js::presignedPutObject(bucketName, objectName, expires)",
+  "minio-js::presignedPutObject(bucketName, objectName, expires, cb)",
+  "minio-js::presignedPutObject(bucketName, objectName, expires=1000, cb)",
+  "minio-js::presignedUrl(httpMethod, bucketName, objectName, expires, cb)",
+  "minio-js::presignedUrl(httpMethod, bucketName, objectName, expires, reqParams, cb)",
+  "minio-py:test_presigned_get_object_default_expiry",
+  "minio-py:test_presigned_get_object_expiry",
+  "minio-py:test_presigned_get_object_response_headers",
+  "minio-py:test_presigned_get_object_version",
+  "minio-py:test_presigned_put_object_default_expiry",
+  "minio-py:test_presigned_put_object_expiry",
+]
+server_tests = [
+  "server/tests/multipart_sigv4_test.rs::test_sigv4_presigned_url_and_skew_checks",
+  "server/tests/access_control_test.rs::ownership_controls_pab_expected_owner_anonymous_and_100_continue",
+  "server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port",
+]
+drive = ["access"]
+fuzz = ["sigv4"]
+
+[feature.ported]
+"test_s3::test_object_raw_get_x_amz_expires_out_range_zero" = "server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port"
+"test_s3::test_object_raw_get_x_amz_expires_out_max_range" = "server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port"
+"test_s3::test_object_raw_get_x_amz_expires_out_positive_range" = "server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port"
+"test_s3::test_object_raw_put_authenticated_expired" = "server/tests/access_ported_test.rs::test_object_raw_get_x_amz_expires_out_range_and_put_expired_port"
+
+[[feature]]
+id = "copy"
+name = "CopyObject (same-bucket, cross-bucket, and versioned copy)"
+status = "done"
+issue = "#152"
+area = "copy"
+design_section = "4"
+operations = ["CopyObject"]
+ceph = [
+  "test_s3::test_object_copy_zero_size",
+  "test_s3::test_object_copy_16m",
+  "test_s3::test_object_copy_same_bucket",
+  "test_s3::test_object_copy_to_itself",
+  "test_s3::test_object_copy_diff_bucket",
+  "test_s3::test_object_copy_bucket_not_found",
+  "test_s3::test_object_copy_key_not_found",
+  "test_s3::test_object_copy_versioned_bucket",
+  "test_s3::test_object_copy_versioned_url_encoding",
+  "test_s3::test_versioning_obj_suspended_copy",
+  "test_s3::test_versioning_copy_obj_version",
+]
+mint = [
+  "aws-sdk-php::copyObject ( array $params = [] )",
+  "aws-sdk-ruby::copyObject(source_bucket_name,target_bucket_name,source_file_name,target_file_name)",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api copy-object --bucket awscli-mint-test-bucket --key datafile-1-kB-copy --copy-source awscli-mint-test-bucket/datafile-1-kB",
+  "minio-go: testCopyObject::CopyObject(dst, src)",
+  "minio-java::copyObject()",
+  "minio-js::copyObject(bucketName, objectName, srcObject)",
+  "minio-js::copyObject(bucketName, objectName, srcObject, cb)",
+  "minio-py:test_copy_object_no_copy_condition",
+]
+server_tests = [
+  "server/tests/copy_version_test.rs::a_copy_names_its_source_version_and_gets_that_version",
+  "server/tests/copy_version_test.rs::an_old_version_can_be_copied_when_the_key_is_deleted",
+  "server/tests/copy_version_test.rs::an_id_that_names_no_version_answers_no_such_version",
+  "server/tests/metadata_test.rs::copy_object_directives_and_copy_to_self",
+  "server/tests/key_encoding_test.rs::keys_are_the_decoded_path",
+  "server/tests/test_boto3_compat.py::test_04_copy_object",
+]
+drive = ["copy"]
+fuzz = ["copy_source"]
+
+[[feature]]
+id = "versioning"
+name = "Bucket versioning, versioned GET/DELETE, delete markers, and ListObjectVersions"
+status = "done"
+issue = "#113"
+area = "versioning"
+design_section = "6.5"
+operations = [
+  "PutBucketVersioning",
+  "GetBucketVersioning",
+  "ListObjectVersions",
+  "GetObject (versionId)",
+  "DeleteObject (versionId)",
+]
+ceph = [
+  "test_s3::test_bucket_list_return_data_versioning",
+  "test_s3::test_versioning_concurrent_multi_object_delete",
+  "test_s3::test_versioning_bucket_create_suspend",
+  "test_s3::test_versioning_obj_create_read_remove",
+  "test_s3::test_versioning_obj_create_read_remove_head",
+  "test_s3::test_versioning_stack_delete_merkers",
+  "test_s3::test_versioning_obj_plain_null_version_removal",
+  "test_s3::test_versioning_obj_plain_null_version_overwrite",
+  "test_s3::test_versioning_obj_plain_null_version_overwrite_suspended",
+  "test_s3::test_versioning_obj_suspend_versions",
+  "test_s3::test_versioning_obj_create_versions_remove_all",
+  "test_s3::test_versioning_obj_create_versions_remove_special_names",
+  "test_s3::test_versioning_obj_list_marker",
+  "test_s3::test_versioning_multi_object_delete",
+  "test_s3::test_versioning_multi_object_delete_with_marker",
+  "test_s3::test_versioning_multi_object_delete_with_marker_create",
+  "test_s3::test_versioned_concurrent_object_create_concurrent_remove",
+  "test_s3::test_versioned_concurrent_object_create_and_remove",
+  "test_s3::test_versioning_bucket_atomic_upload_return_version_id",
+  "test_s3::test_delete_marker_nonversioned",
+  "test_s3::test_delete_marker_versioned",
+  "test_s3::test_delete_marker_suspended",
+]
+mint = [
+  "minio-go: testComposeObjectWithVersioning::ComposeObject()",
+  "minio-go: testConcurrentCopyObjectWithVersioning::CopyObject()",
+  "minio-go: testCopyObjectWithVersioning::CopyObject()",
+  "minio-go: testGetObjectWithVersioning::GetObject()",
+  "minio-go: testListObjectVersions::ListObjectVersions(bucketName, prefix, recursive)",
+  "minio-go: testPutObjectWithVersioning::GetObject()",
+  "minio-go: testRemoveObjectWithVersioning::DeleteObject()",
+  "minio-go: testRemoveObjectsWithVersioning::DeleteObjects()",
+  "minio-go: testStatObjectWithVersioning::StatObject",
+  "minio-java::getBucketVersioning()",
+  "minio-java::setBucketVersioning()",
+  'minio-js::"after all" hook in "Force Deletion of objects with versions"',
+  'minio-js::"after all" hook in "Force Deletion of prefix with versions"',
+  "minio-js::Check if versioning is Suspended on a bucket",
+  "minio-js::Check if versioning is enabled on a bucket",
+  "minio-js::Enable Versioning on Bucket: setBucketVersioning(bucketName,versioningConfig)",
+  "minio-js::Enable versioning  on a bucket",
+  "minio-js::Suspend versioning  on a bucket",
+  "minio-js::listObjects(bucketName, '', true, {IncludeVersion: true}, cb)",
+  "minio-js::setBucketVersioning(bucketName, versionConfig):",
+  "minio-py:test_fget_object_version",
+  "minio-py:test_get_object_version",
+  "minio-py:test_list_object_v1_versions",
+  "minio-py:test_list_object_versions",
+  "minio-py:test_stat_object_version",
+  "versioning::testCreateVersioningBucket",
+  "versioning::testDeleteObject",
+  "versioning::testDeleteObjects",
+  "versioning::testGetObject",
+  "versioning::testListObjectKeysContinuation",
+  "versioning::testListObjectVersionIDContinuation",
+  "versioning::testListObjectVersionsSimple",
+  "versioning::testListObjectVersionsWithPrefixAndDelimiter",
+  "versioning::testListObjectsVersionsWithEmptyDirObject",
+  "versioning::testPutObject",
+  "versioning::testStatObject",
+]
+server_tests = [
+  "server/tests/versioning_test.rs::three_versions_a_delete_marker_and_a_killed_process",
+  "server/tests/versioning_test.rs::a_version_delete_survives_a_kill",
+  "server/tests/versioning_test.rs::compaction_keeps_every_version_and_their_order",
+  "server/tests/versioning_test.rs::unversioned_and_suspended_buckets_use_the_null_version",
+  "server/tests/versioning_edge_test.rs::put_bucket_versioning_xml_validation",
+  "server/tests/versioning_edge_test.rs::delete_objects_quiet_malformed_and_delete_markers",
+  "server/tests/versioning_edge_test.rs::get_head_delete_version_id_edge_cases",
+  "server/tests/versioning_edge_test.rs::list_object_versions_pagination_delimiter_and_encoding",
+  "server/tests/versioning_stream_race_test.rs::an_unversioned_delete_during_a_streamed_put_does_not_win_after_the_clock_steps_back",
+  "server/tests/versioning_stream_race_test.rs::an_unversioned_put_during_a_streamed_put_lists_the_same_versions_after_a_restart",
+  "server/tests/list_versions_test.rs::unversioned_objects_list_as_null_versions_and_can_be_removed",
+]
+drive = ["versioning"]
+fuzz = ["version_id", "request_xml"]
+
+[[feature]]
+id = "listing"
+name = "Bucket listing (ListObjects, ListObjectsV2, paginated ListBuckets)"
+status = "done"
+issue = "#114"
+area = "listing"
+design_section = "6.6"
+operations = ["ListObjects", "ListObjectsV2", "ListBuckets (paginated)"]
+ceph = [
+  "test_s3::test_bucket_list_empty",
+  "test_s3::test_bucket_list_distinct",
+  "test_s3::test_bucket_list_many",
+  "test_s3::test_bucket_listv2_many",
+  "test_s3::test_basic_key_count",
+  "test_s3::test_bucket_list_delimiter_basic",
+  "test_s3::test_bucket_listv2_delimiter_basic",
+  "test_s3::test_bucket_listv2_encoding_basic",
+  "test_s3::test_bucket_list_encoding_basic",
+  "test_s3::test_bucket_list_delimiter_prefix",
+  "test_s3::test_bucket_listv2_delimiter_prefix",
+  "test_s3::test_bucket_listv2_delimiter_prefix_ends_with_delimiter",
+  "test_s3::test_bucket_list_delimiter_prefix_ends_with_delimiter",
+  "test_s3::test_bucket_list_delimiter_alt",
+  "test_s3::test_bucket_listv2_delimiter_alt",
+  "test_s3::test_bucket_list_delimiter_prefix_underscore",
+  "test_s3::test_bucket_listv2_delimiter_prefix_underscore",
+  "test_s3::test_bucket_list_delimiter_percentage",
+  "test_s3::test_bucket_listv2_delimiter_percentage",
+  "test_s3::test_bucket_list_delimiter_whitespace",
+  "test_s3::test_bucket_listv2_delimiter_whitespace",
+  "test_s3::test_bucket_list_delimiter_dot",
+  "test_s3::test_bucket_listv2_delimiter_dot",
+  "test_s3::test_bucket_list_delimiter_unreadable",
+  "test_s3::test_bucket_listv2_delimiter_unreadable",
+  "test_s3::test_bucket_list_delimiter_empty",
+  "test_s3::test_bucket_listv2_delimiter_empty",
+  "test_s3::test_bucket_list_delimiter_none",
+  "test_s3::test_bucket_listv2_delimiter_none",
+  "test_s3::test_bucket_list_delimiter_not_exist",
+  "test_s3::test_bucket_listv2_delimiter_not_exist",
+  "test_s3::test_bucket_list_delimiter_not_skip_special",
+  "test_s3::test_bucket_list_prefix_basic",
+  "test_s3::test_bucket_listv2_prefix_basic",
+  "test_s3::test_bucket_list_prefix_alt",
+  "test_s3::test_bucket_listv2_prefix_alt",
+  "test_s3::test_bucket_list_prefix_empty",
+  "test_s3::test_bucket_listv2_prefix_empty",
+  "test_s3::test_bucket_list_prefix_none",
+  "test_s3::test_bucket_listv2_prefix_none",
+  "test_s3::test_bucket_list_prefix_not_exist",
+  "test_s3::test_bucket_listv2_prefix_not_exist",
+  "test_s3::test_bucket_list_prefix_unreadable",
+  "test_s3::test_bucket_listv2_prefix_unreadable",
+  "test_s3::test_bucket_list_prefix_delimiter_basic",
+  "test_s3::test_bucket_listv2_prefix_delimiter_basic",
+  "test_s3::test_bucket_list_prefix_delimiter_alt",
+  "test_s3::test_bucket_listv2_prefix_delimiter_alt",
+  "test_s3::test_bucket_list_prefix_delimiter_prefix_not_exist",
+  "test_s3::test_bucket_listv2_prefix_delimiter_prefix_not_exist",
+  "test_s3::test_bucket_list_prefix_delimiter_delimiter_not_exist",
+  "test_s3::test_bucket_listv2_prefix_delimiter_delimiter_not_exist",
+  "test_s3::test_bucket_list_prefix_delimiter_prefix_delimiter_not_exist",
+  "test_s3::test_bucket_listv2_prefix_delimiter_prefix_delimiter_not_exist",
+  "test_s3::test_bucket_list_maxkeys_one",
+  "test_s3::test_bucket_listv2_maxkeys_one",
+  "test_s3::test_bucket_list_maxkeys_zero",
+  "test_s3::test_bucket_listv2_maxkeys_zero",
+  "test_s3::test_bucket_list_maxkeys_none",
+  "test_s3::test_bucket_listv2_maxkeys_none",
+  "test_s3::test_bucket_list_maxkeys_invalid",
+  "test_s3::test_bucket_list_marker_none",
+  "test_s3::test_bucket_list_marker_empty",
+  "test_s3::test_bucket_listv2_continuationtoken_empty",
+  "test_s3::test_bucket_listv2_continuationtoken",
+  "test_s3::test_bucket_listv2_both_continuationtoken_startafter",
+  "test_s3::test_bucket_list_marker_unreadable",
+  "test_s3::test_bucket_listv2_startafter_unreadable",
+  "test_s3::test_bucket_list_marker_not_in_list",
+  "test_s3::test_bucket_listv2_startafter_not_in_list",
+  "test_s3::test_bucket_list_marker_after_list",
+  "test_s3::test_bucket_listv2_startafter_after_list",
+  "test_s3::test_bucket_list_return_data",
+  "test_s3::test_bucketv2_notexist",
+  "test_s3::test_multi_objectv2_delete",
+  "test_s3::test_bucket_list_long_name",
+  "test_s3::test_buckets_create_then_list",
+  "test_s3::test_buckets_list_ctime",
+  "test_s3::test_list_buckets_invalid_auth",
+  "test_s3::test_list_buckets_bad_auth",
+  "test_s3::test_list_buckets_paginated",
+  "test_s3::test_bucket_list_special_prefix",
+]
+mint = [
+  "aws-sdk-php::listBuckets ( array $params = [] )",
+  "aws-sdk-php::listObjects ( array $params = [] )",
+  "aws-sdk-ruby::listBuckets()",
+  "aws-sdk-ruby::listObjects(bucket_name)",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api list-objects --bucket awscli-mint-test-bucket --prefix datafile-1-kB",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api list-objects-v2 --bucket awscli-mint-test-bucket --max-keys 1",
+  "mc::test_list_dir",
+  "minio-go: testListObjects::ListObjects(bucketName, objectPrefix, recursive, doneCh)",
+  "minio-java::listBuckets()",
+  "minio-java::listObjects()",
+  "minio-js::listBuckets()",
+  "minio-js::listBuckets(cb)",
+  "minio-js::listObjects(bucketName, prefix, recursive)",
+  "minio-js::listObjectsV2(bucketName, prefix, recursive, startAfter)",
+  "minio-js::listObjectsV2WithMetadata(bucketName, prefix, recursive, startAfter)",
+  "minio-js::listObjectsV2(bucketName, prefix, recursive)",
+  "minio-py:test_list_buckets::remove_bucket(bucket_name)",
+  "minio-py:test_list_objects",
+  "minio-py:test_list_objects_v1",
+  "minio-py:test_list_objects_with_1001_files",
+  "minio-py:test_list_objects_with_prefix",
+  "s3cmd::test_sync_list_objects",
+]
+server_tests = [
+  "server/tests/list_objects_test.rs::delimiter_paging_and_url_encoding",
+  "server/tests/list_objects_test.rs::spilled_keys_are_listed_with_their_own_names",
+  "server/tests/listing_test.rs::max_keys_zero_v1_and_v2",
+  "server/tests/listing_test.rs::max_keys_invalid_and_negative_returns_400",
+  "server/tests/listing_test.rs::v2_fetch_owner_and_v1_owner",
+  "server/tests/listing_test.rs::delimiter_not_skip_special_and_common_prefixes_dedup_sorted",
+  "server/tests/listing_test.rs::encoding_type_url_and_xml_escaping",
+  "server/tests/listing_test.rs::prefix_basic_alt_empty",
+  "server/tests/listing_test.rs::list_objects_v1_prefix_unreadable_not_url_encoded",
+  "server/tests/listing_test.rs::list_buckets_pagination_and_prefix",
+  "server/tests/clock_and_dates_test.rs::last_modified_survives_restart_and_compaction",
+  "server/tests/clock_and_dates_test.rs::two_objects_in_order_have_non_decreasing_last_modified_and_version_id_equals_creation_time",
+  "server/tests/clock_and_dates_test.rs::legacy_bucket_manifest_without_timestamp_defaults_to_started_at",
+  "server/tests/test_boto3_compat.py::test_05_list_objects_v2",
+  "server/tests/listing_props_test.rs::prop_list_objects_v2_pagination_and_encoding",
+  "server/tests/listing_props_test.rs::prop_list_objects_v1_pagination_and_prefix_encoding",
+  "server/tests/listing_props_test.rs::prop_list_objects_v1_and_v2_delimiter_pagination",
+  "server/tests/listing_props_test.rs::prop_list_objects_thousand_batch_boundary",
+]
+drive = ["listing"]
+fuzz = ["list_objects_query"]
+
+[[feature]]
+id = "buckets"
+name = "Bucket operations (CreateBucket, ListBuckets, HeadBucket, DeleteBucket, GetBucketLocation)"
+status = "done"
+issue = "#140"
+area = "bucket-basics"
+design_section = "6.7"
+operations = [
+  "CreateBucket",
+  "ListBuckets",
+  "HeadBucket",
+  "DeleteBucket",
+  "GetBucketLocation",
+]
+ceph = [
+  "test_s3::test_bucket_notexist",
+  "test_s3::test_bucket_delete_notexist",
+  "test_s3::test_bucket_delete_nonempty",
+  "test_s3::test_bucket_create_delete",
+  "test_s3::test_bucket_head",
+  "test_s3::test_bucket_head_notexist",
+  "test_s3::test_bucket_create_naming_bad_starts_nonalpha",
+  "test_s3::test_bucket_create_naming_bad_short_one",
+  "test_s3::test_bucket_create_naming_bad_short_two",
+  "test_s3::test_bucket_create_naming_good_long_60",
+  "test_s3::test_bucket_create_naming_good_long_61",
+  "test_s3::test_bucket_create_naming_good_long_62",
+  "test_s3::test_bucket_create_naming_good_long_63",
+  "test_s3::test_bucket_create_naming_bad_ip",
+  "test_s3::test_bucket_create_naming_dns_underscore",
+  "test_s3::test_bucket_create_naming_dns_long",
+  "test_s3::test_bucket_create_naming_dns_dash_at_end",
+  "test_s3::test_bucket_create_naming_dns_dot_dot",
+  "test_s3::test_bucket_create_naming_dns_dot_dash",
+  "test_s3::test_bucket_create_naming_dns_dash_dot",
+  "test_s3::test_bucket_create_exists",
+  "test_s3::test_bucket_get_location",
+  "test_s3::test_bucket_create_naming_good_starts_alpha",
+  "test_s3::test_bucket_create_naming_good_starts_digit",
+  "test_s3::test_bucket_create_naming_good_contains_period",
+  "test_s3::test_bucket_create_naming_good_contains_hyphen",
+  "test_s3::test_bucket_recreate_not_overriding",
+  "test_s3::test_bucket_create_special_key_names",
+  "test_s3::test_atomic_write_bucket_gone",
+]
+mint = [
+  "aws-sdk-php::getBucketLocation ( array $params = [] )",
+  "aws-sdk-php::headBucket ( array $params = [] )",
+  "aws-sdk-ruby::bucketExists?(bucket_name)",
+  "aws-sdk-ruby::makeBucket(bucket_name)",
+  "aws-sdk-ruby::removeBucket(bucket_name)",
+  "awscli::make_bucket",
+  "mc::test_make_bucket",
+  "mc::test_make_bucket_error",
+  "mc::test_rb",
+  "minio-go: testMakeBucketError::MakeBucket(bucketName, region)",
+  "minio-go: testMakeBucketRegions::MakeBucket(bucketName, region)",
+  "minio-java::bucketExists()",
+  "minio-java::makeBucket()",
+  "minio-java::removeBucket()",
+  "minio-js::Check if bucket can be deleted:",
+  "minio-js::bucketExists(bucketName)",
+  "minio-js::bucketExists(bucketName, cb)",
+  "minio-js::makeBucket(bucketName, region)",
+  "minio-js::makeBucket(bucketName, region, cb)",
+  "minio-js::removeBucket(bucketName)",
+  "minio-js::removeBucket(bucketName, )",
+  "minio-js::removeBucket(bucketName, cb)",
+  "minio-py:test_make_bucket_with_region",
+  "s3cmd::test_make_bucket",
+  "s3cmd::test_make_bucket_error",
+]
+server_tests = [
+  "server/tests/s3_details_test.rs::create_bucket_validates_bucket_names",
+  "server/tests/s3_details_test.rs::get_bucket_location_and_create_bucket_constraint",
+  "server/tests/s3_details_test.rs::bucket_already_exists_no_such_bucket_and_not_empty",
+  "server/tests/bucket_config_test.rs::config_survives_restart_byte_for_byte_and_delete_stays_deleted",
+  "server/tests/bucket_config_test.rs::latest_record_wins_and_delete_bucket_drops_all_kinds",
+  "server/tests/bucket_config_test.rs::existing_versioning_tilde_lines_still_read_and_written",
+  "server/tests/bucket_config_test.rs::unknown_kind_stops_startup_naming_the_kind",
+  "server/tests/bucket_config_test.rs::corrupt_middle_line_stops_startup_with_line_number",
+  "server/tests/bucket_config_test.rs::torn_last_line_at_every_truncation_offset_is_ignored_with_warning",
+  "server/tests/bucket_config_test.rs::size_limits_and_validator_enforcement",
+  "server/tests/bucket_config_test.rs::plus_record_optional_trailing_fields_parse",
+  "server/tests/bucket_config_test.rs::concurrent_readers_see_consistent_snapshot_without_locks",
+  "server/tests/bucket_config_test.rs::metrics_expose_writes_manifest_size_and_live_ratio",
+  "server/tests/bucket_config_test.rs::prop_replay_equals_live_and_compaction_preserves_state",
+  "server/tests/bucket_config_test.rs::base64_decode_refuses_bits_under_the_padding",
+  "server/tests/wire_test.rs::test_bucket_lifecycle_and_batch_delete",
+  "server/tests/wire_test.rs::test_virtual_host_vs_path_style_routing",
+  "server/tests/test_aws_cli.py::test_aws_cli_mb_cp_ls_rb",
+  "server/tests/test_boto3_compat.py::test_01_bucket_crud",
+  "server/tests/test_boto3_compat.py::test_08_batch_delete_and_bucket_cleanup",
+  "server/tests/listing_props_test.rs::prop_list_buckets_pagination_and_prefix",
+]
+drive = ["buckets"]
+fuzz = ["s3_target"]
+moved = [
+  { test = "test_s3::test_object_delete_key_bucket_gone", to = "anonymous-bucket-gone", decision = "https://github.com/iskandarnorazli/Awanfs/issues/140#issuecomment-6998945944" },
+]
+
+[[feature]]
+id = "ranges"
+name = "Range GET requests (bytes=a-b, bytes=a-, bytes=-n, 416 InvalidRange)"
+status = "done"
+issue = "#140"
+area = "object-basics"
+design_section = "6.7"
+operations = ["GetObject (Range)"]
+ceph = ["re:^test_s3::test_ranged_"]
+mint = [
+  "aws-sdk-go-v2::testGetObjectRange",
+  "minio-go: testGetObjectRanges::GetObject(ctx, bucketName, objectName, fileName)",
+  "minio-go: testGetObjectReadAtFunctional::GetObject(bucketName, objectName)",
+  "minio-go: testGetObjectReadAtWhenEOFWasReached::GetObject(bucketName, objectName)",
+  "minio-go: testGetObjectReadSeekFunctional::GetObject(bucketName, objectName)",
+  "minio-go: testGetObjectSeekEnd::GetObject(bucketName, objectName)",
+  "minio-go: testPutObjectReadAt::PutObject(bucketName, objectName, reader, opts)",
+  "minio-js::getPartialObject(bucketName, objectName, offset, length, cb)",
+  "minio-js::getPartialObject(bucketName, objectName, offset, length, getOpts)",
+  "minio-py:test_get_partial_object",
+]
+server_tests = [
+  "server/tests/mmap_slice_test.rs::test_subslice_range_reads_across_boundaries",
+  "server/tests/mmap_slice_test.rs::test_concurrent_multi_worker_range_slicing_under_active_appends",
+  "server/tests/mmap_slice_test.rs::test_out_of_bounds_range_clamping_negative_controls",
+  "server/tests/large_get_test.rs::a_range_of_a_large_object_verifies_nothing_and_a_full_get_verifies_it_once",
+  "server/tests/stream_read_test.rs::a_full_get_and_ranges_of_a_large_object_do_not_use_the_mapping",
+  "server/tests/stream_read_test.rs::no_payload_byte_is_read_before_the_body_is_polled",
+  "server/tests/stream_read_test.rs::a_corrupted_byte_in_the_first_a_middle_or_the_last_chunk_cuts_a_full_get",
+  "server/tests/stream_read_test.rs::a_large_object_keeps_its_content_type_on_full_and_range_gets",
+  "server/tests/stream_read_disconnect_test.rs::a_client_that_leaves_mid_get_frees_its_reader",
+  "server/tests/wire_test.rs::test_rfc9110_range_requests_and_clamping",
+  "server/tests/wire_test.rs::test_range_clamping_negative_control",
+  "server/tests/property_tests.rs::prop_rfc9110_range_slicing_matches_reference",
+  "server/tests/property_tests.rs::test_negative_control_range_shrink_on_fault",
+  "server/tests/test_boto3_compat.py::test_03_range_requests",
+]
+drive = ["ranges"]
+fuzz = ["range"]
+
+[[feature]]
+id = "objects"
+name = "Single-object CRUD and multi-object DeleteObjects"
+status = "done"
+issue = "#140"
+area = "object-basics"
+design_section = "6.7"
+operations = [
+  "PutObject",
+  "GetObject",
+  "HeadObject",
+  "DeleteObject",
+  "DeleteObjects",
+]
+ceph = [
+  "test_s3::test_object_write_to_nonexist_bucket",
+  "test_s3::test_object_write_with_chunked_transfer_encoding",
+  "test_s3::test_object_read_not_exist",
+  "test_s3::test_object_requestid_matches_header_on_error",
+  "test_s3::test_multi_object_delete",
+  "test_s3::test_multi_object_delete_key_limit",
+  "test_s3::test_multi_objectv2_delete_key_limit",
+  "test_s3::test_object_head_zero_bytes",
+  "test_s3::test_object_write_check_etag",
+  "test_s3::test_object_write_read_update_read_delete",
+  "test_s3::test_object_write_file",
+  "test_s3::test_100_continue",
+  "test_s3::test_100_continue_error_retry",
+  "test_s3::test_atomic_read_1mb",
+  "test_s3::test_atomic_read_4mb",
+  "test_s3::test_atomic_read_8mb",
+  "test_s3::test_atomic_write_1mb",
+  "test_s3::test_atomic_write_4mb",
+  "test_s3::test_atomic_write_8mb",
+  "test_s3::test_atomic_dual_write_1mb",
+  "test_s3::test_atomic_dual_write_4mb",
+  "test_s3::test_atomic_dual_write_8mb",
+  "test_s3::test_object_read_unreadable",
+]
+mint = [
+  "aws-sdk-go-v2::testBasicObjectOperations",
+  "aws-sdk-php::deleteObjects (array $params = [] )",
+  "aws-sdk-php::getObject ( array $params = [] )",
+  "aws-sdk-php::headObject ( array $params = [] )",
+  "aws-sdk-ruby::getObject(bucket_name,file,destination)",
+  "aws-sdk-ruby::putObject(bucket_name,file)",
+  "aws-sdk-ruby::removeObject(bucket_name,file)",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket awscli-mint-test-bucket --key awscli-mint-test-bucket-object /tmp/datafile-0-b",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket awscli-mint-test-bucket --key datafile-1-kB /tmp/datafile-1-kB",
+  "awscli::aws --endpoint-url http://127.0.0.1:9000 s3api head-object --bucket awscli-mint-test-bucket --key prefix/directory/datafile-1-kB",
+  "mc::test_put_object",
+  "mc::test_put_object_0byte",
+  "mc::test_put_object_error",
+  "minio-go: testFGetObjectContext::FGetObject(ctx, bucketName, objectName, fileName)",
+  "minio-go: testFPutObject::StatObject(bucketName, objectName, opts)",
+  "minio-go: testFPutObjectContext::FPutObject(bucketName, objectName, fileName, opts)",
+  "minio-go: testGetObjectClosedTwice::GetObject(bucketName, objectName)",
+  "minio-go: testGetObjectContext::GetObject(ctx, bucketName, objectName)",
+  "minio-go: testPutObjectContext::PutObject(ctx, bucketName, objectName, fileName, opts)",
+  "minio-go: testPutObjectStreaming::PutObject(bucketName, objectName, reader,size,opts)",
+  "minio-go: testPutObjectUploadSeekedObject::PutObject(bucketName, objectName, fileToUpload, contentType)",
+  "minio-go: testRemoveMultipleObjects::RemoveObjects(bucketName, objectsCh)",
+  "minio-go: testRemoveMultipleObjectsIter::RemoveObjects(bucketName, objectsCh)",
+  "minio-go: testRemoveMultipleObjectsWithResult::RemoveObjects(bucketName, objectsCh)",
+  "minio-go: testRemoveObjects::RemoveObjects(bucketName, objectsCh, opts)",
+  "minio-go: testRemoveObjectsIter::RemoveObjects(bucketName, objectsCh, opts)",
+  "minio-java::downloadObject()",
+  "minio-java::getObject()",
+  "minio-java::putObject()",
+  "minio-java::removeObject()",
+  "minio-java::removeObjects()",
+  "minio-java::statObject()",
+  "minio-java::uploadObject()",
+  'minio-js::"after all" hook in "Force Deletion of prefix"',
+  "minio-js::Remove object on a bucket:",
+  "minio-js::fGetObject(bucketName, objectName, filePath)",
+  "minio-js::fGetObject(bucketName, objectName, filePath, callback)",
+  "minio-js::fGetObject(bucketName, objectName, filePath, getOpts={})",
+  "minio-js::fPutObject(bucketName, objectName, filePath, callback)",
+  "minio-js::getObject(bucketName, objectName)",
+  "minio-js::getObject(bucketName, objectName, callback)",
+  "minio-js::getObject(bucketName, objectName, cb)",
+  "minio-js::getObject(bucketName, objectName, getOpts)",
+  "minio-js::putObject(bucketName, objectName, 0byte)",
+  "minio-js::putObject(bucketName, objectName, stream)",
+  "minio-js::putObject(bucketName, objectName, stream, callback)",
+  "minio-js::putObject(bucketName, objectName, stream, size, contentType, callback)",
+  "minio-js::removeObject object",
+  "minio-js::removeObject(0byte, objectName)",
+  "minio-js::removeObject(bucketName, objectList, removeOpts)",
+  "minio-js::removeObject(bucketName, objectName)",
+  "minio-js::removeObject(bucketName, objectName, callback)",
+  "minio-js::removeObject(bucketName, objectName, cb)",
+  "minio-js::removeObject(bucketName, objectName, filePath, callback)",
+  "minio-js::removeObject(bucketName, objectName, removeOpts)",
+  "minio-js::removeObject(bucketName, objectName, stream)",
+  "minio-js::removeObjects with non latin characters",
+  "minio-js::removeObjects(bucketName, objectList, removeOpts)",
+  "minio-js::removeObjects(bucketName, objectsList)",
+  "minio-js::statObject(bucketName, objectName)",
+  "minio-js::statObject(bucketName, objectName, cb)",
+  "minio-js::statObject(bucketName, objectName, cb)::",
+  "minio-js::statObject(bucketName, objectName, statOpts)",
+  "minio-py:test_fget_object",
+  "minio-py:test_fput_object_large_file",
+  "minio-py:test_fput_object_small_file",
+  "minio-py:test_get_object",
+  "minio-py:test_get_object_with_default_length",
+  "minio-py:test_negative_put_object_with_path_segment",
+  "minio-py:test_put_object",
+  "minio-py:test_stat_object",
+  "minio-py:test_thread_safe",
+  "s3cmd::test_get_object",
+  "s3cmd::test_put_object",
+  "s3cmd::test_put_object_error",
+]
+server_tests = [
+  "server/tests/delete_objects_test.rs::deleted_objects_stay_deleted_after_a_restart",
+  "server/tests/edge_cases_test.rs::test_zero_byte_object_and_folder_marker",
+  "server/tests/edge_cases_test.rs::test_key_validation_and_path_traversal_defenses",
+  "server/tests/edge_cases_test.rs::test_single_flight_coalescing_barrier",
+  "server/tests/edge_cases_test.rs::test_mvcc_isolation_and_negative_control",
+  "server/tests/edge_cases_test.rs::test_incomplete_body_disconnect_rollback",
+  "server/tests/key_encoding_test.rs::keys_are_the_decoded_path",
+  "server/tests/large_get_test.rs::a_range_of_a_large_object_verifies_nothing_and_a_full_get_verifies_it_once",
+  "server/tests/large_get_test.rs::an_object_up_to_4_mib_is_still_verified_before_it_is_sent",
+  "server/tests/large_get_test.rs::a_corrupted_large_object_cannot_be_received_whole",
+  "server/tests/s3_details_test.rs::object_key_over_1024_utf8_bytes_rejected",
+  "server/tests/s3_details_test.rs::invalid_utf8_and_control_char_keys_return_400",
+  "server/tests/wire_test.rs::test_bucket_lifecycle_and_batch_delete",
+  "server/tests/wire_test.rs::test_virtual_host_vs_path_style_routing",
+  "server/tests/property_tests.rs::prop_put_get_roundtrip_identity",
+  "server/tests/property_tests.rs::prop_stateful_model_equivalence_btreemap",
+  "server/tests/streaming_put_test.rs::a_large_put_is_written_in_pieces_and_survives_a_restart",
+  "server/tests/streaming_put_test.rs::a_body_cut_short_stores_nothing_and_later_objects_survive_a_restart",
+  "server/tests/streaming_put_test.rs::a_streamed_body_with_a_wrong_hash_or_md5_is_refused_and_not_stored",
+  "server/tests/streaming_put_test.rs::a_streamed_chunked_body_shorter_or_longer_than_declared_is_refused_and_releases_stream",
+  "server/tests/test_aws_cli.py::test_aws_cli_mb_cp_ls_rb",
+  "server/tests/test_boto3_compat.py::test_02_put_and_get_odd_sizes",
+  "server/tests/test_boto3_compat.py::test_07_corrupted_etag_negative_control",
+  "server/tests/test_boto3_compat.py::test_08_batch_delete_and_bucket_cleanup",
+]
+drive = ["objects"]
+fuzz = ["request_xml", "s3_target"]
+
+[[feature]]
+id = "restart"
+name = "Crash durability, restart recovery, and volume persistence"
+status = "done"
+gaps = { ceph = "not needed: the suites never restart the server; restart is checked by the TLA+ model, its Rust replays and the restart tests" }
+issue = "#29"
+fuzz = ["sim_storage", "sim_joint_storage"]
+operations = ["Server restart recovery", "Durability modes (group, strict, fast)"]
+server_tests = [
+  "server/tests/durability_test.rs::group_mode_covers_a_batch_of_writes_with_one_sync_of_volume_and_journal",
+  "server/tests/durability_test.rs::strict_mode_syncs_every_write",
+  "server/tests/durability_test.rs::fast_mode_answers_without_a_sync_and_the_flusher_syncs_later",
+  "server/tests/durability_test.rs::group",
+  "server/tests/durability_test.rs::fast",
+  "server/tests/durability_test.rs::strict",
+  "server/tests/durability_test.rs::an_unknown_mode_stops_the_binary",
+  "server/tests/process_restart_test.rs::objects_survive_a_killed_server_process",
+  "server/tests/restart_durability_test.rs::test_bucket_persistence_across_restart",
+  "server/tests/restart_durability_test.rs::test_needle_objects_persistence_across_restart",
+  "server/tests/graceful_shutdown_test.rs::requests_in_flight_finish_and_survive_a_restart",
+  "server/tests/graceful_shutdown_test.rs::the_binary_stops_cleanly_on_sigterm",
+  "server/tests/key_order_test.rs::concurrent_puts_on_one_key_show_the_same_version_after_restart",
+  "server/tests/key_order_test.rs::put_and_delete_on_one_key_show_the_same_state_after_restart",
+  "server/tests/key_order_test.rs::zero_byte_objects_and_overwrites_survive_restart",
+  "server/tests/key_order_test.rs::copied_object_survives_source_overwrite_and_restart",
+  "server/tests/key_order_test.rs::bucket_answers_head_after_restart",
+  "server/tests/delete_objects_test.rs::deleted_objects_stay_deleted_after_a_restart",
+  "server/tests/integrity_test.rs::full_volume_refuses_writes_instead_of_overwriting_earlier_needles",
+  "server/tests/integrity_test.rs::put_that_cannot_be_written_is_an_error_not_a_200",
+  "server/tests/integrity_test.rs::get_of_a_corrupted_payload_is_an_error_not_zeros",
+  "server/tests/integrity_test.rs::completed_multipart_object_survives_restart",
+  "server/tests/integrity_test.rs::new_volume_superblock_holds_no_stale_heap_bytes",
+  "server/tests/late_failure_test.rs::a_put_whose_journal_append_fails_shows_the_same_object_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_put_whose_sync_fails_shows_the_same_object_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_streamed_put_whose_journal_append_fails_shows_the_same_object_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_streamed_put_whose_sync_fails_shows_the_same_object_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_delete_whose_journal_append_fails_is_gone_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_copy_whose_journal_append_fails_shows_the_same_object_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_multipart_complete_whose_journal_append_fails_shows_the_same_object_before_and_after_a_restart",
+  "server/tests/late_failure_test.rs::a_pre_header_write_failure_does_not_mark_streamed_put_for_relocation",
+  "server/tests/late_failure_test.rs::an_after_record_failure_notes_record_offset_and_relocates_streamed_put",
+  "server/tests/journal_retry_test.rs::a_late_record_after_a_gap_survives_a_restart_once_a_later_write_is_journaled",
+  "server/tests/journal_retry_test.rs::a_late_record_after_a_gap_at_the_end_survives_a_restart_once_synced",
+  "server/tests/relocation_test.rs::a_write_that_failed_after_its_header_does_not_win_after_a_restart",
+  "server/tests/relocation_test.rs::a_relocation_reads_the_needle_in_chunks_not_through_the_mapping",
+  "server/tests/relocation_test.rs::a_streamed_put_abandoned_before_its_header_does_not_make_another_relocate",
+  "server/tests/volume_gap_test.rs::needles_after_a_failed_write_survive_reopen",
+  "server/tests/volume_gap_test.rs::index_journal_is_appended_across_reopen",
+  "server/tests/volume_packing_test.rs::test_crash_recovery_torn_needle_truncation",
+  "server/tests/volume_packing_test.rs::test_s3_reactor_persists_needles_and_recovers_after_cache_eviction",
+  "server/tests/volume_packing_test.rs::test_detects_silent_bitrot_crc32c_negative_control",
+  "server/tests/volume_rollover_test.rs::writes_continue_past_a_full_volume_and_survive_a_restart",
+  "server/tests/volume_rollover_test.rs::a_multipart_object_recorded_in_a_later_volume_survives_a_restart",
+  "server/tests/volume_rollover_test.rs::a_needle_larger_than_a_whole_volume_is_refused_without_rolling",
+  "server/tests/sparse_mmap_test.rs::test_sparse_volume_preallocation_and_zero_remap_concurrency",
+  "server/tests/sparse_mmap_test.rs::test_sparse_recovery_stops_at_unwritten_boundary",
+  "server/tests/sparse_mmap_test.rs::test_negative_control_trailing_garbage_detection",
+  "server/tests/stepped_growth_test.rs::reading_each_object_right_after_its_write_remaps_once_per_extension",
+  "server/tests/stepped_growth_test.rs::a_small_volume_grows_by_its_writes_and_a_large_one_by_a_quarter_of_its_length",
+  "server/tests/stepped_growth_test.rs::a_restart_after_an_extension_recovers_to_the_written_end",
+  "server/tests/stepped_growth_test.rs::a_streamed_needle_is_allocated_once_when_it_is_reserved",
+  "server/tests/concurrent_io_test.rs::test_16_concurrent_threads_writing_needles",
+  "server/tests/concurrent_io_test.rs::test_negative_control_overlapping_offset_corruption_detected",
+]
+drive = ["restart"]
+
+[[feature]]
+id = "sigv4-auth"
+name = "SigV4 header and aws-chunked payload authentication"
+status = "done"
+gaps = { ceph = "not needed: every ceph and Mint test signs with SigV4, so each passing suite test exercises it" }
+issue = "#35"
+operations = ["SigV4 authorization", "aws-chunked signature verification"]
+server_tests = [
+  "server/tests/auth_test.rs::aws_documented_get_object_signature_is_accepted",
+  "server/tests/auth_test.rs::a_changed_signature_or_secret_is_refused",
+  "server/tests/auth_test.rs::unknown_access_key_and_skewed_clock_are_refused",
+  "server/tests/auth_test.rs::aws_documented_presigned_url_is_accepted_until_it_expires",
+  "server/tests/auth_test.rs::unsigned_requests_need_the_anonymous_switch",
+  "server/tests/auth_test.rs::the_binary_refuses_to_start_without_credentials_or_the_anonymous_switch",
+  "server/tests/auth_test.rs::a_body_must_match_its_declared_sha256",
+  "server/tests/auth_test.rs::a_put_whose_body_does_not_match_its_hash_is_refused",
+  "server/tests/auth_test.rs::a_signed_header_sent_as_latin1_bytes_verifies_against_its_text",
+  "server/tests/auth_test.rs::a_signed_header_sent_as_utf8_bytes_verifies",
+  "server/tests/auth_test.rs::a_non_ascii_header_still_needs_the_right_value_and_secret",
+  "server/tests/chunk_signature_test.rs::aws_documented_chunk_signatures_are_accepted_in_order_only",
+  "server/tests/chunk_signature_test.rs::a_tampered_chunk_is_refused_and_nothing_is_stored",
+  "server/tests/chunk_signature_test.rs::an_unsigned_trailer_body_is_decoded_not_stored_with_its_framing",
+  "server/tests/chunk_signature_test.rs::a_large_signed_chunked_put_is_streamed_and_still_checked",
+  "server/tests/multipart_sigv4_test.rs::test_aws_chunked_decoder_and_signature_tamper_control",
+  "server/tests/multipart_sigv4_test.rs::test_sigv4_presigned_url_and_skew_checks",
+  "server/tests/parser_robustness_test.rs::aws_chunked_round_trips_and_rejects_broken_framing",
+  "server/tests/parser_robustness_test.rs::authenticate_never_panics_on_generated_headers",
+  "server/tests/sigv4_vectors_test.rs::fixtures_include_license_and_every_directory_is_accounted_for",
+  "server/tests/sigv4_vectors_test.rs::applicable_aws_sigv4_vectors_match_expected_and_authenticate",
+  "server/tests/sigv4_differential_test.rs::differential_proptest_accepts_aws_sigv4_and_refuses_mutations",
+  "server/tests/sigv4_differential_test.rs::differential_http_error_codes_match_aws_s3",
+  "server/tests/sigv4_differential_test.rs::edge_1_clock_skew_15_minute_limit_exact_boundary",
+  "server/tests/sigv4_differential_test.rs::edge_2_presigned_expiry_and_seven_day_maximum",
+  "server/tests/sigv4_differential_test.rs::edge_3_content_sha256_mismatch_refused_with_aws_sigv4",
+  "server/tests/sigv4_differential_test.rs::edge_4_unsigned_payload_accepted_and_stored_verbatim",
+  "server/tests/sigv4_differential_test.rs::edge_5_streaming_with_trailing_checksums_unsigned_and_signed",
+]
+drive = ["doctor"]
+fuzz = ["sigv4", "aws_chunked", "iso8601"]
+
+[[feature]]
+id = "iam"
+name = "IAM users and identity policies via --config"
+status = "partial"
+issue = "#53"
+operations = ["User authentication (--config)", "Identity policy authorization"]
+server_tests = [
+  "server/tests/iam_test.rs::admin_reader_and_scoped_users_get_what_their_policies_say",
+  "server/tests/iam_test.rs::unsupported_policy_parts_are_refused_instead_of_ignored",
+  "server/tests/iam_test.rs::glob_matching",
+  "server/tests/iam_test.rs::a_config_readable_by_others_is_refused",
+  "server/tests/iam_test.rs::a_config_users_streamed_chunked_upload_is_checked_with_its_own_secret",
+  "server/tests/iam_test.rs::users_file_fields_defaults_and_validation",
+  "server/tests/iam_test.rs::same_account_users_share_ownership_and_removing_user_preserves_ownership",
+  "server/tests/iam_test.rs::cross_account_isolation_blocks_other_account_even_with_wildcard_policy",
+  "server/tests/anonymous_with_config_test.rs::users_in_the_config_with_allow_anonymous_is_refused",
+  "server/tests/anonymous_with_config_test.rs::either_one_on_its_own_still_starts",
+  "server/tests/anonymous_with_config_test.rs::a_config_with_no_users_is_not_the_combination",
+]
+
+[[feature]]
+id = "compression"
+name = "Opt-in per-bucket zstd compression in 64 KiB blocks"
+status = "partial"
+issue = "#51"
+operations = ["PutObject (zstd)", "GetObject (zstd range decode)"]
+server_tests = [
+  "server/tests/compression_test.rs::compressible_objects_shrink_on_disk_and_read_back_whole_and_by_range",
+  "server/tests/compression_test.rs::a_compressed_object_never_lands_in_a_format_1_volume",
+  "server/tests/compression_test.rs::the_config_accepts_zstd_and_none_and_refuses_anything_else",
+]
+
+[[feature]]
+id = "compaction"
+name = "Volume compaction, auto-compaction, and I/O throttling"
+status = "done"
+issue = "#14"
+user_visible = false
+fuzz = ["sim_storage", "sim_joint_storage"]
+server_tests = [
+  "server/tests/compactor_test.rs::test_online_compaction_reclaims_dead_space",
+  "server/tests/compaction_safety_test.rs::compacting_the_oldest_of_several_volumes_keeps_every_object_and_every_delete",
+  "server/tests/compaction_safety_test.rs::writes_racing_with_compaction_keep_the_last_acknowledged_version",
+  "server/tests/compaction_safety_test.rs::a_multipart_object_moved_by_compaction_survives_a_restart",
+  "server/tests/compaction_safety_test.rs::a_put_during_the_copy_of_its_key_wins",
+  "server/tests/compaction_inflight_test.rs::compaction_waits_for_a_streamed_put_still_writing_into_the_volume",
+  "server/tests/compaction_inflight_test.rs::an_abandoned_streamed_put_does_not_hold_compaction_back",
+  "server/tests/compaction_inflight_test.rs::an_object_after_an_abandoned_put_in_the_same_volume_survives_compaction",
+  "server/tests/compaction_inflight_test.rs::a_delete_marker_written_but_not_yet_recorded_survives_compaction",
+  "server/tests/compaction_inflight_test.rs::the_reclaim_trigger_waits_for_a_streamed_put_still_writing_into_the_volume",
+  "server/tests/reclaim_test.rs::a_deleted_needle_leaves_the_disk_after_the_bound_and_not_before",
+  "server/tests/reclaim_test.rs::an_overwritten_version_leaves_the_disk_too",
+  "server/tests/reclaim_test.rs::the_reclaim_copy_keeps_to_the_compaction_rate",
+  "server/tests/reclaim_test.rs::a_restart_does_not_reset_the_bound",
+  "server/tests/reclaim_test.rs::without_the_flag_nothing_changes",
+  "server/tests/auto_compaction_test.rs::the_oldest_volume_is_compacted_only_past_the_threshold",
+  "server/tests/auto_compaction_test.rs::a_lone_volume_is_sealed_and_compacted_only_above_the_minimum_size",
+  "server/tests/auto_compaction_test.rs::deleting_half_of_100_mb_and_compacting_halves_the_footprint",
+  "server/tests/throttle_test.rs::the_bucket_allows_one_second_of_burst_then_paces_to_the_rate",
+  "server/tests/volume_packing_test.rs::test_background_compaction_reclaims_dead_space",
+  "server/tests/volume_packing_test.rs::test_aligned_buffer_allocation",
+  "server/tests/volume_packing_test.rs::test_needle_4096_alignment_across_odd_sizes",
+]
+
+[[feature]]
+id = "health"
+name = "Operator health endpoints (/_awanfs/health/live, /_awanfs/health/ready)"
+status = "done"
+gaps = { fuzz = "not needed: answers fixed paths and reads no request input" }
+issue = "#44"
+user_visible = false
+operations = ["GET /_awanfs/health/live", "GET /_awanfs/health/ready"]
+server_tests = [
+  "server/tests/health_test.rs::live_and_ready_answer_without_credentials",
+  "server/tests/health_test.rs::ready_is_503_while_recovering_and_when_no_needle_can_fit",
+  "server/tests/health_test.rs::buckets_named_health_still_work",
+]
+
+[[feature]]
+id = "metrics"
+name = "Prometheus metrics (/_awanfs/metrics) and dashboard alerts"
+status = "done"
+gaps = { fuzz = "not needed: answers a fixed path and reads no request input" }
+issue = "#42"
+user_visible = false
+operations = ["GET /_awanfs/metrics"]
+server_tests = [
+  "server/tests/metrics_test.rs::metrics_count_requests_and_match_the_work_counters",
+  "server/tests/deploy_metrics_test.rs::every_metric_in_the_dashboard_and_alerts_is_exported",
+]
+
+[[feature]]
+id = "tls"
+name = "HTTPS TLS termination with rustls (--cert, --key, --http-port)"
+status = "done"
+gaps = { fuzz = "not needed: rustls parses the TLS records; AwanFS reads only its own certificate files" }
+issue = "#30"
+user_visible = false
+server_tests = [
+  "server/tests/tls_test.rs::https_put_and_get_with_a_trusted_certificate_and_refused_otherwise",
+  "server/tests/tls_test.rs::plain_http_still_works_without_a_certificate",
+  "server/tests/tls_test.rs::cert_without_key_stops_the_binary",
+]
+
+[[feature]]
+id = "mtls"
+name = "Client certificates mapped to IAM users (--client-ca, --client-cert, client_cert_uri)"
+status = "done"
+gaps = { fuzz = "not needed: rustls and webpki verify the certificate; x509-parser reads the URI SAN of a certificate rustls already verified", ceph = "not needed: the ceph suite has no client-certificate tests" }
+issue = "#360"
+user_visible = true
+drive = ["mtls"]
+server_tests = [
+  "server/tests/mtls_test.rs::a_mapped_certificate_is_its_user_and_never_more",
+  "server/tests/mtls_test.rs::an_unmapped_certificate_authenticates_nobody",
+  "server/tests/mtls_test.rs::bad_certificates_fail_the_handshake",
+  "server/tests/mtls_test.rs::without_a_certificate_optional_keeps_sigv4_and_anonymous_as_today",
+  "server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate",
+  "server/tests/mtls_test.rs::a_certificate_and_a_signature_must_name_the_same_user",
+  "server/tests/mtls_test.rs::a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not",
+  "server/tests/mtls_test.rs::a_client_cert_uri_names_one_user",
+  "server/tests/mtls_test.rs::the_uri_san_is_read_from_the_certificate",
+  "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary",
+]
+
+[[feature]]
+id = "access-log"
+name = "S3 access log file (--access-log)"
+status = "done"
+gaps = { fuzz = "not needed: writes request fields to a log and parses no input" }
+issue = "#46"
+user_visible = false
+server_tests = [
+  "server/tests/access_log_test.rs::clf_time_matches_known_dates",
+  "server/tests/access_log_test.rs::put_get_and_a_denied_request_write_three_access_log_lines",
+]
+
+[[feature]]
+id = "request-log"
+name = "Structured JSON request log and request IDs (x-amz-request-id)"
+status = "done"
+gaps = { fuzz = "not needed: writes request fields to a log and parses no input" }
+issue = "#41"
+user_visible = false
+server_tests = [
+  "server/tests/request_id_test.rs::request_ids_are_unique_and_match_the_error_body_and_the_log_line",
+  "server/tests/stalled_log_test.rs::a_server_whose_stderr_nobody_reads_keeps_answering",
+  "server/tests/stalled_log_test.rs::a_server_whose_access_log_nobody_reads_keeps_answering",
+]
+
+[[feature]]
+id = "otlp-tracing"
+name = "OpenTelemetry OTLP trace export and W3C traceparent propagation"
+status = "done"
+issue = "#43"
+user_visible = false
+server_tests = [
+  "server/tests/otlp_test.rs::a_put_exports_a_request_span_with_write_and_sync_children",
+  "server/tests/otlp_test.rs::traceparent_parsing",
+  "server/tests/parser_robustness_test.rs::traceparent_enforces_w3c_grammar_without_panicking",
+]
+fuzz = ["traceparent"]
+
+[[feature]]
+id = "memory-budget"
+name = "Memory budget, body admission control, timeouts, and payload cache"
+status = "done"
+issue = "#127"
+user_visible = false
+server_tests = [
+  "server/tests/memory_budget_test.rs::the_flag_sets_the_budget_the_cache_and_the_metrics",
+  "server/tests/memory_budget_test.rs::the_environment_sets_it_and_the_flag_wins_over_the_environment",
+  "server/tests/memory_budget_test.rs::without_a_setting_the_budget_comes_from_this_machine_and_stays_inside_its_bounds",
+  "server/tests/memory_budget_test.rs::a_budget_that_cannot_work_stops_the_server_with_a_message",
+  "server/tests/memory_budget_test.rs::the_startup_line_says_what_was_done_to_the_allocator",
+  "server/tests/memory_admit_test.rs::body_budget_try_acquire_and_drop_releases",
+  "server/tests/memory_admit_test.rs::body_budget_clamps_oversized_request_so_it_can_run_alone",
+  "server/tests/memory_admit_test.rs::body_budget_acquire_async_waits_and_rejects_on_timeout",
+  "server/tests/memory_admit_test.rs::server_bounds_concurrent_puts_and_returns_503_slowdown_when_exhausted",
+  "server/tests/memory_admit_test.rs::server_admits_upload_part_and_xml_bodies_and_releases_on_error",
+  "server/tests/memory_cache_test.rs::a_put_does_not_cache_bytes_it_faulted_in_from_the_volume",
+  "server/tests/payload_cache_test.rs::payload_cache_does_not_pin_oversized_bytesmut_backing_buffers",
+  "server/tests/payload_cache_test.rs::payload_cache_does_not_pin_oversized_bytes_slices",
+  "server/tests/payload_cache_test.rs::eviction_by_entry_count_takes_the_entry_out_of_the_byte_count",
+  "server/tests/payload_cache_test.rs::new_keeps_a_million_entry_cap",
+  "server/tests/lru_cache_test.rs::test_lru_cache_capacity_clamp_and_eviction",
+  "server/tests/lru_cache_test.rs::test_lru_cache_overwrite_and_remove",
+  "server/tests/lru_cache_test.rs::test_lru_cache_oversized_item_negative_control",
+  "server/tests/lru_cache_test.rs::test_lru_cache_concurrent_multithreaded_stress",
+  "server/tests/spill_budget_test.rs::spill_cache_is_bounded_by_memory_budget_and_deducted_from_payload_cache",
+  "server/tests/body_limit_test.rs::a_put_declaring_more_than_5_gib_is_refused_before_the_body_is_read",
+  "server/tests/body_limit_test.rs::a_chunked_xml_body_past_the_cap_is_refused",
+  "server/tests/body_timeout_test.rs::stalled_buffered_put_returns_408_and_releases_key",
+  "server/tests/body_timeout_test.rs::stalled_streamed_put_returns_408_and_drops_writer_and_key_lock",
+  "server/tests/body_timeout_test.rs::slow_but_making_progress_put_succeeds",
+  "server/tests/body_timeout_test.rs::stalled_upload_part_returns_408",
+  "server/tests/body_timeout_test.rs::stalled_header_closes_connection",
+  "server/tests/stalled_put_test.rs::a_stalled_put_does_not_block_other_writers_and_the_last_commit_wins_after_a_restart",
+  "server/tests/stalled_put_test.rs::a_delete_during_a_stalled_put_does_not_win_after_a_restart",
+  "server/tests/stalled_put_test.rs::an_undisturbed_streamed_put_is_written_once",
+  "server/tests/stalled_put_test.rs::an_abandoned_streamed_put_is_no_longer_tracked",
+  "server/tests/stalled_put_test.rs::if_none_match_is_decided_at_commit",
+  "server/tests/stalled_put_test.rs::in_a_versioned_bucket_the_last_commit_is_the_current_version_and_nothing_is_copied",
+]
+fuzz = ["parse_size"]
+
+[[feature]]
+id = "metadata-index"
+name = "In-memory columnar metadata index and spill index"
+status = "done"
+issue = "#13"
+user_visible = false
+server_tests = [
+  "server/tests/meta_index_test.rs::test_metadata_struct_size_and_alignment",
+  "server/tests/meta_index_test.rs::test_bucket_lifecycle_and_invariants",
+  "server/tests/meta_index_test.rs::test_1m_metadata_index_ingest_lookup_and_overwrite",
+  "server/tests/meta_index_test.rs::test_hash_collision_full_key_check",
+  "server/tests/meta_index_test.rs::bench_1m_metadata_index",
+  "server/tests/meta_index_test.rs::test_lexicographical_prefix_scan",
+  "server/tests/meta_index_test.rs::put_object_without_a_time_stamps_the_current_time",
+  "server/tests/metadata_spill_test.rs::test_s3_reactor_spill_database_end_to_end",
+  "server/tests/metadata_spill_test.rs::test_spill_index_crud_and_prefix_scan",
+  "server/tests/metadata_spill_test.rs::test_storage_engine_spill_on_capacity_limit",
+  "server/tests/metadata_spill_test.rs::spill_holds_1_2_million_keys_in_bounded_memory",
+  "server/tests/metadata_spill_test.rs::a_data_dir_with_a_redb_metadata_db_starts_from_the_volumes",
+  "server/tests/index_full_test.rs::a_put_past_index_capacity_gets_503_and_the_server_keeps_serving",
+  "server/tests/index_full_test.rs::concurrent_slot_reservation_prevents_writes_and_preserves_multipart_for_retry",
+  "server/tests/index_full_test.rs::versioned_err_capacity_rejects_without_mutating_versions_or_uploads",
+  "server/tests/index_full_test.rs::versioned_complete_retry_and_midstream_delete_at_capacity_leave_no_object",
+]
+fuzz = ["meta_segment", "sim_joint_storage"]
+
+[[feature]]
+id = "volume-format"
+name = "On-disk volume format v3, needle attributes block, and work counts"
+status = "done"
+issue = "#50"
+user_visible = false
+server_tests = [
+  "server/tests/format_version_test.rs::a_volume_from_before_the_version_field_still_serves_its_objects",
+  "server/tests/format_version_test.rs::a_newer_volume_format_is_refused_naming_both_versions",
+  "server/tests/format_version_test.rs::the_binary_exits_2_on_a_newer_format",
+  "server/tests/format_version_test.rs::manifests_carry_their_version",
+  "server/tests/attributes_test.rs::a_needle_without_attributes_is_byte_identical_to_format_2",
+  "server/tests/attributes_test.rs::a_streamed_needle_with_a_block_larger_than_a_sector_reads_back",
+  "server/tests/attributes_test.rs::a_format_2_volume_keeps_serving_and_attributes_go_to_a_format_3_volume",
+  "server/tests/attributes_test.rs::a_relocated_streamed_put_keeps_its_block_and_its_bytes",
+  "server/tests/attr_update_test.rs::tagging_update_writes_0x200_delta_without_rewriting_payload_and_survives_restart_compaction",
+  "server/tests/attr_update_test.rs::absent_version_and_delete_marker_are_refused_without_writing_needles",
+  "server/tests/attr_update_test.rs::compaction_moves_base_past_update_keeps_latest_and_drops_dead_updates",
+  "server/tests/attr_update_test.rs::compaction_of_updates_keeps_only_latest_live_group_and_drops_superseded",
+  "server/tests/attr_update_test.rs::head_without_attrs_or_updates_does_zero_needle_reads_and_accounting_includes_attrs",
+  "server/tests/attr_update_test.rs::differential_10000_sequences_live_vs_restart",
+  "server/tests/attr_update_test.rs::copy_object_without_version_id_on_versioned_object_carries_0x200_tag_updates_and_deletes",
+  "server/tests/attr_update_test.rs::streamed_put_relocation_preserves_monotonic_created_at_over_concurrent_tag_update",
+  "server/tests/attr_update_test.rs::put_tagging_with_nonexistent_version_id_on_unversioned_key_returns_nosuchversion",
+  "server/tests/needle_writer_state_test.rs::a_refused_write_ends_the_needle",
+  "server/tests/needle_writer_state_test.rs::a_short_needle_does_not_commit",
+  "server/tests/needle_writer_state_test.rs::an_exact_needle_commits_and_is_recovered",
+  "server/tests/work_count_test.rs::single_object_put_get_range_delete",
+  "server/tests/work_count_test.rs::multipart_upload_and_reads",
+  "server/tests/work_count_test.rs::streamed_put_is_digested_while_it_is_written",
+  "server/tests/commit_cost_probe.rs::what_one_commit_costs_at_the_volume_layer",
+]
+fuzz = ["attrs_block", "attrs_values"]
+
+[[feature]]
+id = "operation-table"
+name = "Central S3 operation table, 501 handling, and bucket config manifest"
+status = "done"
+issue = "#148"
+user_visible = false
+server_tests = [
+  "server/tests/operation_table_test.rs::unknown_subresources_answer_501_and_store_nothing",
+  "server/tests/operation_table_test.rs::error_precedence_follows_pipeline_order",
+]
+fuzz = ["classify"]
+
+[[feature]]
+id = "erasure-coding"
+name = "Erasure coding and cluster gossip heartbeat scaffold"
+status = "planned"
+issue = "#52"
+user_visible = false
+server_tests = [
+  "server/tests/erasure_coding_test.rs::test_erasure_coding_8_plus_4_roundtrip_and_fault_tolerance",
+  "server/tests/erasure_coding_test.rs::test_erasure_coding_4_plus_2_roundtrip_and_loss",
+  "server/tests/erasure_coding_test.rs::test_cluster_heartbeat_protocol_and_failure_detection",
+]
+
+[[feature]]
+id = "mint-vs-aws"
+name = "Mint tests whose assertions disagree with AWS S3 docs and ceph s3-tests"
+status = "out-of-scope"
+issue = "out of scope"
+area = "mint-vs-aws"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/278#issuecomment-7073548866"
+mint = [
+  "aws-sdk-php::abortMultipartupload ( array $params = [] )",
+  "minio-go: testListMultipartUpload::GetObject()",
+]
+
+[[feature]]
+id = "minio-only"
+name = "MinIO-specific health, admin, and S3 extension APIs"
+status = "out-of-scope"
+issue = "out of scope"
+area = "minio-only"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/278#issuecomment-7073548866"
+mint = [
+  "healthcheck::testLivenessEndpoint",
+  "minio-go: testBucketVersioningExcludedPrefixes::GetBucketVersioning/SetBucketVersioning",
+  "minio-go: testGetObjectS3Zip::GetObject(bucketName, objectName)",
+  "minio-java::addCannedPolicy()",
+  "minio-java::addUser()",
+  "minio-java::deleteUser()",
+  "minio-java::getUserInfo()",
+  "minio-java::listCannedPolicies()",
+  "minio-java::listUsers()",
+  "minio-java::putObjectFanOut()",
+  "minio-java::removeCannedPolicy()",
+  "minio-java::setPolicy()",
+  "minio-java::uploadSnowballObjects()",
+  "minio-js::extensions.listObjectsV2WithMetadata(bucketName, prefix, recursive)",
+  "minio-py:test_set_get_bucket_versioning",
+]
+
+# Decision 47 on #164: https://github.com/iskandarnorazli/Awanfs/issues/164#issuecomment-6871114933
+[[feature]]
+id = "s3-select"
+name = "S3 Select SQL object content queries (SelectObjectContent)"
+status = "out-of-scope"
+issue = "#164"
+area = "s3-select"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/278#issuecomment-7073548866"
+mint = [
+  "minio-java::selectObjectContent()",
+  'minio-js::"after all" hook for "Remove Object post select of content:',
+  "minio-js::selectObjectContent(bucketName, objectName, selectOpts)",
+  "s3select:test_csv_input_quote_char::select_object_content(bucket_name, object_name, request)",
+]
+
+[[feature]]
+id = "bucket-notifications"
+name = "Bucket event notifications (Put/Get/Delete/ListenBucketNotification)"
+status = "out-of-scope"
+issue = "out of scope"
+area = "bucket-notifications"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/278#issuecomment-7073548866"
+mint = [
+  "minio-go: testBucketNotification::SetBucketNotification(bucketName)",
+  "minio-java::deleteBucketNotification()",
+  "minio-java::getBucketNotification()",
+  "minio-java::listenBucketNotification()",
+  "minio-java::setBucketNotification()",
+  "minio-js::listenBucketNotification(bucketName, prefix, suffix, events)",
+]
+
+[[feature]]
+id = "bucket-replication"
+name = "Bucket replication configuration (Put/Get/DeleteBucketReplication)"
+status = "out-of-scope"
+issue = "out of scope"
+area = "bucket-replication"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/278#issuecomment-7073548866"
+mint = [
+  "minio-java::deleteBucketReplication()",
+  "minio-java::getBucketReplication()",
+  "minio-java::setBucketReplication()",
+]
+
+[[feature]]
+id = "static-website"
+name = "Static website hosting (bucket ?website configuration)"
+status = "planned"
+issue = "#364"
+notes = "Not built: `?website` on a bucket answers 501 NotImplemented (UNBUILT_S3_SUBRESOURCES in server/src/ops/mod.rs). The pinned ceph s3-tests (5b39871) have 0 website tests; Mint (pinned 12559d50) has none either (0 of the 380 Mint names in this file; 0 lines with 'website' in the mint job log of run 45843838414)."
+operations = []
+ceph = []
+mint = []
+server_tests = ["server/tests/static_website_test.rs::bucket_website_put_get_and_delete_answer_not_implemented"]
+
+# Server settings (#494, owner 2026-11-27): every command-line flag in server/src/main.rs and every
+# environment variable the server reads, with its default, the feature it belongs to (a feature id,
+# or "server" for server-wide settings), what else it sets (`derives`: behaviour that follows the
+# setting without a setting of its own), where it is documented and the test that pins it.
+# `scripts/features.py check` fails when a flag or variable has no entry, or an entry names one the
+# server no longer reads. `internal` replaces a README mention for settings not meant for operators;
+# `untested` names why no test pins a setting yet.
+
+[[setting]]
+id = "version"
+flags = ["--version", "-V"]
+env = []
+default = "off"
+feature = "server"
+what = "print awanfs <version> (<commit>, format <n>, <target>) and exit 0 before reading any other flag or opening anything"
+test = ["server/tests/version_test.rs::version_prints_one_line_and_opens_nothing"]
+
+[[setting]]
+id = "port"
+flags = ["--port", "-p"]
+env = ["S3_PORT", "AWAN_S3_PORT"]
+default = "9000"
+feature = "server"
+what = "TCP port of the S3 listener"
+test = ["server/tests/auth_test.rs::the_binary_refuses_to_start_without_credentials_or_the_anonymous_switch"]
+internal = "S3_PORT and AWAN_S3_PORT are older names kept for deployments that set them; README documents --port"
+
+[[setting]]
+id = "listen"
+flags = ["--listen"]
+env = ["AWANFS_LISTEN"]
+default = "127.0.0.1"
+feature = "server"
+what = "bind address"
+test = ["server/tests/profile_test.rs::a_safe_production_server_starts_and_says_so_and_default_says_default"]
+
+[[setting]]
+id = "data-dir"
+flags = ["--data-dir", "-d"]
+env = ["S3_DATA_DIR", "AWAN_S3_DATA_DIR"]
+default = "none: in-memory, nothing kept"
+feature = "restart"
+what = "directory of the volumes, journals and bucket manifest"
+test = ["server/tests/graceful_shutdown_test.rs::the_binary_stops_cleanly_on_sigterm"]
+internal = "S3_DATA_DIR and AWAN_S3_DATA_DIR are older names kept for deployments that set them; README documents --data-dir"
+
+[[setting]]
+id = "durability"
+flags = ["--durability"]
+env = ["AWANFS_DURABILITY"]
+default = "group"
+feature = "restart"
+what = "when a write is acknowledged: group (shared sync), fast (background sync once a second), strict (sync per write)"
+derives = ["--profile production refuses fast"]
+test = ["server/tests/durability_test.rs::an_unknown_mode_stops_the_binary"]
+
+[[setting]]
+id = "tls-cert"
+flags = ["--cert"]
+env = ["AWANFS_TLS_CERT"]
+default = "none: plain HTTP"
+feature = "tls"
+what = "TLS certificate PEM; with --key the port serves HTTPS only"
+derives = ["certificate reload within 60 s of a file change, or on SIGHUP"]
+test = ["server/tests/tls_test.rs::cert_without_key_stops_the_binary"]
+
+[[setting]]
+id = "tls-key"
+flags = ["--key"]
+env = ["AWANFS_TLS_KEY"]
+default = "none"
+feature = "tls"
+what = "TLS private key PEM; goes with --cert"
+test = ["server/tests/tls_test.rs::cert_without_key_stops_the_binary"]
+
+[[setting]]
+id = "client-ca"
+flags = ["--client-ca"]
+env = ["AWANFS_CLIENT_CA"]
+default = "none: no client certificates asked for"
+feature = "mtls"
+what = "PEM CAs that sign client certificates; a verified certificate's URI SAN authenticates as the user with that client_cert_uri; needs --cert and --key"
+derives = ["client CA reload within 60 s of a file change, or on SIGHUP"]
+test = ["server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary", "server/tests/mtls_test.rs::a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not"]
+
+[[setting]]
+id = "client-cert"
+flags = ["--client-cert"]
+env = ["AWANFS_CLIENT_CERT"]
+default = "optional"
+feature = "mtls"
+what = "optional: a presented certificate is verified, none means SigV4 or anonymous; required: a connection without one fails its handshake; needs --client-ca"
+test = ["server/tests/mtls_test.rs::required_refuses_a_connection_without_a_certificate", "server/tests/mtls_test.rs::client_cert_flags_without_tls_or_ca_stop_the_binary"]
+
+[[setting]]
+id = "sandbox"
+flags = ["--sandbox"]
+env = ["AWANFS_SANDBOX"]
+default = "off"
+feature = "server"
+what = "Linux only: Landlock file rules (data dir read-write; config, certificate and key directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount, namespaces), applied before any thread starts"
+derives = ["refused with exit 2 off Linux, without --data-dir, with --otlp-endpoint, or on a kernel without Landlock"]
+test = ["server/tests/sandbox_test.rs::sandbox_refuses_files_and_syscalls_outside_its_rules", "server/tests/sandbox_test.rs::sandbox_needs_a_data_dir_and_refuses_otlp", "server/tests/sandbox_test.rs::sandbox_flag_is_refused_off_linux"]
+
+[[setting]]
+id = "http-port"
+flags = ["--http-port"]
+env = []
+default = "none"
+feature = "tls"
+what = "a plain HTTP listener next to the HTTPS port"
+derives = ["--profile production refuses it"]
+test = ["server/tests/tls_test.rs::https_put_and_get_with_a_trusted_certificate_and_refused_otherwise"]
+
+[[setting]]
+id = "admin-listen"
+flags = ["--admin-listen"]
+env = ["AWANFS_ADMIN_LISTEN"]
+default = "none: /_awanfs/ is served on the S3 ports"
+feature = "health"
+what = "serves /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address; the S3 ports answer /_awanfs/ with 404"
+derives = []
+test = [
+  "server/tests/admin_listen_test.rs::public_port_hides_admin_paths_when_admin_listen_is_set",
+  "server/tests/admin_listen_test.rs::admin_port_does_not_serve_s3",
+  "server/tests/admin_listen_test.rs::admin_port_answers_every_admin_path",
+  "server/tests/admin_listen_test.rs::the_binary_prints_the_admin_address",
+  "server/tests/admin_listen_test.rs::a_bad_admin_listen_stops_the_binary",
+]
+
+[[setting]]
+id = "compaction-rate"
+flags = ["--compaction-rate"]
+env = ["AWANFS_COMPACTION_RATE_MB"]
+default = "50 MB/s (0 = no limit)"
+feature = "compaction"
+what = "most bytes per second compaction copies"
+test = ["server/tests/compaction_settings_test.rs::compaction_defaults_are_auto_on_and_50_mb_per_sec", "server/tests/compaction_settings_test.rs::compaction_rate_flag_and_env_override_default"]
+
+[[setting]]
+id = "auto-compaction"
+flags = ["--auto-compaction"]
+env = ["AWANFS_AUTO_COMPACTION"]
+default = "on"
+feature = "compaction"
+what = "background compaction every 10 minutes of volumes with at least 20% dead bytes and 1 GiB"
+test = ["server/tests/compaction_settings_test.rs::compaction_defaults_are_auto_on_and_50_mb_per_sec", "server/tests/compaction_settings_test.rs::auto_compaction_flag_and_env_toggle_background_task"]
+
+[[setting]]
+id = "reclaim-within"
+flags = ["--reclaim-within"]
+env = ["AWANFS_RECLAIM_WITHIN"]
+default = "off"
+feature = "compaction"
+what = "deleted and overwritten bytes leave the volume files within the duration (30d, 12h, 15m, 90s) plus one pass"
+derives = ["auto-compaction runs every tenth of the duration (1 s to 10 min), also with --auto-compaction off", "dead bytes found at start count as due"]
+test = ["server/tests/reclaim_test.rs::a_deleted_needle_leaves_the_disk_after_the_bound_and_not_before", "server/tests/reclaim_test.rs::a_restart_does_not_reset_the_bound"]
+
+[[setting]]
+id = "scrub-rate"
+flags = ["--scrub-mib-per-sec"]
+env = ["AWANFS_SCRUB_MIB_PER_SEC"]
+default = "10 MiB/s (0 = off)"
+feature = "health"
+what = "read rate of the background needle scrub, which runs every 10 minutes"
+test = ["server/tests/scrub_test.rs::scrub_detects_payload_and_header_corruption_and_reports_via_http"]
+
+[[setting]]
+id = "otlp-endpoint"
+flags = ["--otlp-endpoint"]
+env = ["OTEL_EXPORTER_OTLP_ENDPOINT"]
+default = "none: no traces"
+feature = "otlp-tracing"
+what = "OTLP/HTTP endpoint that receives a span per request"
+test = ["server/tests/otlp_test.rs::a_put_exports_a_request_span_with_write_and_sync_children"]
+
+[[setting]]
+id = "access-log"
+flags = ["--access-log"]
+env = ["AWANFS_ACCESS_LOG"]
+default = "off"
+feature = "access-log"
+what = "S3 server access log to a file, or - for stdout"
+test = ["server/tests/stalled_log_test.rs::a_server_whose_access_log_nobody_reads_keeps_answering", "server/tests/access_log_test.rs::put_get_and_a_denied_request_write_three_access_log_lines"]
+
+[[setting]]
+id = "request-log"
+flags = []
+env = ["AWANFS_LOG"]
+default = "on (one JSON line per request on stderr); off turns it off"
+feature = "request-log"
+what = "the per-request log on stderr"
+test = ["server/tests/stalled_log_test.rs::a_server_whose_access_log_nobody_reads_keeps_answering"]
+
+[[setting]]
+id = "config"
+flags = ["--config"]
+env = ["AWANFS_CONFIG"]
+default = "none"
+feature = "iam"
+what = "TOML file of users, policies and bucket settings"
+derives = ["reload within 60 s of a change, or on SIGHUP"]
+test = ["server/tests/anonymous_with_config_test.rs::users_in_the_config_with_allow_anonymous_is_refused"]
+
+[[setting]]
+id = "root-credentials"
+flags = []
+env = ["AWANFS_ACCESS_KEY", "AWANFS_SECRET_KEY"]
+default = "none: the server refuses to start without credentials, users in --config, or --allow-anonymous"
+feature = "sigv4-auth"
+what = "the root account's key pair"
+derives = ["--profile production refuses a published or short secret key"]
+test = ["server/tests/auth_test.rs::the_binary_refuses_to_start_without_credentials_or_the_anonymous_switch"]
+
+[[setting]]
+id = "allow-anonymous"
+flags = ["--allow-anonymous"]
+env = ["AWANFS_ALLOW_ANONYMOUS"]
+default = "off"
+feature = "anonymous-and-presigned"
+what = "accept unsigned requests"
+derives = ["refused together with users in --config", "--profile production refuses it"]
+test = ["server/tests/anonymous_with_config_test.rs::users_in_the_config_with_allow_anonymous_is_refused"]
+
+[[setting]]
+id = "memory-budget"
+flags = ["--memory-budget"]
+env = ["AWANFS_MEMORY_BUDGET"]
+default = "a quarter of RAM, between 128 MiB and 2 GiB"
+feature = "memory-budget"
+what = "memory for the payload cache and in-flight request bodies together"
+derives = ["payload cache size (half)", "in-flight body budget (half)", "spill index cache"]
+test = ["server/tests/memory_budget_test.rs::the_flag_sets_the_budget_the_cache_and_the_metrics", "server/tests/memory_budget_test.rs::the_environment_sets_it_and_the_flag_wins_over_the_environment"]
+
+[[setting]]
+id = "allocator"
+flags = []
+env = ["MALLOC_MMAP_THRESHOLD_"]
+default = "unset: the server fixes glibc's mmap threshold at 128 KiB (Linux, glibc)"
+feature = "memory-budget"
+what = "glibc's own variable; when set, the server leaves the threshold as it says"
+test = ["server/tests/memory_budget_test.rs::the_startup_line_says_what_was_done_to_the_allocator"]
+internal = "a glibc variable, documented by glibc; the startup line names what the server did"
+
+[[setting]]
+id = "lifecycle-day-seconds"
+flags = ["--lifecycle-day-seconds"]
+env = []
+default = "86400"
+feature = "lifecycle"
+what = "seconds in a lifecycle day (test use only; the server warns when it is set)"
+derives = ["lifecycle sweep period: 1/24 of a day, 500 ms to 1 h (#486)", "age at which stale multipart uploads are aborted: 7 days"]
+test = ["server/tests/lifecycle_sweep_interval_test.rs::the_period_follows_the_lifecycle_day", "server/tests/lifecycle_conformance_test.rs::lifecycle_filters_date_disabled_header_and_tags"]
+
+[[setting]]
+id = "body-idle-timeout"
+flags = ["--body-idle-timeout"]
+env = []
+default = "20s"
+feature = "objects"
+what = "longest wait for the next frame of a request body before 408 RequestTimeout"
+test = ["server/tests/body_timeout_test.rs::stalled_buffered_put_returns_408_and_releases_key"]
+
+[[setting]]
+id = "region"
+flags = ["--region"]
+env = ["AWANFS_REGION"]
+default = "us-east-1"
+feature = "buckets"
+what = "the region GetBucketLocation answers and CreateBucket's LocationConstraint must match"
+test = ["server/tests/s3_details_test.rs::get_bucket_location_and_create_bucket_constraint"]
+
+[[setting]]
+id = "profile"
+flags = ["--profile"]
+env = ["AWANFS_PROFILE"]
+default = "default"
+feature = "server"
+what = "production refuses to start with anonymous access, no TLS, plain HTTP next to TLS, a published or short secret key, or --durability fast"
+test = ["server/tests/profile_test.rs::production_refuses_anonymous_access_and_names_why", "server/tests/profile_test.rs::an_unknown_profile_stops_the_binary"]
+
+[[setting]]
+id = "verify-payloads-at-boot"
+flags = ["--verify-payloads-at-boot"]
+env = ["AWANFS_VERIFY_PAYLOADS_AT_BOOT"]
+default = "off: only payloads the journal does not record are checked"
+feature = "restart"
+what = "check every stored payload's CRC at startup"
+test = ["server/tests/boot_verify_all_flag_test.rs::the_switch_checks_every_payload_even_when_all_are_journaled"]
+
+[[setting]]
+id = "allow-small-parts"
+flags = ["--allow-small-parts"]
+env = []
+default = "off: non-final multipart parts must be at least 5 MiB"
+feature = "multipart"
+what = "accept smaller non-final parts (benchmarks)"
+test = ["server/tests/multipart_conformance_test.rs::cli_default_rejects_small_parts_and_flag_allows_them"]
+
+[[setting]]
+id = "worker-threads"
+flags = ["--worker-threads"]
+env = ["AWANFS_WORKER_THREADS"]
+default = "the cores the process may run on (Windows: its affinity mask; Linux: available_parallelism)"
+feature = "server"
+what = "tokio worker threads"
+test = ["server/tests/worker_threads_test.rs::the_flag_and_the_environment_set_the_count", "server/tests/worker_threads_test.rs::a_server_started_on_two_cores_runs_two_workers"]
+
+[[setting]]
+id = "per-bucket-metrics"
+flags = ["--per-bucket-metrics"]
+env = ["AWANFS_PER_BUCKET_METRICS"]
+default = "off: awanfs_bucket_* gauges stop above 1000 buckets"
+feature = "metrics"
+what = "always emit the per-bucket gauges"
+test = ["server/tests/commit_events_and_usage_test.rs::prometheus_bucket_metrics_respect_cardinality_cap_and_flag"]
+
+[[setting]]
+id = "help"
+flags = ["--help", "-h"]
+env = []
+default = "-"
+feature = "server"
+what = "print the options and exit"
+test = ["server/tests/multipart_conformance_test.rs::cli_help_documents_allow_small_parts"]
+
+[[setting]]
+id = "direct-io"
+flags = []
+env = ["AWAN_DIRECT_IO"]
+default = "off"
+feature = "volume-format"
+what = "1 forces O_DIRECT / FILE_FLAG_NO_BUFFERING on volume files"
+untested = "no test sets it; volume tests run with buffered files"
+internal = "a measurement switch, not an operator setting"
+
+[[setting]]
+id = "sparse-volume"
+flags = []
+env = ["AWAN_SPARSE_VOLUME"]
+default = "off: volumes grow in steps"
+feature = "volume-format"
+what = "1 maps each new volume at its full span as a sparse file"
+test = ["server/tests/auto_compaction_test.rs::a_lone_volume_is_sealed_and_compacted_only_above_the_minimum_size"]
+internal = "a measurement switch, not an operator setting"
+
+[[setting]]
+id = "volume-growth-step"
+flags = []
+env = ["AWAN_VOLUME_GROWTH_STEP"]
+default = "256 MiB"
+feature = "volume-format"
+what = "how far a growing volume file is extended at a time"
+test = ["server/tests/stepped_growth_test.rs::reading_each_object_right_after_its_write_remaps_once_per_extension"]
+internal = "a measurement switch, not an operator setting"
+
+[[setting]]
+id = "read-chunk"
+flags = []
+env = ["AWAN_READ_CHUNK"]
+default = "1 MiB"
+feature = "ranges"
+what = "size of one positioned read and one response frame of a streamed GET"
+test = ["server/tests/stream_read_test.rs::no_payload_byte_is_read_before_the_body_is_polled"]
+internal = "a measurement switch, not an operator setting"
+
+[[setting]]
+id = "read-ahead"
+flags = []
+env = ["AWAN_READ_AHEAD"]
+default = "1 (1 to 8)"
+feature = "ranges"
+what = "reads a streamed GET keeps in flight"
+test = ["server/tests/stream_read_budget_test.rs::sixty_four_concurrent_256_mib_gets_hold_bounded_buffers_and_verify_work"]
+internal = "a measurement switch, not an operator setting"
+
+[[setting]]
+id = "direct-read-min"
+flags = []
+env = ["AWAN_DIRECT_READ_MIN"]
+default = "never: GETs read through the mapping"
+feature = "ranges"
+what = "objects at least this size are read with positioned reads, not the mapping"
+test = ["server/tests/stream_read_test.rs::a_full_get_and_ranges_of_a_large_object_do_not_use_the_mapping"]
+internal = "a measurement switch, not an operator setting"
+
+[[setting]]
+id = "sim-trace"
+flags = []
+env = ["AWAN_SIM_TRACE"]
+default = "off"
+feature = "volume-format"
+what = "1 prints the storage simulation's steps (server/src/sim_harness.rs, tests only)"
+test = ["server/tests/sim_storage_test.rs::seeded_storage_simulation_matches_model_and_covers_all_fault_points"]
+internal = "test harness output, not a server setting"
+
+[[setting]]
+id = "default-bucket-ownership"
+flags = ["--default-bucket-ownership"]
+env = ["AWANFS_DEFAULT_BUCKET_OWNERSHIP"]
+default = "BucketOwnerEnforced"
+feature = "acl-ownership"
+what = "default ObjectOwnership for newly created buckets without x-amz-object-ownership (BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter)"
+test = ["server/tests/access_control_test.rs::cli_default_bucket_ownership_flag_accepts_valid_and_rejects_invalid"]
+
+[[setting]]
+id = "max-connections"
+flags = ["--max-connections"]
+env = ["AWANFS_MAX_CONNECTIONS"]
+default = "0"
+feature = "server"
+what = "cap on open client connections (0 = no limit)"
+test = [
+  "server/tests/reactor_hardening_test.rs::max_connections_two_holds_third_until_one_closes",
+  "server/tests/reactor_hardening_test.rs::max_connections_failed_tls_handshakes_do_not_leak_permits",
+  "server/tests/reactor_hardening_test.rs::max_connections_zero_allows_fifty_idle_connections",
+]
+
+[[setting]]
+id = "allow-ssec-over-http"
+flags = ["--allow-ssec-over-http"]
+env = ["AWANFS_ALLOW_SSEC_OVER_HTTP"]
+default = "off"
+feature = "encryption"
+what = "allow SSE-C customer-provided key headers over plain HTTP (for a TLS-terminating proxy or conformance suites)"
+test = [
+  "server/tests/sse_c_test.rs::ssec_over_plain_http_is_refused_by_default",
+  "server/tests/sse_c_test.rs::ssec_over_plain_http_works_when_explicitly_allowed",
+  "server/tests/sse_c_test.rs::ssec_over_tls_works_without_plain_http_switch",
+]
+
+[[setting]]
+id = "sse-master-key-file"
+flags = ["--sse-master-key-file"]
+env = ["AWANFS_SSE_MASTER_KEY_FILE"]
+default = "none"
+feature = "encryption"
+what = "path to a 256-bit local master key (64 hex chars or 32-byte raw/base64) for SSE-S3 DEK wrapping; without it SSE-S3 returns 501 NotImplemented"
+test = [
+  "server/tests/sse_s3_test.rs::sse_master_key_file_cli_parsing",
+  "server/tests/sse_s3_test.rs::sse_s3_without_master_key_returns_501_and_never_stores_plaintext",
+]
+
+[[setting]]
+id = "sse-kms-keys-file"
+flags = ["--sse-kms-keys-file"]
+env = ["AWANFS_SSE_KMS_KEYS_FILE"]
+default = "none"
+feature = "encryption"
+what = "path to a TOML [keys] file mapping KMS key IDs to 256-bit keys (64 hex chars or 32-byte base64) for SSE-KMS DEK wrapping; without it SSE-KMS returns 501 NotImplemented"
+test = [
+  "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
+  "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",
+]
+
+[[setting]]
+id = "update-base-url"
+flags = []
+env = ["AWANFS_UPDATE_BASE_URL"]
+default = "https://github.com/iskandarnorazli/Awanfs/releases"
+feature = "server"
+what = "override the HTTPS base URL for `awanfs update` release metadata and binary downloads"
+test = ["server/tests/update_test.rs::valid_update_latest_with_redirect_and_windows_old_swap"]
+
+[[setting]]
+id = "update-ca-file"
+flags = []
+env = ["AWANFS_UPDATE_CA_FILE"]
+default = "system native root CAs"
+feature = "server"
+what = "PEM root CA bundle path for `awanfs update` TLS verification (private mirrors or local tests)"
+test = ["server/tests/update_test.rs::untrusted_tls_certificate_is_refused"]
+
+[[setting]]
+id = "update-pubkey"
+flags = []
+env = ["AWANFS_UPDATE_PUBKEY"]
+default = "none"
+feature = "server"
+what = "optional Ed25519 public key (64 hex chars, base64, or file path) requiring `.sig` verification during `awanfs update`"
+test = ["server/tests/update_test.rs::ed25519_signature_verification_when_pubkey_configured"]

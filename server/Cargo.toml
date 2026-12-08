@@ -12,7 +12,7 @@ documentation = "https://iskandarnorazli.github.io/Awanfs/"
 readme = "../README.md"
 keywords = ["s3", "object-storage", "storage", "server"]
 categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
-include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock"]
+include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "features.toml"]
 
 [lib]
 name = "s3_server"

@@ -556,7 +556,7 @@ pub fn check_config_main<I: IntoIterator<Item = String>>(args: I) -> i32 {
 }
 
 /// The settings registry (`[[setting]]` in `features.toml`), built into the binary (#659).
-const REGISTRY: &str = include_str!("../../features.toml");
+const REGISTRY: &str = include_str!("../features.toml");
 
 #[derive(serde::Deserialize)]
 struct Registry {
@@ -662,6 +662,19 @@ mod tests {
         let out = init_config(false);
         for st in reg.setting.iter().filter(|st| st.internal.is_none()) {
             assert!(out.contains(&format!("# {}: ", st.id)), "{} missing", st.id);
+        }
+    }
+
+    #[test]
+    fn embedded_registry_matches_repo_features_toml() {
+        let root_registry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../features.toml");
+        if root_registry.is_file() {
+            let root_text = std::fs::read_to_string(&root_registry).expect("read root features.toml");
+            assert_eq!(
+                REGISTRY.replace("\r\n", "\n"),
+                root_text.replace("\r\n", "\n"),
+                "server/features.toml must stay identical to root features.toml"
+            );
         }
     }
 }

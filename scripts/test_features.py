@@ -731,6 +731,20 @@ class FeaturesTest(unittest.TestCase):
         self.assertIn("| cors | 1 | fuzz: #9 |", text)
         self.assertIn("| health | 0 | fuzz: not needed: parses no request input |", text)
 
+    def test_server_features_toml_must_match_root_features_toml(self):
+        (self.root / "server" / "Cargo.toml").write_text('[package]\nname = "awanfs"\n', encoding="utf-8")
+        probs = features.check_registry(root=self.root, ceph_suites=[self.suite])
+        self.assertTrue(any("missing server/features.toml" in p for p in probs), probs)
+
+        (self.root / "server" / "features.toml").write_text(VALID_TOML + "\n# drifted\n", encoding="utf-8")
+        probs = features.check_registry(root=self.root, ceph_suites=[self.suite])
+        self.assertTrue(any("server/features.toml differs from features.toml" in p for p in probs), probs)
+
+        (self.root / "server" / "features.toml").write_text(
+            self.registry.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        self.assertEqual(features.check_registry(root=self.root, ceph_suites=[self.suite]), [])
+
     def test_repo_registry_passes_check(self):
         repo_root = Path(__file__).resolve().parent.parent
         probs = features.check_registry(root=repo_root)
