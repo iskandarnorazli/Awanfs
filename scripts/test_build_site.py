@@ -222,6 +222,44 @@ class TestBuildSite(unittest.TestCase):
         self.assertIn("BROKEN: docs/how-to/broken.html -> ../../does-not-exist.txt", out)
         self.assertIn("BROKEN: docs/how-to/broken.html -> ../../../../README.html", out)
 
+    def test_code_block_classes_strip_run_and_norun_metadata(self):
+        self._write(
+            "book/tutorial.html",
+            make_page(
+                '<pre><code class="language-bash norun: blocking foreground server process; run_doc_examples.py manages the page server">export A=1\n</code></pre>\n'
+                '<pre><code class="language-powershell norun: blocking foreground server process; run_doc_examples.py manages the page server">$env:A = "1"\n</code></pre>\n'
+                '<pre><code class="language-powershell run id=tutorial-windows-s3 needs=server os=windows">aws s3 ls\n</code></pre>\n'
+                '<pre><code class="language-awan norun: hidden sidebar content">x\n</code></pre>\n'
+                '<pre class="playground"><code class="language-rust run id=clients-rust needs=server os=linux ignore">fn main() {}\n</code></pre>\n'
+                '<pre><code class="language-bash">echo ok\n</code></pre>'
+            ),
+        )
+        rc, out = self._run_build()
+        self.assertEqual(rc, 0, msg=out)
+
+        tutorial = self._read_dist("docs/tutorial.html")
+        tutorial_main = build_site.MAIN_RE.search(tutorial).group(1)
+        self.assertIn('<pre><code class="language-bash">export A=1', tutorial_main)
+        self.assertIn('<pre><code class="language-plaintext">$env:A = "1"', tutorial_main)
+        self.assertIn('<pre><code class="language-plaintext">aws s3 ls', tutorial_main)
+        self.assertIn('<pre><code class="language-plaintext">x', tutorial_main)
+        self.assertIn('<pre class="playground"><code class="language-rust ignore">fn main() {}', tutorial_main)
+        self.assertIn('<pre><code class="language-bash">echo ok', tutorial_main)
+        for leaked in ("norun:", "page", "hidden", "language-powershell", "language-awan", "id=tutorial-windows-s3"):
+            self.assertNotIn(leaked, tutorial_main)
+
+    def test_unsanitized_code_class_audit_fails(self):
+        self._write(
+            "book/tutorial.html",
+            make_page(
+                '<pre><code class="language-bash norun: hidden page server">export A=1\n</code></pre>'
+            ),
+        )
+        with mock.patch.object(build_site, "sanitize_code_block_classes", lambda html_text: html_text, create=True):
+            rc, out = self._run_build()
+        self.assertEqual(rc, 1, msg=out)
+        self.assertIn("CODE_CLASS:", out)
+
 
 if __name__ == "__main__":
     unittest.main()

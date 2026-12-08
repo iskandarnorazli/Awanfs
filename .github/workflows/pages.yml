@@ -11,6 +11,8 @@ on:
       - "FORMAT.md"
       - "VERIFICATION.md"
       - "STATE_MACHINES.md"
+      - "scripts/build_site.py"
+      - "scripts/test_build_site.py"
       - ".github/workflows/pages.yml"
   push:
     branches: [ "main", "try/*" ]
@@ -23,6 +25,8 @@ on:
       - "FORMAT.md"
       - "VERIFICATION.md"
       - "STATE_MACHINES.md"
+      - "scripts/build_site.py"
+      - "scripts/test_build_site.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -52,6 +56,7 @@ jobs:
       - name: Assemble site, polish HTML, resolve repo links, and check all internal links & assets
         run: |
           set -euo pipefail
+          python3 scripts/test_build_site.py
           python3 scripts/check_doc_links.py README.md docs
           python3 scripts/build_site.py
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
