@@ -12,19 +12,10 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
-### Fixed
-- Count copied payload bytes (`work.payload_copy(hdr.payload_size)`) on `VolumeManager::copy_needle_from` fallback copies so `awanfs_payload_copy_bytes_total` and `bench-compaction-cost.yml` reflect payload bytes copied during compaction (#710).
-- Windows `awanfs update` now retries transient sharing violations (`os error 32`) during the `.old` binary swap (#764).
+## [0.1.0] - 2026-12-08
 
-### Changed
-- Overhaul documentation into Diataxis Tutorial, How-to guides, generated Reference (`settings.md`, `admin-api.md`, `metrics.md`, and runtime handler/enum `error-codes.md`), and Explanation pages, bringing the 10-task docs-only reader trial from `4 done / 6 partial` to `10 done / 0 partial` (`measurements/2026-12-07-docs-task-trial-after.md`) (#669).
-- Replace the six 854x480 architecture walkthrough GIFs in `docs/architecture.md` with crisp 1920x1080 (30 fps, H.264 `yuv420p`, `+faststart`) looping HTML5 `<video>` MP4 animations rendered by `scripts/manim/arch_scenes.py` (#773).
-- Extend `benchmarks/multistore_bench.py`, `benchmarks/core_scaling.py`, and `.github/workflows/bench-multistore.yml` to support `MIXED` (80% GET / 20% PUT), `RANGE_GET` (4 KiB RFC 9110 `Range: bytes=0-4095` HTTP 206), `--merge-inputs` report merging, and parallel per-core CI matrix sweeps (#757).
-- Switch the architecture Manim walkthrough card grid (`main .awan-arch-grid` in `docs/theme/custom.css`) from two columns to a single full-width column (`1fr`) so all six architecture GIFs in `docs/architecture.md` render large and readable (#758).
-- Scope Interactive Multi-Store Scaling Explorer slider and X-axis ticks to measured operations with nearest-tick snapping, show `<N>/<M> stores measured` coverage badges, replace stale `"not measured (pending #727)"` fallbacks with `"not measured in this slice"`, and merge supplementary `measurements/multistore-s3-*.json` files in `scripts/export_bench_data.py` (with `--check`) (#756).
-- Remove the `16-Core Laptop Benchmark` table from `docs/benchmarks.md` (and `16-core comparison` from `README.md`), and convert the Interactive Multi-Store Scaling Explorer's Object Size, Concurrency, and Server Cores controls to accessible stepped `<input type="range">` sliders with live value badges, clickable ticks, and high-contrast light/dark styling (`docs/assets/bench-charts.js`, `docs/assets/bench-charts.css`) (#750).
-- Cleaner `README.md` overview, single-node maturity summary linking S3/client compatibility and MinIO migration guides, live docs links, and updated repository About metadata (#729).
-- Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).
+The first numbered release. Stored format version 3 (`FORMAT.md`); there is no older
+numbered release to upgrade from.
 
 ### Added
 - Automated documentation example runner and marker validator (`scripts/run_doc_examples.py`, `scripts/test_run_doc_examples.py`) plus the `Docs examples` CI workflow (`.github/workflows/docs-examples.yml`), marking every fenced block in `README.md` and `docs/*.md` as `run` or `norun: <reason>` and fixing the Go and Rust client examples in `docs/clients.md` (#666).
@@ -69,13 +60,6 @@ A release's date is the day its tag is pushed.
   denylist applied before the runtime starts (#632).
 - Container image uses `gcr.io/distroless/cc-debian12` (UID 10001, no shell or package
   manager) and passes smoke tests under `--read-only --cap-drop=ALL` (#630).
-
-## [0.1.0]
-
-The first numbered release. Stored format version 3 (`FORMAT.md`); there is no older
-numbered release to upgrade from.
-
-### Added
 - S3 API over HTTP/1.1 and HTTP/2: buckets, objects, ranges, multi-object delete, CopyObject,
   listing (V1, V2, paginated ListBuckets), versioning with delete markers, multipart uploads,
   conditional requests, object metadata and response overrides, tagging, CORS, lifecycle
@@ -99,6 +83,20 @@ numbered release to upgrade from.
   with an `awanfs_build_info` metric (#30, #41-#46, #127, #358, #631, #649).
 - Project: the admin endpoints described in `docs/admin-openapi.yaml` (#661), issue forms
   and a contributor guide (#672), an OpenSSF Scorecard run with its badge (#662).
+
+### Changed
+- Overhaul documentation into Diataxis Tutorial, How-to guides, generated Reference (`settings.md`, `admin-api.md`, `metrics.md`, and runtime handler/enum `error-codes.md`), and Explanation pages, bringing the 10-task docs-only reader trial from `4 done / 6 partial` to `10 done / 0 partial` (`measurements/2026-12-07-docs-task-trial-after.md`) (#669).
+- Replace the six 854x480 architecture walkthrough GIFs in `docs/architecture.md` with crisp 1920x1080 (30 fps, H.264 `yuv420p`, `+faststart`) looping HTML5 `<video>` MP4 animations rendered by `scripts/manim/arch_scenes.py` (#773).
+- Extend `benchmarks/multistore_bench.py`, `benchmarks/core_scaling.py`, and `.github/workflows/bench-multistore.yml` to support `MIXED` (80% GET / 20% PUT), `RANGE_GET` (4 KiB RFC 9110 `Range: bytes=0-4095` HTTP 206), `--merge-inputs` report merging, and parallel per-core CI matrix sweeps (#757).
+- Switch the architecture Manim walkthrough card grid (`main .awan-arch-grid` in `docs/theme/custom.css`) from two columns to a single full-width column (`1fr`) so all six architecture GIFs in `docs/architecture.md` render large and readable (#758).
+- Scope Interactive Multi-Store Scaling Explorer slider and X-axis ticks to measured operations with nearest-tick snapping, show `<N>/<M> stores measured` coverage badges, replace stale `"not measured (pending #727)"` fallbacks with `"not measured in this slice"`, and merge supplementary `measurements/multistore-s3-*.json` files in `scripts/export_bench_data.py` (with `--check`) (#756).
+- Remove the `16-Core Laptop Benchmark` table from `docs/benchmarks.md` (and `16-core comparison` from `README.md`), and convert the Interactive Multi-Store Scaling Explorer's Object Size, Concurrency, and Server Cores controls to accessible stepped `<input type="range">` sliders with live value badges, clickable ticks, and high-contrast light/dark styling (`docs/assets/bench-charts.js`, `docs/assets/bench-charts.css`) (#750).
+- Cleaner `README.md` overview, single-node maturity summary linking S3/client compatibility and MinIO migration guides, live docs links, and updated repository About metadata (#729).
+- Verbatim 4-command Linux bash and Windows PowerShell `release-binary` quickstarts in `docs/quickstart.md` and `README.md`, aligned with `benchmarks/dx_first_object.py` (#735).
+
+### Fixed
+- Count copied payload bytes (`work.payload_copy(hdr.payload_size)`) on `VolumeManager::copy_needle_from` fallback copies so `awanfs_payload_copy_bytes_total` and `bench-compaction-cost.yml` reflect payload bytes copied during compaction (#710).
+- Windows `awanfs update` now retries transient sharing violations (`os error 32`) during the `.old` binary swap (#764).
 
 ### Security
 - Secret keys are wiped from memory when dropped, kept out of debug output, and the SSE
