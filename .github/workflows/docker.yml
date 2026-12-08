@@ -12,6 +12,9 @@ on:
       - ".dockerignore"
       - "deploy/**"
       - ".github/workflows/docker.yml"
+      - "server/Cargo.toml"
+      - "server/features.toml"
+      - "server/src/startup.rs"
   push:
     tags: [ "v*" ]
   workflow_dispatch:
@@ -119,7 +122,15 @@ jobs:
             git worktree remove --force /tmp/main >/dev/null 2>&1 || rm -rf /tmp/main
           }
           trap cleanup EXIT
-          docker buildx build --platform "${{ matrix.platform }}" --load -t awanfs:main /tmp/main
+          if ! docker buildx build --platform "${{ matrix.platform }}" --load -t awanfs:main /tmp/main; then
+            echo "origin/main Dockerfile failed to build; falling back to published :latest image"
+            image="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+            if ! docker pull --platform "${{ matrix.platform }}" "${image}:latest"; then
+              echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+              docker pull --platform "${{ matrix.platform }}" "${image}:latest"
+            fi
+            docker tag "${image}:latest" awanfs:main
+          fi
           docker volume create awanfs-upgrade-vol
           docker run -d --name awanfs-main -p 9001:9000 -v awanfs-upgrade-vol:/data -e AWANFS_ACCESS_KEY=smokekey -e AWANFS_SECRET_KEY=smokesecret awanfs:main
           for i in $(seq 1 50); do curl -sf http://127.0.0.1:9001/_awanfs/health/ready && break; sleep 0.2; done
