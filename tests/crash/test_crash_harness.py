@@ -290,6 +290,43 @@ class CrashHarnessUnitTests(unittest.TestCase):
         self.assertIn("silent_data_corruption", kinds)
         self.assertIn("orphan_index_entry", kinds)
 
+    def test_oracle_preserves_multiple_uncertain_in_flight_states(self):
+        v_prev = crash_harness.ObjectState(sha256="prev", size=10)
+        v_a = crash_harness.ObjectState(sha256="aaa", size=20)
+        v_b = crash_harness.ObjectState(sha256="bbb", size=30)
+        v_bad = crash_harness.ObjectState(sha256="corrupt", size=20)
+
+        for observed in (v_prev, v_a, v_b):
+            oracle = crash_harness.KeyOracle()
+            oracle.begin_op("k", v_prev)
+            oracle.ack_op("k", v_prev)
+            oracle.begin_op("k", v_a)
+            oracle.fail_op("k")
+            oracle.begin_op("k", v_b)
+            oracle.fail_op("k")
+
+            violations = oracle.reconcile(
+                observed_get={"k": observed},
+                observed_list={"k": observed.size},
+            )
+            self.assertEqual(violations, [], msg=f"expected {observed} to be accepted")
+            self.assertEqual(oracle.committed["k"], observed)
+
+        # Any unattempted/corrupted state must still be rejected.
+        oracle = crash_harness.KeyOracle()
+        oracle.begin_op("k", v_prev)
+        oracle.ack_op("k", v_prev)
+        oracle.begin_op("k", v_a)
+        oracle.fail_op("k")
+        oracle.begin_op("k", v_b)
+        oracle.fail_op("k")
+
+        violations = oracle.reconcile(
+            observed_get={"k": v_bad},
+            observed_list={"k": v_bad.size},
+        )
+        self.assertEqual([v.kind for v in violations], ["silent_data_corruption"])
+
     def test_dm_flakey_power_cut_kills_process_before_drop_writes(self):
         events: List[str] = []
 

@@ -232,14 +232,16 @@ class KeyOracle:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.committed: Dict[str, Optional[ObjectState]] = {}
-        self.in_flight: Dict[str, Optional[ObjectState]] = {}
+        self.in_flight: Dict[str, List[Optional[ObjectState]]] = {}
         self.acked_puts = 0
         self.acked_deletes = 0
         self.failed_ops = 0
 
     def begin_op(self, key: str, target_state: Optional[ObjectState]) -> None:
         with self._lock:
-            self.in_flight[key] = target_state
+            pending_list = self.in_flight.setdefault(key, [])
+            if target_state not in pending_list:
+                pending_list.append(target_state)
 
     def ack_op(self, key: str, target_state: Optional[ObjectState]) -> None:
         with self._lock:
@@ -278,7 +280,7 @@ class KeyOracle:
                 actual = observed_get.get(key)
                 has_inflight = key in self.in_flight
                 prev = self.committed.get(key)
-                pending = self.in_flight.get(key) if has_inflight else None
+                pending_states = self.in_flight.get(key, []) if has_inflight else []
 
                 if not has_inflight:
                     if prev is None and actual is not None:
@@ -309,10 +311,9 @@ class KeyOracle:
                             )
                         )
                 else:
-                    if actual == pending:
-                        self.committed[key] = pending
-                    elif actual == prev:
-                        self.committed[key] = prev
+                    valid_outcomes = [prev] + pending_states
+                    if actual in valid_outcomes:
+                        self.committed[key] = actual
                     else:
                         violations.append(
                             Violation(
@@ -320,7 +321,7 @@ class KeyOracle:
                                 key=key,
                                 detail=(
                                     f"in-flight key converged to unexpected state: "
-                                    f"prev={prev}, pending={pending}, observed={actual}"
+                                    f"prev={prev}, pending={pending_states}, observed={actual}"
                                 ),
                             )
                         )
@@ -749,8 +750,9 @@ def run_crash_loop(
                             oracle.ack_op(key, None)
                         else:
                             oracle.fail_op(key)
-                    except OSError:
+                    except (OSError, http.client.HTTPException):
                         oracle.fail_op(key)
+                        break
                 else:
                     size = rng.choice(size_choices)
                     payload, sha = generate_payload(seed, key, gen, size)
@@ -762,14 +764,15 @@ def run_crash_loop(
                             oracle.ack_op(key, state)
                         else:
                             oracle.fail_op(key)
-                    except OSError:
+                    except (OSError, http.client.HTTPException):
                         oracle.fail_op(key)
+                        break
 
                 if rotate_manifest and worker_id == 0 and (gen % 5 == 0):
                     try:
                         client.put_bucket_tagging(bucket, gen)
-                    except OSError:
-                        pass
+                    except (OSError, http.client.HTTPException):
+                        break
 
         for w in range(workers):
             t = threading.Thread(target=worker_fn, args=(w, cycle_idx), daemon=True)
