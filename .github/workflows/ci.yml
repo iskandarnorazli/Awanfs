@@ -14,7 +14,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +24,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
+      - name: Route Windows temp dir to runner.temp (D:) (#815)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "TEMP=${{ runner.temp }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=${{ runner.temp }}"  | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build and test the server
         run: cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
       # #534 and #603: full-crate clippy -D warnings across all targets (and ops/ unwrap/expect deny).
