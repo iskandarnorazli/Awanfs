@@ -1151,6 +1151,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             } else {
                 file_len = SECTOR_SIZE as u64;
             }
+            fs.sync_dir(dir)?;
         } else if sparse && file_len < MAX_VOLUME_SPAN {
             let _ = aligned_file.make_sparse();
             aligned_file.set_len(MAX_VOLUME_SPAN)?;

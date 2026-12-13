@@ -63,6 +63,10 @@ pub trait VolFs: Send + Sync + 'static {
     fn remove(&self, path: &Path) -> io::Result<()>;
     /// The files directly in `dir`, in path order; empty when `dir` does not exist.
     fn list(&self, dir: &Path) -> io::Result<Vec<std::path::PathBuf>>;
+    /// Atomically renames `from` to `to` within the same filesystem.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Persists directory entry mutations (creates, renames, unlinks) in `dir`.
+    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
 }
 
 /// A volume file on disk, with the handles the volume code keeps today:
@@ -176,6 +180,20 @@ impl VolFs for DiskFs {
         }
         out.sort();
         Ok(out)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+    fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            match File::open(_dir) {
+                Ok(d) => d.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 

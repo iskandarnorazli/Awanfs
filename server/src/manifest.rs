@@ -156,10 +156,14 @@ pub fn read_manifest<Fs: VolFs>(fs: &Fs, dir: &Path) -> Result<Option<(usize, Ma
 
 fn write_slot<Fs: VolFs>(fs: &Fs, dir: &Path, slot: usize, m: &Manifest) -> Result<(), SegmentError> {
     let bytes = m.encode()?;
-    let f = fs.open(&slot_path(dir, slot), FileKind::Segment, true)?;
+    let path = slot_path(dir, slot);
+    let f = fs.open(&path, FileKind::Segment, true)?;
     f.set_len(0)?;
     f.write_at(0, &bytes)?;
     f.sync_data()?;
+    if let Some(parent) = path.parent() {
+        fs.sync_dir(parent)?;
+    }
     Ok(())
 }
 
@@ -243,6 +247,7 @@ impl<Fs: VolFs> MetaStore<Fs> {
             w.push(&e)?;
         }
         w.finish()?;
+        self.fs.sync_dir(&self.dir.join("meta"))?;
         let mut next = self.manifest.clone();
         next.segments.push(Live { seq, level: 0 });
         next.next_seq = self.next_alloc_seq;
@@ -300,6 +305,9 @@ impl<Fs: VolFs> MetaStore<Fs> {
             if let Some(w) = w {
                 w.finish()?;
             }
+        }
+        if !outputs.is_empty() {
+            self.fs.sync_dir(&self.dir.join("meta"))?;
         }
         let gone: Vec<u64> = job.inputs.iter().chain(job.targets.iter()).copied().collect();
         next.segments.retain(|l| !gone.contains(&l.seq));
