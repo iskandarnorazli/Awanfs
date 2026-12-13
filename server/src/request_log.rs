@@ -185,6 +185,70 @@ pub fn s3_access_log_line(
     )
 }
 
+/// One line in the Amazon S3 server access log format for bucket log delivery (#802):
+/// space-delimited bucket owner, bucket, `[dd/Mon/yyyy:HH:MM:SS +0000]`, remote IP, requester,
+/// request ID, operation, key, `"request URI"`, HTTP status, error code, bytes sent, object size,
+/// total time ms, turn-around time ms, `"referer"`, `"user-agent"`, version ID, host ID,
+/// signature version, cipher suite, authentication type, host header, TLS version.
+#[allow(clippy::too_many_arguments)]
+pub fn s3_bucket_access_log_line(
+    bucket_owner: &str,
+    bucket: &str,
+    now_secs: u64,
+    remote_ip: &str,
+    requester: &str,
+    request_id: &str,
+    operation: &str,
+    key: &str,
+    request_uri: &str,
+    status: u16,
+    error_code: Option<&str>,
+    bytes_sent: u64,
+    object_size: Option<u64>,
+    total_ms: u64,
+    turn_around_ms: u64,
+    referer: &str,
+    user_agent: &str,
+    version_id: Option<&str>,
+    host: &str,
+    sig_version: &str,
+    auth_type: &str,
+) -> String {
+    let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.replace(' ', "%20") };
+    let quote_or_dash = |s: &str| {
+        if s.is_empty() {
+            "\"-\"".to_string()
+        } else {
+            format!("\"{}\"", s.replace('"', "%22"))
+        }
+    };
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "%22"));
+    format!(
+        "{} {} [{}] {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} - {} - {} {} -",
+        dash(bucket_owner),
+        dash(bucket),
+        clf_time(now_secs),
+        dash(remote_ip),
+        dash(requester),
+        dash(request_id),
+        operation,
+        dash(key),
+        quote(request_uri),
+        status,
+        error_code.map(dash).unwrap_or_else(|| "-".to_string()),
+        if bytes_sent == 0 { "-".to_string() } else { bytes_sent.to_string() },
+        object_size.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+        total_ms,
+        turn_around_ms,
+        quote_or_dash(referer),
+        quote_or_dash(user_agent),
+        version_id.map(dash).unwrap_or_else(|| "-".to_string()),
+        dash(sig_version),
+        dash(auth_type),
+        dash(host),
+    )
+}
+
 /// `06/Feb/2019:00:00:38 +0000` from Unix seconds (UTC).
 pub fn clf_time(secs: u64) -> String {
     let days = (secs / 86_400) as i64;

@@ -1,5 +1,4 @@
-//! #153: `PUT` and `GET /<bucket>?logging`, plain S3 server access logging. The setting is
-//! stored and checked; no log objects are written yet (owner decision on #153, option A).
+//! #153 & #802: `PUT` and `GET /<bucket>?logging`, plain S3 server access logging.
 
 use super::OrInternalError;
 use bytes::Bytes;
@@ -124,10 +123,7 @@ pub async fn put_bucket_logging(
     if res.is_err() {
         return Ok(xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "could not store the logging setting", bucket));
     }
-    eprintln!(
-        "bucket logging set for {} (target {}/{}): the setting is stored, but this version writes no log objects yet",
-        bucket, cfg.target_bucket, cfg.target_prefix
-    );
+    state.bucket_logging_active.store(true, std::sync::atomic::Ordering::Release);
     Ok(Response::builder().status(StatusCode::OK).body(full_body(Bytes::new())).or_500())
 }
 

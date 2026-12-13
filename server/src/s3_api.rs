@@ -723,6 +723,10 @@ pub struct S3ServiceState {
     pub log_lines_dropped: Arc<AtomicU64>,
     /// Where S3-format server access log lines go; `None` (the default) writes none (#46).
     pub audit_log: Arc<RwLock<Option<crate::request_log::LogSink>>>,
+    /// Bounded in-memory buffer for S3 bucket server access log delivery (#802).
+    pub bucket_logs: Arc<crate::bucket_logging::BucketLogBuffer>,
+    /// Fast-path flag: true once any bucket has `ConfigKind::Logging` configured (#802).
+    pub bucket_logging_active: Arc<AtomicBool>,
     /// Users and policies from the config file (#53); `None` = only the root key pair.
     pub iam: Arc<RwLock<Option<Arc<crate::iam::ReloadingIam>>>>,
     /// Versioning status per bucket id (#31); absent = never set.
@@ -1092,6 +1096,8 @@ impl S3ServiceState {
             access_log: Arc::new(RwLock::new(None)),
             log_lines_dropped: Arc::new(AtomicU64::new(0)),
             audit_log: Arc::new(RwLock::new(None)),
+            bucket_logs: Arc::new(crate::bucket_logging::BucketLogBuffer::default()),
+            bucket_logging_active: Arc::new(AtomicBool::new(false)),
             iam: Arc::new(RwLock::new(None)),
             versioning: Arc::new(RwLock::new(HashMap::new())),
             versions: Arc::new(RwLock::new(crate::versions::VersionStore::default())),
@@ -1581,6 +1587,10 @@ impl S3ServiceState {
         let active_id = vol_mgr.as_ref().map(|vm| vm.id()).unwrap_or(1);
         let clock_guard = Arc::new(crate::clock::ClockGuard::open(&*clock, Some(dir))?);
 
+        let has_bucket_logging = bucket_created_ns
+            .keys()
+            .any(|&id| bucket_config_reader.load_bucket(id).and_then(|c| c.bucket_logging()).is_some());
+
         Ok(Self {
             data_dir: Some(dir.to_path_buf()),
             total_volume_bytes: Arc::new(AtomicU64::new(initial_bytes)),
@@ -1618,6 +1628,8 @@ impl S3ServiceState {
             access_log: Arc::new(RwLock::new(None)),
             log_lines_dropped: Arc::new(AtomicU64::new(0)),
             audit_log: Arc::new(RwLock::new(None)),
+            bucket_logs: Arc::new(crate::bucket_logging::BucketLogBuffer::default()),
+            bucket_logging_active: Arc::new(AtomicBool::new(has_bucket_logging)),
             iam: Arc::new(RwLock::new(None)),
             versioning: Arc::new(RwLock::new(versioning_map)),
             versions: Arc::new(RwLock::new(version_store)),
@@ -2749,6 +2761,160 @@ impl S3ServiceState {
             let now_ms = now_ns / 1_000_000;
             let (_removed, more) = state.multipart.cleanup_expired(now_ms, max_age_ms, budget);
             Ok(more)
+        });
+    }
+
+    /// Flushes all buffered S3 bucket server access logs to their configured target buckets (#802).
+    /// Returns the number of log objects delivered. Writes go directly to storage (never through
+    /// HTTP request handling), so self-logging never causes recursive log delivery.
+    pub async fn flush_bucket_logs(&self) -> usize {
+        let batches = self.bucket_logs.take_all();
+        if batches.is_empty() {
+            return 0;
+        }
+        let now_secs = self.clock.now_ns() / 1_000_000_000;
+        let mut delivered = 0usize;
+        for (key, lines) in batches {
+            if lines.is_empty() {
+                continue;
+            }
+            let target_id = match self.engine.read().lookup_bucket(&key.target_bucket) {
+                Ok(id) => id,
+                Err(_) => continue,
+            };
+            let source_owner = self
+                .engine
+                .read()
+                .lookup_bucket(&key.source_bucket)
+                .ok()
+                .and_then(|src_id| self.bucket_config_reader.load_bucket(src_id))
+                .map(|c| c.effective_owner().to_string())
+                .unwrap_or_else(|| crate::iam::ROOT_ACCOUNT.to_string());
+            let target_cfg = self.bucket_config_reader.load_bucket(target_id);
+            let target_policy = target_cfg.as_ref().and_then(|c| c.bucket_policy());
+            if !crate::ops::logging::logging_service_may_write(
+                target_policy.as_deref(),
+                &key.target_bucket,
+                &key.target_prefix,
+                &key.source_bucket,
+                &source_owner,
+                now_secs,
+            ) {
+                continue;
+            }
+            let target_owner = target_cfg
+                .as_ref()
+                .map(|c| c.effective_owner().to_string())
+                .unwrap_or_else(|| crate::iam::ROOT_ACCOUNT.to_string());
+            let mut body = lines.join("\n");
+            body.push('\n');
+            let unique = crate::request_log::new_request_id();
+            let obj_key = crate::bucket_logging::format_log_object_key(&key.target_prefix, now_secs, &unique);
+            if self
+                .store_internal_log_object(target_id, &key.target_bucket, &obj_key, &target_owner, Bytes::from(body))
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    async fn store_internal_log_object(
+        &self,
+        b_id: u32,
+        bucket: &str,
+        key: &str,
+        owner: &str,
+        payload: Bytes,
+    ) -> Result<(), String> {
+        let payload_len = payload.len() as u64;
+        let mut hasher = Md5::new();
+        hasher.update(&payload);
+        let digest = hasher.finalize();
+        let etag_hi = u64::from_be_bytes(digest[0..8].try_into().expect("md5 hi"));
+        let etag_lo = u64::from_be_bytes(digest[8..16].try_into().expect("md5 lo"));
+        let etag_hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+
+        let mut attrs_map = crate::attrs::Attrs::new();
+        attrs_map.set(crate::attrs::TAG_CONTENT_TYPE, b"text/plain");
+        attrs_map.set(crate::attrs::TAG_OWNER, owner.as_bytes());
+        let attrs = attrs_map.encode().map_err(|e| format!("attrs encode failed: {:?}", e))?;
+
+        let _key_guard = self.lock_key(b_id, key).await;
+        let reservation = CapacityReservation::acquire(&self.engine, b_id, key.as_bytes())
+            .map_err(|code| format!("capacity reservation failed: {}", code))?;
+        let old_info = {
+            let engine = self.engine.read();
+            engine
+                .get_object(b_id, key.as_bytes())
+                .ok()
+                .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)))
+        };
+
+        let stamp = self.version_stamp(b_id, key);
+        let flags = AWAN_FLAG_ACTIVE | stamp.map_or(0, |s| s.0);
+        let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| self.unversioned_write_ts(b_id, key));
+        let (vol_offset, eff_flags) = self
+            .store_object(b_id, bucket, key, &attrs, &payload, flags, etag_hi, etag_lo, Some(created_ns))
+            .await
+            .map_err(|e| format!("store_object failed: {:?}", e))?;
+
+        if let Some((_extra, ts)) = stamp {
+            let v = crate::versions::Version {
+                ts,
+                modified: ts,
+                null: eff_flags & crate::meta_index::FLAG_NULL_ID != 0,
+                marker: false,
+                vol_offset,
+                size: payload_len,
+                etag_hi,
+                etag_lo,
+                part_count: 0,
+                flags: eff_flags,
+            };
+            let ev_spec = VersionCommitEventSpec {
+                time: ts,
+                version: Some(v.id_string()),
+                kind: crate::events::CommitKind::Put,
+                size: payload_len,
+                etag: etag_hex,
+                acked: true,
+            };
+            self.record_version_commit(b_id, key, crate::versions::Event::Put(v), Some(reservation), Some(ev_spec))
+                .map_err(|code| format!("version commit failed: {}", code))?;
+        } else {
+            self.commit_unversioned_put(
+                b_id,
+                bucket,
+                key,
+                vol_offset,
+                payload_len,
+                etag_hi,
+                etag_lo,
+                0,
+                eff_flags,
+                created_ns,
+                old_info,
+                crate::events::CommitKind::Put,
+                &etag_hex,
+                true,
+                reservation,
+            )
+            .map_err(|code| format!("unversioned commit failed: {}", code))?;
+        }
+        Ok(())
+    }
+
+    /// Registers the periodic bucket server access log delivery flush on the scheduler (#802).
+    pub fn start_bucket_log_delivery(self: &Arc<Self>, every: std::time::Duration) {
+        let weak = Arc::downgrade(self);
+        let rt = tokio::runtime::Handle::current();
+        self.scheduler.register("bucket_log_delivery", every, move |_budget| {
+            let Some(state) = weak.upgrade() else { return Ok(false) };
+            let _ = rt.block_on(state.flush_bucket_logs());
+            Ok(false)
         });
     }
 
@@ -5547,7 +5713,14 @@ pub async fn handle_s3_request(
         authz_reason = tracing::field::Empty,
         status = tracing::field::Empty
     );
-    let audit = state.audit_log.read().clone().map(|sink| {
+    let audit_sink = state.audit_log.read().clone();
+    let bucket_log_enabled = !bucket.is_empty() && state.bucket_logging_active.load(Ordering::Acquire) && {
+        let b_id = state.engine.read().lookup_bucket(&bucket).ok();
+        b_id.and_then(|id| state.bucket_config_reader.load_bucket(id))
+            .and_then(|c| c.bucket_logging())
+            .is_some()
+    };
+    let req_log_meta = if audit_sink.is_some() || bucket_log_enabled {
         let h = req.headers();
         let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let query = req.uri().query().unwrap_or("");
@@ -5555,8 +5728,19 @@ pub async fn handle_s3_request(
         let signed = h.contains_key("authorization") || presigned;
         let remote = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string()).unwrap_or_default();
         let uri = format!("{} {} {:?}", req.method(), req.uri(), req.version());
-        (sink, crate::request_log::claimed_access_key(h.get("authorization").and_then(|v| v.to_str().ok()), query), remote, uri, get("user-agent"), get("host"), signed, presigned)
-    });
+        Some((
+            crate::request_log::claimed_access_key(h.get("authorization").and_then(|v| v.to_str().ok()), query),
+            remote,
+            uri,
+            get("referer"),
+            get("user-agent"),
+            get("host"),
+            signed,
+            presigned,
+        ))
+    } else {
+        None
+    };
     let (resp, error_code, authz_reason) = crate::request_log::with_request_id(request_id.clone(), handle_s3_inner(Arc::clone(&state), req)).instrument(span.clone()).await;
     let mut resp = resp?;
     if matches!(method, Method::GET | Method::PUT | Method::POST | Method::DELETE | Method::HEAD)
@@ -5601,7 +5785,7 @@ pub async fn handle_s3_request(
         };
         sink(&rec.to_json());
     }
-    if let Some((sink, requester, remote, uri, ua, host_hdr, signed, presigned)) = audit {
+    if let Some((requester, remote, uri, referer, ua, host_hdr, signed, presigned)) = req_log_meta {
         let op_name = format!(
             "REST.{}.{}",
             method.as_str(),
@@ -5616,24 +5800,76 @@ pub async fn handle_s3_request(
                 _ => "BUCKET",
             }
         );
-        let line = crate::request_log::s3_access_log_line(
-            &bucket,
-            &remote,
-            &requester,
-            &request_id,
-            &op_name,
-            &key,
-            &uri,
-            resp.status().as_u16(),
-            error_code.as_deref(),
-            bytes_out,
-            elapsed.as_millis() as u64,
-            &ua,
-            &host_hdr,
-            if signed { "SigV4" } else { "" },
-            if presigned { "QueryString" } else if signed { "AuthHeader" } else { "" },
-        );
-        sink(&line);
+        let sig_ver = if signed { "SigV4" } else { "" };
+        let auth_ty = if presigned { "QueryString" } else if signed { "AuthHeader" } else { "" };
+        if let Some(sink) = audit_sink {
+            let line = crate::request_log::s3_access_log_line(
+                &bucket,
+                &remote,
+                &requester,
+                &request_id,
+                &op_name,
+                &key,
+                &uri,
+                resp.status().as_u16(),
+                error_code.as_deref(),
+                bytes_out,
+                elapsed.as_millis() as u64,
+                &ua,
+                &host_hdr,
+                sig_ver,
+                auth_ty,
+            );
+            sink(&line);
+        }
+        if bucket_log_enabled {
+            let b_cfg = state
+                .engine
+                .read()
+                .lookup_bucket(&bucket)
+                .ok()
+                .and_then(|id| state.bucket_config_reader.load_bucket(id));
+            if let Some(cfg) = b_cfg.as_ref().and_then(|c| c.bucket_logging()) {
+                let owner = b_cfg.as_ref().map(|c| c.effective_owner()).unwrap_or("-");
+                let obj_size = if is_head {
+                    let cl = content_length(resp.headers());
+                    if cl > 0 { Some(cl) } else { None }
+                } else if bytes_out > 0 {
+                    Some(bytes_out)
+                } else if bytes_in > 0 && op == "PutObject" {
+                    Some(bytes_in)
+                } else {
+                    None
+                };
+                let version_id = resp.headers().get("x-amz-version-id").and_then(|v| v.to_str().ok());
+                let now_secs = state.clock.now_ns() / 1_000_000_000;
+                let total_ms = elapsed.as_millis() as u64;
+                let line = crate::request_log::s3_bucket_access_log_line(
+                    owner,
+                    &bucket,
+                    now_secs,
+                    &remote,
+                    &requester,
+                    &request_id,
+                    &op_name,
+                    &key,
+                    &uri,
+                    resp.status().as_u16(),
+                    error_code.as_deref(),
+                    bytes_out,
+                    obj_size,
+                    total_ms,
+                    total_ms,
+                    &referer,
+                    &ua,
+                    version_id,
+                    &host_hdr,
+                    sig_ver,
+                    auth_ty,
+                );
+                state.bucket_logs.record(&bucket, &cfg.target_bucket, &cfg.target_prefix, line);
+            }
+        }
     }
     Ok(resp)
 }

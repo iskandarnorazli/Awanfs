@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Buffered S3 server access log object delivery into configured `TargetBucket`/`TargetPrefix` destinations (`<TargetPrefix><YYYY-MM-DD-HH-MM-SS>-<UNIQUE>`), with periodic background flushing, clean-shutdown flushing, non-recursive internal writes for self-logging buckets, and zero impact on `--access-log` or structured stderr JSON request logs when unconfigured (#802).
 - Per-bucket durability (`group`, `fast`, or `strict`, defaulting to global `--durability` / `AWANFS_DURABILITY`), persisted in `buckets.manifest` (`ConfigKind::Durability`), configurable via `CreateBucket` (`x-awanfs-durability`) and `GET`/`PUT`/`DELETE /{bucket}?durability`, surfaced via `HeadBucket` (`x-awanfs-durability`) and `/_awanfs/metrics` (`awanfs_bucket_durability_info`, `awanfs_durability_writes_total`), and verified with a mixed-mode TLA+ safety property in `verification/tla/GroupCommit.tla` (#359).
 
 ### Security
