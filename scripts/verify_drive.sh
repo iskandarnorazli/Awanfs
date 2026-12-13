@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drives a fresh awanfs the way a user does (aws CLI) and keeps the evidence.
-#   bash scripts/verify_drive.sh [feature ...]     features: buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery encryption mtls (default: all)
+#   bash scripts/verify_drive.sh [feature ...]     features: buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery encryption compression mtls (default: all)
 # Needs: a built server (cargo build --release --manifest-path server/Cargo.toml), the aws CLI, curl.
 # Evidence: verification/evidence/<UTC timestamp>/ (kept after cleanup). Exit 0 only if every journey passed.
 set -uo pipefail
@@ -599,6 +599,54 @@ j_encryption() { local upid p1 p2 k1 k2 ssec_dir ssec_port ssec_url ssec_pid="" 
     same "$EVID/ssec.bin" "$EVID/ssekms-def.out"
   ); }
 
+j_compression() { local c_dir c_port c_url c_cfg c_pid="" ok=0;
+  c_dir="$(mktemp -d)" &&
+  c_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  c_url="http://127.0.0.1:$c_port" &&
+  c_cfg="$c_dir/compress.toml" &&
+  cat >"$c_cfg" <<'TOML' &&
+[[buckets]]
+name = "verify-zstd"
+compression = "zstd"
+TOML
+  chmod 600 "$c_cfg" &&
+  python3 -c 'import sys; p=b"alpha bravo charlie delta echo foxtrot\n"; d=(p*(262272//len(p)+1))[:262272]; open(sys.argv[1],"wb").write(d); open(sys.argv[2],"wb").write(d[65530:65546]); open(sys.argv[3],"wb").write(d[-100:])' "$EVID/zstd-text.bin" "$EVID/zstd-range.expect" "$EVID/zstd-tail.expect" &&
+  head -c 131072 /dev/urandom >"$EVID/zstd-rand.bin" &&
+  (
+    trap '[ -n "${c_pid:-}" ] && kill "$c_pid" 2>/dev/null; wait "${c_pid:-}" 2>/dev/null; rm -rf "$c_dir"' EXIT
+    AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" "$BIN" --port "$c_port" --data-dir "$c_dir/data" --config "$c_cfg" >>"$EVID/compression-server.log" 2>&1 & c_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$c_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done &&
+    [ "$ok" -eq 1 ] &&
+    aws --endpoint-url "$c_url" s3api create-bucket --bucket verify-zstd >/dev/null &&
+    aws --endpoint-url "$c_url" s3api create-bucket --bucket verify-plain >/dev/null &&
+    aws --endpoint-url "$c_url" s3api put-object --bucket verify-zstd --key text.txt --body "$EVID/zstd-text.bin" >/dev/null &&
+    aws --endpoint-url "$c_url" s3api put-object --bucket verify-plain --key text.txt --body "$EVID/zstd-text.bin" >/dev/null &&
+    aws --endpoint-url "$c_url" s3api put-object --bucket verify-zstd --key rand.bin --body "$EVID/zstd-rand.bin" >/dev/null &&
+    aws --endpoint-url "$c_url" s3api copy-object --bucket verify-zstd --key copy.txt --copy-source verify-plain/text.txt >/dev/null &&
+    aws --endpoint-url "$c_url" s3api head-object --bucket verify-zstd --key text.txt --query ContentLength --output text | grep -qx 262272 &&
+    aws --endpoint-url "$c_url" s3api head-object --bucket verify-zstd --key rand.bin --query ContentLength --output text | grep -qx 131072 &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key text.txt "$EVID/zstd-text.out" >/dev/null && same "$EVID/zstd-text.bin" "$EVID/zstd-text.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key copy.txt "$EVID/zstd-copy.out" >/dev/null && same "$EVID/zstd-text.bin" "$EVID/zstd-copy.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key rand.bin "$EVID/zstd-rand.out" >/dev/null && same "$EVID/zstd-rand.bin" "$EVID/zstd-rand.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key text.txt --range bytes=65530-65545 "$EVID/zstd-range.out" >"$EVID/zstd-range.json" &&
+    grep -q '"ContentRange": "bytes 65530-65545/262272"' "$EVID/zstd-range.json" && same "$EVID/zstd-range.expect" "$EVID/zstd-range.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key text.txt --range bytes=-100 "$EVID/zstd-tail.out" >"$EVID/zstd-tail.json" &&
+    grep -q '"ContentRange": "bytes 262172-262271/262272"' "$EVID/zstd-tail.json" && same "$EVID/zstd-tail.expect" "$EVID/zstd-tail.out" &&
+    {
+      kill "$c_pid" 2>/dev/null || true
+      wait "$c_pid" 2>/dev/null || true
+      c_pid=""
+      ok=0
+      AWANFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" AWANFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" "$BIN" --port "$c_port" --data-dir "$c_dir/data" >>"$EVID/compression-server.log" 2>&1 & c_pid=$!
+      for _ in $(seq 1 100); do if curl -sf "$c_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
+    } &&
+    [ "$ok" -eq 1 ] &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key text.txt "$EVID/zstd-text-r.out" >/dev/null && same "$EVID/zstd-text.bin" "$EVID/zstd-text-r.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key copy.txt "$EVID/zstd-copy-r.out" >/dev/null && same "$EVID/zstd-text.bin" "$EVID/zstd-copy-r.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key rand.bin "$EVID/zstd-rand-r.out" >/dev/null && same "$EVID/zstd-rand.bin" "$EVID/zstd-rand-r.out" &&
+    aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key text.txt --range bytes=65530-65545 "$EVID/zstd-range-r.out" >/dev/null && same "$EVID/zstd-range.expect" "$EVID/zstd-range-r.out"
+  ); }
+
 j_mtls() { local m_dir m_port m_url m_cfg m_pid="" ok=0 mf;
   m_dir="$(mktemp -d)" && mf="$ROOT/server/tests/fixtures/mtls" &&
   m_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
@@ -647,7 +695,7 @@ masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging mtls)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging compression mtls)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1
