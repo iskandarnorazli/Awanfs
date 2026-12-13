@@ -3669,6 +3669,9 @@ mod tests {
             }
             f(&[]);
         }
+        // Regression for PR #818 Fuzz iam_config crash: literal '*' in text must match '*'.
+        super::fuzz_iam_config(&[110, 42, 255, 255, 105, 111, 110]);
+        super::check_iam_config(b"*secret");
     }
 
     #[test]

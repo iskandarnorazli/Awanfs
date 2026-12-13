@@ -186,6 +186,10 @@ fn glob_matching() {
     assert!(!glob_match("arn:aws:s3:::b/*", "arn:aws:s3:::b"));
     assert!(glob_match("arn:aws:s3:::b?", "arn:aws:s3:::b1"));
     assert!(glob_match("*", ""));
+    assert!(glob_match("*", "*"));
+    assert!(glob_match("*", "*abc"));
+    assert!(glob_match("arn:aws:s3:::b/*", "arn:aws:s3:::b/*secret"));
+    assert!(glob_match("a*b", "a*xb"));
     assert!(!glob_match("a*b", "a"));
 }
 
