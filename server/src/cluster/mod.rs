@@ -5,6 +5,7 @@
 
 pub mod gossip;
 pub mod raft;
+pub mod repair;
 pub mod replication;
 pub mod router;
 pub mod rpc;
@@ -15,8 +16,15 @@ pub mod types;
 // continue to compile unchanged.
 pub use gossip::{ClusterMembership, GossipNodeInfo, HeartbeatMessage};
 pub use raft::{ControlPlaneConfig, ControlPlaneNode, ControlRaft, ControlTypeConfig};
+pub use repair::{
+    compute_rebalance_plan, spawn_repair_loop, PartitionConsistencyReport, PartitionMoveOutcome,
+    PartitionMovePlan, PartitionRepairResult, RebalancePlan, RebalanceReport,
+    ReplicaConsistencyEntry, RepairCoordinator, RepairCycleReport, RepairError, RepairFaults,
+    RepairMetrics, RepairMetricsSnapshot,
+};
 pub use replication::{
-    quorum_required_followers, FenceEpochRequest, FenceEpochResponse, PartitionReplicaState,
+    quorum_required_followers, FenceEpochRequest, FenceEpochResponse,
+    InstallReplicaSnapshotRequest, InstallReplicaSnapshotResponse, PartitionReplicaState,
     ReplicaStatusRequest, ReplicaStatusResponse, ReplicaStore, ReplicateRequest, ReplicateResponse,
     ReplicationError, ReplicationFaults, ReplicationFrame, ReplicationOp, ReplicationReceipt,
     StoredObject,

@@ -23,6 +23,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::cluster::repair::{
+    PartitionConsistencyReport, PartitionRepairResult, RebalanceReport, RepairCoordinator,
+    RepairCycleReport, RepairError,
+};
 use crate::cluster::replication::{
     replicate_with_assignment, ReplicaStore, ReplicationError, ReplicationOp, ReplicationReceipt,
 };
@@ -30,7 +34,8 @@ use crate::cluster::router::{ClusterRequest, ClusterResponse, ClusterRouter, Rou
 use crate::cluster::rpc::{serve_rpc, HttpNetworkFactory};
 use crate::cluster::state::ClusterState;
 use crate::cluster::types::{
-    ClusterSnapshot, ControlCommand, ControlResponse, NodeId, PartitionAssignment, PartitionId,
+    ClusterSnapshot, ControlCommand, ControlResponse, NodeId, NodeInfo, PartitionAssignment,
+    PartitionId,
 };
 use crate::volume::Durability;
 
@@ -438,7 +443,7 @@ impl RaftStateMachine<ControlTypeConfig> for FileStateMachine {
 }
 
 /// A running control-plane Raft member with its HTTP/JSON peer RPC listener,
-/// partition replica store, and cluster request router.
+/// partition replica store, cluster request router, and repair/rebalance coordinator.
 pub struct ControlPlaneNode {
     node_id: NodeId,
     addr: SocketAddr,
@@ -446,6 +451,7 @@ pub struct ControlPlaneNode {
     sm: FileStateMachine,
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
+    repair: Arc<RepairCoordinator>,
     shutdown_tx: watch::Sender<bool>,
     rpc_handle: JoinHandle<()>,
 }
@@ -488,6 +494,12 @@ impl ControlPlaneNode {
             sm.clone(),
             replica_store.clone(),
         ));
+        let repair = Arc::new(RepairCoordinator::new(
+            node_id,
+            sm.clone(),
+            replica_store.clone(),
+            router.clone(),
+        ));
 
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
@@ -507,6 +519,7 @@ impl ControlPlaneNode {
             sm,
             replica_store,
             router,
+            repair,
             shutdown_tx,
             rpc_handle,
         })
@@ -530,6 +543,108 @@ impl ControlPlaneNode {
 
     pub fn router(&self) -> &Arc<ClusterRouter> {
         &self.router
+    }
+
+    pub fn repair(&self) -> &Arc<RepairCoordinator> {
+        &self.repair
+    }
+
+    /// Run a leader-driven anti-entropy catch-up pass for one partition (#799 Step 5).
+    pub async fn repair_partition_followers(
+        &self,
+        partition: PartitionId,
+        now_ms: u64,
+    ) -> Result<PartitionRepairResult, RepairError> {
+        self.repair
+            .repair_partition_followers(partition, now_ms)
+            .await
+    }
+
+    /// Run one full anti-entropy repair cycle across all partitions led by this node (#799 Step 5).
+    pub async fn run_repair_cycle(&self, now_ms: u64) -> RepairCycleReport {
+        self.repair.run_repair_cycle(now_ms).await
+    }
+
+    /// Rebalance partitions across healthy nodes using safe two-phase moves (#799 Step 5).
+    pub async fn rebalance_cluster(
+        &self,
+        exclude_nodes: &[NodeId],
+        balance_leaders: bool,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    ) -> RebalanceReport {
+        self.repair
+            .rebalance_cluster(exclude_nodes, balance_leaders, now_ms, lease_duration_ms)
+            .await
+    }
+
+    /// Gracefully drain `node_id` from all partition replica sets and leaderships (#799 Step 5).
+    pub async fn drain_node(
+        &self,
+        node_id: NodeId,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    ) -> Result<RebalanceReport, RepairError> {
+        self.repair
+            .drain_node(node_id, now_ms, lease_duration_ms)
+            .await
+    }
+
+    /// Gracefully hand over partition leadership to `to_leader` at `epoch + 1` (#799 Step 5).
+    pub async fn handover_partition_lease(
+        &self,
+        partition: PartitionId,
+        to_leader: NodeId,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    ) -> Result<PartitionAssignment, RepairError> {
+        self.repair
+            .handover_partition_lease(partition, to_leader, now_ms, lease_duration_ms)
+            .await
+    }
+
+    /// Verify all replicas of `partition` match the leader's watermark and state digest (#799 Step 5).
+    pub async fn verify_partition_consistency(
+        &self,
+        partition: PartitionId,
+    ) -> Result<PartitionConsistencyReport, RepairError> {
+        self.repair.verify_partition_consistency(partition).await
+    }
+
+    /// Add a new node to the Raft control plane (as learner, optionally promoted to voter)
+    /// and register it in the cluster membership table (#799 Step 5).
+    /// Must be called on the current Raft leader.
+    pub async fn add_member(&self, info: NodeInfo, promote_voter: bool) -> Result<(), String> {
+        let node_id = info.id;
+        let basic = BasicNode {
+            addr: info.addr.clone(),
+        };
+        self.raft
+            .add_learner(node_id, basic, true)
+            .await
+            .map_err(|e| format!("add_learner({node_id}): {e}"))?;
+
+        if promote_voter {
+            let mut voters: std::collections::BTreeSet<NodeId> = self
+                .raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .collect();
+            voters.insert(node_id);
+            self.raft
+                .change_membership(voters, true)
+                .await
+                .map_err(|e| format!("change_membership({node_id}): {e}"))?;
+        }
+
+        let resp = self.write(ControlCommand::RegisterNode(info)).await?;
+        match resp {
+            ControlResponse::Ok => Ok(()),
+            other => Err(format!("unexpected RegisterNode response: {other:?}")),
+        }
     }
 
     /// Execute a cluster-routed S3 request (PUT/GET/HEAD/DELETE/CAS) on any node (#799 Step 4).

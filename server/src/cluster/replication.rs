@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::rpc::send_replicate_frame;
 use crate::cluster::types::{Epoch, NodeId, PartitionAssignment, PartitionId};
@@ -93,6 +94,29 @@ pub struct ReplicaStatusResponse {
     pub max_seen_epoch: Epoch,
     pub applied_seq: u64,
     pub frames: Vec<ReplicationFrame>,
+    /// Deterministic checksum over `(applied_seq, objects)` for anti-entropy verification (#799 Step 5).
+    #[serde(default)]
+    pub state_digest: u64,
+}
+
+/// Wire request for `POST /cluster/replication/snapshot` (#799 Step 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallReplicaSnapshotRequest {
+    pub partition: PartitionId,
+    pub state: PartitionReplicaState,
+    pub durability: Durability,
+}
+
+/// Wire response for `POST /cluster/replication/snapshot` (#799 Step 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallReplicaSnapshotResponse {
+    Installed {
+        partition: PartitionId,
+        max_seen_epoch: Epoch,
+        applied_seq: u64,
+        state_digest: u64,
+    },
+    Rejected(ReplicationError),
 }
 
 /// Explicit replication, fencing, and quorum errors.
@@ -240,6 +264,28 @@ pub struct PartitionReplicaState {
     pub applied_seq: u64,
     pub log: Vec<ReplicationFrame>,
     pub objects: BTreeMap<String, StoredObject>,
+}
+
+impl PartitionReplicaState {
+    /// Deterministic checksum over `applied_seq` and all materialized objects (keys, values, ETags, seqs).
+    ///
+    /// Ignores per-object `epoch` so replicas whose frames were restamped during repair or failover
+    /// still match the leader's logical committed state.
+    pub fn state_digest(&self) -> u64 {
+        let mut buf = Vec::with_capacity(64 + self.objects.len() * 64);
+        buf.extend_from_slice(&self.applied_seq.to_le_bytes());
+        buf.extend_from_slice(&(self.objects.len() as u64).to_le_bytes());
+        for (key, obj) in &self.objects {
+            buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buf.extend_from_slice(key.as_bytes());
+            buf.extend_from_slice(&(obj.value.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&obj.value);
+            buf.extend_from_slice(&(obj.etag.len() as u64).to_le_bytes());
+            buf.extend_from_slice(obj.etag.as_bytes());
+            buf.extend_from_slice(&obj.seq.to_le_bytes());
+        }
+        xxh3_64(&buf)
+    }
 }
 
 /// Number of follower acknowledgements required in addition to the leader's local write.
@@ -431,7 +477,7 @@ impl ReplicaStore {
             .unwrap_or_default()
     }
 
-    /// Return the partition's epoch/sequence watermark and all frames with `seq > since_seq`.
+    /// Return the partition's epoch/sequence watermark, state digest, and all frames with `seq > since_seq`.
     pub fn status_since(&self, partition: PartitionId, since_seq: u64) -> ReplicaStatusResponse {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.partitions.get(&partition) {
@@ -445,14 +491,60 @@ impl ReplicaStore {
                     .filter(|f| f.seq > since_seq)
                     .cloned()
                     .collect(),
+                state_digest: state.state_digest(),
             },
             None => ReplicaStatusResponse {
                 partition,
                 max_seen_epoch: 0,
                 applied_seq: 0,
                 frames: Vec::new(),
+                state_digest: PartitionReplicaState::default().state_digest(),
             },
         }
+    }
+
+    /// Install a full partition state snapshot from the leader during anti-entropy catch-up
+    /// or incoming-replica onboarding when incremental frames are unavailable (#799 Step 5).
+    pub fn install_snapshot(
+        &self,
+        partition: PartitionId,
+        incoming: PartitionReplicaState,
+        durability: Durability,
+    ) -> Result<InstallReplicaSnapshotResponse, ReplicationError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let faults = guard.faults;
+        let state = guard.partitions.entry(partition).or_default();
+
+        if !faults.disable_epoch_fencing
+            && (incoming.max_seen_epoch == 0 || incoming.max_seen_epoch < state.max_seen_epoch)
+        {
+            return Err(ReplicationError::StaleEpoch {
+                partition,
+                expected: state.max_seen_epoch,
+                got: incoming.max_seen_epoch,
+            });
+        }
+
+        if incoming.applied_seq < state.applied_seq && incoming.max_seen_epoch == state.max_seen_epoch {
+            return Err(ReplicationError::OutOfOrderSeq {
+                partition,
+                expected: state.applied_seq,
+                got: incoming.applied_seq,
+            });
+        }
+
+        *state = incoming;
+        let digest = state.state_digest();
+        let sync = durability != Durability::Fast;
+        atomic_write_partition(&self.repl_dir, partition, state, sync)
+            .map_err(|e| ReplicationError::Storage(e.to_string()))?;
+
+        Ok(InstallReplicaSnapshotResponse::Installed {
+            partition,
+            max_seen_epoch: state.max_seen_epoch,
+            applied_seq: state.applied_seq,
+            state_digest: digest,
+        })
     }
 
     /// Roll back the last uncommitted frame `(expected_seq)` if a leader write failed

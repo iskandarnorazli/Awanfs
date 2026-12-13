@@ -596,6 +596,10 @@ pub const LEASE_EXPIRED: Refusal =
     refuse_because("Conflict", 409, "partition lease has already expired");
 pub const REPLICATION_SEQ_GAP: Refusal =
     refuse_because("Conflict", 409, "replication sequence number has a gap");
+pub const REBALANCE_NOT_CAUGHT_UP: Refusal =
+    refuse_because("Conflict", 409, "incoming replica has not caught up before cutover");
+pub const REBALANCE_TERMINAL: Refusal =
+    refuse_because("Conflict", 409, "partition rebalance move is already terminal");
 
 /// Follower replication fencing and applied-sequence state (`CLUSTERING.md` 4.4, `ClusterReplication.tla`, #799 Step 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -709,6 +713,15 @@ pub enum PartitionLeaseEvent {
         leader: u64,
         epoch: u64,
     },
+    /// Graceful lease handover from `from_leader` at `from_epoch` to `to_leader` at `epoch + 1` (#799 Step 5).
+    Transfer {
+        from_leader: u64,
+        from_epoch: u64,
+        to_leader: u64,
+        to_is_replica: bool,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    },
 }
 
 /// Pure partition leader lease and epoch fencing transition (`CLUSTERING.md` 4.4, #799 Step 2).
@@ -783,6 +796,92 @@ pub fn partition_lease_step(
                 epoch: state.epoch,
                 lease_expires_ms: 0,
             })
+        }
+        PartitionLeaseEvent::Transfer {
+            from_leader,
+            from_epoch,
+            to_leader,
+            to_is_replica,
+            now_ms,
+            lease_duration_ms,
+        } => {
+            if !to_is_replica {
+                return Err(PARTITION_NOT_REPLICA);
+            }
+            if lease_duration_ms == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if state.leader != Some(from_leader) {
+                return Err(NOT_PARTITION_LEADER);
+            }
+            if from_epoch != state.epoch {
+                return Err(STALE_EPOCH);
+            }
+            let next_epoch = state.epoch.checked_add(1).ok_or(INVALID_ARGUMENT)?;
+            Ok(PartitionLeaseState {
+                leader: Some(to_leader),
+                epoch: next_epoch,
+                lease_expires_ms: now_ms.saturating_add(lease_duration_ms),
+            })
+        }
+    }
+}
+
+/// Two-phase partition rebalance move lifecycle (`CLUSTERING.md` 4.5, 9; #799 Step 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebalanceMovePhase {
+    Planned,
+    CatchingUp,
+    CaughtUp,
+    Committed,
+    Aborted,
+}
+
+/// Events for [`rebalance_move_step`] (#799 Step 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebalanceMoveEvent {
+    StartCatchUp,
+    CatchUpVerified,
+    CommitCutover,
+    Abort,
+}
+
+/// Pure two-phase partition move transition (`CLUSTERING.md` 4.5, 9; #799 Step 5).
+///
+/// Enforces the zero-data-loss invariant: `CommitCutover` is only accepted from
+/// [`RebalanceMovePhase::CaughtUp`] after incoming replicas have been verified at the
+/// leader's `applied_seq` and state digest.
+pub fn rebalance_move_step(
+    state: RebalanceMovePhase,
+    event: RebalanceMoveEvent,
+) -> Result<RebalanceMovePhase, Refusal> {
+    match (state, event) {
+        (RebalanceMovePhase::Planned, RebalanceMoveEvent::StartCatchUp) => {
+            Ok(RebalanceMovePhase::CatchingUp)
+        }
+        (RebalanceMovePhase::CatchingUp, RebalanceMoveEvent::CatchUpVerified) => {
+            Ok(RebalanceMovePhase::CaughtUp)
+        }
+        (RebalanceMovePhase::CaughtUp, RebalanceMoveEvent::CommitCutover) => {
+            Ok(RebalanceMovePhase::Committed)
+        }
+        (
+            RebalanceMovePhase::Planned
+            | RebalanceMovePhase::CatchingUp
+            | RebalanceMovePhase::CaughtUp,
+            RebalanceMoveEvent::Abort,
+        ) => Ok(RebalanceMovePhase::Aborted),
+        (RebalanceMovePhase::Planned | RebalanceMovePhase::CatchingUp, RebalanceMoveEvent::CommitCutover) => {
+            Err(REBALANCE_NOT_CAUGHT_UP)
+        }
+        (RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted, _) => {
+            Err(REBALANCE_TERMINAL)
+        }
+        (RebalanceMovePhase::Planned, RebalanceMoveEvent::CatchUpVerified)
+        | (RebalanceMovePhase::CatchingUp, RebalanceMoveEvent::StartCatchUp)
+        | (RebalanceMovePhase::CaughtUp, RebalanceMoveEvent::StartCatchUp)
+        | (RebalanceMovePhase::CaughtUp, RebalanceMoveEvent::CatchUpVerified) => {
+            Err(INVALID_ARGUMENT)
         }
     }
 }
@@ -923,6 +1022,11 @@ mod tests {
             PartitionLeaseEvent::Release { leader: 2, epoch: 3 },
             PartitionLeaseEvent::Release { leader: 1, epoch: 2 },
             PartitionLeaseEvent::Release { leader: 1, epoch: 3 },
+            PartitionLeaseEvent::Transfer { from_leader: 1, from_epoch: 3, to_leader: 2, to_is_replica: false, now_ms: 3_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Transfer { from_leader: 1, from_epoch: 3, to_leader: 2, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 0 },
+            PartitionLeaseEvent::Transfer { from_leader: 2, from_epoch: 3, to_leader: 3, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Transfer { from_leader: 1, from_epoch: 2, to_leader: 2, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Transfer { from_leader: 1, from_epoch: 3, to_leader: 2, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 3_000 },
         ];
 
         for state in states {
@@ -988,9 +1092,112 @@ mod tests {
                             })
                         );
                     }
+                    (_, PartitionLeaseEvent::Transfer { to_is_replica: false, .. }) => {
+                        assert_eq!(res, Err(PARTITION_NOT_REPLICA));
+                    }
+                    (_, PartitionLeaseEvent::Transfer { lease_duration_ms: 0, .. }) => {
+                        assert_eq!(res, Err(INVALID_ARGUMENT));
+                    }
+                    (leader, PartitionLeaseEvent::Transfer { from_leader, .. })
+                        if leader != Some(from_leader) =>
+                    {
+                        assert_eq!(res, Err(NOT_PARTITION_LEADER));
+                    }
+                    (_, PartitionLeaseEvent::Transfer { from_epoch, .. })
+                        if from_epoch != state.epoch =>
+                    {
+                        assert_eq!(res, Err(STALE_EPOCH));
+                    }
+                    (_, PartitionLeaseEvent::Transfer { to_leader, now_ms, lease_duration_ms, .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: Some(to_leader),
+                                epoch: state.epoch + 1,
+                                lease_expires_ms: now_ms + lease_duration_ms,
+                            })
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn rebalance_move_every_pair_is_decided() {
+        let states = [
+            RebalanceMovePhase::Planned,
+            RebalanceMovePhase::CatchingUp,
+            RebalanceMovePhase::CaughtUp,
+            RebalanceMovePhase::Committed,
+            RebalanceMovePhase::Aborted,
+        ];
+        let events = [
+            RebalanceMoveEvent::StartCatchUp,
+            RebalanceMoveEvent::CatchUpVerified,
+            RebalanceMoveEvent::CommitCutover,
+            RebalanceMoveEvent::Abort,
+        ];
+
+        for state in states {
+            for event in events {
+                let res = rebalance_move_step(state, event);
+                match (state, event) {
+                    (RebalanceMovePhase::Planned, RebalanceMoveEvent::StartCatchUp) => {
+                        assert_eq!(res, Ok(RebalanceMovePhase::CatchingUp));
+                    }
+                    (RebalanceMovePhase::CatchingUp, RebalanceMoveEvent::CatchUpVerified) => {
+                        assert_eq!(res, Ok(RebalanceMovePhase::CaughtUp));
+                    }
+                    (RebalanceMovePhase::CaughtUp, RebalanceMoveEvent::CommitCutover) => {
+                        assert_eq!(res, Ok(RebalanceMovePhase::Committed));
+                    }
+                    (
+                        RebalanceMovePhase::Planned
+                        | RebalanceMovePhase::CatchingUp
+                        | RebalanceMovePhase::CaughtUp,
+                        RebalanceMoveEvent::Abort,
+                    ) => {
+                        assert_eq!(res, Ok(RebalanceMovePhase::Aborted));
+                    }
+                    (
+                        RebalanceMovePhase::Planned | RebalanceMovePhase::CatchingUp,
+                        RebalanceMoveEvent::CommitCutover,
+                    ) => {
+                        assert_eq!(res, Err(REBALANCE_NOT_CAUGHT_UP));
+                    }
+                    (RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted, _) => {
+                        assert_eq!(res, Err(REBALANCE_TERMINAL));
+                    }
+                    _ => {
+                        assert_eq!(res, Err(INVALID_ARGUMENT));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rebalance_move_refuses_cutover_before_catchup() {
+        assert_eq!(
+            rebalance_move_step(RebalanceMovePhase::Planned, RebalanceMoveEvent::CommitCutover),
+            Err(REBALANCE_NOT_CAUGHT_UP)
+        );
+        let catching = rebalance_move_step(
+            RebalanceMovePhase::Planned,
+            RebalanceMoveEvent::StartCatchUp,
+        )
+        .expect("start catchup");
+        assert_eq!(
+            rebalance_move_step(catching, RebalanceMoveEvent::CommitCutover),
+            Err(REBALANCE_NOT_CAUGHT_UP)
+        );
+        let caught_up = rebalance_move_step(catching, RebalanceMoveEvent::CatchUpVerified)
+            .expect("verify catchup");
+        assert_eq!(
+            rebalance_move_step(caught_up, RebalanceMoveEvent::CommitCutover),
+            Ok(RebalanceMovePhase::Committed)
+        );
     }
 
     #[test]
