@@ -995,7 +995,8 @@ impl RepairCoordinator {
 
         let snap = self.sm.read_snapshot().await;
         let Some(current) = snap.partitions.get(&partition).cloned() else {
-            let _ = rebalance_move_step(phase, RebalanceMoveEvent::Abort);
+            let aborted = rebalance_move_step(phase, RebalanceMoveEvent::Abort);
+            debug_assert_eq!(aborted, Ok(RebalanceMovePhase::Aborted));
             return Err(RepairError::NoSuchPartition(partition));
         };
 
@@ -1003,7 +1004,8 @@ impl RepairCoordinator {
             .leader
             .or_else(|| current.replicas.first().copied())
             .ok_or_else(|| {
-                let _ = rebalance_move_step(phase, RebalanceMoveEvent::Abort);
+                let aborted = rebalance_move_step(phase, RebalanceMoveEvent::Abort);
+                debug_assert_eq!(aborted, Ok(RebalanceMovePhase::Aborted));
                 RepairError::InvalidState(format!("partition {partition} has no source replica"))
             })?;
 
@@ -1029,7 +1031,8 @@ impl RepairCoordinator {
                         snapshots_shipped += s;
                     }
                     Err(e) => {
-                        let _ = rebalance_move_step(phase, RebalanceMoveEvent::Abort);
+                        let aborted = rebalance_move_step(phase, RebalanceMoveEvent::Abort);
+                        debug_assert_eq!(aborted, Ok(RebalanceMovePhase::Aborted));
                         self.metrics.repair_errors.fetch_add(1, Ordering::Relaxed);
                         return Err(e);
                     }
@@ -1295,7 +1298,7 @@ impl RepairCoordinator {
     }
 }
 
-/// Spawn a periodic background anti-entropy repair loop driven by [`Clock`] (never `SystemTime::now()`).
+/// Spawn a periodic background anti-entropy repair loop driven by [`Clock`].
 pub fn spawn_repair_loop(
     coordinator: Arc<RepairCoordinator>,
     interval: Duration,
