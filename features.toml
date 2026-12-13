@@ -2257,13 +2257,22 @@ mint = [
 [[feature]]
 id = "static-website"
 name = "Static website hosting (bucket ?website configuration)"
-status = "planned"
+status = "done"
+gaps = { ceph = "not needed: the pinned ceph s3-tests (5b39871) and Mint (12559d50) have 0 website tests" }
 issue = "#801"
-notes = "Not built: `?website` on a bucket answers 501 NotImplemented (UNBUILT_S3_SUBRESOURCES in server/src/ops/mod.rs). The pinned ceph s3-tests (5b39871) have 0 website tests; Mint (pinned 12559d50) has none either (0 of the 380 Mint names in this file; 0 lines with 'website' in the mint job log of run 45843838414)."
-operations = []
+notes = "Bucket `?website` configuration (`PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite`): validates `<WebsiteConfiguration>` (`IndexDocument/Suffix`, optional `ErrorDocument/Key`, optional `RedirectAllRequestsTo`, optional `RoutingRules`), persists per-bucket configuration in `buckets.manifest` (`ConfigKind::Website`) across restart and manifest compaction, returns `404 NoSuchWebsiteConfiguration` on GET when unset and `204 No Content` on DELETE. The pinned ceph s3-tests (5b39871) have 0 website tests; Mint (pinned 12559d50) has none either."
+operations = ["GetBucketWebsite", "PutBucketWebsite", "DeleteBucketWebsite"]
+drive = ["website"]
+fuzz = ["classify"]
 ceph = []
 mint = []
-server_tests = ["server/tests/static_website_test.rs::bucket_website_put_get_and_delete_answer_not_implemented"]
+server_tests = [
+  "server/tests/static_website_test.rs::bucket_website_get_unset_and_delete_idempotent",
+  "server/tests/static_website_test.rs::bucket_website_put_get_delete_index_error_and_routing_rules",
+  "server/tests/static_website_test.rs::bucket_website_put_get_delete_redirect_all_requests_to",
+  "server/tests/static_website_test.rs::bucket_website_validation_errors",
+  "server/tests/static_website_test.rs::bucket_website_persists_across_restart_and_manifest_compaction",
+]
 
 # Server settings (#494, owner 2026-11-27): every command-line flag in server/src/main.rs and every
 # environment variable the server reads, with its default, the feature it belongs to (a feature id,
