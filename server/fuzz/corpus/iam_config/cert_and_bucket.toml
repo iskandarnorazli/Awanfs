@@ -1,0 +1,11 @@
+[[users]]
+name = "writer"
+account = "app"
+access_key = "AKFUZZ1"
+secret_key = "SKFUZZ1SECRET"
+client_cert_uri = "spiffe://fuzz.test/ns/app/sa/writer"
+policy = '{"Statement":{"Sid":"s1","Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::fuzz-bkt/uploads/?"}}'
+
+[[buckets]]
+name = "fuzz-bkt"
+compression = "zstd"

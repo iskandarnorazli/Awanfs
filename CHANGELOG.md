@@ -23,6 +23,7 @@ A release's date is the day its tag is pushed.
 
 ### Fixed
 - Preserve the `-<part_count>` multipart ETag suffix in `ListObjects` (v1) and `ListObjectsV2` (v2) responses so listed ETags match `CompleteMultipartUpload` and `HeadObject` (#821).
+- Fix `glob_match` in IAM identity and bucket policy evaluation so wildcard `*` patterns match keys or strings containing literal `*` characters (#803).
 
 ## [0.1.1] - 2026-12-08
 
