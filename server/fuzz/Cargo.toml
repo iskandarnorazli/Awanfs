@@ -225,3 +225,9 @@ name = "compress"
 path = "fuzz_targets/compress.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "iam_config"
+path = "fuzz_targets/iam_config.rs"
+test = false
+doc = false

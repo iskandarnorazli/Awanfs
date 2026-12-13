@@ -1712,6 +1712,86 @@ pub fn check_bucket_policy(data: &[u8]) {
     }
 }
 
+/// Oracle for `iam_config` (#53, #803):
+/// - `Iam::parse`, `glob_match`, and `action_match` never panic on arbitrary bytes.
+/// - Every parsed user is indexed consistently, redacts its secret in `Debug`, and has
+///   `evaluate_user` agree with `allows` (`Allow` iff `allows == true`).
+/// - Wildcard matching invariants: `glob_match("*", s)` is always true, `glob_match(s, s)` is
+///   always true, and `action_match` is ASCII case-insensitive.
+pub fn check_iam_config(data: &[u8]) {
+    use s3_server::authz::PolicyMatch;
+    use s3_server::iam::{action_match, glob_match, Iam};
+
+    let text = String::from_utf8_lossy(data);
+    assert!(glob_match("*", &text));
+    assert!(glob_match(&text, &text));
+    if let Some((pat, sample)) = text.split_once('\n') {
+        let m1 = action_match(pat, sample);
+        let m2 = action_match(&pat.to_ascii_uppercase(), &sample.to_ascii_lowercase());
+        assert_eq!(m1, m2, "action_match must be ASCII case-insensitive");
+    }
+
+    if let Ok(iam) = Iam::parse(&text) {
+        let mut count = 0usize;
+        for u in iam.users() {
+            count += 1;
+            assert!(!u.name.is_empty());
+            assert!(!u.id.is_empty());
+            assert!(!u.account.is_empty());
+            assert!(!u.name.contains([':', '\n', '\r']));
+            assert!(!u.id.contains([':', '\n', '\r']));
+            assert!(!u.account.contains([':', '\n', '\r']));
+            assert!(iam.user_by_name(&u.name).is_some());
+            assert!(iam.user_by_id(&u.id).is_some());
+            assert!(iam.user_by_account(&u.account).is_some());
+
+            let dbg = format!("{:?}", u);
+            assert!(dbg.contains("<redacted>"), "User Debug must redact secret");
+
+            if let Some(uri) = &u.client_cert_uri {
+                let found = iam.user_by_cert_uris(std::slice::from_ref(uri));
+                assert!(found.is_some(), "parsed client_cert_uri must resolve back to user");
+            }
+
+            let actions = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"];
+            let resources = [
+                "arn:aws:s3:::fuzz-bkt",
+                "arn:aws:s3:::fuzz-bkt/public/a",
+                "arn:aws:s3:::fuzz-bkt/secret/b",
+            ];
+            for act in actions {
+                for res in resources {
+                    let m = iam.evaluate_user(&u.name, act, res);
+                    assert_eq!(
+                        m,
+                        iam.evaluate_user(&u.name, &act.to_ascii_uppercase(), res),
+                        "evaluate_user must be ASCII case-insensitive on action"
+                    );
+                }
+            }
+            let d1 = iam.may_delete_in_bucket(&u.name, "fuzz-bkt");
+            let d2 = iam.may_delete_in_bucket(&u.name, "fuzz-bkt");
+            assert_eq!(d1, d2);
+        }
+        assert_eq!(count, iam.len());
+        assert_eq!(iam.is_empty(), count == 0);
+        // Check `allows` agrees with `evaluate_user` for known access keys synthesized by the generator.
+        for ak in ["AKFUZZ1", "AKFUZZ2", "AKADMIN", "AKREADER"] {
+            if let Some(u) = iam.user(ak) {
+                for (act, res) in [
+                    ("s3:GetObject", "arn:aws:s3:::fuzz-bkt/public/a"),
+                    ("s3:PutObject", "arn:aws:s3:::fuzz-bkt/public/a"),
+                    ("s3:DeleteObject", "arn:aws:s3:::fuzz-bkt/public/a"),
+                ] {
+                    let allowed = iam.allows(ak, act, res);
+                    let eval = iam.evaluate_user(&u.name, act, res);
+                    assert_eq!(allowed, eval == PolicyMatch::Allow);
+                }
+            }
+        }
+    }
+}
+
 /// Oracle for `cors_xml`.
 pub fn check_cors_xml(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
@@ -2450,6 +2530,55 @@ pub mod guided {
         out
     }
 
+    pub fn synth_iam_config(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let n_users = 1 + g.below(2);
+        let mut toml = String::new();
+        for idx in 0..n_users {
+            let name = if idx == 0 { "alice" } else { "bob" };
+            let ak = if idx == 0 { "AKFUZZ1" } else { "AKFUZZ2" };
+            let sk = if idx == 0 { "SKFUZZ1SECRET" } else { "SKFUZZ2SECRET" };
+            let effect1 = if g.bool() { "Allow" } else { "Deny" };
+            let act1 = g.pick(&["s3:*", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"]);
+            let res1 = g.pick(&["*", "arn:aws:s3:::fuzz-bkt", "arn:aws:s3:::fuzz-bkt/*", "arn:aws:s3:::fuzz-bkt/public/*"]);
+            let policy = if g.bool() {
+                format!(
+                    r#"{{"Statement":[{{"Effect":"{}","Action":"{}","Resource":"{}"}}]}}"#,
+                    effect1, act1, res1
+                )
+            } else {
+                let effect2 = if g.bool() { "Deny" } else { "Allow" };
+                let act2 = g.pick(&["s3:GetObject", "s3:DeleteObject"]);
+                let res2 = g.pick(&["arn:aws:s3:::fuzz-bkt/secret/*", "arn:aws:s3:::fuzz-bkt/*"]);
+                format!(
+                    r#"{{"Statement":[{{"Effect":"{}","Action":["{}"],"Resource":["{}"]}},{{"Effect":"{}","Action":"{}","Resource":"{}"}}]}}"#,
+                    effect1, act1, res1, effect2, act2, res2
+                )
+            };
+            toml.push_str(&format!(
+                "[[users]]\nname = \"{}\"\naccount = \"acct-{}\"\naccess_key = \"{}\"\nsecret_key = \"{}\"\npolicy = '{}'\n",
+                name, idx, ak, sk, policy
+            ));
+            if g.bool() {
+                toml.push_str(&format!(
+                    "client_cert_uri = \"spiffe://fuzz.test/ns/app/sa/{}\"\n",
+                    name
+                ));
+            }
+            toml.push('\n');
+        }
+        if g.bool() {
+            let comp = if g.bool() { "zstd" } else { "none" };
+            toml.push_str(&format!(
+                "[[buckets]]\nname = \"fuzz-bkt\"\ncompression = \"{}\"\n",
+                comp
+            ));
+        }
+        let mut out = toml.into_bytes();
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
     pub fn synth_checksum_headers(seed: &[u8]) -> Vec<u8> {
         let mut g = ByteGen::new(seed);
         let use_sha = g.bool();
@@ -2867,6 +2996,7 @@ routed_fuzz_entry!(fuzz_attrs_values, synth_attrs_values, check_attrs_values);
 routed_fuzz_entry!(fuzz_authz, synth_authz, check_authz);
 routed_fuzz_entry!(fuzz_aws_chunked, synth_aws_chunked, check_aws_chunked);
 routed_fuzz_entry!(fuzz_bucket_policy, synth_bucket_policy, check_bucket_policy);
+routed_fuzz_entry!(fuzz_iam_config, synth_iam_config, check_iam_config);
 routed_fuzz_entry!(fuzz_checksum_headers, synth_checksum_headers, check_checksum_headers);
 routed_fuzz_entry!(fuzz_classify, synth_classify, check_classify);
 routed_fuzz_entry!(fuzz_copy_source, synth_copy_source, check_copy_source);
@@ -3313,6 +3443,11 @@ mod tests {
         }), "bucket_policy synth must hit Ok");
 
         assert!(seeds.iter().any(|s| {
+            let txt = String::from_utf8_lossy(&guided::synth_iam_config(s)).into_owned();
+            s3_server::iam::Iam::parse(&txt).is_ok()
+        }), "iam_config synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
             let b = guided::synth_checksum_headers(s);
             let txt = String::from_utf8_lossy(&b);
             s3_server::checksum::base64_decode(txt.lines().next().unwrap_or("")).is_some()
@@ -3501,6 +3636,7 @@ mod tests {
             super::fuzz_copy_source,
             super::fuzz_cors_xml,
             super::fuzz_form_upload,
+            super::fuzz_iam_config,
             super::fuzz_iso8601,
             super::fuzz_lifecycle_config_xml,
             super::fuzz_lifecycle_xml,
@@ -3523,7 +3659,7 @@ mod tests {
             super::fuzz_traceparent,
             super::fuzz_version_id,
         ];
-        assert_eq!(all_fuzzers.len(), 32);
+        assert_eq!(all_fuzzers.len(), 33);
 
         for f in all_fuzzers {
             for tag in [0u8, 1, 2, 3, 4, 5, 8] {

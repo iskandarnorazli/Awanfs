@@ -1,0 +1,5 @@
+[[users]]
+name = "unsupported"
+access_key = "AKUNSUP"
+secret_key = "SKUNSUP"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{"StringEquals":{"aws:username":"x"}}}]}'

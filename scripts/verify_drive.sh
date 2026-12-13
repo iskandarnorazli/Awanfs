@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drives a fresh awanfs the way a user does (aws CLI) and keeps the evidence.
-#   bash scripts/verify_drive.sh [feature ...]     features: buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery encryption mtls (default: all)
+#   bash scripts/verify_drive.sh [feature ...]     features: buckets objects ranges multipart copy versioning listing tagging cors checksums metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery encryption mtls iam (default: all)
 # Needs: a built server (cargo build --release --manifest-path server/Cargo.toml), the aws CLI, curl.
 # Evidence: verification/evidence/<UTC timestamp>/ (kept after cleanup). Exit 0 only if every journey passed.
 set -uo pipefail
@@ -641,13 +641,71 @@ TOML
     echo "mapped certificate 200, read-only certificate PUT 403, no certificate 403, expired and other-CA certificates refused"
   ); }
 
+j_iam() { local i_dir i_port i_url i_cfg i_pid="" ok=0;
+  i_dir="$(mktemp -d)" &&
+  i_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
+  i_url="http://127.0.0.1:$i_port" &&
+  i_cfg="$i_dir/users.toml" &&
+  cat >"$i_cfg" <<'TOML' &&
+[[users]]
+name = "admin"
+account = "app"
+access_key = "AKIAMADMIN00"
+secret_key = "SKIAMADMIN00"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+
+[[users]]
+name = "reader"
+account = "app"
+access_key = "AKIAMREADER0"
+secret_key = "SKIAMREADER0"
+policy = '{"Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::verify-iam","arn:aws:s3:::verify-iam/public/*"]},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::verify-iam/public/blocked.txt"}]}'
+
+[[users]]
+name = "writer"
+account = "app"
+access_key = "AKIAMWRITER0"
+secret_key = "SKIAMWRITER0"
+policy = '{"Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::verify-iam/uploads/*"}]}'
+TOML
+  chmod 600 "$i_cfg" &&
+  (
+    trap '[ -n "${i_pid:-}" ] && kill "$i_pid" 2>/dev/null; wait "${i_pid:-}" 2>/dev/null; rm -rf "$i_dir"' EXIT
+    "$BIN" --port "$i_port" --data-dir "$i_dir/data" --config "$i_cfg" >>"$EVID/iam-server.log" 2>&1 & i_pid=$!
+    for _ in $(seq 1 100); do if curl -sf "$i_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
+    [ "$ok" -eq 1 ] &&
+    echo "iam-public" >"$EVID/iam-pub.bin" &&
+    echo "iam-secret" >"$EVID/iam-sec.bin" &&
+    echo "iam-upload" >"$EVID/iam-up.bin" &&
+    AWS_ACCESS_KEY_ID=AKIAMADMIN00 AWS_SECRET_ACCESS_KEY=SKIAMADMIN00 aws --endpoint-url "$i_url" s3api create-bucket --bucket verify-iam >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKIAMADMIN00 AWS_SECRET_ACCESS_KEY=SKIAMADMIN00 aws --endpoint-url "$i_url" s3api put-object --bucket verify-iam --key public/hello.txt --body "$EVID/iam-pub.bin" >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKIAMADMIN00 AWS_SECRET_ACCESS_KEY=SKIAMADMIN00 aws --endpoint-url "$i_url" s3api put-object --bucket verify-iam --key public/blocked.txt --body "$EVID/iam-sec.bin" >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKIAMADMIN00 AWS_SECRET_ACCESS_KEY=SKIAMADMIN00 aws --endpoint-url "$i_url" s3api put-object --bucket verify-iam --key secret/vault.txt --body "$EVID/iam-sec.bin" >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKIAMREADER0 AWS_SECRET_ACCESS_KEY=SKIAMREADER0 aws --endpoint-url "$i_url" s3api list-objects-v2 --bucket verify-iam --query 'Contents[].Key' --output text | grep -q "public/hello.txt" &&
+    AWS_ACCESS_KEY_ID=AKIAMREADER0 AWS_SECRET_ACCESS_KEY=SKIAMREADER0 aws --endpoint-url "$i_url" s3api get-object --bucket verify-iam --key public/hello.txt "$EVID/iam-pub.out" >/dev/null &&
+    same "$EVID/iam-pub.bin" "$EVID/iam-pub.out" &&
+    ! AWS_ACCESS_KEY_ID=AKIAMREADER0 AWS_SECRET_ACCESS_KEY=SKIAMREADER0 aws --endpoint-url "$i_url" s3api get-object --bucket verify-iam --key secret/vault.txt "$EVID/iam-r-sec.out" 2>"$EVID/iam-r-sec.err" &&
+    grep -q AccessDenied "$EVID/iam-r-sec.err" &&
+    ! AWS_ACCESS_KEY_ID=AKIAMREADER0 AWS_SECRET_ACCESS_KEY=SKIAMREADER0 aws --endpoint-url "$i_url" s3api get-object --bucket verify-iam --key public/blocked.txt "$EVID/iam-r-blk.out" 2>"$EVID/iam-r-blk.err" &&
+    grep -q AccessDenied "$EVID/iam-r-blk.err" &&
+    ! AWS_ACCESS_KEY_ID=AKIAMREADER0 AWS_SECRET_ACCESS_KEY=SKIAMREADER0 aws --endpoint-url "$i_url" s3api put-object --bucket verify-iam --key public/write.txt --body "$EVID/iam-pub.bin" 2>"$EVID/iam-r-put.err" &&
+    grep -q AccessDenied "$EVID/iam-r-put.err" &&
+    ! AWS_ACCESS_KEY_ID=AKIAMREADER0 AWS_SECRET_ACCESS_KEY=SKIAMREADER0 aws --endpoint-url "$i_url" s3api delete-object --bucket verify-iam --key public/hello.txt 2>"$EVID/iam-r-del.err" &&
+    grep -q AccessDenied "$EVID/iam-r-del.err" &&
+    AWS_ACCESS_KEY_ID=AKIAMWRITER0 AWS_SECRET_ACCESS_KEY=SKIAMWRITER0 aws --endpoint-url "$i_url" s3api put-object --bucket verify-iam --key uploads/item.txt --body "$EVID/iam-up.bin" >/dev/null &&
+    AWS_ACCESS_KEY_ID=AKIAMWRITER0 AWS_SECRET_ACCESS_KEY=SKIAMWRITER0 aws --endpoint-url "$i_url" s3api get-object --bucket verify-iam --key uploads/item.txt "$EVID/iam-up.out" >/dev/null &&
+    same "$EVID/iam-up.bin" "$EVID/iam-up.out" &&
+    ! AWS_ACCESS_KEY_ID=AKIAMWRITER0 AWS_SECRET_ACCESS_KEY=SKIAMWRITER0 aws --endpoint-url "$i_url" s3api put-object --bucket verify-iam --key public/nope.txt --body "$EVID/iam-up.bin" 2>"$EVID/iam-w-put.err" &&
+    grep -q AccessDenied "$EVID/iam-w-put.err"
+  ); }
+
 # Refuse to run a journey whose && chain is split by a `local x;` (see the note above md5q).
 masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:]]+local [^;]*;|&& *local ' || true)
 [ -z "$masked" ] || { echo "a journey splits its && chain with local:"; echo "$masked"; exit 2; }
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging mtls)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging mtls iam)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1

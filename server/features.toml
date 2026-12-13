@@ -1877,10 +1877,12 @@ fuzz = ["sigv4", "aws_chunked", "iso8601"]
 [[feature]]
 id = "iam"
 name = "IAM users and identity policies via --config"
-status = "partial"
+status = "done"
+gaps = { ceph = "not needed: AwanFS configures IAM users and identity policies statically via --config TOML rather than exposing the AWS IAM/STS HTTP APIs that Ceph s3-tests IAM tests require" }
 issue = "#53"
-tracking_issue = "#803"
 operations = ["User authentication (--config)", "Identity policy authorization"]
+drive = ["iam"]
+fuzz = ["iam_config", "authz"]
 server_tests = [
   "server/tests/iam_test.rs::admin_reader_and_scoped_users_get_what_their_policies_say",
   "server/tests/iam_test.rs::unsupported_policy_parts_are_refused_instead_of_ignored",
