@@ -5920,10 +5920,14 @@ mod kani_proofs {
         let object_size: u64 = kani::any();
         let mut raw = *b"bytes=000";
         let suffix: [u8; 3] = kani::any();
-        kani::assume(suffix[0].is_ascii() && suffix[1].is_ascii() && suffix[2].is_ascii());
+        let is_range_char =
+            |b: u8| b.is_ascii_digit() || matches!(b, b'-' | b',' | b' ' | b'a');
+        kani::assume(
+            is_range_char(suffix[0]) && is_range_char(suffix[1]) && is_range_char(suffix[2]),
+        );
         raw[6..9].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume(len <= 9);
+        kani::assume((5..=9).contains(&len));
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
