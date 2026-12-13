@@ -47,4 +47,26 @@ jobs:
 
       - name: Run Kani proof harnesses on pure security and binary kernels
         run: |
-          cargo kani --manifest-path server/Cargo.toml --lib --default-unwind 20 -j 4 --output-format=terse
+          set -euo pipefail
+          # Pre-build goto binaries once so compilation does not count against per-harness timeouts.
+          cargo kani --manifest-path server/Cargo.toml --lib --only-codegen
+          harnesses=$(grep -RhoE 'fn proof_[A-Za-z0-9_]+' server/src | awk '{print $2}' | sort -u)
+          count=0
+          failed=0
+          for h in $harnesses; do
+            count=$((count + 1))
+            start_s=$(date +%s)
+            echo "=== [$count] Running Kani harness: $h ==="
+            if timeout 120 cargo kani --manifest-path server/Cargo.toml --lib --default-unwind 20 --harness "$h" --output-format=terse; then
+              end_s=$(date +%s)
+              echo "=== PASS $h ($((end_s - start_s))s) ==="
+            else
+              rc=$?
+              end_s=$(date +%s)
+              echo "::error::Kani harness $h failed (exit $rc after $((end_s - start_s))s)"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "Kani summary: $((count - failed))/$count passed, $failed failed."
+          test "$count" -gt 0
+          test "$failed" -eq 0
