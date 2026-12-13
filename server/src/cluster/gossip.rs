@@ -1,20 +1,14 @@
-//! awan-storage/server/src/cluster.rs
-//! Intra-cluster Gossip Heartbeat & Node Membership Discovery Protocol
-//! Detects peer failures and signals node degradation after 3 missed intervals.
+//! Legacy intra-cluster gossip heartbeat & peer liveness detector.
+//! Kept intact for `server/tests/erasure_coding_test.rs` compatibility.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeStatus {
-    Healthy,
-    Degraded,
-    Dead,
-}
+use crate::cluster::types::NodeStatus;
 
 #[derive(Debug, Clone)]
-pub struct NodeInfo {
+pub struct GossipNodeInfo {
     pub id: u32,
     pub addr: SocketAddr,
     pub last_seen: Instant,
@@ -33,7 +27,7 @@ pub struct HeartbeatMessage {
 pub struct ClusterMembership {
     pub local_id: u32,
     pub heartbeat_interval: Duration,
-    pub nodes: HashMap<u32, NodeInfo>,
+    pub nodes: HashMap<u32, GossipNodeInfo>,
     current_sequence: u64,
     current_term: u64,
 }
@@ -55,7 +49,7 @@ impl ClusterMembership {
         }
         self.nodes.insert(
             id,
-            NodeInfo {
+            GossipNodeInfo {
                 id,
                 addr,
                 last_seen: now,
