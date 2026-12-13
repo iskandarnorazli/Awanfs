@@ -237,6 +237,12 @@ pub struct ClockCheckpoint {
     pub version: u32,
     pub last_persisted_wall_ns: u64,
     pub monotonic_uptime_delta: u64,
+    /// Matched same-boot wall-clock anchor paired with `anchor_os_monotonic_ns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_wall_ns: Option<u64>,
+    /// Matched same-boot OS monotonic anchor paired with `anchor_wall_ns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_os_monotonic_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,12 +321,16 @@ struct GuardInner {
 /// wall-clock timestamp.
 pub struct ClockGuard {
     inner: Mutex<GuardInner>,
+    /// Serializes checkpoint snapshot+write so concurrent callers never race on
+    /// `clock.checkpoint.tmp` or overwrite a newer `Frozen` state with an older `Normal` snapshot.
+    /// Lock order: always acquire `write_lock` before `inner`.
+    write_lock: Mutex<()>,
     frozen: AtomicBool,
     jump_events_total: AtomicU64,
 }
 
 impl ClockGuard {
-    /// Creates an unanchored in-memory guard that anchors lazily on the first `check(clock)` call.
+    /// Creates an unanchored in-memory guard that anchors lazily on the first `sample(clock)` call.
     /// Used by `S3ServiceState::new()` where callers may swap `state.clock` immediately after construction.
     pub fn lazy() -> Self {
         Self {
@@ -336,6 +346,7 @@ impl ClockGuard {
                 reboot_frozen: false,
                 checkpoint_path: None,
             }),
+            write_lock: Mutex::new(()),
             frozen: AtomicBool::new(false),
             jump_events_total: AtomicU64::new(0),
         }
@@ -344,11 +355,13 @@ impl ClockGuard {
     /// Opens and evaluates `clock.checkpoint` (when `data_dir` is `Some`) at server boot (#800).
     ///
     /// Boot-time semantics:
-    /// - Warm restart on the same OS boot (`os_boot_id` matches and `cur_os_mono >= saved_os_mono`):
-    ///   compares `wall_now - last_persisted_wall_ns` against `cur_os_mono - saved_os_mono` via
+    /// - Warm restart on the same OS boot (`os_boot_id` matches and `cur_os_mono >= saved_anchor_os_mono`):
+    ///   compares `wall_now - saved_anchor_wall` against `cur_os_mono - saved_anchor_os_mono` via
     ///   `clock_guard_step`. Normal overnight stops on a running host have matching wall and
     ///   monotonic deltas (skew ~ 0, no false positive); a >900s forward clock jump while stopped
-    ///   is caught immediately on boot.
+    ///   is caught immediately on boot. While `Normal`, the original same-boot anchor pair
+    ///   `(saved_anchor_wall, saved_anchor_os_mono)` is preserved across warm restarts so multi-step
+    ///   slow-boil jumps (e.g. +600s -> restart -> +600s) cannot reset accumulated skew.
     /// - Cold reboot or platforms without a per-boot `os_boot_id`:
     ///   - If `saved.frozen == false`: starts `Normal` with a fresh anchor (no false positive on
     ///     normal overnight power-off/restart).
@@ -376,10 +389,12 @@ impl ClockGuard {
         let mut boot_jump_events = 0u64;
 
         if let Some(cp) = saved {
+            let saved_anchor_wall = cp.anchor_wall_ns.unwrap_or(cp.last_persisted_wall_ns);
+            let saved_anchor_os_mono = cp.anchor_os_monotonic_ns.or(cp.os_monotonic_ns);
             let same_boot_mono = match (
                 cp.os_boot_id.as_deref(),
                 boot_id_now.as_deref(),
-                cp.os_monotonic_ns,
+                saved_anchor_os_mono,
                 os_mono_now,
             ) {
                 (Some(saved_id), Some(cur_id), Some(saved_os), Some(cur_os))
@@ -391,7 +406,7 @@ impl ClockGuard {
             };
 
             if let Some((saved_os_mono, cur_os_mono)) = same_boot_mono {
-                let wall_delta_ns = wall_now.saturating_sub(cp.last_persisted_wall_ns);
+                let wall_delta_ns = wall_now.saturating_sub(saved_anchor_wall);
                 let mono_delta_ns = cur_os_mono.saturating_sub(saved_os_mono);
                 let prev = if cp.frozen {
                     ClockGuardState::Frozen
@@ -407,7 +422,7 @@ impl ClockGuard {
                 );
                 state = next;
                 if next == ClockGuardState::Frozen {
-                    anchor_wall_ns = cp.last_persisted_wall_ns;
+                    anchor_wall_ns = saved_anchor_wall;
                     anchor_os_mono_ns = Some(saved_os_mono);
                     last_trusted_wall_ns = cp.last_persisted_wall_ns;
                     if prev == ClockGuardState::Normal {
@@ -423,11 +438,17 @@ impl ClockGuard {
                         cp.frozen,
                     );
                 } else if prev == ClockGuardState::Frozen {
+                    // Recovered on boot from Frozen -> Normal: establish fresh anchor.
                     eprintln!(
                         "{{\"level\":\"INFO\",\"event\":\"clock_jump_recovered_on_boot\",\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"message\":\"wall clock returned within 900s of monotonic anchor on boot; resuming normal operation\"}}",
                         wall_delta_ns / 1_000_000_000,
                         mono_delta_ns / 1_000_000_000,
                     );
+                } else {
+                    // Warm restart while Normal: preserve original same-boot anchor pair so
+                    // sub-threshold jumps (+600s -> restart -> +600s) accumulate and cannot bypass.
+                    anchor_wall_ns = saved_anchor_wall;
+                    anchor_os_mono_ns = Some(saved_os_mono);
                 }
             } else if cp.frozen {
                 let wall_delta_ns = wall_now.saturating_sub(cp.last_persisted_wall_ns);
@@ -472,125 +493,132 @@ impl ClockGuard {
                 reboot_frozen,
                 checkpoint_path,
             }),
+            write_lock: Mutex::new(()),
             frozen: AtomicBool::new(state == ClockGuardState::Frozen),
             jump_events_total: AtomicU64::new(boot_jump_events),
         };
-        if let Err(e) = guard.persist_checkpoint_inner(clock) {
+        if let Err(e) = guard.persist_current_checkpoint(clock) {
             return Err(format!("clock checkpoint: {}", e));
         }
         Ok(guard)
     }
 
-    /// Samples `clock`, runs `fsm::clock_guard_step`, updates metrics/logs/checkpoint on transition,
-    /// and returns `true` iff the guard is currently `Frozen`.
-    pub fn check(&self, clock: &dyn Clock) -> bool {
+    /// Atomically reads `wall_now = clock.now_ns()`, evaluates `fsm::clock_guard_step` against
+    /// that exact `wall_now`, updates metrics/logs/checkpoint on transition, and returns
+    /// `(wall_now, is_frozen)` so callers never suffer a TOCTOU race between reading the wall
+    /// clock and checking the freeze guard (#800).
+    pub fn sample(&self, clock: &dyn Clock) -> (u64, bool) {
         let wall_now = clock.now_ns();
         let mono_now = clock.monotonic_ns();
         let os_mono_now = clock.os_monotonic_ns();
 
-        let mut inner = self.inner.lock();
-        if !inner.anchored {
-            inner.anchored = true;
-            inner.anchor_wall_ns = wall_now;
-            inner.anchor_mono_ns = mono_now;
-            inner.process_start_mono_ns = mono_now;
-            inner.anchor_os_mono_ns = os_mono_now;
-            inner.os_boot_id = clock.os_boot_id();
-            inner.last_trusted_wall_ns = wall_now;
-            return false;
-        }
-
-        let wall_delta_ns = wall_now.saturating_sub(inner.anchor_wall_ns);
-        let mono_delta_ns = if inner.reboot_frozen {
-            0
-        } else if let (Some(anchor_os), Some(cur_os)) = (inner.anchor_os_mono_ns, os_mono_now) {
-            if cur_os >= anchor_os {
-                cur_os - anchor_os
-            } else {
-                mono_now.saturating_sub(inner.anchor_mono_ns)
-            }
-        } else {
-            mono_now.saturating_sub(inner.anchor_mono_ns)
-        };
-
-        let prev = inner.state;
-        let next = clock_guard_step(
-            prev,
-            ClockGuardEvent::Sample {
-                wall_delta_ns,
-                mono_delta_ns,
-            },
-        );
-        inner.state = next;
-
-        let mut persist_now = false;
-        match (prev, next) {
-            (ClockGuardState::Normal, ClockGuardState::Frozen) => {
-                self.frozen.store(true, Ordering::Release);
-                self.jump_events_total.fetch_add(1, Ordering::Relaxed);
-                let skew_ns = wall_delta_ns.saturating_sub(mono_delta_ns);
-                eprintln!(
-                    "{{\"level\":\"WARN\",\"event\":\"clock_jump_freeze\",\"skew_secs\":{},\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"threshold_secs\":{},\"message\":\"forward wall-clock jump exceeded 900s; freezing lifecycle expiration and Object Lock COMPLIANCE release\"}}",
-                    skew_ns / 1_000_000_000,
-                    wall_delta_ns / 1_000_000_000,
-                    mono_delta_ns / 1_000_000_000,
-                    CLOCK_JUMP_THRESHOLD_NS / 1_000_000_000,
-                );
-                persist_now = true;
-            }
-            (ClockGuardState::Frozen, ClockGuardState::Normal) => {
-                self.frozen.store(false, Ordering::Release);
-                inner.reboot_frozen = false;
+        let (next, persist_now) = {
+            let mut inner = self.inner.lock();
+            if !inner.anchored {
+                inner.anchored = true;
                 inner.anchor_wall_ns = wall_now;
                 inner.anchor_mono_ns = mono_now;
+                inner.process_start_mono_ns = mono_now;
                 inner.anchor_os_mono_ns = os_mono_now;
+                inner.os_boot_id = clock.os_boot_id();
                 inner.last_trusted_wall_ns = wall_now;
-                eprintln!(
-                    "{{\"level\":\"INFO\",\"event\":\"clock_jump_recovered\",\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"message\":\"wall clock returned within 900s of monotonic anchor; resuming lifecycle expiration and Object Lock COMPLIANCE release\"}}",
-                    wall_delta_ns / 1_000_000_000,
-                    mono_delta_ns / 1_000_000_000,
-                );
-                persist_now = true;
+                return (wall_now, false);
             }
-            (ClockGuardState::Normal, ClockGuardState::Normal) => {
-                inner.last_trusted_wall_ns = wall_now;
-            }
-            (ClockGuardState::Frozen, ClockGuardState::Frozen) => {}
-        }
 
-        let cp_write = if persist_now {
-            inner.checkpoint_path.clone().map(|p| {
-                let cp = Self::build_checkpoint(&inner, clock);
-                (p, cp)
-            })
-        } else {
-            None
+            let wall_delta_ns = wall_now.saturating_sub(inner.anchor_wall_ns);
+            let mono_delta_ns = if inner.reboot_frozen {
+                0
+            } else if let (Some(anchor_os), Some(cur_os)) = (inner.anchor_os_mono_ns, os_mono_now) {
+                if cur_os >= anchor_os {
+                    cur_os - anchor_os
+                } else {
+                    mono_now.saturating_sub(inner.anchor_mono_ns)
+                }
+            } else {
+                mono_now.saturating_sub(inner.anchor_mono_ns)
+            };
+
+            let prev = inner.state;
+            let next = clock_guard_step(
+                prev,
+                ClockGuardEvent::Sample {
+                    wall_delta_ns,
+                    mono_delta_ns,
+                },
+            );
+            inner.state = next;
+
+            let mut persist_now = false;
+            match (prev, next) {
+                (ClockGuardState::Normal, ClockGuardState::Frozen) => {
+                    self.frozen.store(true, Ordering::Release);
+                    self.jump_events_total.fetch_add(1, Ordering::Relaxed);
+                    let skew_ns = wall_delta_ns.saturating_sub(mono_delta_ns);
+                    eprintln!(
+                        "{{\"level\":\"WARN\",\"event\":\"clock_jump_freeze\",\"skew_secs\":{},\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"threshold_secs\":{},\"message\":\"forward wall-clock jump exceeded 900s; freezing lifecycle expiration and Object Lock COMPLIANCE release\"}}",
+                        skew_ns / 1_000_000_000,
+                        wall_delta_ns / 1_000_000_000,
+                        mono_delta_ns / 1_000_000_000,
+                        CLOCK_JUMP_THRESHOLD_NS / 1_000_000_000,
+                    );
+                    persist_now = true;
+                }
+                (ClockGuardState::Frozen, ClockGuardState::Normal) => {
+                    self.frozen.store(false, Ordering::Release);
+                    inner.reboot_frozen = false;
+                    inner.anchor_wall_ns = wall_now;
+                    inner.anchor_mono_ns = mono_now;
+                    inner.anchor_os_mono_ns = os_mono_now;
+                    inner.last_trusted_wall_ns = wall_now;
+                    eprintln!(
+                        "{{\"level\":\"INFO\",\"event\":\"clock_jump_recovered\",\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"message\":\"wall clock returned within 900s of monotonic anchor; resuming lifecycle expiration and Object Lock COMPLIANCE release\"}}",
+                        wall_delta_ns / 1_000_000_000,
+                        mono_delta_ns / 1_000_000_000,
+                    );
+                    persist_now = true;
+                }
+                (ClockGuardState::Normal, ClockGuardState::Normal) => {
+                    inner.last_trusted_wall_ns = wall_now;
+                }
+                (ClockGuardState::Frozen, ClockGuardState::Frozen) => {}
+            }
+            (next, persist_now)
         };
-        drop(inner);
 
-        if let Some((path, cp)) = cp_write {
-            if let Err(e) = write_checkpoint(&path, &cp) {
-                eprintln!("clock checkpoint write failed ({}): {}", path.display(), e);
+        if persist_now {
+            if let Err(e) = self.persist_current_checkpoint(clock) {
+                eprintln!("clock checkpoint write failed: {}", e);
             }
         }
-        next == ClockGuardState::Frozen
+        (wall_now, next == ClockGuardState::Frozen)
+    }
+
+    /// Samples `clock` and returns `true` iff the guard is currently `Frozen`.
+    pub fn check(&self, clock: &dyn Clock) -> bool {
+        self.sample(clock).1
     }
 
     /// Samples `clock` and atomically persists `<data-dir>/clock.checkpoint`.
     pub fn persist_checkpoint(&self, clock: &dyn Clock) -> io::Result<()> {
-        let _ = self.check(clock);
-        self.persist_checkpoint_inner(clock)
+        let _ = self.sample(clock);
+        self.persist_current_checkpoint(clock)
     }
 
-    fn persist_checkpoint_inner(&self, clock: &dyn Clock) -> io::Result<()> {
-        let inner = self.inner.lock();
-        let Some(ref path) = inner.checkpoint_path else {
-            return Ok(());
+    /// Serializes snapshot + atomic write under `write_lock` so concurrent callers cannot race
+    /// on `clock.checkpoint.tmp` or overwrite a newer `Frozen` state with an older `Normal` snapshot.
+    fn persist_current_checkpoint(&self, clock: &dyn Clock) -> io::Result<()> {
+        let _write_guard = self.write_lock.lock();
+        let cp_write = {
+            let inner = self.inner.lock();
+            inner
+                .checkpoint_path
+                .clone()
+                .map(|p| (p, Self::build_checkpoint(&inner, clock)))
         };
-        let cp = Self::build_checkpoint(&inner, clock);
-        let path = path.clone();
-        drop(inner);
-        write_checkpoint(&path, &cp)
+        if let Some((path, cp)) = cp_write {
+            write_checkpoint(&path, &cp)?;
+        }
+        Ok(())
     }
 
     fn build_checkpoint(inner: &GuardInner, clock: &dyn Clock) -> ClockCheckpoint {
@@ -601,12 +629,10 @@ impl ClockGuard {
             monotonic_uptime_delta: clock
                 .monotonic_ns()
                 .saturating_sub(inner.process_start_mono_ns),
+            anchor_wall_ns: Some(inner.anchor_wall_ns),
+            anchor_os_monotonic_ns: inner.anchor_os_mono_ns,
             os_boot_id: inner.os_boot_id.clone(),
-            os_monotonic_ns: if frozen {
-                inner.anchor_os_mono_ns
-            } else {
-                clock.os_monotonic_ns()
-            },
+            os_monotonic_ns: clock.os_monotonic_ns(),
             frozen,
         }
     }
@@ -616,7 +642,7 @@ impl ClockGuard {
         let wall_now = clock.now_ns();
         let mono_now = clock.monotonic_ns();
         let os_mono_now = clock.os_monotonic_ns();
-        let cp_write = {
+        {
             let mut inner = self.inner.lock();
             inner.state = clock_guard_step(inner.state, ClockGuardEvent::Reset);
             inner.anchored = true;
@@ -627,15 +653,8 @@ impl ClockGuard {
             inner.last_trusted_wall_ns = wall_now;
             inner.reboot_frozen = false;
             self.frozen.store(false, Ordering::Release);
-            inner
-                .checkpoint_path
-                .clone()
-                .map(|p| (p, Self::build_checkpoint(&inner, clock)))
-        };
-        if let Some((path, cp)) = cp_write {
-            write_checkpoint(&path, &cp)?;
         }
-        Ok(())
+        self.persist_current_checkpoint(clock)
     }
 
     /// Returns whether the guard is currently `Frozen`.
@@ -931,6 +950,119 @@ mod tests {
         let clock = ManualClock::new(1_750_000_000 * 1_000_000_000);
         let err = ClockGuard::open(&clock, Some(&dir)).err().expect("must fail on corrupt checkpoint");
         assert!(err.contains("corrupt"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_restart_after_long_uptime_and_runtime_jump_stays_frozen() {
+        // Regression test for BLOCKING #1:
+        // U = 24h normal uptime -> runtime +2h wall jump (Frozen) -> warm restart on same
+        // os_boot_id while still jumped MUST remain Frozen (matched anchor pair).
+        let sec = 1_000_000_000u64;
+        let t0 = 1_750_000_000 * sec;
+        let m0 = 1_000 * sec;
+        let dir = test_temp_dir("cp_uptime_jump_warm");
+
+        let clock1 = ManualClock::with_os_anchor(t0, m0, Some("boot-1".to_string()));
+        let guard1 = ClockGuard::open(&clock1, Some(&dir)).unwrap();
+
+        // 24h of normal uptime (wall + monotonic advance together) with periodic checks.
+        clock1.advance(24 * 3600 * sec);
+        assert!(!guard1.check(&clock1));
+        guard1.persist_checkpoint(&clock1).unwrap();
+
+        // Runtime +2h wall-only jump -> Frozen!
+        clock1.jump_wall(2 * 3600 * sec);
+        assert!(guard1.check(&clock1));
+        assert!(guard1.is_frozen());
+
+        // Warm restart 5s later on the same boot while wall clock is still +2h ahead.
+        let clock2 = ManualClock::with_os_anchor(
+            t0 + 26 * 3600 * sec + 5 * sec,
+            m0 + 24 * 3600 * sec + 5 * sec,
+            Some("boot-1".to_string()),
+        );
+        let guard2 = ClockGuard::open(&clock2, Some(&dir)).unwrap();
+        assert!(
+            guard2.is_frozen(),
+            "warm restart after 24h uptime + 2h jump must remain Frozen"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_boil_across_warm_restarts_accumulates_and_freezes() {
+        // Regression test for BLOCKING #2:
+        // +600s wall jump (Normal) -> warm restart on same os_boot_id -> +600s wall jump
+        // MUST accumulate to +1200s > 900s and freeze.
+        let sec = 1_000_000_000u64;
+        let t0 = 1_750_000_000 * sec;
+        let m0 = 1_000 * sec;
+        let dir = test_temp_dir("cp_slow_boil_warm");
+
+        let clock1 = ManualClock::with_os_anchor(t0, m0, Some("boot-1".to_string()));
+        let guard1 = ClockGuard::open(&clock1, Some(&dir)).unwrap();
+
+        // Step 1: +600s wall-only jump (<= 900s, still Normal) then persist checkpoint.
+        clock1.jump_wall(600 * sec);
+        assert!(!guard1.check(&clock1));
+        guard1.persist_checkpoint(&clock1).unwrap();
+
+        // Warm restart 10s later on the same boot: still +600s skewed (Normal), anchor preserved.
+        let clock2 = ManualClock::with_os_anchor(
+            t0 + 610 * sec,
+            m0 + 10 * sec,
+            Some("boot-1".to_string()),
+        );
+        let guard2 = ClockGuard::open(&clock2, Some(&dir)).unwrap();
+        assert!(!guard2.is_frozen());
+
+        // Step 2: another +600s wall-only jump -> cumulative +1200s > 900s -> FROZEN!
+        clock2.jump_wall(600 * sec);
+        let (sampled_wall, frozen) = guard2.sample(&clock2);
+        assert_eq!(sampled_wall, t0 + 1210 * sec);
+        assert!(
+            frozen && guard2.is_frozen(),
+            "cumulative +1200s across warm restart must freeze"
+        );
+        assert_eq!(guard2.jump_events_total(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_checkpoint_persistence_never_races_or_loses_freeze() {
+        // Hardening #1: concurrent threads calling sample/persist_checkpoint never fail on
+        // clock.checkpoint.tmp or overwrite a newer Frozen state with an older Normal snapshot.
+        let sec = 1_000_000_000u64;
+        let t0 = 1_750_000_000 * sec;
+        let dir = test_temp_dir("cp_concurrent");
+        let clock = std::sync::Arc::new(ManualClock::new(t0));
+        let guard = std::sync::Arc::new(ClockGuard::open(&*clock, Some(&dir)).unwrap());
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let c = std::sync::Arc::clone(&clock);
+                let g = std::sync::Arc::clone(&guard);
+                std::thread::spawn(move || {
+                    for iter in 0..20 {
+                        if i == 0 && iter == 10 {
+                            c.jump_wall(1200 * sec);
+                        }
+                        g.persist_checkpoint(&*c).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(guard.is_frozen());
+        let cp = read_checkpoint(&dir.join(CLOCK_CHECKPOINT_FILE))
+            .unwrap()
+            .expect("checkpoint readable");
+        assert!(cp.frozen, "persisted checkpoint must record frozen=true");
         let _ = fs::remove_dir_all(&dir);
     }
 }

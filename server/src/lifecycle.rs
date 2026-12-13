@@ -693,6 +693,9 @@ pub async fn run_lifecycle_sweep_async(
                 continue;
             }
             let key_str = pending.pop_front().expect("pending is not empty");
+            if state.check_clock_jump() {
+                return false;
+            }
             if actions_done >= budget {
                 return true;
             }

@@ -1764,8 +1764,8 @@ impl S3ServiceState {
             .map(|m| null_version_of(&m));
         if let Some(ref v) = unv_target {
             let lock = self.version_lock_for(b_id, key, v)?;
-            let now_sec = self.clock.now_ns() / 1_000_000_000;
-            let clock_frozen = self.check_clock_jump();
+            let (now_ns, clock_frozen) = self.sample_clock();
+            let now_sec = now_ns / 1_000_000_000;
             if lock.may_delete_with_clock(now_sec, false, clock_frozen).is_err() {
                 return Err(DeleteError::AccessDenied);
             }
@@ -2011,8 +2011,8 @@ impl S3ServiceState {
         };
         if !target.marker {
             let lock = self.version_lock_for(b_id, key, &target)?;
-            let now_sec = self.clock.now_ns() / 1_000_000_000;
-            let clock_frozen = self.check_clock_jump();
+            let (now_ns, clock_frozen) = self.sample_clock();
+            let now_sec = now_ns / 1_000_000_000;
             if lock
                 .may_delete_with_clock(now_sec, bypass_governance, clock_frozen)
                 .is_err()
@@ -2738,7 +2738,11 @@ impl S3ServiceState {
         let weak = Arc::downgrade(self);
         self.scheduler.register("multipart_cleanup", every, move |budget| {
             let Some(state) = weak.upgrade() else { return Ok(false) };
-            let now_ms = state.clock.now_ns() / 1_000_000;
+            let (now_ns, clock_frozen) = state.sample_clock();
+            if clock_frozen {
+                return Ok(false);
+            }
+            let now_ms = now_ns / 1_000_000;
             let (_removed, more) = state.multipart.cleanup_expired(now_ms, max_age_ms, budget);
             Ok(more)
         });
@@ -2750,7 +2754,11 @@ impl S3ServiceState {
         let rt = tokio::runtime::Handle::current();
         self.scheduler.register("lifecycle", every, move |budget| {
             let Some(state) = weak.upgrade() else { return Ok(false) };
-            let now_ms = state.clock.now_ns() / 1_000_000;
+            let (now_ns, clock_frozen) = state.sample_clock();
+            if clock_frozen {
+                return Ok(false);
+            }
+            let now_ms = now_ns / 1_000_000;
             Ok(rt.block_on(crate::lifecycle::run_lifecycle_sweep_async(
                 &state,
                 now_ms,
@@ -2759,10 +2767,16 @@ impl S3ServiceState {
         });
     }
 
+    /// Atomically reads `wall_now = clock.now_ns()` and evaluates `fsm::clock_guard_step` on that
+    /// exact reading, returning `(now_ns, is_frozen)` with no TOCTOU gap (#800).
+    pub fn sample_clock(&self) -> (u64, bool) {
+        self.clock_guard.sample(&*self.clock)
+    }
+
     /// Samples the wall clock against the monotonic anchor via `fsm::clock_guard_step` (#800).
     /// Returns `true` when forward wall-clock skew exceeds 900s and freeze is active.
     pub fn check_clock_jump(&self) -> bool {
-        self.clock_guard.check(&*self.clock)
+        self.sample_clock().1
     }
 
     /// Returns whether the clock-jump freeze guard is currently active (#800).
@@ -3929,8 +3943,8 @@ impl S3ServiceState {
             detail: format!("corrupt lock attribute: {:?}", e),
             after_record: false,
         })?;
-        let now_sec = self.clock.now_ns() / 1_000_000_000;
-        let clock_frozen = self.check_clock_jump();
+        let (now_ns, clock_frozen) = self.sample_clock();
+        let now_sec = now_ns / 1_000_000_000;
         if let Err(refusal) =
             crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
         {
