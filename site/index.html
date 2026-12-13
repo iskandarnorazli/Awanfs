@@ -557,6 +557,12 @@
       font-size: 0.88rem;
       color: var(--text-2);
     }
+    .status-strip a {
+      color: var(--accent-1);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      font-weight: 500;
+    }
 
     /* Footer */
     footer {
@@ -879,7 +885,7 @@ AWANFS_ACCESS_KEY=mykey AWANFS_SECRET_KEY=mysecret \
 helm install awanfs deploy/helm/awanfs --set auth.existingSecret=awanfs-creds</code></pre>
 
           <div class="status-strip">
-            <strong>Status:</strong> Single-node Phase 1–3 storage, security, and distribution core is implemented and CI-tested (including formal TLA+ models &amp; Ceph s3-tests); multi-node replication and erasure coding live in Phase 4 on the roadmap.
+            <strong>Status:</strong> Single-node v0.1.1 storage, security, and distribution core is implemented and CI-tested (including formal TLA+ models &amp; Ceph s3-tests). Post-v0.1.1 hardening is tracked in <a href="https://github.com/iskandarnorazli/Awanfs/issues/768">#768</a> (dm-flakey power-loss), <a href="https://github.com/iskandarnorazli/Awanfs/issues/769">#769</a> (24h-72h soak), <a href="https://github.com/iskandarnorazli/Awanfs/issues/770">#770</a> (real S3 clients), <a href="https://github.com/iskandarnorazli/Awanfs/issues/771">#771</a> (expanded DST), and <a href="https://github.com/iskandarnorazli/Awanfs/issues/772">#772</a> (RC fuzzing); multi-node replication and erasure coding live in Phase 5 (<a href="https://github.com/iskandarnorazli/Awanfs/issues/799">#799</a>, <a href="https://github.com/iskandarnorazli/Awanfs/issues/27">#27</a>).
           </div>
         </div>
       </div>

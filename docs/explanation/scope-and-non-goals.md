@@ -11,7 +11,7 @@ Multi-node storage systems embed consensus engines, distributed metadata state, 
 AwanFS deliberately separates single-node storage durability from cluster availability:
 
 - **Single-node reliability today:** Crash recovery via `AWN3` volumes and `.idx` journals handles process kills and power loss on a single disk or RAID/ZFS array, paired with snapshot-based backups ([Backup & Restore](../how-to/backup.md)).
-- **Future clustering kept off the single-node critical path:** Multi-node partitioning and log-shipping replication (`#52`, Decision 64 in [Architecture](../architecture.md)) are deferred until the single-node partitioned metadata store lands, so single-node deployments do not pay distributed coordination costs.
+- **Future clustering kept off the single-node critical path:** Multi-node partitioning, erasure coding, and log-shipping replication ([Phase 5 clustering](https://github.com/iskandarnorazli/Awanfs/issues/799), [`#27`](https://github.com/iskandarnorazli/Awanfs/issues/27), Decision 64 in [Architecture](../architecture.md)) are tracked separately so single-node deployments do not pay distributed coordination costs.
 
 ## Concrete Non-Goals
 
@@ -40,14 +40,14 @@ In [S3 Compatibility](../s3-compatibility.md), 9 API groups are explicitly out o
 - **Bucket event notifications (`Put/Get/Delete/ListenBucketNotification`):** External notification pipelines are out of scope.
 - **Bucket replication configuration (`Put/Get/DeleteBucketReplication`):** Cross-region asynchronous replication configuration is out of scope.
 
-Two additional features in [S3 Compatibility](../s3-compatibility.md) are planned in tracking issues rather than built yet: multi-node erasure coding and cluster gossip (`#52`), and static website hosting (`?website`, `#364`), alongside two minor anonymous-access authorization edge cases (`#122`).
+Two additional features in [S3 Compatibility](../s3-compatibility.md) are planned in tracking issues rather than built yet: multi-node erasure coding and cluster gossip (`#799`, `#27`), and static website hosting (`?website`, `#801`), alongside two minor anonymous-access authorization edge cases (`#123`).
 
 ## Choosing AwanFS vs Alternatives
 
 | Need | Better Fit | Why |
 |---|---|---|
 | Single-node S3 with synced `PUT`s, predictable latency, low RAM (`--memory-budget`), and a `12.4 MiB` binary | AwanFS | Direct WORM volumes, group commit, and flat columnar metadata avoid multi-daemon or JVM/Go heap overhead |
-| Multi-node high availability across hosts or racks today | MinIO, Garage, SeaweedFS, or RustFS | Those systems implement multi-node erasure coding or quorum replication today (`#52` is not yet built) |
+| Multi-node high availability across hosts or racks today | MinIO, Garage, SeaweedFS, or RustFS | Those systems implement multi-node erasure coding or quorum replication today (`#799` is not yet built) |
 | Embedded admin web UI or S3 Select / storage-class tiering | MinIO, RustFS, or cloud S3 | AwanFS keeps those subsystems out of the server binary |
 
 If you are evaluating a move from another store, the migration guides document exact API and workflow differences:

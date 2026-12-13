@@ -76,8 +76,8 @@ def status_cell(feat: dict) -> str:
     if st not in STATUS:
         raise ValueError(f"{feat.get('id')}: unknown status {st!r}")
     if st == "planned":
-        issue = feat.get("issue", "")
-        return f"not supported (planned, {issue_link(feat)})" if issue else "not supported (planned)"
+        link = tracking_issue_link(feat)
+        return f"not supported (planned, {link})" if link else "not supported (planned)"
     if st == "out-of-scope":
         decision = feat.get("decision")
         if not decision:
@@ -94,9 +94,21 @@ def ceph_cell(feat: dict, counts: Dict[str, Tuple[int, int, int]]) -> str:
     return "—"
 
 
+def format_issue_ref(ref: object) -> str:
+    raw = str(ref or "").strip()
+    m = re.fullmatch(r"#(\d+)", raw)
+    if m:
+        n = int(m.group(1))
+        return f"[#{n}]({REPO}/issues/{n})"
+    return esc(raw)
+
+
 def issue_link(feat: dict) -> str:
-    n = issue_number(feat)
-    return f"[#{n}]({REPO}/issues/{n})" if n is not None else esc(feat.get("issue", ""))
+    return format_issue_ref(feat.get("issue", ""))
+
+
+def tracking_issue_link(feat: dict) -> str:
+    return format_issue_ref(feat.get("tracking_issue") or feat.get("issue", ""))
 
 
 def notes_cell(feat: dict, counts: Dict[str, Tuple[int, int, int]]) -> str:
@@ -106,8 +118,8 @@ def notes_cell(feat: dict, counts: Dict[str, Tuple[int, int, int]]) -> str:
         if area and area in counts and (counts[area][1] or counts[area][2]):
             _, f, s = counts[area]
             missing = f"{f} ceph tests fail" + (f", {s} skipped" if s else "")
-            return f"{missing} ([conformance map](../tests/s3tests/CONFORMANCE_MAP.md)); {issue_link(feat)}"
-        return f"what is missing: {issue_link(feat)}"
+            return f"{missing} ([conformance map](../tests/s3tests/CONFORMANCE_MAP.md)); {tracking_issue_link(feat)}"
+        return f"what is missing: {tracking_issue_link(feat)}"
     if st == "planned" and feat.get("notes"):
         return esc(feat["notes"])
     return ""
