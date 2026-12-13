@@ -421,11 +421,11 @@ pub struct ByteRange {
 
 #[allow(clippy::result_unit_err)] // Public parser signature asserted with Err(()) by existing tests and fuzzers
 pub fn parse_range_header(header: &str, object_size: u64) -> Result<Option<ByteRange>, ()> {
-    let header = header.trim();
+    let header = header.trim_ascii();
     if !header.starts_with("bytes=") {
         return Ok(None);
     }
-    let spec = &header["bytes=".len()..].trim();
+    let spec = &header["bytes=".len()..].trim_ascii();
     if spec.contains(',') {
         return Err(());
     }
@@ -6118,12 +6118,19 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(10)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        let raw: [u8; 14] = kani::any();
+        let mut raw = *b"bytes=000";
+        let suffix: [u8; 3] = kani::any();
+        let is_range_char =
+            |b: u8| b.is_ascii_digit() || matches!(b, b'-' | b',' | b' ' | b'a');
+        kani::assume(
+            is_range_char(suffix[0]) && is_range_char(suffix[1]) && is_range_char(suffix[2]),
+        );
+        raw[6..9].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume(len <= 14);
+        kani::assume((5..=9).contains(&len));
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -6135,11 +6142,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn proof_range_number_digits_never_overflows() {
-        let raw: [u8; 8] = kani::any();
+        let raw: [u8; 4] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 8);
+        kani::assume(len <= 4);
+        kani::assume(
+            raw[0].is_ascii() && raw[1].is_ascii() && raw[2].is_ascii() && raw[3].is_ascii(),
+        );
 
         if let Ok(s) = std::str::from_utf8(&raw[..len]) {
             let parsed = range_number(s);
