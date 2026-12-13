@@ -937,10 +937,8 @@ mod tests {
     use super::*;
 
     fn temp_dirs(tag: &str, n: usize) -> Vec<PathBuf> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        use crate::clock::{Clock, SystemClock};
+        let nanos = SystemClock.now_ns();
         let base = std::env::temp_dir().join(format!("awanfs_pool_unit_{}_{}_{}", tag, std::process::id(), nanos));
         (0..n)
             .map(|i| {
