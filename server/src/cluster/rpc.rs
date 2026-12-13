@@ -29,8 +29,9 @@ use tokio::sync::watch;
 
 use crate::cluster::raft::{ControlRaft, ControlTypeConfig};
 use crate::cluster::replication::{
-    FenceEpochRequest, FenceEpochResponse, ReplicaStatusRequest, ReplicaStatusResponse,
-    ReplicaStore, ReplicateRequest, ReplicateResponse,
+    FenceEpochRequest, FenceEpochResponse, InstallReplicaSnapshotRequest,
+    InstallReplicaSnapshotResponse, ReplicaStatusRequest, ReplicaStatusResponse, ReplicaStore,
+    ReplicateRequest, ReplicateResponse,
 };
 use crate::cluster::router::{
     ClusterResponse, ClusterRouter, ForwardRequest, ReadIndexRequest, ReadIndexResponse,
@@ -140,6 +141,14 @@ pub async fn send_replica_status(
     req: &ReplicaStatusRequest,
 ) -> Result<ReplicaStatusResponse, String> {
     post_json(addr, "/cluster/replication/status", req).await
+}
+
+/// Install a full partition state snapshot on a follower/incoming replica over HTTP/JSON (#799 Step 5).
+pub async fn send_install_replica_snapshot(
+    addr: &str,
+    req: &InstallReplicaSnapshotRequest,
+) -> Result<InstallReplicaSnapshotResponse, String> {
+    post_json(addr, "/cluster/replication/snapshot", req).await
 }
 
 /// Forward a client S3 operation to a partition leader over HTTP/JSON (#799 Step 4).
@@ -304,6 +313,18 @@ async fn handle_rpc(
                 Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
             };
             let resp = replica_store.status_since(rpc.partition, rpc.since_seq);
+            Ok(json_response(StatusCode::OK, &resp))
+        }
+        "/cluster/replication/snapshot" => {
+            let rpc: InstallReplicaSnapshotRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let resp = match replica_store.install_snapshot(rpc.partition, rpc.state, rpc.durability)
+            {
+                Ok(installed) => installed,
+                Err(err) => InstallReplicaSnapshotResponse::Rejected(err),
+            };
             Ok(json_response(StatusCode::OK, &resp))
         }
         "/cluster/router/forward" => {

@@ -272,6 +272,89 @@ impl ClusterState {
                     }),
                 }
             }
+            ControlCommand::UpdatePartitionReplicas {
+                partition,
+                replicas,
+            } => {
+                if replicas.is_empty() {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidArgument".to_string(),
+                        message: "replica set must not be empty".to_string(),
+                    });
+                }
+                let mut seen = HashSet::with_capacity(replicas.len());
+                for &id in &replicas {
+                    if !seen.insert(id) {
+                        return ControlResponse::Rejected(ControlError {
+                            code: "InvalidArgument".to_string(),
+                            message: format!("duplicate node {id} in replica set"),
+                        });
+                    }
+                    if !self.nodes.contains_key(&id) {
+                        return ControlResponse::Rejected(ControlError {
+                            code: "UnknownNode".to_string(),
+                            message: format!("node {id} is not registered in cluster"),
+                        });
+                    }
+                }
+                let Some(entry) = self.partitions.get_mut(&partition) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchPartition".to_string(),
+                        message: format!("partition {partition} does not exist"),
+                    });
+                };
+                entry.replicas = replicas;
+                if let Some(leader) = entry.leader {
+                    if !entry.replicas.contains(&leader) {
+                        entry.leader = None;
+                        entry.lease_expires_ms = 0;
+                    }
+                }
+                ControlResponse::PartitionUpdated(entry.clone())
+            }
+            ControlCommand::TransferLease {
+                partition,
+                from_leader,
+                from_epoch,
+                to_leader,
+                now_ms,
+                lease_duration_ms,
+            } => {
+                let Some(entry) = self.partitions.get_mut(&partition) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchPartition".to_string(),
+                        message: format!("partition {partition} does not exist"),
+                    });
+                };
+                let to_is_replica = entry.replicas.contains(&to_leader);
+                let cur = PartitionLeaseState {
+                    leader: entry.leader,
+                    epoch: entry.epoch,
+                    lease_expires_ms: entry.lease_expires_ms,
+                };
+                match partition_lease_step(
+                    cur,
+                    PartitionLeaseEvent::Transfer {
+                        from_leader,
+                        from_epoch,
+                        to_leader,
+                        to_is_replica,
+                        now_ms,
+                        lease_duration_ms,
+                    },
+                ) {
+                    Ok(next) => {
+                        entry.leader = next.leader;
+                        entry.epoch = next.epoch;
+                        entry.lease_expires_ms = next.lease_expires_ms;
+                        ControlResponse::LeaseGranted(entry.clone())
+                    }
+                    Err(refusal) => ControlResponse::Rejected(ControlError {
+                        code: refusal.code.to_string(),
+                        message: refusal.why.to_string(),
+                    }),
+                }
+            }
         }
     }
 }

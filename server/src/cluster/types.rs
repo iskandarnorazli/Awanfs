@@ -80,6 +80,20 @@ pub enum ControlCommand {
         leader: NodeId,
         epoch: Epoch,
     },
+    /// Update the replica set for a single partition during safe two-phase rebalancing (#799 Step 5).
+    UpdatePartitionReplicas {
+        partition: PartitionId,
+        replicas: Vec<NodeId>,
+    },
+    /// Gracefully hand over partition leadership from `from_leader` to `to_leader` at `epoch + 1` (#799 Step 5).
+    TransferLease {
+        partition: PartitionId,
+        from_leader: NodeId,
+        from_epoch: Epoch,
+        to_leader: NodeId,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    },
 }
 
 /// Application-level refusal returned by the control-plane state machine.
@@ -103,6 +117,7 @@ pub enum ControlResponse {
     Ok,
     PartitionsAssigned { count: usize },
     LeaseGranted(PartitionAssignment),
+    PartitionUpdated(PartitionAssignment),
     Rejected(ControlError),
 }
 
