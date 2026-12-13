@@ -390,6 +390,7 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             "SignatureDoesNotMatch",
         ):
             self.assertIn(code, errors_md)
+        self.assertNotIn("| An error occurred. |", errors_md)
 
         # (e) Runtime handler XML error codes extracted from server/src/
         self.assertIn("## HTTP and handler XML error codes extracted from `server/src/`", errors_md)
