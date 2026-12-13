@@ -1,0 +1,585 @@
+//! Durable `openraft` consensus control plane persisted under `<data-dir>/cluster/`
+//! using atomic `tmp + fsync + rename` (`CLUSTERING.md` Section 9, #799 Step 2).
+//!
+//! Never modifies volume or needle files (`FORMAT_VERSION` remains untouched).
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Write};
+use std::net::SocketAddr;
+use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use openraft::storage::{LogFlushed, LogState, RaftLogStorage, RaftStateMachine, Snapshot};
+use openraft::{
+    BasicNode, Config, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend, Raft,
+    RaftLogReader, RaftSnapshotBuilder, SnapshotMeta, StorageError, StorageIOError,
+    StoredMembership, Vote,
+};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex, RwLock};
+use tokio::task::JoinHandle;
+
+use crate::cluster::replication::{
+    replicate_with_assignment, ReplicaStore, ReplicationError, ReplicationOp, ReplicationReceipt,
+};
+use crate::cluster::rpc::{serve_rpc, HttpNetworkFactory};
+use crate::cluster::state::ClusterState;
+use crate::cluster::types::{
+    ClusterSnapshot, ControlCommand, ControlResponse, NodeId, PartitionId,
+};
+use crate::volume::Durability;
+
+openraft::declare_raft_types!(
+    pub ControlTypeConfig:
+        D = ControlCommand,
+        R = ControlResponse,
+        NodeId = NodeId,
+        Node = BasicNode,
+        Entry = Entry<ControlTypeConfig>,
+        SnapshotData = Cursor<Vec<u8>>,
+        AsyncRuntime = openraft::TokioRuntime,
+);
+
+/// Concrete `openraft::Raft` handle for the cluster control plane.
+pub type ControlRaft = Raft<ControlTypeConfig>;
+
+/// Tunable Raft timing parameters for the control plane.
+#[derive(Debug, Clone)]
+pub struct ControlPlaneConfig {
+    pub heartbeat_interval_ms: u64,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub snapshot_policy_logs: u64,
+}
+
+impl Default for ControlPlaneConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval_ms: 150,
+            election_timeout_min_ms: 450,
+            election_timeout_max_ms: 900,
+            snapshot_policy_logs: 500,
+        }
+    }
+}
+
+/// Atomically persist JSON to `path` via `<path>.tmp` + `sync_all` + `rename`.
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let val = serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            Ok(Some(val))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct PersistedLog {
+    vote: Option<Vote<NodeId>>,
+    committed: Option<LogId<NodeId>>,
+    last_purged_log_id: Option<LogId<NodeId>>,
+    logs: BTreeMap<u64, Entry<ControlTypeConfig>>,
+}
+
+/// File-backed `RaftLogStorage` storing Raft vote and log entries in `<data-dir>/cluster/raft_log.json`.
+#[derive(Debug, Clone)]
+pub struct FileLogStore {
+    path: PathBuf,
+    inner: Arc<Mutex<PersistedLog>>,
+}
+
+impl FileLogStore {
+    pub fn open(cluster_dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(cluster_dir)?;
+        let path = cluster_dir.join("raft_log.json");
+        let data = read_json_if_exists::<PersistedLog>(&path)?.unwrap_or_default();
+        Ok(Self {
+            path,
+            inner: Arc::new(Mutex::new(data)),
+        })
+    }
+
+    fn persist(path: &Path, data: &PersistedLog) -> io::Result<()> {
+        atomic_write_json(path, data)
+    }
+
+    fn storage_write_err(subject: ErrorSubject<NodeId>, e: io::Error) -> StorageError<NodeId> {
+        StorageError::IO {
+            source: StorageIOError::new(subject, ErrorVerb::Write, openraft::AnyError::new(&e)),
+        }
+    }
+}
+
+impl RaftLogReader<ControlTypeConfig> for FileLogStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> Result<Vec<Entry<ControlTypeConfig>>, StorageError<NodeId>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.logs.range(range).map(|(_, v)| v.clone()).collect())
+    }
+}
+
+impl RaftLogStorage<ControlTypeConfig> for FileLogStore {
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> Result<LogState<ControlTypeConfig>, StorageError<NodeId>> {
+        let guard = self.inner.lock().await;
+        let last_log_id = guard
+            .logs
+            .iter()
+            .next_back()
+            .map(|(_, ent)| ent.log_id)
+            .or(guard.last_purged_log_id);
+        Ok(LogState {
+            last_purged_log_id: guard.last_purged_log_id,
+            last_log_id,
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let mut guard = self.inner.lock().await;
+        guard.vote = Some(*vote);
+        Self::persist(&self.path, &guard).map_err(|e| Self::storage_write_err(ErrorSubject::Vote, e))
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.vote)
+    }
+
+    async fn save_committed(
+        &mut self,
+        committed: Option<LogId<NodeId>>,
+    ) -> Result<(), StorageError<NodeId>> {
+        let mut guard = self.inner.lock().await;
+        guard.committed = committed;
+        Self::persist(&self.path, &guard).map_err(|e| Self::storage_write_err(ErrorSubject::Logs, e))
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.committed)
+    }
+
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: LogFlushed<ControlTypeConfig>,
+    ) -> Result<(), StorageError<NodeId>>
+    where
+        I: IntoIterator<Item = Entry<ControlTypeConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut guard = self.inner.lock().await;
+        for entry in entries {
+            guard.logs.insert(entry.log_id.index, entry);
+        }
+        Self::persist(&self.path, &guard)
+            .map_err(|e| Self::storage_write_err(ErrorSubject::Logs, e))?;
+        callback.log_io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let mut guard = self.inner.lock().await;
+        let keys: Vec<u64> = guard.logs.range(log_id.index..).map(|(k, _)| *k).collect();
+        for k in keys {
+            guard.logs.remove(&k);
+        }
+        Self::persist(&self.path, &guard).map_err(|e| Self::storage_write_err(ErrorSubject::Logs, e))
+    }
+
+    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let mut guard = self.inner.lock().await;
+        guard.last_purged_log_id = Some(log_id);
+        let keys: Vec<u64> = guard.logs.range(..=log_id.index).map(|(k, _)| *k).collect();
+        for k in keys {
+            guard.logs.remove(&k);
+        }
+        Self::persist(&self.path, &guard).map_err(|e| Self::storage_write_err(ErrorSubject::Logs, e))
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct PersistedStateMachine {
+    last_applied_log: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, BasicNode>,
+    state: ClusterSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSnapshot {
+    meta: SnapshotMeta<NodeId, BasicNode>,
+    data: Vec<u8>,
+}
+
+/// File-backed `RaftStateMachine` persisting applied state and snapshots in `<data-dir>/cluster/`.
+#[derive(Debug, Clone)]
+pub struct FileStateMachine {
+    sm_path: PathBuf,
+    snap_path: PathBuf,
+    inner: Arc<RwLock<StateMachineInner>>,
+}
+
+#[derive(Debug)]
+struct StateMachineInner {
+    last_applied_log: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, BasicNode>,
+    state: ClusterState,
+    current_snapshot: Option<PersistedSnapshot>,
+    snapshot_idx: u64,
+}
+
+impl FileStateMachine {
+    pub fn open(cluster_dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(cluster_dir)?;
+        let sm_path = cluster_dir.join("raft_sm.json");
+        let snap_path = cluster_dir.join("raft_snapshot.json");
+        let persisted = read_json_if_exists::<PersistedStateMachine>(&sm_path)?.unwrap_or_default();
+        let current_snapshot = read_json_if_exists::<PersistedSnapshot>(&snap_path)?;
+        Ok(Self {
+            sm_path,
+            snap_path,
+            inner: Arc::new(RwLock::new(StateMachineInner {
+                last_applied_log: persisted.last_applied_log,
+                last_membership: persisted.last_membership,
+                state: ClusterState::from_snapshot(persisted.state),
+                current_snapshot,
+                snapshot_idx: 0,
+            })),
+        })
+    }
+
+    pub async fn read_snapshot(&self) -> ClusterSnapshot {
+        self.inner.read().await.state.snapshot()
+    }
+
+    fn persist_sm(path: &Path, inner: &StateMachineInner) -> io::Result<()> {
+        let doc = PersistedStateMachine {
+            last_applied_log: inner.last_applied_log,
+            last_membership: inner.last_membership.clone(),
+            state: inner.state.snapshot(),
+        };
+        atomic_write_json(path, &doc)
+    }
+
+    fn sm_write_err(e: io::Error) -> StorageError<NodeId> {
+        StorageError::IO {
+            source: StorageIOError::new(
+                ErrorSubject::StateMachine,
+                ErrorVerb::Write,
+                openraft::AnyError::new(&e),
+            ),
+        }
+    }
+}
+
+impl RaftSnapshotBuilder<ControlTypeConfig> for FileStateMachine {
+    async fn build_snapshot(
+        &mut self,
+    ) -> Result<Snapshot<ControlTypeConfig>, StorageError<NodeId>> {
+        let mut guard = self.inner.write().await;
+        guard.snapshot_idx += 1;
+        let snapshot_id = match guard.last_applied_log {
+            Some(log_id) => format!("{}-{}-{}", log_id.leader_id, log_id.index, guard.snapshot_idx),
+            None => format!("empty-{}", guard.snapshot_idx),
+        };
+        let data = serde_json::to_vec(&guard.state.snapshot()).map_err(|e| StorageError::IO {
+            source: StorageIOError::new(
+                ErrorSubject::StateMachine,
+                ErrorVerb::Read,
+                openraft::AnyError::new(&e),
+            ),
+        })?;
+        let meta = SnapshotMeta {
+            last_log_id: guard.last_applied_log,
+            last_membership: guard.last_membership.clone(),
+            snapshot_id,
+        };
+        let persisted = PersistedSnapshot {
+            meta: meta.clone(),
+            data: data.clone(),
+        };
+        atomic_write_json(&self.snap_path, &persisted).map_err(|e| StorageError::IO {
+            source: StorageIOError::new(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                openraft::AnyError::new(&e),
+            ),
+        })?;
+        guard.current_snapshot = Some(persisted);
+        Ok(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(data)),
+        })
+    }
+}
+
+impl RaftStateMachine<ControlTypeConfig> for FileStateMachine {
+    type SnapshotBuilder = Self;
+
+    async fn applied_state(
+        &mut self,
+    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
+    {
+        let guard = self.inner.read().await;
+        Ok((guard.last_applied_log, guard.last_membership.clone()))
+    }
+
+    async fn apply<I>(&mut self, entries: I) -> Result<Vec<ControlResponse>, StorageError<NodeId>>
+    where
+        I: IntoIterator<Item = Entry<ControlTypeConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut guard = self.inner.write().await;
+        let mut responses = Vec::new();
+        for entry in entries {
+            guard.last_applied_log = Some(entry.log_id);
+            match entry.payload {
+                EntryPayload::Blank => responses.push(ControlResponse::Ok),
+                EntryPayload::Normal(cmd) => responses.push(guard.state.apply(cmd)),
+                EntryPayload::Membership(mem) => {
+                    guard.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                    responses.push(ControlResponse::Ok);
+                }
+            }
+        }
+        Self::persist_sm(&self.sm_path, &guard).map_err(Self::sm_write_err)?;
+        Ok(responses)
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.clone()
+    }
+
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
+        Ok(Box::new(Cursor::new(Vec::new())))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta<NodeId, BasicNode>,
+        snapshot: Box<Cursor<Vec<u8>>>,
+    ) -> Result<(), StorageError<NodeId>> {
+        let data = snapshot.into_inner();
+        let snap: ClusterSnapshot = serde_json::from_slice(&data).map_err(|e| StorageError::IO {
+            source: StorageIOError::new(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Read,
+                openraft::AnyError::new(&e),
+            ),
+        })?;
+        let mut guard = self.inner.write().await;
+        guard.last_applied_log = meta.last_log_id;
+        guard.last_membership = meta.last_membership.clone();
+        guard.state = ClusterState::from_snapshot(snap);
+        let persisted = PersistedSnapshot {
+            meta: meta.clone(),
+            data,
+        };
+        atomic_write_json(&self.snap_path, &persisted).map_err(|e| StorageError::IO {
+            source: StorageIOError::new(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                openraft::AnyError::new(&e),
+            ),
+        })?;
+        Self::persist_sm(&self.sm_path, &guard).map_err(Self::sm_write_err)?;
+        guard.current_snapshot = Some(persisted);
+        Ok(())
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<Snapshot<ControlTypeConfig>>, StorageError<NodeId>> {
+        let guard = self.inner.read().await;
+        Ok(guard.current_snapshot.as_ref().map(|s| Snapshot {
+            meta: s.meta.clone(),
+            snapshot: Box::new(Cursor::new(s.data.clone())),
+        }))
+    }
+}
+
+/// A running control-plane Raft member with its HTTP/JSON peer RPC listener and partition replica store.
+pub struct ControlPlaneNode {
+    node_id: NodeId,
+    addr: SocketAddr,
+    raft: ControlRaft,
+    sm: FileStateMachine,
+    replica_store: Arc<ReplicaStore>,
+    shutdown_tx: watch::Sender<bool>,
+    rpc_handle: JoinHandle<()>,
+}
+
+impl ControlPlaneNode {
+    /// Start a control-plane member storing Raft and replication state in `<data_dir>/cluster/`.
+    pub async fn start(
+        node_id: NodeId,
+        bind_addr: SocketAddr,
+        data_dir: &Path,
+        cfg: ControlPlaneConfig,
+    ) -> io::Result<Self> {
+        let cluster_dir = data_dir.join("cluster");
+        let log_store = FileLogStore::open(&cluster_dir)?;
+        let sm = FileStateMachine::open(&cluster_dir)?;
+        let replica_store = Arc::new(ReplicaStore::open(&cluster_dir)?);
+
+        let raft_cfg = Config {
+            cluster_name: "awanfs-control".to_string(),
+            heartbeat_interval: cfg.heartbeat_interval_ms,
+            election_timeout_min: cfg.election_timeout_min_ms,
+            election_timeout_max: cfg.election_timeout_max_ms,
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(cfg.snapshot_policy_logs),
+            ..Default::default()
+        };
+        let raft_cfg = Arc::new(
+            raft_cfg
+                .validate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+        );
+
+        let network = HttpNetworkFactory;
+        let raft = Raft::new(node_id, raft_cfg, network, log_store, sm.clone())
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        let listener = TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let rpc_handle = tokio::spawn(serve_rpc(
+            listener,
+            raft.clone(),
+            replica_store.clone(),
+            shutdown_rx,
+        ));
+
+        Ok(Self {
+            node_id,
+            addr,
+            raft,
+            sm,
+            replica_store,
+            shutdown_tx,
+            rpc_handle,
+        })
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn raft(&self) -> &ControlRaft {
+        &self.raft
+    }
+
+    pub fn replica_store(&self) -> &Arc<ReplicaStore> {
+        &self.replica_store
+    }
+
+    /// Replicate a partition mutation from this leader node to its replica set under `durability` (#799 Step 3).
+    pub async fn replicate_write(
+        &self,
+        partition: PartitionId,
+        op: ReplicationOp,
+        durability: Durability,
+        now_ms: u64,
+    ) -> Result<ReplicationReceipt, ReplicationError> {
+        let snap = self.read_state().await;
+        let Some(assignment) = snap.partitions.get(&partition) else {
+            return Err(ReplicationError::NoSuchPartition(partition));
+        };
+        let peer_addrs: BTreeMap<NodeId, String> = snap
+            .nodes
+            .iter()
+            .map(|(&id, info)| (id, info.addr.clone()))
+            .collect();
+        replicate_with_assignment(
+            self.node_id,
+            &self.replica_store,
+            assignment,
+            &peer_addrs,
+            op,
+            durability,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Bootstrap a new cluster with the initial voting member set.
+    pub async fn initialize(&self, members: BTreeMap<NodeId, BasicNode>) -> Result<(), String> {
+        self.raft.initialize(members).await.map_err(|e| e.to_string())
+    }
+
+    /// Submit a control-plane command to the Raft cluster (must be called on the leader).
+    pub async fn write(&self, cmd: ControlCommand) -> Result<ControlResponse, String> {
+        let resp = self
+            .raft
+            .client_write(cmd)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.data)
+    }
+
+    /// Read the local state machine's current snapshot of nodes, partitions, and leases.
+    pub async fn read_state(&self) -> ClusterSnapshot {
+        self.sm.read_snapshot().await
+    }
+
+    /// Return the node's currently known Raft leader id, if any.
+    pub fn current_leader(&self) -> Option<NodeId> {
+        self.raft.metrics().borrow().current_leader
+    }
+
+    /// True if this node is currently the Raft leader.
+    pub fn is_leader(&self) -> bool {
+        self.current_leader() == Some(self.node_id)
+    }
+
+    /// Gracefully stop the RPC server and Raft node.
+    pub async fn shutdown(self) -> Result<(), String> {
+        let _ = self.shutdown_tx.send(true);
+        let res = self.raft.shutdown().await.map_err(|e| e.to_string());
+        let _ = self.rpc_handle.await;
+        res
+    }
+}

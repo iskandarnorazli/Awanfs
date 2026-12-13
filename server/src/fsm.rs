@@ -584,9 +584,477 @@ pub fn upload_step(state: UploadState, event: UploadEvent) -> Result<UploadState
     }
 }
 
+pub const PARTITION_NOT_REPLICA: Refusal =
+    refuse_because("AccessDenied", 403, "candidate is not a replica of this partition");
+pub const LEASE_ACTIVE: Refusal =
+    refuse_because("Conflict", 409, "partition lease is still active");
+pub const NOT_PARTITION_LEADER: Refusal =
+    refuse_because("AccessDenied", 403, "node is not the current partition leader");
+pub const STALE_EPOCH: Refusal =
+    refuse_because("Conflict", 409, "request epoch does not match current partition epoch");
+pub const LEASE_EXPIRED: Refusal =
+    refuse_because("Conflict", 409, "partition lease has already expired");
+pub const REPLICATION_SEQ_GAP: Refusal =
+    refuse_because("Conflict", 409, "replication sequence number has a gap");
+
+/// Follower replication fencing and applied-sequence state (`CLUSTERING.md` 4.4, `ClusterReplication.tla`, #799 Step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ReplicaLogState {
+    pub max_seen_epoch: u64,
+    pub applied_seq: u64,
+}
+
+/// Events for [`replica_log_step`] (#799 Step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaLogEvent {
+    /// Apply a replicated mutation frame tagged with `(epoch, seq)`.
+    ApplyFrame { epoch: u64, seq: u64 },
+    /// Fence the replica at `epoch` (advancing `max_seen_epoch` without applying a mutation).
+    AdvanceEpoch { epoch: u64 },
+}
+
+/// Decision returned by [`replica_log_step`] (#799 Step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaLogDecision {
+    /// New mutation frame accepted: caller must apply and persist `next`.
+    Applied(ReplicaLogState),
+    /// Duplicate `(epoch, seq)` already applied: caller acks idempotently without re-applying.
+    IdempotentDuplicate(ReplicaLogState),
+    /// Epoch fence advanced (or already at `epoch`): caller must persist `next`.
+    EpochAdvanced(ReplicaLogState),
+}
+
+/// Pure follower epoch-fencing and sequence progression transition (`ClusterReplication.tla` `FenceOldEpoch`, #799 Step 3).
+///
+/// Rules:
+/// - `epoch == 0` or `epoch < state.max_seen_epoch` is ALWAYS refused with `STALE_EPOCH`.
+/// - `AdvanceEpoch`: when `epoch >= state.max_seen_epoch`, sets `max_seen_epoch = epoch` (preserving `applied_seq`).
+/// - `ApplyFrame`:
+///   - `seq == 0` is refused with `INVALID_ARGUMENT`.
+///   - When `epoch == state.max_seen_epoch`:
+///     - `seq <= state.applied_seq` -> `IdempotentDuplicate(state)`
+///     - `seq == state.applied_seq + 1` -> `Applied { max_seen_epoch: epoch, applied_seq: seq }`
+///     - `seq > state.applied_seq + 1` -> `Err(REPLICATION_SEQ_GAP)`
+///   - When `epoch > state.max_seen_epoch`:
+///     - Advances `max_seen_epoch = epoch` and sets `applied_seq = seq` (`Applied`).
+pub fn replica_log_step(
+    state: ReplicaLogState,
+    event: ReplicaLogEvent,
+) -> Result<ReplicaLogDecision, Refusal> {
+    match event {
+        ReplicaLogEvent::AdvanceEpoch { epoch } => {
+            if epoch == 0 || epoch < state.max_seen_epoch {
+                return Err(STALE_EPOCH);
+            }
+            Ok(ReplicaLogDecision::EpochAdvanced(ReplicaLogState {
+                max_seen_epoch: epoch,
+                applied_seq: state.applied_seq,
+            }))
+        }
+        ReplicaLogEvent::ApplyFrame { epoch, seq } => {
+            if epoch == 0 || epoch < state.max_seen_epoch {
+                return Err(STALE_EPOCH);
+            }
+            if seq == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if epoch == state.max_seen_epoch {
+                if seq <= state.applied_seq {
+                    return Ok(ReplicaLogDecision::IdempotentDuplicate(state));
+                }
+                if seq != state.applied_seq.saturating_add(1) {
+                    return Err(REPLICATION_SEQ_GAP);
+                }
+                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                    max_seen_epoch: epoch,
+                    applied_seq: seq,
+                }))
+            } else {
+                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                    max_seen_epoch: epoch,
+                    applied_seq: seq,
+                }))
+            }
+        }
+    }
+}
+
+/// Partition leader lease and fencing epoch state (`CLUSTERING.md` 4.4, `ClusterReplication.tla`, #799 Step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PartitionLeaseState {
+    pub leader: Option<u64>,
+    pub epoch: u64,
+    pub lease_expires_ms: u64,
+}
+
+/// Events for [`partition_lease_step`] (#799 Step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionLeaseEvent {
+    /// A candidate replica requests leadership for `lease_duration_ms` starting at `now_ms`.
+    Acquire {
+        candidate: u64,
+        is_replica: bool,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    },
+    /// The current leader renews its active lease at `epoch`.
+    Renew {
+        leader: u64,
+        epoch: u64,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    },
+    /// The current leader voluntarily releases leadership (preserving `epoch` for monotonic fencing).
+    Release {
+        leader: u64,
+        epoch: u64,
+    },
+}
+
+/// Pure partition leader lease and epoch fencing transition (`CLUSTERING.md` 4.4, #799 Step 2).
+///
+/// Enforces `WaitLeaseExpiryOnFailover` and `AtMostOneActiveLeader`:
+/// - `Acquire` succeeds only if `is_replica`, `lease_duration_ms > 0`, and either no leader is held
+///   or `now_ms >= state.lease_expires_ms`. On success, `epoch` strictly increments by 1.
+/// - `Renew` succeeds only for the exact current `(leader, epoch)` while `now_ms < state.lease_expires_ms`
+///   and `lease_duration_ms > 0`; it extends `lease_expires_ms` without decreasing it.
+/// - `Release` clears `leader` and `lease_expires_ms` only for the exact current `(leader, epoch)`
+///   while preserving `epoch` so the next `Acquire` still increments strictly.
+pub fn partition_lease_step(
+    state: PartitionLeaseState,
+    event: PartitionLeaseEvent,
+) -> Result<PartitionLeaseState, Refusal> {
+    match event {
+        PartitionLeaseEvent::Acquire {
+            candidate,
+            is_replica,
+            now_ms,
+            lease_duration_ms,
+        } => {
+            if !is_replica {
+                return Err(PARTITION_NOT_REPLICA);
+            }
+            if lease_duration_ms == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if state.leader.is_some() && now_ms < state.lease_expires_ms {
+                return Err(LEASE_ACTIVE);
+            }
+            let next_epoch = state.epoch.checked_add(1).ok_or(INVALID_ARGUMENT)?;
+            Ok(PartitionLeaseState {
+                leader: Some(candidate),
+                epoch: next_epoch,
+                lease_expires_ms: now_ms.saturating_add(lease_duration_ms),
+            })
+        }
+        PartitionLeaseEvent::Renew {
+            leader,
+            epoch,
+            now_ms,
+            lease_duration_ms,
+        } => {
+            if lease_duration_ms == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if state.leader != Some(leader) {
+                return Err(NOT_PARTITION_LEADER);
+            }
+            if epoch != state.epoch {
+                return Err(STALE_EPOCH);
+            }
+            if now_ms >= state.lease_expires_ms {
+                return Err(LEASE_EXPIRED);
+            }
+            Ok(PartitionLeaseState {
+                leader: Some(leader),
+                epoch: state.epoch,
+                lease_expires_ms: state.lease_expires_ms.max(now_ms.saturating_add(lease_duration_ms)),
+            })
+        }
+        PartitionLeaseEvent::Release { leader, epoch } => {
+            if state.leader != Some(leader) {
+                return Err(NOT_PARTITION_LEADER);
+            }
+            if epoch != state.epoch {
+                return Err(STALE_EPOCH);
+            }
+            Ok(PartitionLeaseState {
+                leader: None,
+                epoch: state.epoch,
+                lease_expires_ms: 0,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_log_every_pair_is_decided() {
+        let states = [
+            ReplicaLogState { max_seen_epoch: 0, applied_seq: 0 },
+            ReplicaLogState { max_seen_epoch: 2, applied_seq: 0 },
+            ReplicaLogState { max_seen_epoch: 2, applied_seq: 5 },
+        ];
+        let events = [
+            ReplicaLogEvent::AdvanceEpoch { epoch: 0 },
+            ReplicaLogEvent::AdvanceEpoch { epoch: 1 },
+            ReplicaLogEvent::AdvanceEpoch { epoch: 2 },
+            ReplicaLogEvent::AdvanceEpoch { epoch: 3 },
+            ReplicaLogEvent::ApplyFrame { epoch: 0, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 1, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 0 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 5 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 6 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 7 },
+            ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 0 },
+            ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 6 },
+        ];
+
+        for state in states {
+            for event in events {
+                let res = replica_log_step(state, event);
+                match event {
+                    ReplicaLogEvent::AdvanceEpoch { epoch } => {
+                        if epoch == 0 || epoch < state.max_seen_epoch {
+                            assert_eq!(res, Err(STALE_EPOCH));
+                        } else {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::EpochAdvanced(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: state.applied_seq,
+                                }))
+                            );
+                        }
+                    }
+                    ReplicaLogEvent::ApplyFrame { epoch, seq } => {
+                        if epoch == 0 || epoch < state.max_seen_epoch {
+                            assert_eq!(res, Err(STALE_EPOCH));
+                        } else if seq == 0 {
+                            assert_eq!(res, Err(INVALID_ARGUMENT));
+                        } else if epoch == state.max_seen_epoch {
+                            if seq <= state.applied_seq {
+                                assert_eq!(res, Ok(ReplicaLogDecision::IdempotentDuplicate(state)));
+                            } else if seq == state.applied_seq + 1 {
+                                assert_eq!(
+                                    res,
+                                    Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                                        max_seen_epoch: epoch,
+                                        applied_seq: seq,
+                                    }))
+                                );
+                            } else {
+                                assert_eq!(res, Err(REPLICATION_SEQ_GAP));
+                            }
+                        } else {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: seq,
+                                }))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replica_log_stale_epoch_is_always_fenced() {
+        let s0 = ReplicaLogState::default();
+        let ReplicaLogDecision::Applied(s1) =
+            replica_log_step(s0, ReplicaLogEvent::ApplyFrame { epoch: 1, seq: 1 })
+                .expect("epoch 1 seq 1")
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(s1, ReplicaLogState { max_seen_epoch: 1, applied_seq: 1 });
+
+        let ReplicaLogDecision::EpochAdvanced(s2) =
+            replica_log_step(s1, ReplicaLogEvent::AdvanceEpoch { epoch: 2 })
+                .expect("advance to epoch 2")
+        else {
+            panic!("expected EpochAdvanced");
+        };
+        assert_eq!(s2, ReplicaLogState { max_seen_epoch: 2, applied_seq: 1 });
+
+        // Stale epoch 1 frame MUST be refused.
+        assert_eq!(
+            replica_log_step(s2, ReplicaLogEvent::ApplyFrame { epoch: 1, seq: 2 }),
+            Err(STALE_EPOCH)
+        );
+        // Duplicate at epoch 2 after applying seq 2 is idempotent.
+        let ReplicaLogDecision::Applied(s3) =
+            replica_log_step(s2, ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 2 })
+                .expect("epoch 2 seq 2")
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            replica_log_step(s3, ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 2 }),
+            Ok(ReplicaLogDecision::IdempotentDuplicate(s3))
+        );
+    }
+
+    #[test]
+    fn partition_lease_every_pair_is_decided() {
+        let no_leader = PartitionLeaseState { leader: None, epoch: 0, lease_expires_ms: 0 };
+        let released = PartitionLeaseState { leader: None, epoch: 3, lease_expires_ms: 0 };
+        let active = PartitionLeaseState { leader: Some(1), epoch: 3, lease_expires_ms: 5_000 };
+        let states = [no_leader, released, active];
+
+        let events = [
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: false, now_ms: 6_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: true, now_ms: 6_000, lease_duration_ms: 0 },
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: true, now_ms: 4_999, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: true, now_ms: 5_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 3, now_ms: 2_000, lease_duration_ms: 0 },
+            PartitionLeaseEvent::Renew { leader: 2, epoch: 3, now_ms: 2_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 2, now_ms: 2_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 3, now_ms: 5_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 3, now_ms: 3_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Release { leader: 2, epoch: 3 },
+            PartitionLeaseEvent::Release { leader: 1, epoch: 2 },
+            PartitionLeaseEvent::Release { leader: 1, epoch: 3 },
+        ];
+
+        for state in states {
+            for event in events {
+                let res = partition_lease_step(state, event);
+                match (state.leader, event) {
+                    (_, PartitionLeaseEvent::Acquire { is_replica: false, .. }) => {
+                        assert_eq!(res, Err(PARTITION_NOT_REPLICA));
+                    }
+                    (_, PartitionLeaseEvent::Acquire { lease_duration_ms: 0, .. })
+                    | (_, PartitionLeaseEvent::Renew { lease_duration_ms: 0, .. }) => {
+                        assert_eq!(res, Err(INVALID_ARGUMENT));
+                    }
+                    (Some(_), PartitionLeaseEvent::Acquire { now_ms, .. }) if now_ms < state.lease_expires_ms => {
+                        assert_eq!(res, Err(LEASE_ACTIVE));
+                    }
+                    (_, PartitionLeaseEvent::Acquire { candidate, now_ms, lease_duration_ms, .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: Some(candidate),
+                                epoch: state.epoch + 1,
+                                lease_expires_ms: now_ms + lease_duration_ms,
+                            })
+                        );
+                    }
+                    (leader, PartitionLeaseEvent::Renew { leader: req_leader, .. })
+                        if leader != Some(req_leader) =>
+                    {
+                        assert_eq!(res, Err(NOT_PARTITION_LEADER));
+                    }
+                    (_, PartitionLeaseEvent::Renew { epoch, .. }) if epoch != state.epoch => {
+                        assert_eq!(res, Err(STALE_EPOCH));
+                    }
+                    (_, PartitionLeaseEvent::Renew { now_ms, .. }) if now_ms >= state.lease_expires_ms => {
+                        assert_eq!(res, Err(LEASE_EXPIRED));
+                    }
+                    (_, PartitionLeaseEvent::Renew { leader, now_ms, lease_duration_ms, .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: Some(leader),
+                                epoch: state.epoch,
+                                lease_expires_ms: state.lease_expires_ms.max(now_ms + lease_duration_ms),
+                            })
+                        );
+                    }
+                    (leader, PartitionLeaseEvent::Release { leader: req_leader, .. })
+                        if leader != Some(req_leader) =>
+                    {
+                        assert_eq!(res, Err(NOT_PARTITION_LEADER));
+                    }
+                    (_, PartitionLeaseEvent::Release { epoch, .. }) if epoch != state.epoch => {
+                        assert_eq!(res, Err(STALE_EPOCH));
+                    }
+                    (_, PartitionLeaseEvent::Release { .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: None,
+                                epoch: state.epoch,
+                                lease_expires_ms: 0,
+                            })
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_lease_unexpired_blocks_handover() {
+        let s0 = PartitionLeaseState::default();
+        let s1 = partition_lease_step(
+            s0,
+            PartitionLeaseEvent::Acquire {
+                candidate: 1,
+                is_replica: true,
+                now_ms: 1_000,
+                lease_duration_ms: 3_000,
+            },
+        )
+        .expect("initial acquire must succeed");
+        assert_eq!(s1, PartitionLeaseState { leader: Some(1), epoch: 1, lease_expires_ms: 4_000 });
+
+        // Negative control: candidate 2 (or even 1) cannot acquire before 4_000ms.
+        for candidate in [1, 2] {
+            for t in [1_000, 2_500, 3_999] {
+                assert_eq!(
+                    partition_lease_step(
+                        s1,
+                        PartitionLeaseEvent::Acquire {
+                            candidate,
+                            is_replica: true,
+                            now_ms: t,
+                            lease_duration_ms: 3_000,
+                        },
+                    ),
+                    Err(LEASE_ACTIVE)
+                );
+            }
+        }
+
+        // At exact expiry (4_000ms), handover succeeds with strictly monotonic epoch 2.
+        let s2 = partition_lease_step(
+            s1,
+            PartitionLeaseEvent::Acquire {
+                candidate: 2,
+                is_replica: true,
+                now_ms: 4_000,
+                lease_duration_ms: 3_000,
+            },
+        )
+        .expect("acquire at lease expiry must succeed");
+        assert_eq!(s2, PartitionLeaseState { leader: Some(2), epoch: 2, lease_expires_ms: 7_000 });
+
+        // Planned release preserves epoch 2 so the next leader gets epoch 3.
+        let s3 = partition_lease_step(s2, PartitionLeaseEvent::Release { leader: 2, epoch: 2 })
+            .expect("release must succeed");
+        assert_eq!(s3, PartitionLeaseState { leader: None, epoch: 2, lease_expires_ms: 0 });
+        let s4 = partition_lease_step(
+            s3,
+            PartitionLeaseEvent::Acquire {
+                candidate: 3,
+                is_replica: true,
+                now_ms: 4_500,
+                lease_duration_ms: 3_000,
+            },
+        )
+        .expect("acquire after release must succeed");
+        assert_eq!(s4, PartitionLeaseState { leader: Some(3), epoch: 3, lease_expires_ms: 7_500 });
+    }
 
     #[test]
     fn stream_every_pair_is_decided() {
