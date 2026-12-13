@@ -2416,7 +2416,7 @@ where
             (first_vm, first_loc, first_offset)
         };
         if late.is_none() {
-            if let Err(e) = state.make_durable(&vm, loc.seq).await {
+            if let Err(e) = state.make_durable(&vm, b_id, loc.seq).await {
                 late = Some(VolumeError::AfterRecord { loc, flags, cause: format!("could not sync the object: {:?}", e) });
             }
         }

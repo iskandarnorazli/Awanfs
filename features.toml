@@ -1770,8 +1770,13 @@ status = "done"
 gaps = { ceph = "not needed: the suites never restart the server; restart is checked by the TLA+ model, its Rust replays and the restart tests" }
 issue = "#29"
 fuzz = ["sim_storage", "sim_joint_storage"]
-operations = ["Server restart recovery", "Durability modes (group, strict, fast)"]
+operations = ["Server restart recovery", "Durability modes (group, strict, fast)", "GetBucketDurability", "PutBucketDurability", "DeleteBucketDurability"]
 server_tests = [
+  "server/tests/per_bucket_durability_test.rs::durability_config_persists_across_restart_and_manifest_compaction",
+  "server/tests/per_bucket_durability_test.rs::mixed_durability_modes_on_same_volume_preserve_strict_and_group_sync_guarantees",
+  "server/tests/per_bucket_durability_test.rs::async_mixed_durability_on_same_volume_never_shortens_group_or_strict_wait",
+  "server/tests/per_bucket_durability_test.rs::head_bucket_durability_subresource_metrics_and_restart",
+  "server/tests/per_bucket_durability_test.rs::production_profile_allows_explicit_per_bucket_fast_while_global_is_group",
   "server/tests/durability_test.rs::group_mode_covers_a_batch_of_writes_with_one_sync_of_volume_and_journal",
   "server/tests/durability_test.rs::strict_mode_syncs_every_write",
   "server/tests/durability_test.rs::fast_mode_answers_without_a_sync_and_the_flusher_syncs_later",
