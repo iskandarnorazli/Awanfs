@@ -115,6 +115,10 @@ pub enum FaultPoint {
     MetaCompactL0ToL1,
     MetaCompactDeeperLevel,
     MetaManifestTornFallback,
+    DirSyncEio,
+    DirSyncNoSpace,
+    DirEntryLostOnCrash,
+    DirRenameRevertedOnCrash,
 }
 
 impl FaultPoint {
@@ -205,6 +209,14 @@ impl FaultPoint {
         FaultPoint::MetaManifestTornFallback,
     ];
 
+    /// Directory-entry durability and torn-rename fault points (#771).
+    pub const DIR_ALL: &'static [FaultPoint] = &[
+        FaultPoint::DirSyncEio,
+        FaultPoint::DirSyncNoSpace,
+        FaultPoint::DirEntryLostOnCrash,
+        FaultPoint::DirRenameRevertedOnCrash,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             FaultPoint::DataWriteEio => "data.write.eio",
@@ -260,6 +272,10 @@ impl FaultPoint {
             FaultPoint::MetaCompactL0ToL1 => "meta.compact_l0_to_l1",
             FaultPoint::MetaCompactDeeperLevel => "meta.compact_deeper_level",
             FaultPoint::MetaManifestTornFallback => "meta.manifest_torn_fallback",
+            FaultPoint::DirSyncEio => "dir.sync.eio",
+            FaultPoint::DirSyncNoSpace => "dir.sync.nospace",
+            FaultPoint::DirEntryLostOnCrash => "dir.entry_lost_on_crash",
+            FaultPoint::DirRenameRevertedOnCrash => "dir.rename_reverted_on_crash",
         }
     }
 
@@ -341,6 +357,10 @@ impl FaultPoint {
             FaultPoint::MetaCompactL0ToL1 => 50,
             FaultPoint::MetaCompactDeeperLevel => 51,
             FaultPoint::MetaManifestTornFallback => 52,
+            FaultPoint::DirSyncEio => 53,
+            FaultPoint::DirSyncNoSpace => 54,
+            FaultPoint::DirEntryLostOnCrash => 55,
+            FaultPoint::DirRenameRevertedOnCrash => 56,
         }
     }
 }
@@ -451,6 +471,8 @@ pub struct CrashStats {
     pub dropped_files: usize,
     pub torn_writes: usize,
     pub torn_4k_blocks: usize,
+    pub dropped_dir_ops: usize,
+    pub reverted_renames: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -830,18 +852,77 @@ impl VolFile for SimFile {
     }
 }
 
+#[derive(Clone, Debug)]
+enum PendingDirOp {
+    Create { path: PathBuf, file: Arc<SimFile> },
+    Remove { path: PathBuf },
+    Rename { from: PathBuf, to: PathBuf, file: Arc<SimFile> },
+}
+
+fn apply_dir_op(map: &mut HashMap<PathBuf, Arc<SimFile>>, op: &PendingDirOp) {
+    match op {
+        PendingDirOp::Create { path, file } => {
+            map.insert(path.clone(), Arc::clone(file));
+        }
+        PendingDirOp::Remove { path } => {
+            map.remove(path);
+        }
+        PendingDirOp::Rename { from, to, file } => {
+            map.remove(from);
+            map.insert(to.clone(), Arc::clone(file));
+        }
+    }
+}
+
 /// A set of simulated files, keyed by path.
 #[derive(Debug, Default)]
 pub struct SimFs {
     files: Mutex<HashMap<PathBuf, Arc<SimFile>>>,
+    durable_files: Mutex<HashMap<PathBuf, Arc<SimFile>>>,
+    pending_dir_ops: Mutex<Vec<PendingDirOp>>,
     pending_faults: Mutex<HashMap<PathBuf, Vec<(SimOp, SimFault)>>>,
+    dir_sync_faults: Mutex<HashMap<PathBuf, Vec<SimFault>>>,
+    dir_sync_calls: Mutex<HashMap<PathBuf, u64>>,
     tracker: Arc<FaultTracker>,
     reflink_supported: AtomicBool,
+    dir_fsync_faults: AtomicBool,
 }
 
 impl SimFs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a `SimFs` with strict POSIX parent-directory fsync crash semantics (#771):
+    /// creates, removes, and renames are not durable until `sync_dir(parent)` succeeds.
+    pub fn new_with_dir_fsync() -> Self {
+        let fs = Self::default();
+        fs.set_dir_fsync_faults(true);
+        fs
+    }
+
+    /// Enables or disables un-fsynced directory entry loss and torn-rename crashes (#771).
+    pub fn set_dir_fsync_faults(&self, enabled: bool) {
+        self.dir_fsync_faults.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether un-fsynced directory entry loss is enabled (#771).
+    pub fn dir_fsync_faults(&self) -> bool {
+        self.dir_fsync_faults.load(Ordering::Relaxed)
+    }
+
+    /// Arms a fault on the next `sync_dir(dir)` call (FIFO) (#771).
+    pub fn arm_dir_sync(&self, dir: &Path, fault: SimFault) {
+        self.dir_sync_faults
+            .lock()
+            .entry(dir.to_path_buf())
+            .or_default()
+            .push(fault);
+    }
+
+    /// How many times `sync_dir(dir)` ran on `dir` (#771).
+    pub fn dir_sync_calls(&self, dir: &Path) -> u64 {
+        self.dir_sync_calls.lock().get(dir).copied().unwrap_or(0)
     }
 
     /// Enables or disables reflink cloning across all files in this simulated filesystem (#524).
@@ -913,24 +994,60 @@ impl SimFs {
     /// Every file as it is after a crash now, in path order so the seed decides the same
     /// way for the same files, with crash drop/tear statistics.
     pub fn crashed_with_stats(&self, mode: CrashMode, rng: &mut SimRng) -> (SimFs, CrashStats) {
-        let files = self.files.lock();
-        let mut paths: Vec<&PathBuf> = files.keys().collect();
+        let dir_faults_enabled = self.dir_fsync_faults.load(Ordering::Relaxed);
+        let mut total = CrashStats::default();
+        let surviving: HashMap<PathBuf, Arc<SimFile>> = if dir_faults_enabled {
+            let durable = self.durable_files.lock();
+            let pending = self.pending_dir_ops.lock();
+            let mut ns = durable.clone();
+            if !pending.is_empty() {
+                let kept = match mode {
+                    CrashMode::DropUnsynced => 0,
+                    CrashMode::SeededPrefix => rng.below(pending.len() as u64 + 1) as usize,
+                };
+                for op in &pending[..kept] {
+                    apply_dir_op(&mut ns, op);
+                }
+                for dropped in &pending[kept..] {
+                    total.dropped_dir_ops += 1;
+                    if matches!(dropped, PendingDirOp::Rename { .. }) {
+                        total.reverted_renames += 1;
+                    }
+                }
+                if total.dropped_dir_ops > 0 {
+                    self.tracker.record(FaultPoint::DirEntryLostOnCrash);
+                }
+                if total.reverted_renames > 0 {
+                    self.tracker.record(FaultPoint::DirRenameRevertedOnCrash);
+                }
+            }
+            ns
+        } else {
+            self.files.lock().clone()
+        };
+
+        let mut paths: Vec<&PathBuf> = surviving.keys().collect();
         paths.sort();
         let mut out = HashMap::with_capacity(paths.len());
-        let mut total = CrashStats::default();
         for p in paths {
-            let (f, stats) = files[p].crashed_with_stats(mode, rng);
+            let (f, stats) = surviving[p].crashed_with_stats(mode, rng);
             total.dropped_files += stats.dropped_files;
             total.torn_writes += stats.torn_writes;
             total.torn_4k_blocks += stats.torn_4k_blocks;
             out.insert(p.clone(), Arc::new(f));
         }
+        let durable_out = out.clone();
         (
             SimFs {
                 files: Mutex::new(out),
+                durable_files: Mutex::new(durable_out),
+                pending_dir_ops: Mutex::new(Vec::new()),
                 pending_faults: Mutex::new(HashMap::new()),
+                dir_sync_faults: Mutex::new(HashMap::new()),
+                dir_sync_calls: Mutex::new(HashMap::new()),
                 tracker: Arc::clone(&self.tracker),
                 reflink_supported: AtomicBool::new(self.reflink_supported.load(Ordering::Relaxed)),
+                dir_fsync_faults: AtomicBool::new(dir_faults_enabled),
             },
             total,
         )
@@ -970,6 +1087,10 @@ impl VolFs for SimFs {
             }
         }
         files.insert(path.to_path_buf(), Arc::clone(&f));
+        self.pending_dir_ops.lock().push(PendingDirOp::Create {
+            path: path.to_path_buf(),
+            file: Arc::clone(&f),
+        });
         Ok(f)
     }
 
@@ -978,17 +1099,87 @@ impl VolFs for SimFs {
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        self.files
-            .lock()
+        let mut files = self.files.lock();
+        files
             .remove(path)
-            .map(|_| ())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display())))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display())))?;
+        self.pending_dir_ops.lock().push(PendingDirOp::Remove {
+            path: path.to_path_buf(),
+        });
+        Ok(())
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
         let mut out: Vec<PathBuf> = self.files.lock().keys().filter(|p| p.parent() == Some(dir)).cloned().collect();
         out.sort();
         Ok(out)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut files = self.files.lock();
+        let file = files
+            .remove(from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", from.display())))?;
+        files.insert(to.to_path_buf(), Arc::clone(&file));
+        self.pending_dir_ops.lock().push(PendingDirOp::Rename {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            file,
+        });
+        Ok(())
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        *self.dir_sync_calls.lock().entry(dir.to_path_buf()).or_insert(0) += 1;
+        if let Some(list) = self.dir_sync_faults.lock().get_mut(dir) {
+            if !list.is_empty() {
+                let fault = list.remove(0);
+                let fp = match fault {
+                    SimFault::Eio => FaultPoint::DirSyncEio,
+                    SimFault::NoSpace => FaultPoint::DirSyncNoSpace,
+                };
+                self.tracker.record(fp);
+                return Err(match fault {
+                    SimFault::Eio => io::Error::other(format!("simulated EIO on sync_dir({})", dir.display())),
+                    SimFault::NoSpace => io::Error::other(format!("simulated ENOSPC on sync_dir({})", dir.display())),
+                });
+            }
+        }
+        let mut durable = self.durable_files.lock();
+        let mut pending = self.pending_dir_ops.lock();
+        let mut remaining = Vec::with_capacity(pending.len());
+        for op in pending.drain(..) {
+            match &op {
+                PendingDirOp::Create { path, file } if path.parent() == Some(dir) => {
+                    durable.insert(path.clone(), Arc::clone(file));
+                }
+                PendingDirOp::Remove { path } if path.parent() == Some(dir) => {
+                    durable.remove(path);
+                }
+                PendingDirOp::Rename { from, to, file } => {
+                    let from_match = from.parent() == Some(dir);
+                    let to_match = to.parent() == Some(dir);
+                    if from_match && to_match {
+                        durable.remove(from);
+                        durable.insert(to.clone(), Arc::clone(file));
+                    } else if from_match {
+                        durable.remove(from);
+                        remaining.push(PendingDirOp::Create {
+                            path: to.clone(),
+                            file: Arc::clone(file),
+                        });
+                    } else if to_match {
+                        durable.insert(to.clone(), Arc::clone(file));
+                        remaining.push(PendingDirOp::Remove { path: from.clone() });
+                    } else {
+                        remaining.push(op);
+                    }
+                }
+                _ => remaining.push(op),
+            }
+        }
+        *pending = remaining;
+        Ok(())
     }
 }
 
@@ -1168,12 +1359,16 @@ mod tests {
     #[test]
     fn fault_point_bit_index_unique_and_tracker_mask() {
         let mut seen = BTreeSet::new();
-        for &fp in FaultPoint::ALL.iter().chain(FaultPoint::JOINT_ALL.iter()) {
+        for &fp in FaultPoint::ALL
+            .iter()
+            .chain(FaultPoint::JOINT_ALL.iter())
+            .chain(FaultPoint::DIR_ALL.iter())
+        {
             let idx = fp.bit_index();
             assert!(idx < 64, "bit index {} out of u64 range for {:?}", idx, fp);
             seen.insert(idx);
         }
-        assert_eq!(seen.len(), 53, "all 53 FaultPoint variants must have unique bit indices");
+        assert_eq!(seen.len(), 57, "all 57 FaultPoint variants must have unique bit indices");
 
         let tracker = FaultTracker::new();
         assert_eq!(tracker.mask(), 0);
@@ -1183,5 +1378,94 @@ mod tests {
         assert_eq!(m.count_ones(), 2);
         assert_ne!(m & (1u64 << FaultPoint::DataWriteEio.bit_index()), 0);
         assert_ne!(m & (1u64 << FaultPoint::MetaManifestTornFallback.bit_index()), 0);
+    }
+
+    #[test]
+    fn dir_fsync_negative_control_unsynced_create_and_rename_lost_on_crash() {
+        let fs = SimFs::new_with_dir_fsync();
+        let dir = Path::new("d");
+        let target = Path::new("d/manifest.json");
+        let tmp = Path::new("d/manifest.tmp");
+
+        // Durable baseline v1: file synced AND parent dir synced.
+        let v1 = fs.open(target, FileKind::Segment, true).unwrap();
+        v1.write_at(0, b"v1").unwrap();
+        v1.sync_data().unwrap();
+        fs.sync_dir(dir).unwrap();
+
+        // Negative control: write tmp, sync_data, rename to target, but DO NOT call sync_dir.
+        let v2 = fs.open(tmp, FileKind::Segment, true).unwrap();
+        v2.write_at(0, b"v2").unwrap();
+        v2.sync_data().unwrap();
+        fs.rename(tmp, target).unwrap();
+        assert_eq!(fs.open(target, FileKind::Segment, false).unwrap().contents(), b"v2");
+
+        // Un-fsynced rename MUST be lost on DropUnsynced crash, reverting target to v1.
+        let (crashed, stats) = fs.crashed_with_stats(CrashMode::DropUnsynced, &mut SimRng::new(7));
+        assert!(stats.dropped_dir_ops >= 2, "expected create+rename dropped: {:?}", stats);
+        assert_eq!(stats.reverted_renames, 1);
+        assert_eq!(crashed.fault_tracker().count(FaultPoint::DirEntryLostOnCrash), 1);
+        assert_eq!(crashed.fault_tracker().count(FaultPoint::DirRenameRevertedOnCrash), 1);
+        assert!(!crashed.exists(tmp), "un-fsynced tmp must vanish");
+        assert_eq!(
+            crashed.open(target, FileKind::Segment, false).unwrap().contents(),
+            b"v1",
+            "un-fsynced rename must revert to durable v1"
+        );
+
+        // Now sync_dir and crash again: v2 MUST survive.
+        fs.sync_dir(dir).unwrap();
+        let (after_sync, stats_after) = fs.crashed_with_stats(CrashMode::DropUnsynced, &mut SimRng::new(7));
+        assert_eq!(stats_after.dropped_dir_ops, 0);
+        assert_eq!(stats_after.reverted_renames, 0);
+        assert!(!after_sync.exists(tmp));
+        assert_eq!(
+            after_sync.open(target, FileKind::Segment, false).unwrap().contents(),
+            b"v2",
+            "sync_dir must make rename durable"
+        );
+    }
+
+    #[test]
+    fn dir_fsync_armed_eio_and_seeded_prefix_torn_rename_outcomes() {
+        let fs = SimFs::new_with_dir_fsync();
+        let dir = Path::new("m");
+        let target = Path::new("m/state.bin");
+        let tmp = Path::new("m/state.tmp");
+
+        let base = fs.open(target, FileKind::Segment, true).unwrap();
+        base.write_at(0, b"old").unwrap();
+        base.sync_data().unwrap();
+        fs.sync_dir(dir).unwrap();
+
+        let next = fs.open(tmp, FileKind::Segment, true).unwrap();
+        next.write_at(0, b"new").unwrap();
+        next.sync_data().unwrap();
+        fs.rename(tmp, target).unwrap();
+
+        // Armed EIO on sync_dir fails and leaves pending dir ops unpersisted.
+        fs.arm_dir_sync(dir, SimFault::Eio);
+        assert!(fs.sync_dir(dir).is_err());
+        assert_eq!(fs.fault_tracker().count(FaultPoint::DirSyncEio), 1);
+
+        // SeededPrefix across seeds must observe all 3 valid POSIX crash outcomes:
+        // (1) neither create nor rename landed (old target, no tmp),
+        // (2) orphan tmp landed while target stayed old,
+        // (3) rename landed (new target, no tmp).
+        let mut saw_reverted = false;
+        let mut saw_orphan_tmp = false;
+        let mut saw_committed = false;
+        for seed in 0..64 {
+            let crashed = fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed));
+            let t = crashed.open(target, FileKind::Segment, false).unwrap().contents();
+            let has_tmp = crashed.exists(tmp);
+            match (t.as_slice(), has_tmp) {
+                (b"old", false) => saw_reverted = true,
+                (b"old", true) => saw_orphan_tmp = true,
+                (b"new", false) => saw_committed = true,
+                other => panic!("unexpected torn-rename state on seed {}: {:?}", seed, other),
+            }
+        }
+        assert!(saw_reverted && saw_orphan_tmp && saw_committed, "expected all 3 torn-rename outcomes");
     }
 }

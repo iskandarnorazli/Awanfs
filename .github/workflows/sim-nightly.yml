@@ -13,6 +13,10 @@ on:
         description: "Number of joint simulation seeds to run"
         required: false
         default: "4000"
+      s3_seeds:
+        description: "Number of combined S3 stateful DST seeds to run"
+        required: false
+        default: "1000"
 
 permissions:
   contents: read
@@ -39,3 +43,7 @@ jobs:
         env:
           AWAN_SIM_JOINT_SEEDS: ${{ inputs.joint_seeds || '4000' }}
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test sim_joint_storage_test -- --nocapture
+      - name: Run seeded combined S3 & dir-fsync simulation (${{ inputs.s3_seeds || '1000' }} seeds)
+        env:
+          AWAN_SIM_S3_SEEDS: ${{ inputs.s3_seeds || '1000' }}
+        run: cargo test --locked --release --manifest-path server/Cargo.toml --test sim_s3_stateful_test -- --nocapture
