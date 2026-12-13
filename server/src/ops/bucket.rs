@@ -5,9 +5,11 @@ use hyper::{Response, StatusCode};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::ffi_bridge::{AWAN_ERR_BUCKET_NOT_EMPTY, AWAN_ERR_INVALID_ARG};
+use crate::ffi_bridge::{
+    unpack_flags, unpack_part_count, AWAN_ERR_BUCKET_NOT_EMPTY, AWAN_ERR_INVALID_ARG, AWAN_FLAG_MULTIPART,
+};
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, md5_to_etag_hex, read_body_admitted,
+    bad_request, empty_body, full_body, internal_error_response, read_body_admitted,
     s3_url_encode, ResponseBody, S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::{
@@ -16,7 +18,7 @@ use crate::xml::{
     ListV2, ListVersionsParams, S3ObjectEntry, VersionListing,
 };
 
-use super::object::{null_version_of, version_etag};
+use super::object::{format_object_etag, null_version_of, version_etag};
 
 /// One page of a listing.
 struct ListPage {
@@ -717,7 +719,16 @@ pub async fn list_objects(
         .map_or(state.default_bucket_ownership, |c| c.ownership_or(state.default_bucket_ownership));
     let enc = |s: &str| if url_encode { s3_url_encode(s) } else { s.to_string() };
     let key_strings: Vec<String> = page.objects.iter().map(|(k, _)| enc(&String::from_utf8_lossy(k))).collect();
-    let etag_strings: Vec<String> = page.objects.iter().map(|(_, m)| md5_to_etag_hex(m.etag_hi, m.etag_lo)).collect();
+    let etag_strings: Vec<String> = page
+        .objects
+        .iter()
+        .map(|(_, m)| {
+            let is_mp = unpack_flags(m.bucket_flags) & AWAN_FLAG_MULTIPART != 0;
+            format_object_etag(m.etag_hi, m.etag_lo, is_mp, unpack_part_count(m.bucket_flags))
+                .trim_matches('"')
+                .to_string()
+        })
+        .collect();
     let prefix_strings: Vec<String> = page.prefixes.iter().map(|p| enc(&String::from_utf8_lossy(p))).collect();
     let lm_strings: Vec<String> = page.objects.iter().map(|(_, m)| crate::versions::iso8601(m.created_at.saturating_mul(1_000_000))).collect();
     let owners: Vec<crate::acl::AclOwner> = page
