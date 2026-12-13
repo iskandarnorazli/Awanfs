@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Add cluster-wide S3 request routing and leader forwarding, read-index follower reads, automatic epoch-fenced leader failover with log reconciliation, and linearizable conditional `PUT`/`DELETE` CAS (`If-None-Match: *`, `If-Match`) across failover (#799).
 - Add partition log shipping, 3-replica quorum durability (`fast`/`group`/`strict`), and epoch-fenced follower replay under `<data-dir>/cluster/replication/` (#799).
 - Add openraft multi-node control plane for membership, rack-aware partition map, and epoch-fenced leader leases (#799).
 - S3 static website hosting bucket configuration (`PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite` on `?website`), validating `<WebsiteConfiguration>` XML (`IndexDocument/Suffix`, optional `ErrorDocument/Key`, `RedirectAllRequestsTo`, and up to 50 `RoutingRules`), returning `404 NoSuchWebsiteConfiguration` when unset and `204 No Content` on delete, and persisting per-bucket configuration in `buckets.manifest` (`ConfigKind::Website`) across restart and compaction (#801).

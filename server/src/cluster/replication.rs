@@ -78,6 +78,23 @@ pub enum FenceEpochResponse {
     Rejected(ReplicationError),
 }
 
+/// Wire request for `POST /cluster/replication/status` (#799 Step 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaStatusRequest {
+    pub partition: PartitionId,
+    /// Return all stored frames with `seq > since_seq`.
+    pub since_seq: u64,
+}
+
+/// Wire response for `POST /cluster/replication/status` (#799 Step 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaStatusResponse {
+    pub partition: PartitionId,
+    pub max_seen_epoch: Epoch,
+    pub applied_seq: u64,
+    pub frames: Vec<ReplicationFrame>,
+}
+
 /// Explicit replication, fencing, and quorum errors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReplicationError {
@@ -414,6 +431,60 @@ impl ReplicaStore {
             .unwrap_or_default()
     }
 
+    /// Return the partition's epoch/sequence watermark and all frames with `seq > since_seq`.
+    pub fn status_since(&self, partition: PartitionId, since_seq: u64) -> ReplicaStatusResponse {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.partitions.get(&partition) {
+            Some(state) => ReplicaStatusResponse {
+                partition,
+                max_seen_epoch: state.max_seen_epoch,
+                applied_seq: state.applied_seq,
+                frames: state
+                    .log
+                    .iter()
+                    .filter(|f| f.seq > since_seq)
+                    .cloned()
+                    .collect(),
+            },
+            None => ReplicaStatusResponse {
+                partition,
+                max_seen_epoch: 0,
+                applied_seq: 0,
+                frames: Vec::new(),
+            },
+        }
+    }
+
+    /// Roll back the last uncommitted frame `(expected_seq)` if a leader write failed
+    /// to reach quorum or was fenced by a higher epoch before returning `200 OK`.
+    /// Preserves `max_seen_epoch` so monotonic epoch fencing is never weakened.
+    pub fn rollback_uncommitted_frame(
+        &self,
+        partition: PartitionId,
+        expected_seq: u64,
+        durability: Durability,
+    ) -> Result<(), ReplicationError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.partitions.get_mut(&partition) else {
+            return Ok(());
+        };
+        if state.applied_seq != expected_seq
+            || state.log.last().map(|f| f.seq) != Some(expected_seq)
+        {
+            return Ok(());
+        }
+        state.log.pop();
+        state.applied_seq = state.log.last().map(|f| f.seq).unwrap_or(0);
+        let mut rebuilt = BTreeMap::new();
+        for frame in &state.log {
+            apply_op_to_objects(&mut rebuilt, &frame.op, frame.epoch, frame.seq);
+        }
+        state.objects = rebuilt;
+        let sync = durability != Durability::Fast;
+        atomic_write_partition(&self.repl_dir, partition, state, sync)
+            .map_err(|e| ReplicationError::Storage(e.to_string()))
+    }
+
     /// Advance `max_seen_epoch` for `partition` and persist durably.
     pub fn fence_epoch(&self, partition: PartitionId, epoch: Epoch) -> Result<Epoch, ReplicationError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -540,6 +611,18 @@ impl ReplicaStore {
         op: ReplicationOp,
         durability: Durability,
     ) -> Result<ReplicationFrame, ReplicationError> {
+        self.prepare_and_apply_leader_write_opts(partition, epoch, op, durability, false)
+    }
+
+    /// Leader local path with an explicit negative-control toggle to bypass CAS preconditions.
+    pub fn prepare_and_apply_leader_write_opts(
+        &self,
+        partition: PartitionId,
+        epoch: Epoch,
+        op: ReplicationOp,
+        durability: Durability,
+        skip_precondition: bool,
+    ) -> Result<ReplicationFrame, ReplicationError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let faults = guard.faults;
         let state = guard.partitions.entry(partition).or_default();
@@ -552,7 +635,9 @@ impl ReplicaStore {
             });
         }
 
-        check_precondition(&state.objects, &op)?;
+        if !skip_precondition {
+            check_precondition(&state.objects, &op)?;
+        }
 
         let seq = state.applied_seq.saturating_add(1);
         let frame = ReplicationFrame {
@@ -611,6 +696,35 @@ pub async fn replicate_with_assignment(
     durability: Durability,
     now_ms: u64,
 ) -> Result<ReplicationReceipt, ReplicationError> {
+    replicate_with_assignment_opts(
+        local_node_id,
+        local_store,
+        assignment,
+        peer_addrs,
+        op,
+        durability,
+        now_ms,
+        false,
+        false,
+    )
+    .await
+}
+
+/// Leader log-shipping driver with optional negative-control fault toggles (`skip_lease_check`,
+/// `skip_precondition`). Rolls back the local uncommitted frame if quorum fails or followers
+/// fence the leader with `StaleEpoch`.
+#[allow(clippy::too_many_arguments)]
+pub async fn replicate_with_assignment_opts(
+    local_node_id: NodeId,
+    local_store: &Arc<ReplicaStore>,
+    assignment: &PartitionAssignment,
+    peer_addrs: &BTreeMap<NodeId, String>,
+    op: ReplicationOp,
+    durability: Durability,
+    now_ms: u64,
+    skip_lease_check: bool,
+    skip_precondition: bool,
+) -> Result<ReplicationReceipt, ReplicationError> {
     if assignment.leader != Some(local_node_id) {
         return Err(ReplicationError::NotLeader {
             partition: assignment.partition,
@@ -618,7 +732,7 @@ pub async fn replicate_with_assignment(
             actual_leader: assignment.leader,
         });
     }
-    if now_ms >= assignment.lease_expires_ms {
+    if !skip_lease_check && now_ms >= assignment.lease_expires_ms {
         return Err(ReplicationError::LeaseExpired {
             partition: assignment.partition,
             epoch: assignment.epoch,
@@ -627,11 +741,12 @@ pub async fn replicate_with_assignment(
         });
     }
 
-    let frame = local_store.prepare_and_apply_leader_write(
+    let frame = local_store.prepare_and_apply_leader_write_opts(
         assignment.partition,
         assignment.epoch,
         op,
         durability,
+        skip_precondition,
     )?;
 
     let faults = local_store.faults();
@@ -660,6 +775,7 @@ pub async fn replicate_with_assignment(
         .collect();
 
     if followers.len() < required_followers {
+        let _ = local_store.rollback_uncommitted_frame(assignment.partition, frame.seq, durability);
         return Err(ReplicationError::QuorumNotMet {
             partition: assignment.partition,
             required_acks: required_total,
@@ -712,6 +828,11 @@ pub async fn replicate_with_assignment(
                 }
             }
             Ok(ReplicateResponse::Rejected(err @ ReplicationError::StaleEpoch { .. })) => {
+                let _ = local_store.rollback_uncommitted_frame(
+                    assignment.partition,
+                    frame.seq,
+                    durability,
+                );
                 return Err(err);
             }
             Ok(ReplicateResponse::Rejected(err)) => {
@@ -723,6 +844,7 @@ pub async fn replicate_with_assignment(
         }
     }
 
+    let _ = local_store.rollback_uncommitted_frame(assignment.partition, frame.seq, durability);
     Err(ReplicationError::QuorumNotMet {
         partition: assignment.partition,
         required_acks: required_total,

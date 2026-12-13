@@ -26,10 +26,11 @@ use tokio::task::JoinHandle;
 use crate::cluster::replication::{
     replicate_with_assignment, ReplicaStore, ReplicationError, ReplicationOp, ReplicationReceipt,
 };
+use crate::cluster::router::{ClusterRequest, ClusterResponse, ClusterRouter, RouterError};
 use crate::cluster::rpc::{serve_rpc, HttpNetworkFactory};
 use crate::cluster::state::ClusterState;
 use crate::cluster::types::{
-    ClusterSnapshot, ControlCommand, ControlResponse, NodeId, PartitionId,
+    ClusterSnapshot, ControlCommand, ControlResponse, NodeId, PartitionAssignment, PartitionId,
 };
 use crate::volume::Durability;
 
@@ -436,13 +437,15 @@ impl RaftStateMachine<ControlTypeConfig> for FileStateMachine {
     }
 }
 
-/// A running control-plane Raft member with its HTTP/JSON peer RPC listener and partition replica store.
+/// A running control-plane Raft member with its HTTP/JSON peer RPC listener,
+/// partition replica store, and cluster request router.
 pub struct ControlPlaneNode {
     node_id: NodeId,
     addr: SocketAddr,
     raft: ControlRaft,
     sm: FileStateMachine,
     replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
     shutdown_tx: watch::Sender<bool>,
     rpc_handle: JoinHandle<()>,
 }
@@ -479,6 +482,13 @@ impl ControlPlaneNode {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 
+        let router = Arc::new(ClusterRouter::new(
+            node_id,
+            raft.clone(),
+            sm.clone(),
+            replica_store.clone(),
+        ));
+
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -486,6 +496,7 @@ impl ControlPlaneNode {
             listener,
             raft.clone(),
             replica_store.clone(),
+            router.clone(),
             shutdown_rx,
         ));
 
@@ -495,6 +506,7 @@ impl ControlPlaneNode {
             raft,
             sm,
             replica_store,
+            router,
             shutdown_tx,
             rpc_handle,
         })
@@ -514,6 +526,39 @@ impl ControlPlaneNode {
 
     pub fn replica_store(&self) -> &Arc<ReplicaStore> {
         &self.replica_store
+    }
+
+    pub fn router(&self) -> &Arc<ClusterRouter> {
+        &self.router
+    }
+
+    /// Execute a cluster-routed S3 request (PUT/GET/HEAD/DELETE/CAS) on any node (#799 Step 4).
+    pub async fn handle_request(
+        &self,
+        req: ClusterRequest,
+        now_ms: u64,
+    ) -> Result<ClusterResponse, RouterError> {
+        self.router.handle_request(req, now_ms).await
+    }
+
+    /// Perform automatic partition leader failover on this replica (#799 Step 4).
+    pub async fn failover_partition(
+        &self,
+        partition: PartitionId,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    ) -> Result<PartitionAssignment, RouterError> {
+        self.router
+            .failover_partition(partition, now_ms, lease_duration_ms)
+            .await
+    }
+
+    /// Submit a control-plane command, forwarding to the current Raft leader if needed.
+    pub async fn submit_control_command(
+        &self,
+        cmd: ControlCommand,
+    ) -> Result<ControlResponse, String> {
+        self.router.submit_control_command(cmd).await
     }
 
     /// Replicate a partition mutation from this leader node to its replica set under `durability` (#799 Step 3).
