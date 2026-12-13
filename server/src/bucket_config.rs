@@ -397,6 +397,28 @@ impl ValidatorRegistry {
             }),
         );
         reg.register(
+            ConfigKind::Logging,
+            Arc::new(|bytes: &[u8]| {
+                let xml_str = std::str::from_utf8(bytes).map_err(|_| ConfigError::Rejected {
+                    status: 400,
+                    code: "MalformedXML",
+                    message: "Logging configuration is not valid UTF-8".to_string(),
+                })?;
+                let parsed = crate::bucket_logging::parse_bucket_logging_status(xml_str).map_err(|why| {
+                    ConfigError::Rejected {
+                        status: 400,
+                        code: "MalformedXML",
+                        message: why.to_string(),
+                    }
+                })?;
+                let raw = Bytes::copy_from_slice(bytes);
+                match parsed {
+                    Some(cfg) => Ok(ParsedConfig::with_parsed(raw, Arc::new(cfg))),
+                    None => Ok(ParsedConfig::raw(raw)),
+                }
+            }),
+        );
+        reg.register(
             ConfigKind::Durability,
             Arc::new(|bytes: &[u8]| {
                 let s = std::str::from_utf8(bytes).map_err(|_| ConfigError::Rejected {
@@ -511,6 +533,12 @@ impl BucketConfig {
         self.get(ConfigKind::Policy)
             .and_then(|p| p.parsed.as_ref())
             .and_then(|a| Arc::clone(a).downcast::<crate::policy::BucketPolicy>().ok())
+    }
+
+    pub fn bucket_logging(&self) -> Option<Arc<crate::bucket_logging::LoggingEnabled>> {
+        self.get(ConfigKind::Logging)
+            .and_then(|p| p.parsed.as_ref())
+            .and_then(|a| Arc::clone(a).downcast::<crate::bucket_logging::LoggingEnabled>().ok())
     }
 
     pub fn acl(&self) -> Option<Arc<crate::acl::AccessControlPolicy>> {

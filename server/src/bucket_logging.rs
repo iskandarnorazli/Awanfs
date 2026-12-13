@@ -1,8 +1,124 @@
-//! #153: the plain S3 server access logging setting, `<BucketLoggingStatus>`. Stored as
-//! canonical XML in the bucket's `logging` config record (`ConfigKind::Logging`, `FORMAT.md`);
-//! no log objects are delivered yet (owner decision on #153, option A).
+//! #153 & #802: S3 server access logging (`<BucketLoggingStatus>`) and buffered log delivery.
+//! The setting is stored as canonical XML in the bucket's `logging` config record
+//! (`ConfigKind::Logging`, `FORMAT.md`). Access log lines for buckets with logging enabled are
+//! buffered in memory (bounded) and flushed as S3 objects into `TargetBucket`/`TargetPrefix`.
 
 use crate::xml::xml_escape;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum number of buffered access log lines across all buckets before dropping new lines.
+pub const MAX_BUFFERED_LOG_LINES: usize = 8192;
+/// Maximum total buffered bytes across all buckets before dropping new lines.
+pub const MAX_BUFFERED_LOG_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BucketLogKey {
+    pub source_bucket: String,
+    pub target_bucket: String,
+    pub target_prefix: String,
+}
+
+#[derive(Default)]
+struct BucketLogBufferInner {
+    entries: HashMap<BucketLogKey, Vec<String>>,
+    total_lines: usize,
+    total_bytes: usize,
+}
+
+/// Bounded in-memory buffer of S3 server access log lines keyed by
+/// `(source_bucket, target_bucket, target_prefix)` (#802).
+pub struct BucketLogBuffer {
+    inner: Mutex<BucketLogBufferInner>,
+    max_lines: usize,
+    max_bytes: usize,
+    dropped: AtomicU64,
+}
+
+impl Default for BucketLogBuffer {
+    fn default() -> Self {
+        Self::new(MAX_BUFFERED_LOG_LINES, MAX_BUFFERED_LOG_BYTES)
+    }
+}
+
+impl BucketLogBuffer {
+    pub fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(BucketLogBufferInner::default()),
+            max_lines,
+            max_bytes,
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Appends one formatted S3 access log line if within bounds; drops and counts it when full.
+    pub fn record(&self, source_bucket: &str, target_bucket: &str, target_prefix: &str, line: String) {
+        let line_bytes = line.len() + 1;
+        let mut guard = self.inner.lock();
+        if guard.total_lines >= self.max_lines || guard.total_bytes.saturating_add(line_bytes) > self.max_bytes {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        guard.total_lines += 1;
+        guard.total_bytes += line_bytes;
+        let key = BucketLogKey {
+            source_bucket: source_bucket.to_string(),
+            target_bucket: target_bucket.to_string(),
+            target_prefix: target_prefix.to_string(),
+        };
+        guard.entries.entry(key).or_default().push(line);
+    }
+
+    /// Atomically drains all buffered batches for delivery.
+    pub fn take_all(&self) -> HashMap<BucketLogKey, Vec<String>> {
+        let mut guard = self.inner.lock();
+        guard.total_lines = 0;
+        guard.total_bytes = 0;
+        std::mem::take(&mut guard.entries)
+    }
+
+    /// Number of buffered lines currently waiting to be flushed.
+    pub fn len(&self) -> usize {
+        self.inner.lock().total_lines
+    }
+
+    /// Whether the buffer currently holds no lines.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Total lines dropped because the bounded buffer was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Formats an S3 server access log object key: `<TargetPrefix><YYYY-MM-DD-HH-MM-SS>-<UNIQUE>` (UTC).
+pub fn format_log_object_key(target_prefix: &str, now_secs: u64, unique: &str) -> String {
+    let days = (now_secs / 86_400) as i64;
+    let rem = now_secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{}{:04}-{:02}-{:02}-{:02}-{:02}-{:02}-{}",
+        target_prefix,
+        y,
+        m,
+        d,
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        unique,
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetGrant {
@@ -319,5 +435,37 @@ mod tests {
         let xml = bucket_logging_status_xml(Some(&cfg));
         assert!(xml.contains("<TargetPrefix>a&amp;b&lt;c&gt;/</TargetPrefix>"), "{}", xml);
         assert_eq!(parse_bucket_logging_status(&xml).unwrap().unwrap(), cfg);
+    }
+
+    #[test]
+    fn log_object_key_formats_utc_timestamp_and_unique_suffix() {
+        assert_eq!(format_log_object_key("logs/", 0, "ABCD1234"), "logs/1970-01-01-00-00-00-ABCD1234");
+        assert_eq!(
+            format_log_object_key("p/", 1_794_441_600, "0001"),
+            "p/2026-11-12-00-00-00-0001"
+        );
+        assert_eq!(
+            format_log_object_key("", 951_782_400, "FF"),
+            "2000-02-29-00-00-00-FF"
+        );
+    }
+
+    #[test]
+    fn bounded_log_buffer_drops_when_full_and_drains_cleanly() {
+        let buf = BucketLogBuffer::new(2, 1024);
+        buf.record("src", "dst", "logs/", "line1".into());
+        buf.record("src", "dst", "logs/", "line2".into());
+        buf.record("src", "dst", "logs/", "line3".into());
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf.dropped(), 1);
+        let drained = buf.take_all();
+        assert!(buf.is_empty());
+        assert_eq!(drained.len(), 1);
+        let key = BucketLogKey {
+            source_bucket: "src".into(),
+            target_bucket: "dst".into(),
+            target_prefix: "logs/".into(),
+        };
+        assert_eq!(drained.get(&key).unwrap(), &vec!["line1".to_string(), "line2".to_string()]);
     }
 }
