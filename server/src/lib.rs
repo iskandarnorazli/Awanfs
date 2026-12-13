@@ -36,6 +36,7 @@ pub mod multipart;
 pub mod mvcc;
 pub mod ops;
 pub mod policy;
+pub mod pool;
 pub mod precondition;
 pub mod profile;
 pub mod names;
@@ -90,6 +91,7 @@ pub use memory::{current_boot_heap_part, BootHeapGuard, BootHeapPart, BOOT_HEAP_
 pub use meta_index::*;
 pub use multipart::*;
 pub use mvcc::*;
+pub use pool::*;
 pub use reactor::*;
 pub use s3_api::*;
 pub use sigv4::*;
