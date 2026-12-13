@@ -5,7 +5,7 @@
 #   Every other .cfg turns one fix off and must FAIL with AckedStateSurvivesRestart
 #   violated (or the invariant/temporal property its first line names after "Must fail:"):
 #   proof that the check can catch the bug that fix prevents.
-#   group_commit_*.cfg check GroupCommit.tla (#538, #607), manifest_* Manifest.tla, levels_* Levels.tla.
+#   group_commit_*.cfg check GroupCommit.tla (#538, #607), manifest_* Manifest.tla, levels_* Levels.tla, cluster_replication_* ClusterReplication.tla (#799).
 # Usage: bash verification/run_tlc.sh            (needs Java 11+ and network on first run)
 set -euo pipefail
 cd "$(dirname "$0")/tla"
@@ -31,6 +31,8 @@ for cfg in *.cfg; do
   if [[ "$name" == levels_trace_* ]]; then module=LevelsTrace; base="${name#levels_trace_}"; fi
   # group_commit_* checks GroupCommit.tla (#538).
   if [[ "$name" == group_commit_* ]]; then module=GroupCommit; base="${name#group_commit_}"; fi
+  # cluster_replication_* checks ClusterReplication.tla (#799 Step 1).
+  if [[ "$name" == cluster_replication_* ]]; then module=ClusterReplication; base="${name#cluster_replication_}"; fi
   out="$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -config "$cfg" -workers 1 -metadir "$meta/$name" "$module.tla" 2>&1 || true)"
   if [[ "$base" == fixed* ]]; then
     if grep -q "No error has been found" <<<"$out"; then echo "ok    $name: the rule holds"; else echo "FAIL  $name: expected no error"; echo "$out" | tail -40; status=1; fi
