@@ -223,6 +223,7 @@ fn metric_value(scrape: &str, line_prefix: &str) -> Option<u64> {
     })
 }
 
+// covers: GetBucketDurability, PutBucketDurability, DeleteBucketDurability
 #[tokio::test]
 async fn head_bucket_durability_subresource_metrics_and_restart() {
     let dir = temp_dir("e2e_pbd");
