@@ -85,8 +85,37 @@ pub enum LockEvent {
 
 impl Lock {
     /// The retention still in force at `now`, if any.
+    /// When `clock_frozen` is true, COMPLIANCE retention is never released by wall-clock expiry (#800).
+    pub fn active_with_clock(&self, now: u64, clock_frozen: bool) -> Option<(RetentionMode, u64)> {
+        self.retention.filter(|&(mode, until)| {
+            until > now || (clock_frozen && mode == RetentionMode::Compliance)
+        })
+    }
+
+    /// The retention still in force at `now`, if any.
     pub fn active(&self, now: u64) -> Option<(RetentionMode, u64)> {
-        self.retention.filter(|&(_, until)| until > now)
+        self.active_with_clock(now, false)
+    }
+
+    /// Whether this version may be deleted or overwritten at `now`, respecting clock freeze (#800).
+    ///
+    /// A legal hold forbids it. Compliance retention forbids it until it expires (and while
+    /// `clock_frozen` is true, compliance retention is never released). Governance retention
+    /// forbids it unless the caller may bypass governance and asked to.
+    pub fn may_delete_with_clock(
+        &self,
+        now: u64,
+        bypass_governance: bool,
+        clock_frozen: bool,
+    ) -> Result<(), Refusal> {
+        if self.legal_hold {
+            return Err(ACCESS_DENIED);
+        }
+        match self.active_with_clock(now, clock_frozen) {
+            None => Ok(()),
+            Some((RetentionMode::Governance, _)) if bypass_governance => Ok(()),
+            Some(_) => Err(ACCESS_DENIED),
+        }
     }
 
     /// Whether this version may be deleted or overwritten at `now`.
@@ -94,34 +123,33 @@ impl Lock {
     /// A legal hold forbids it. Compliance retention forbids it until it expires. Governance
     /// retention forbids it unless the caller may bypass governance and asked to.
     pub fn may_delete(&self, now: u64, bypass_governance: bool) -> Result<(), Refusal> {
-        if self.legal_hold {
-            return Err(ACCESS_DENIED);
-        }
-        match self.active(now) {
-            None => Ok(()),
-            Some((RetentionMode::Governance, _)) if bypass_governance => Ok(()),
-            Some(_) => Err(ACCESS_DENIED),
-        }
+        self.may_delete_with_clock(now, bypass_governance, false)
     }
 }
 
-/// Object lock transitions for one version at time `now`.
+/// Object lock transitions for one version at time `now`, respecting clock freeze (#800).
 ///
 /// - A retain-until time must be in the future.
-/// - Compliance in force: only the same mode with an equal or later time is accepted. Nobody
-///   can shorten it, change its mode or remove it.
+/// - Compliance in force (including any compliance retention while `clock_frozen` is true): only
+///   the same mode with an equal or later time is accepted. Nobody can shorten it, change its
+///   mode or remove it.
 /// - Governance in force: the same mode with an equal or later time is accepted from anyone
 ///   who may set retention. Shortening it, changing its mode or removing it needs the bypass.
 /// - No retention in force (none, or expired): any retention is accepted.
 /// - A legal hold is independent of retention and is switched freely.
-pub fn lock_step(current: Lock, event: LockEvent, now: u64) -> Result<Lock, Refusal> {
+pub fn lock_step_with_clock(
+    current: Lock,
+    event: LockEvent,
+    now: u64,
+    clock_frozen: bool,
+) -> Result<Lock, Refusal> {
     match event {
         LockEvent::PutLegalHold { on } => Ok(Lock { legal_hold: on, ..current }),
         LockEvent::PutRetention { mode, until, bypass_governance } => {
             if until <= now {
                 return Err(INVALID_ARGUMENT);
             }
-            let allowed = match current.active(now) {
+            let allowed = match current.active_with_clock(now, clock_frozen) {
                 None => true,
                 Some((RetentionMode::Compliance, held)) => mode == RetentionMode::Compliance && until >= held,
                 Some((RetentionMode::Governance, held)) => bypass_governance || (mode == RetentionMode::Governance && until >= held),
@@ -132,11 +160,62 @@ pub fn lock_step(current: Lock, event: LockEvent, now: u64) -> Result<Lock, Refu
                 Err(ACCESS_DENIED)
             }
         }
-        LockEvent::ClearRetention { bypass_governance } => match current.active(now) {
+        LockEvent::ClearRetention { bypass_governance } => match current.active_with_clock(now, clock_frozen) {
             None => Ok(Lock { retention: None, ..current }),
             Some((RetentionMode::Governance, _)) if bypass_governance => Ok(Lock { retention: None, ..current }),
             Some(_) => Err(ACCESS_DENIED),
         },
+    }
+}
+
+/// Object lock transitions for one version at time `now`.
+pub fn lock_step(current: Lock, event: LockEvent, now: u64) -> Result<Lock, Refusal> {
+    lock_step_with_clock(current, event, now, false)
+}
+
+/// Forward wall-clock jump threshold: 900 seconds (15 minutes, #800).
+pub const CLOCK_JUMP_THRESHOLD_NS: u64 = 900 * 1_000_000_000;
+
+/// State of the forward wall-clock jump guard (`clock.rs`, #800).
+///
+/// While `Frozen`, lifecycle expiration and Object Lock COMPLIANCE retention release are suspended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockGuardState {
+    Normal,
+    Frozen,
+}
+
+/// Events for [`clock_guard_step`] (#800).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockGuardEvent {
+    /// Observed wall-clock delta vs monotonic elapsed delta since the anchor.
+    Sample { wall_delta_ns: u64, mono_delta_ns: u64 },
+    /// Explicit operator reset / clean re-anchor.
+    Reset,
+}
+
+/// Pure transition function for the forward wall-clock jump guard (#800).
+///
+/// - `Normal` + `Sample`: enters `Frozen` iff `wall_delta_ns.saturating_sub(mono_delta_ns) > CLOCK_JUMP_THRESHOLD_NS`.
+/// - `Frozen` + `Sample`: returns to `Normal` iff `wall_delta_ns.saturating_sub(mono_delta_ns) <= CLOCK_JUMP_THRESHOLD_NS`.
+/// - Any state + `Reset`: returns to `Normal`.
+pub fn clock_guard_step(state: ClockGuardState, event: ClockGuardEvent) -> ClockGuardState {
+    match (state, event) {
+        (ClockGuardState::Normal, ClockGuardEvent::Sample { wall_delta_ns, mono_delta_ns }) => {
+            if wall_delta_ns.saturating_sub(mono_delta_ns) > CLOCK_JUMP_THRESHOLD_NS {
+                ClockGuardState::Frozen
+            } else {
+                ClockGuardState::Normal
+            }
+        }
+        (ClockGuardState::Frozen, ClockGuardEvent::Sample { wall_delta_ns, mono_delta_ns }) => {
+            if wall_delta_ns.saturating_sub(mono_delta_ns) <= CLOCK_JUMP_THRESHOLD_NS {
+                ClockGuardState::Normal
+            } else {
+                ClockGuardState::Frozen
+            }
+        }
+        (_, ClockGuardEvent::Reset) => ClockGuardState::Normal,
     }
 }
 
@@ -735,6 +814,92 @@ mod tests {
         let held = lock_step(gov, LockEvent::PutLegalHold { on: true }, 3).unwrap();
         assert_eq!(held, Lock { retention: gov.retention, legal_hold: true });
         assert_eq!(lock_step(held, LockEvent::PutLegalHold { on: false }, 3).unwrap(), gov);
+    }
+
+    #[test]
+    fn clock_guard_every_pair_is_decided() {
+        use ClockGuardEvent::{Reset, Sample};
+        use ClockGuardState::{Frozen, Normal};
+        let sec = 1_000_000_000u64;
+        let table = [
+            // Normal + Sample: skew <= 900s stays Normal; skew > 900s enters Frozen.
+            (Normal, Sample { wall_delta_ns: 0, mono_delta_ns: 0 }, Normal),
+            (Normal, Sample { wall_delta_ns: 100 * sec, mono_delta_ns: 100 * sec }, Normal),
+            (Normal, Sample { wall_delta_ns: 900 * sec, mono_delta_ns: 0 }, Normal),
+            (Normal, Sample { wall_delta_ns: 950 * sec, mono_delta_ns: 50 * sec }, Normal),
+            (Normal, Sample { wall_delta_ns: 900 * sec + 1, mono_delta_ns: 0 }, Frozen),
+            (Normal, Sample { wall_delta_ns: 1200 * sec, mono_delta_ns: 60 * sec }, Frozen),
+            // Backward wall clock (wall_delta < mono_delta) never triggers forward jump.
+            (Normal, Sample { wall_delta_ns: 10 * sec, mono_delta_ns: 1000 * sec }, Normal),
+            // Normal + Reset -> Normal.
+            (Normal, Reset, Normal),
+            // Frozen + Sample: stays Frozen while skew > 900s; recovers to Normal once <= 900s.
+            (Frozen, Sample { wall_delta_ns: 900 * sec + 1, mono_delta_ns: 0 }, Frozen),
+            (Frozen, Sample { wall_delta_ns: 2000 * sec, mono_delta_ns: 1000 * sec }, Frozen),
+            (Frozen, Sample { wall_delta_ns: 900 * sec, mono_delta_ns: 0 }, Normal),
+            (Frozen, Sample { wall_delta_ns: 1000 * sec, mono_delta_ns: 100 * sec }, Normal),
+            (Frozen, Sample { wall_delta_ns: 0, mono_delta_ns: 100 * sec }, Normal),
+            // Frozen + Reset -> Normal.
+            (Frozen, Reset, Normal),
+        ];
+        for (state, event, want) in table {
+            assert_eq!(clock_guard_step(state, event), want, "{:?} + {:?}", state, event);
+        }
+        // Every (state, event kind) pair appears at least once.
+        let kind = |e: &ClockGuardEvent| match e { Sample { .. } => 0, Reset => 1 };
+        for s in [Normal, Frozen] {
+            for k in 0..2 {
+                assert!(
+                    table.iter().any(|(st, ev, _)| *st == s && kind(ev) == k),
+                    "missing ({:?}, event kind {})",
+                    s,
+                    k
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compliance_is_frozen_when_clock_jump_guard_is_active() {
+        let comp = Lock { retention: Some((Compliance, 10)), legal_hold: false };
+        let gov = Lock { retention: Some((Governance, 10)), legal_hold: false };
+
+        // Past retain_until (now = 20 > 10): normally expired, so delete and clear succeed.
+        assert_eq!(comp.may_delete_with_clock(20, true, false), Ok(()));
+        assert_eq!(
+            lock_step_with_clock(comp, LockEvent::ClearRetention { bypass_governance: true }, 20, false),
+            Ok(Lock { retention: None, legal_hold: false })
+        );
+
+        // Under clock_frozen = true: COMPLIANCE stays active and cannot be deleted, cleared, or downgraded.
+        assert_eq!(comp.active_with_clock(20, true), Some((Compliance, 10)));
+        assert_eq!(comp.may_delete_with_clock(20, false, true), Err(ACCESS_DENIED));
+        assert_eq!(comp.may_delete_with_clock(20, true, true), Err(ACCESS_DENIED));
+        assert_eq!(
+            lock_step_with_clock(comp, LockEvent::ClearRetention { bypass_governance: true }, 20, true),
+            Err(ACCESS_DENIED)
+        );
+        assert_eq!(
+            lock_step_with_clock(
+                comp,
+                LockEvent::PutRetention { mode: Governance, until: 30, bypass_governance: true },
+                20,
+                true
+            ),
+            Err(ACCESS_DENIED)
+        );
+        // Extending COMPLIANCE further into the future is still allowed.
+        assert_eq!(
+            lock_step_with_clock(
+                comp,
+                LockEvent::PutRetention { mode: Compliance, until: 30, bypass_governance: false },
+                20,
+                true
+            ),
+            Ok(Lock { retention: Some((Compliance, 30)), legal_hold: false })
+        );
+        // GOVERNANCE past retain_until is not frozen by COMPLIANCE freeze.
+        assert_eq!(gov.may_delete_with_clock(20, false, true), Ok(()));
     }
 
     #[test]

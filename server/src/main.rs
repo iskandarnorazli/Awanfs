@@ -490,6 +490,7 @@ async fn serve_inner(
     }
     state.start_multipart_cleanup(std::time::Duration::from_secs(600), 7 * lifecycle_day_seconds * 1000);
     state.start_lifecycle_sweep(lifecycle_period);
+    state.start_clock_checkpoint(std::time::Duration::from_secs(60));
     state.start_scrub(std::time::Duration::from_secs(600), o.scrub_mib_per_sec);
     s3_server::profile::set_active(profile);
     if allow_ssec_over_http {
@@ -579,6 +580,9 @@ async fn serve_inner(
         if let Some(ref log) = on_log {
             log("some background tasks did not finish within 10 s");
         }
+    }
+    if let Err(e) = state_for_stop.persist_clock_checkpoint() {
+        eprintln!("final clock checkpoint write failed: {}", e);
     }
     if let Err(e) = state_for_stop.sync_all_volumes() {
         return Err(ServeError::exit(1, format!("final sync failed: {:?}", e)));
