@@ -1145,7 +1145,6 @@ impl S3ServiceState {
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&metrics)));
         let _ = std::fs::create_dir_all(dir);
-        let clock_guard = Arc::new(crate::clock::ClockGuard::open(&*clock, Some(dir))?);
         let work = Arc::new(WorkCounters::default());
         // Every volume in id order; writes go to the last one (#37).
         let mut volumes: BTreeMap<u32, Arc<VolumeManager>> = BTreeMap::new();
@@ -1577,6 +1576,7 @@ impl S3ServiceState {
 
         let initial_bytes = volumes.values().map(|vm| vm.offset()).sum();
         let active_id = vol_mgr.as_ref().map(|vm| vm.id()).unwrap_or(1);
+        let clock_guard = Arc::new(crate::clock::ClockGuard::open(&*clock, Some(dir))?);
 
         Ok(Self {
             data_dir: Some(dir.to_path_buf()),
