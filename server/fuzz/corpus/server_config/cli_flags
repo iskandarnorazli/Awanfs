@@ -1,0 +1,12 @@
+--port
+9000
+--listen
+127.0.0.1
+--durability
+group
+--body-idle-timeout
+20s
+--profile
+production
+--max-connections
+1024
