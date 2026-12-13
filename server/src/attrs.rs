@@ -884,3 +884,69 @@ mod tests {
         assert!(matches!(bad.legal_hold(), Err(AttrsError::Corrupt(_))));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_attrs_tlv_roundtrip_two_tags() {
+        let t1: u16 = kani::any();
+        let t2: u16 = kani::any();
+        kani::assume(t1 != t2);
+
+        let v1_buf: [u8; 4] = kani::any();
+        let len1: usize = kani::any();
+        kani::assume(len1 <= 4);
+
+        let v2_buf: [u8; 4] = kani::any();
+        let len2: usize = kani::any();
+        kani::assume(len2 <= 4);
+
+        let mut attrs = Attrs::new();
+        attrs.set(t1, &v1_buf[..len1]);
+        attrs.set(t2, &v2_buf[..len2]);
+
+        let encoded = attrs.encode().expect("small two-tag attrs block must encode");
+        let decoded = Attrs::decode(&encoded).expect("encoded block must decode");
+        assert_eq!(decoded, attrs);
+        assert_eq!(decoded.get(t1), Some(&v1_buf[..len1]));
+        assert_eq!(decoded.get(t2), Some(&v2_buf[..len2]));
+        assert_eq!(Attrs::raw_tag_value(&encoded, t1), Some(&v1_buf[..len1]));
+        assert_eq!(Attrs::raw_tag_value(&encoded, t2), Some(&v2_buf[..len2]));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_attrs_decode_malformed_never_panics() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let probe_tag: u16 = kani::any();
+
+        let slice = &buf[..len];
+        let _ = Attrs::raw_tag_value(slice, probe_tag);
+        let _ = decode_attr_update(slice);
+        if let Ok(decoded) = Attrs::decode(slice) {
+            let mut prev: Option<u16> = None;
+            for tag in decoded.tags() {
+                if let Some(p) = prev {
+                    assert!(p < tag);
+                }
+                prev = Some(tag);
+            }
+            assert!(decoded.encode().is_ok());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_decode_tags_malformed_never_panics() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+
+        let _ = decode_tags(&buf[..len]);
+    }
+}

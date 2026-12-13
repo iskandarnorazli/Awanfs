@@ -27,6 +27,8 @@ for cfg in *.cfg; do
   if [[ "$name" == manifest_* ]]; then module=Manifest; base="${name#manifest_}"; fi
   # levels_* checks Levels.tla (#26 stage 5).
   if [[ "$name" == levels_* ]]; then module=Levels; base="${name#levels_}"; fi
+  # levels_trace_* checks LevelsTrace.tla (#807).
+  if [[ "$name" == levels_trace_* ]]; then module=LevelsTrace; base="${name#levels_trace_}"; fi
   # group_commit_* checks GroupCommit.tla (#538).
   if [[ "$name" == group_commit_* ]]; then module=GroupCommit; base="${name#group_commit_}"; fi
   out="$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -config "$cfg" -workers 1 -metadir "$meta/$name" "$module.tla" 2>&1 || true)"
