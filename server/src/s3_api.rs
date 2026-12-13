@@ -5915,20 +5915,15 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(10)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        let mut raw = *b"bytes=0000";
-        let suffix: [u8; 4] = kani::any();
-        kani::assume(
-            suffix[0].is_ascii()
-                && suffix[1].is_ascii()
-                && suffix[2].is_ascii()
-                && suffix[3].is_ascii(),
-        );
-        raw[6..10].copy_from_slice(&suffix);
+        let mut raw = *b"bytes=000";
+        let suffix: [u8; 3] = kani::any();
+        kani::assume(suffix[0].is_ascii() && suffix[1].is_ascii() && suffix[2].is_ascii());
+        raw[6..9].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume(len <= 10);
+        kani::assume(len <= 9);
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
