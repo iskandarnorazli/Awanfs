@@ -594,6 +594,90 @@ pub const STALE_EPOCH: Refusal =
     refuse_because("Conflict", 409, "request epoch does not match current partition epoch");
 pub const LEASE_EXPIRED: Refusal =
     refuse_because("Conflict", 409, "partition lease has already expired");
+pub const REPLICATION_SEQ_GAP: Refusal =
+    refuse_because("Conflict", 409, "replication sequence number has a gap");
+
+/// Follower replication fencing and applied-sequence state (`CLUSTERING.md` 4.4, `ClusterReplication.tla`, #799 Step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ReplicaLogState {
+    pub max_seen_epoch: u64,
+    pub applied_seq: u64,
+}
+
+/// Events for [`replica_log_step`] (#799 Step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaLogEvent {
+    /// Apply a replicated mutation frame tagged with `(epoch, seq)`.
+    ApplyFrame { epoch: u64, seq: u64 },
+    /// Fence the replica at `epoch` (advancing `max_seen_epoch` without applying a mutation).
+    AdvanceEpoch { epoch: u64 },
+}
+
+/// Decision returned by [`replica_log_step`] (#799 Step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaLogDecision {
+    /// New mutation frame accepted: caller must apply and persist `next`.
+    Applied(ReplicaLogState),
+    /// Duplicate `(epoch, seq)` already applied: caller acks idempotently without re-applying.
+    IdempotentDuplicate(ReplicaLogState),
+    /// Epoch fence advanced (or already at `epoch`): caller must persist `next`.
+    EpochAdvanced(ReplicaLogState),
+}
+
+/// Pure follower epoch-fencing and sequence progression transition (`ClusterReplication.tla` `FenceOldEpoch`, #799 Step 3).
+///
+/// Rules:
+/// - `epoch == 0` or `epoch < state.max_seen_epoch` is ALWAYS refused with `STALE_EPOCH`.
+/// - `AdvanceEpoch`: when `epoch >= state.max_seen_epoch`, sets `max_seen_epoch = epoch` (preserving `applied_seq`).
+/// - `ApplyFrame`:
+///   - `seq == 0` is refused with `INVALID_ARGUMENT`.
+///   - When `epoch == state.max_seen_epoch`:
+///     - `seq <= state.applied_seq` -> `IdempotentDuplicate(state)`
+///     - `seq == state.applied_seq + 1` -> `Applied { max_seen_epoch: epoch, applied_seq: seq }`
+///     - `seq > state.applied_seq + 1` -> `Err(REPLICATION_SEQ_GAP)`
+///   - When `epoch > state.max_seen_epoch`:
+///     - Advances `max_seen_epoch = epoch` and sets `applied_seq = seq` (`Applied`).
+pub fn replica_log_step(
+    state: ReplicaLogState,
+    event: ReplicaLogEvent,
+) -> Result<ReplicaLogDecision, Refusal> {
+    match event {
+        ReplicaLogEvent::AdvanceEpoch { epoch } => {
+            if epoch == 0 || epoch < state.max_seen_epoch {
+                return Err(STALE_EPOCH);
+            }
+            Ok(ReplicaLogDecision::EpochAdvanced(ReplicaLogState {
+                max_seen_epoch: epoch,
+                applied_seq: state.applied_seq,
+            }))
+        }
+        ReplicaLogEvent::ApplyFrame { epoch, seq } => {
+            if epoch == 0 || epoch < state.max_seen_epoch {
+                return Err(STALE_EPOCH);
+            }
+            if seq == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if epoch == state.max_seen_epoch {
+                if seq <= state.applied_seq {
+                    return Ok(ReplicaLogDecision::IdempotentDuplicate(state));
+                }
+                if seq != state.applied_seq.saturating_add(1) {
+                    return Err(REPLICATION_SEQ_GAP);
+                }
+                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                    max_seen_epoch: epoch,
+                    applied_seq: seq,
+                }))
+            } else {
+                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                    max_seen_epoch: epoch,
+                    applied_seq: seq,
+                }))
+            }
+        }
+    }
+}
 
 /// Partition leader lease and fencing epoch state (`CLUSTERING.md` 4.4, `ClusterReplication.tla`, #799 Step 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -706,6 +790,118 @@ pub fn partition_lease_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_log_every_pair_is_decided() {
+        let states = [
+            ReplicaLogState { max_seen_epoch: 0, applied_seq: 0 },
+            ReplicaLogState { max_seen_epoch: 2, applied_seq: 0 },
+            ReplicaLogState { max_seen_epoch: 2, applied_seq: 5 },
+        ];
+        let events = [
+            ReplicaLogEvent::AdvanceEpoch { epoch: 0 },
+            ReplicaLogEvent::AdvanceEpoch { epoch: 1 },
+            ReplicaLogEvent::AdvanceEpoch { epoch: 2 },
+            ReplicaLogEvent::AdvanceEpoch { epoch: 3 },
+            ReplicaLogEvent::ApplyFrame { epoch: 0, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 1, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 0 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 5 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 6 },
+            ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 7 },
+            ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 0 },
+            ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 1 },
+            ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 6 },
+        ];
+
+        for state in states {
+            for event in events {
+                let res = replica_log_step(state, event);
+                match event {
+                    ReplicaLogEvent::AdvanceEpoch { epoch } => {
+                        if epoch == 0 || epoch < state.max_seen_epoch {
+                            assert_eq!(res, Err(STALE_EPOCH));
+                        } else {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::EpochAdvanced(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: state.applied_seq,
+                                }))
+                            );
+                        }
+                    }
+                    ReplicaLogEvent::ApplyFrame { epoch, seq } => {
+                        if epoch == 0 || epoch < state.max_seen_epoch {
+                            assert_eq!(res, Err(STALE_EPOCH));
+                        } else if seq == 0 {
+                            assert_eq!(res, Err(INVALID_ARGUMENT));
+                        } else if epoch == state.max_seen_epoch {
+                            if seq <= state.applied_seq {
+                                assert_eq!(res, Ok(ReplicaLogDecision::IdempotentDuplicate(state)));
+                            } else if seq == state.applied_seq + 1 {
+                                assert_eq!(
+                                    res,
+                                    Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                                        max_seen_epoch: epoch,
+                                        applied_seq: seq,
+                                    }))
+                                );
+                            } else {
+                                assert_eq!(res, Err(REPLICATION_SEQ_GAP));
+                            }
+                        } else {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: seq,
+                                }))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replica_log_stale_epoch_is_always_fenced() {
+        let s0 = ReplicaLogState::default();
+        let ReplicaLogDecision::Applied(s1) =
+            replica_log_step(s0, ReplicaLogEvent::ApplyFrame { epoch: 1, seq: 1 })
+                .expect("epoch 1 seq 1")
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(s1, ReplicaLogState { max_seen_epoch: 1, applied_seq: 1 });
+
+        let ReplicaLogDecision::EpochAdvanced(s2) =
+            replica_log_step(s1, ReplicaLogEvent::AdvanceEpoch { epoch: 2 })
+                .expect("advance to epoch 2")
+        else {
+            panic!("expected EpochAdvanced");
+        };
+        assert_eq!(s2, ReplicaLogState { max_seen_epoch: 2, applied_seq: 1 });
+
+        // Stale epoch 1 frame MUST be refused.
+        assert_eq!(
+            replica_log_step(s2, ReplicaLogEvent::ApplyFrame { epoch: 1, seq: 2 }),
+            Err(STALE_EPOCH)
+        );
+        // Duplicate at epoch 2 after applying seq 2 is idempotent.
+        let ReplicaLogDecision::Applied(s3) =
+            replica_log_step(s2, ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 2 })
+                .expect("epoch 2 seq 2")
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            replica_log_step(s3, ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 2 }),
+            Ok(ReplicaLogDecision::IdempotentDuplicate(s3))
+        );
+    }
 
     #[test]
     fn partition_lease_every_pair_is_decided() {

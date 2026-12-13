@@ -423,7 +423,7 @@ impl<Fs: VolFs> NeedleWriter<Fs> {
 }
 
 /// When an acknowledged write reaches stable storage (#29, owner decision 2026-11-12).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Durability {
     /// The default. Writers wait for a shared sync: one sync of the volume and one of the
     /// journal cover every write that finished while the previous sync ran.
