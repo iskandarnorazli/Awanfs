@@ -47,4 +47,4 @@ jobs:
 
       - name: Run Kani proof harnesses on pure security and binary kernels
         run: |
-          cargo kani --manifest-path server/Cargo.toml --lib --default-unwind 20
+          cargo kani --manifest-path server/Cargo.toml --lib --default-unwind 20 -j 4
