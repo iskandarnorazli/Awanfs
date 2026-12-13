@@ -466,6 +466,9 @@ fn canonical_operation_cases() -> &'static [(
         (Operation::GetBucketEncryption, Method::GET, Some("bkt"), None, "encryption", None),
         (Operation::PutBucketEncryption, Method::PUT, Some("bkt"), None, "encryption", None),
         (Operation::DeleteBucketEncryption, Method::DELETE, Some("bkt"), None, "encryption", None),
+        (Operation::GetBucketDurability, Method::GET, Some("bkt"), None, "durability", None),
+        (Operation::PutBucketDurability, Method::PUT, Some("bkt"), None, "durability", None),
+        (Operation::DeleteBucketDurability, Method::DELETE, Some("bkt"), None, "durability", None),
     ]
 }
 
