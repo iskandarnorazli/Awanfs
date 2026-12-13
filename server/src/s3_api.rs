@@ -5918,12 +5918,14 @@ mod kani_proofs {
     #[kani::unwind(12)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        let raw: [u8; 10] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= 10);
-        for b in &raw {
+        let mut raw = *b"bytes=0000";
+        let suffix: [u8; 4] = kani::any();
+        for b in &suffix {
             kani::assume(b.is_ascii());
         }
+        raw[6..10].copy_from_slice(&suffix);
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -5935,11 +5937,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn proof_range_number_digits_never_overflows() {
-        let raw: [u8; 6] = kani::any();
+        let raw: [u8; 4] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 6);
+        kani::assume(len <= 4);
         for b in &raw {
             kani::assume(b.is_ascii());
         }

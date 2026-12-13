@@ -10,6 +10,24 @@
 /// The largest block a needle can carry: its length is a u16 in the header.
 pub const MAX_BLOCK: usize = u16::MAX as usize;
 
+#[cfg(not(kani))]
+#[inline]
+fn attrs_crc32c(data: &[u8]) -> u32 {
+    crc32c::crc32c(data)
+}
+
+#[cfg(kani)]
+#[inline]
+fn attrs_crc32c(data: &[u8]) -> u32 {
+    // Pure-Rust deterministic checksum under Kani so CBMC does not reach
+    // `crc32c`'s x86 `cpuid` inline assembly or SSE4.2 intrinsics.
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in data {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 /// `Content-Type` as sent with the object (#150). Write-time.
 pub const TAG_CONTENT_TYPE: u16 = 0x0001;
 /// `Content-Encoding` with `aws-chunked` stripped (#152). Write-time.
@@ -259,7 +277,7 @@ impl Attrs {
             return None;
         }
         let stored = u32::from_le_bytes(block[0..4].try_into().ok()?);
-        if crc32c::crc32c(&block[4..]) != stored {
+        if attrs_crc32c(&block[4..]) != stored {
             return None;
         }
         let mut rest = &block[4..];
@@ -449,7 +467,7 @@ impl Attrs {
             out.extend_from_slice(&(value.len() as u16).to_le_bytes());
             out.extend_from_slice(value);
         }
-        let crc = crc32c::crc32c(&out[4..]);
+        let crc = attrs_crc32c(&out[4..]);
         out[0..4].copy_from_slice(&crc.to_le_bytes());
         Ok(out)
     }
@@ -465,7 +483,7 @@ impl Attrs {
             return Err(AttrsError::Corrupt("block length"));
         }
         let stored = u32::from_le_bytes(block[0..4].try_into().unwrap());
-        if crc32c::crc32c(&block[4..]) != stored {
+        if attrs_crc32c(&block[4..]) != stored {
             return Err(AttrsError::Corrupt("block CRC"));
         }
         let mut entries: Vec<(u16, Vec<u8>)> = Vec::new();
@@ -890,7 +908,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(14)]
     fn proof_attrs_tlv_roundtrip_two_tags() {
         let t1: u16 = kani::any();
         let t2: u16 = kani::any();
@@ -918,7 +936,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     fn proof_attrs_decode_malformed_never_panics() {
         let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
@@ -939,7 +957,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(10)]
     fn proof_decode_tags_malformed_never_panics() {
         let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
