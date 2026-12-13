@@ -1900,10 +1900,12 @@ server_tests = [
 [[feature]]
 id = "compression"
 name = "Opt-in per-bucket zstd compression in 64 KiB blocks"
-status = "partial"
+status = "done"
+gaps = { ceph = "not needed: per-bucket zstd storage compression is an AwanFS operator setting with no Ceph s3-tests or Mint suite tests" }
 issue = "#51"
-tracking_issue = "#804"
 operations = ["PutObject (zstd)", "GetObject (zstd range decode)"]
+drive = ["compression"]
+fuzz = ["compress"]
 server_tests = [
   "server/tests/compression_test.rs::compressible_objects_shrink_on_disk_and_read_back_whole_and_by_range",
   "server/tests/compression_test.rs::a_compressed_object_never_lands_in_a_format_1_volume",
