@@ -80,6 +80,15 @@ mod kill {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
+    /// Fresh connection per request (#706): avoids racing a pooled HTTP/1.1 keep-alive
+    /// socket against a server-side idle close when sending sequential PUTs with bodies.
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("build reqwest client")
+    }
+
     async fn start(dir: &Path, mode: &str) -> (Child, String) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
@@ -89,9 +98,12 @@ mod kill {
             .spawn()
             .expect("spawn awanfs");
         let url = format!("http://127.0.0.1:{}", port);
-        let c = reqwest::Client::new();
+        let c = http_client();
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("awanfs --durability {} exited before ready: {}", mode, status);
+            }
             if c.get(format!("{}/", url)).send().await.is_ok() {
                 return (child, url);
             }
@@ -104,7 +116,7 @@ mod kill {
 
     async fn acknowledged_objects_survive_a_kill(mode: &str) {
         let dir = super::temp_dir(&format!("kill_{}", mode));
-        let c = reqwest::Client::new();
+        let c = http_client();
         let (mut child, url) = start(&dir, mode).await;
         assert_eq!(c.put(format!("{}/bkt", url)).send().await.unwrap().status(), StatusCode::OK);
         let mut objects = Vec::new();
@@ -143,6 +155,98 @@ mod kill {
     #[tokio::test]
     async fn strict() {
         acknowledged_objects_survive_a_kill("strict").await;
+    }
+
+    /// #706: `http_client()` uses a fresh TCP connection per request (`.pool_max_idle_per_host(0)`)
+    /// so sequential PUTs with request bodies cannot race against a server closing an idle
+    /// keep-alive socket and surface `hyper::Error(IncompleteMessage)`.
+    #[tokio::test]
+    async fn fresh_connection_client_avoids_idle_keep_alive_close_race() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_one_request(sock: &mut tokio::net::TcpStream) -> bool {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                match sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    }
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body_read = buf.len() - header_end;
+            while body_read < content_len {
+                match sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => body_read += n,
+                }
+            }
+            true
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            for conn_idx in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                if !read_one_request(&mut sock).await {
+                    break;
+                }
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+                if conn_idx == 0 {
+                    // Simulate the server closing an idle keep-alive socket right as a
+                    // pooling client starts sending a second PUT on it: read the second
+                    // request if one arrives on this socket and close cleanly with EOF
+                    // (no response), matching hyper::Error(IncompleteMessage).
+                    if read_one_request(&mut sock).await {
+                        let _ = sock.shutdown().await;
+                    }
+                    drop(sock);
+                }
+            }
+        });
+
+        let c = http_client();
+        let url = format!("http://{}/bkt/o", addr);
+        let body = vec![b'a'; 8192];
+
+        let r1 = c.put(format!("{}1", url)).body(body.clone()).send().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        drop(r1);
+
+        let r2 = c.put(format!("{}2", url)).body(body).send().await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        drop(r2);
+
+        server.await.unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "each PUT must open a fresh connection rather than reusing an idle keep-alive socket"
+        );
     }
 }
 
