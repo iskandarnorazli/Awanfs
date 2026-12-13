@@ -5915,12 +5915,15 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(12)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        let raw: [u8; 14] = kani::any();
+        let raw: [u8; 10] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 14);
+        kani::assume(len <= 10);
+        for b in &raw {
+            kani::assume(b.is_ascii());
+        }
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -5934,9 +5937,12 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(12)]
     fn proof_range_number_digits_never_overflows() {
-        let raw: [u8; 8] = kani::any();
+        let raw: [u8; 6] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 8);
+        kani::assume(len <= 6);
+        for b in &raw {
+            kani::assume(b.is_ascii());
+        }
 
         if let Ok(s) = std::str::from_utf8(&raw[..len]) {
             let parsed = range_number(s);

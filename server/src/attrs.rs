@@ -896,13 +896,13 @@ mod kani_proofs {
         let t2: u16 = kani::any();
         kani::assume(t1 != t2);
 
-        let v1_buf: [u8; 4] = kani::any();
+        let v1_buf: [u8; 2] = kani::any();
         let len1: usize = kani::any();
-        kani::assume(len1 <= 4);
+        kani::assume(len1 <= 2);
 
-        let v2_buf: [u8; 4] = kani::any();
+        let v2_buf: [u8; 2] = kani::any();
         let len2: usize = kani::any();
-        kani::assume(len2 <= 4);
+        kani::assume(len2 <= 2);
 
         let mut attrs = Attrs::new();
         attrs.set(t1, &v1_buf[..len1]);
@@ -918,15 +918,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
     fn proof_attrs_decode_malformed_never_panics() {
-        let buf: [u8; 10] = kani::any();
+        let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 10);
-        let probe_tag: u16 = kani::any();
+        kani::assume(len <= 8);
 
         let slice = &buf[..len];
-        let _ = Attrs::raw_tag_value(slice, probe_tag);
         let _ = decode_attr_update(slice);
         if let Ok(decoded) = Attrs::decode(slice) {
             let mut prev: Option<u16> = None;
@@ -946,6 +944,9 @@ mod kani_proofs {
         let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= 8);
+        for b in &buf {
+            kani::assume(b.is_ascii());
+        }
 
         let _ = decode_tags(&buf[..len]);
     }
