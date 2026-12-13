@@ -2,9 +2,10 @@
 //! S3 Storage Server binary entry point
 
 mod admin_cli;
-mod update;
 #[cfg(windows)]
 mod winservice;
+
+use s3_server::update;
 
 use s3_server::S3ServiceState;
 use std::future::Future;
@@ -490,6 +491,7 @@ async fn serve_inner(
     }
     state.start_multipart_cleanup(std::time::Duration::from_secs(600), 7 * lifecycle_day_seconds * 1000);
     state.start_lifecycle_sweep(lifecycle_period);
+    state.start_bucket_log_delivery(std::time::Duration::from_secs(60));
     state.start_clock_checkpoint(std::time::Duration::from_secs(60));
     state.start_scrub(std::time::Duration::from_secs(600), o.scrub_mib_per_sec);
     s3_server::profile::set_active(profile);
@@ -581,6 +583,7 @@ async fn serve_inner(
             log("some background tasks did not finish within 10 s");
         }
     }
+    let _ = state_for_stop.flush_bucket_logs().await;
     if let Err(e) = state_for_stop.persist_clock_checkpoint() {
         eprintln!("final clock checkpoint write failed: {}", e);
     }

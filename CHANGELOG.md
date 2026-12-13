@@ -14,6 +14,7 @@ A release's date is the day its tag is pushed.
 
 ### Added
 - S3 static website hosting bucket configuration (`PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite` on `?website`), validating `<WebsiteConfiguration>` XML (`IndexDocument/Suffix`, optional `ErrorDocument/Key`, `RedirectAllRequestsTo`, and up to 50 `RoutingRules`), returning `404 NoSuchWebsiteConfiguration` when unset and `204 No Content` on delete, and persisting per-bucket configuration in `buckets.manifest` (`ConfigKind::Website`) across restart and compaction (#801).
+- Buffered S3 server access log object delivery into configured `TargetBucket`/`TargetPrefix` destinations (`<TargetPrefix><YYYY-MM-DD-HH-MM-SS>-<UNIQUE>`), with periodic background flushing, clean-shutdown flushing, non-recursive internal writes for self-logging buckets, and zero impact on `--access-log` or structured stderr JSON request logs when unconfigured (#802).
 - Per-bucket durability (`group`, `fast`, or `strict`, defaulting to global `--durability` / `AWANFS_DURABILITY`), persisted in `buckets.manifest` (`ConfigKind::Durability`), configurable via `CreateBucket` (`x-awanfs-durability`) and `GET`/`PUT`/`DELETE /{bucket}?durability`, surfaced via `HeadBucket` (`x-awanfs-durability`) and `/_awanfs/metrics` (`awanfs_bucket_durability_info`, `awanfs_durability_writes_total`), and verified with a mixed-mode TLA+ safety property in `verification/tla/GroupCommit.tla` (#359).
 
 ### Security
@@ -21,6 +22,7 @@ A release's date is the day its tag is pushed.
 
 ### Changed
 - Replace the generic `"An error occurred."` fallback in `S3ErrorCode::description` with explicit AWS S3 error descriptions for all 9 remaining variants (`AccessDenied`, `BucketAlreadyExists`, `BucketAlreadyOwnedByYou`, `InternalError`, `InvalidArgument`, `InvalidBucketName`, `InvalidDigest`, `MalformedXML`, `MethodNotAllowed`) and regenerate `docs/reference/error-codes.md` (#785).
+- Wire parent-directory `sync_dir` on volume creation and manifest flushes, and expand the `SimFs` DST fault model with un-fsynced directory-entry / torn-rename recovery and combined S3 stateful DST (#771).
 
 ### Fixed
 - Preserve the `-<part_count>` multipart ETag suffix in `ListObjects` (v1) and `ListObjectsV2` (v2) responses so listed ETags match `CompleteMultipartUpload` and `HeadObject` (#821).

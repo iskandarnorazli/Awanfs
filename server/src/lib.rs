@@ -48,6 +48,7 @@ pub mod sandbox;
 pub mod tls;
 pub mod throttle;
 pub mod trace;
+pub mod update;
 pub mod s3_api;
 pub mod scheduler;
 pub mod scrub;

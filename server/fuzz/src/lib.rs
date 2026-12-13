@@ -1834,6 +1834,162 @@ pub fn check_iam_config(data: &[u8]) {
     }
 }
 
+/// Oracle for `update_release` (#772):
+/// - Release metadata, SemVer tags, `.sha256` files, HTTPS URLs/redirects, Ed25519 pubkey/sig
+///   text, and CLI update args never panic on arbitrary bytes.
+/// - Parsed SemVer tags round-trip canonically and form a total antisymmetric order.
+/// - Parsed SHA-256 digests are 64 lowercase hex characters that round-trip via `decode_hex`/`to_lower_hex`.
+/// - Accepted redirect targets always stay on `https://`.
+pub fn check_update_release(data: &[u8]) {
+    use s3_server::update;
+
+    if let Ok(hex) = update::parse_sha256_file(data) {
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let raw = update::decode_hex(&hex).expect("valid sha256 hex must decode");
+        assert_eq!(raw.len(), 32);
+        assert_eq!(update::to_lower_hex(&raw), hex);
+    }
+
+    if let Ok(sig) = update::parse_ed25519_sig(data) {
+        assert_eq!(update::parse_ed25519_sig(&sig), Ok(sig));
+        let hex_sig = update::to_lower_hex(&sig);
+        assert_eq!(update::parse_ed25519_sig(hex_sig.as_bytes()), Ok(sig));
+    }
+
+    let text = String::from_utf8_lossy(data);
+    if let Ok(ver) = update::SemVer::parse(&text) {
+        let tag = ver.tag();
+        assert_eq!(update::SemVer::parse(&tag), Ok(ver.clone()));
+        assert_eq!(update::normalize_version_tag(&text), Ok(tag));
+        assert_eq!(ver.cmp(&ver), std::cmp::Ordering::Equal);
+    } else {
+        assert!(update::normalize_version_tag(&text).is_err());
+    }
+
+    if let Ok(asset) = update::release_asset_name(&text) {
+        assert!(asset.starts_with("awanfs-"));
+    }
+
+    let c1 = update::cgroup_mentions_container(&text);
+    let c2 = update::cgroup_mentions_container(&text);
+    assert_eq!(c1, c2);
+
+    if let Ok(parsed) = update::parse_https_url(&text) {
+        assert!(text.starts_with("https://"));
+        assert!(!parsed.authority.is_empty());
+        assert!(!parsed.path_and_query.is_empty());
+    }
+
+    if let Some(tag) = update::extract_tag_from_location(&text) {
+        let ver = update::SemVer::parse(&tag).expect("extracted tag must parse as SemVer");
+        assert_eq!(ver.tag(), tag);
+    }
+
+    if let Ok(pk) = update::parse_ed25519_pubkey_text(&text) {
+        let hex_pk = update::to_lower_hex(&pk);
+        assert_eq!(update::parse_ed25519_pubkey_text(&hex_pk), Ok(pk));
+    }
+
+    if let Some((a, b)) = text.split_once('\n') {
+        if let Ok(resolved) = update::resolve_redirect_url(a, b) {
+            assert!(
+                resolved.starts_with("https://"),
+                "redirect target must remain https://, got {:?}",
+                resolved
+            );
+        }
+        if let (Ok(va), Ok(vb)) = (update::SemVer::parse(a), update::SemVer::parse(b)) {
+            assert_eq!(va.cmp(&vb), vb.cmp(&va).reverse());
+        }
+    }
+
+    let args: Vec<String> = text.lines().take(32).map(|l| l.to_string()).collect();
+    if let Ok(parsed_args) = update::parse_args(&args) {
+        if let Some(v) = &parsed_args.version {
+            assert!(update::SemVer::parse(v).is_ok());
+        }
+    }
+}
+
+/// Oracle for `server_config` (#772):
+/// - `buckets.manifest` parsing, SSE-KMS TOML parsing, timeout/profile/durability/ownership
+///   parsers, and CLI startup flag parsing never panic on arbitrary bytes and are deterministic.
+pub fn check_server_config(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+
+    let m1 = s3_server::bucket_config::parse_manifest(&text);
+    let m2 = s3_server::bucket_config::parse_manifest(&text);
+    assert_eq!(m1.is_ok(), m2.is_ok());
+    if let (Ok(r1), Ok(r2)) = (m1, m2) {
+        assert_eq!(r1.len(), r2.len());
+    }
+
+    let k1 = s3_server::sse::SseKmsStore::parse_toml(data);
+    let k2 = s3_server::sse::SseKmsStore::parse_toml(data);
+    assert_eq!(k1.is_ok(), k2.is_ok());
+
+    let t1 = s3_server::body_timeout::parse_timeout_duration(&text);
+    let t2 = s3_server::body_timeout::parse_timeout_duration(&text);
+    assert_eq!(t1, t2);
+
+    assert_eq!(
+        s3_server::profile::Profile::parse(&text),
+        s3_server::profile::Profile::parse(&text)
+    );
+    assert_eq!(
+        s3_server::Durability::parse(&text),
+        s3_server::Durability::parse(&text)
+    );
+    assert_eq!(
+        s3_server::acl::parse_ownership_str(&text),
+        s3_server::acl::parse_ownership_str(&text)
+    );
+
+    let cli_args: Vec<String> = text.lines().take(64).map(|l| l.to_string()).collect();
+    let opts1 = s3_server::startup::parse(cli_args.clone());
+    let opts2 = s3_server::startup::parse(cli_args);
+    assert_eq!(opts1.port, opts2.port);
+    assert_eq!(opts1.help, opts2.help);
+    assert_eq!(opts1.parse_errors, opts2.parse_errors);
+}
+
+/// Oracle for `tls_load` (#772):
+/// - X.509 DER URI SAN extraction, PEM certificate/key loading, client CA verifier loading, and
+///   `ClientCertMode` parsing never panic on arbitrary bytes and are deterministic.
+pub fn check_tls_load(data: &[u8]) {
+    use s3_server::tls::{
+        cert_uris, load_certified_key_from_pem, load_client_verifier_from_pem, ClientCertMode,
+    };
+
+    let u1 = cert_uris(data);
+    let u2 = cert_uris(data);
+    assert_eq!(u1, u2);
+
+    let text = String::from_utf8_lossy(data);
+    let mode_res = text.parse::<ClientCertMode>();
+    assert_eq!(mode_res.is_ok(), text == "optional" || text == "required");
+
+    let (cert_pem, key_pem) = if let Some(pos) = data.windows(5).position(|w| w == b"\n---\n") {
+        (&data[..pos], &data[pos + 5..])
+    } else {
+        let mid = data.len() / 2;
+        (&data[..mid], &data[mid..])
+    };
+
+    if let Ok(ck) = load_certified_key_from_pem(cert_pem, key_pem) {
+        assert!(!ck.cert.is_empty());
+        let _ = cert_uris(ck.cert[0].as_ref());
+    }
+
+    if let Ok(v) = load_client_verifier_from_pem(cert_pem, ClientCertMode::Optional) {
+        assert!(!v.client_auth_mandatory());
+    }
+    if let Ok(v) = load_client_verifier_from_pem(cert_pem, ClientCertMode::Required) {
+        assert!(v.client_auth_mandatory());
+    }
+}
+
 /// Oracle for `cors_xml`.
 pub fn check_cors_xml(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
@@ -2621,6 +2777,122 @@ pub mod guided {
         out
     }
 
+    pub fn synth_update_release(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = match g.below(5) {
+            0 => {
+                let raw = g.raw_vec(32);
+                let hex = s3_server::update::to_lower_hex(&raw);
+                let target = g.pick(&[
+                    "awanfs-x86_64-unknown-linux-gnu",
+                    "awanfs-aarch64-unknown-linux-gnu",
+                    "awanfs-x86_64-pc-windows-msvc.exe",
+                ]);
+                format!("{}  {}\n", hex, target).into_bytes()
+            }
+            1 => {
+                let maj = g.below(10);
+                let min = g.below(20);
+                let pat = g.below(50);
+                if g.bool() {
+                    format!("v{}.{}.{}-rc.{}\n", maj, min, pat, 1 + g.below(5)).into_bytes()
+                } else {
+                    format!("v{}.{}.{}\nv{}.{}.{}\n", maj, min, pat, maj, min, pat + 1).into_bytes()
+                }
+            }
+            2 => {
+                let maj = g.below(5);
+                let min = g.below(10);
+                let pat = g.below(10);
+                let loc = if g.bool() {
+                    format!("/iskandarnorazli/Awanfs/releases/tag/v{}.{}.{}", maj, min, pat)
+                } else {
+                    format!("https://github.com/iskandarnorazli/Awanfs/releases/tag/v{}.{}.{}", maj, min, pat)
+                };
+                format!("https://github.com/iskandarnorazli/Awanfs/releases/latest\n{}", loc).into_bytes()
+            }
+            3 => {
+                let len = if g.bool() { 32 } else { 64 };
+                let raw = g.raw_vec(len);
+                if g.bool() {
+                    s3_server::update::to_lower_hex(&raw).into_bytes()
+                } else {
+                    base64_encode(&raw).into_bytes()
+                }
+            }
+            _ => {
+                let v = format!("v0.{}.{}", 1 + g.below(9), g.below(20));
+                if g.bool() {
+                    format!("--check\n--version\n{}\n--force\n", v).into_bytes()
+                } else {
+                    format!("--version={}\n", v).into_bytes()
+                }
+            }
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_server_config(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = match g.below(4) {
+            0 => {
+                let id = 1 + g.below(16);
+                let ver = g.pick(&["Enabled", "Suspended"]);
+                let payload = base64_encode(b"group");
+                format!(
+                    "+{}:fuzz-bkt-{}:1700000000000000000:owner1:default\n~{}:{}\n={}:durability:{}\n-{}:fuzz-bkt-{}\n",
+                    id, id, id, ver, id, payload, id, id
+                )
+                .into_bytes()
+            }
+            1 => {
+                let k1 = s3_server::update::to_lower_hex(&g.raw_vec(32));
+                let k2 = base64_encode(&g.raw_vec(32));
+                format!("[keys]\n\"key-1\" = \"{}\"\n\"key-2\" = \"{}\"\n", k1, k2).into_bytes()
+            }
+            2 => {
+                let port = 9000 + g.below(100);
+                let dur = g.pick(&["group", "fast", "strict"]);
+                let prof = g.pick(&["default", "production"]);
+                let timeout = g.pick(&["10s", "20s", "500ms", "2m"]);
+                format!(
+                    "--port\n{}\n--listen\n127.0.0.1\n--durability\n{}\n--profile\n{}\n--body-idle-timeout\n{}\n--max-connections\n256\n",
+                    port, dur, prof, timeout
+                )
+                .into_bytes()
+            }
+            _ => g.pick(&["20s", "500ms", "5m", "production", "group", "BucketOwnerEnforced"])
+                .as_bytes()
+                .to_vec(),
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
+    pub fn synth_tls_load(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let mut out = match g.below(3) {
+            0 => {
+                let c_body = base64_encode(&g.raw_vec(32));
+                let k_body = base64_encode(&g.raw_vec(32));
+                format!(
+                    "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n---\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+                    c_body, k_body
+                )
+                .into_bytes()
+            }
+            1 => g.pick(&["optional", "required"]).as_bytes().to_vec(),
+            _ => {
+                let mut der = vec![0x30u8, 0x10];
+                der.extend_from_slice(&g.raw_vec(16));
+                der
+            }
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
     pub fn synth_checksum_headers(seed: &[u8]) -> Vec<u8> {
         let mut g = ByteGen::new(seed);
         let use_sha = g.bool();
@@ -3093,7 +3365,10 @@ routed_fuzz_entry!(fuzz_sigv4, synth_sigv4, check_sigv4);
 routed_fuzz_entry!(fuzz_sse_headers, synth_sse_headers, check_sse_headers);
 routed_fuzz_entry!(fuzz_sse_payload, synth_sse_payload, check_sse_payload);
 routed_fuzz_entry!(fuzz_tagging_xml, synth_tagging_xml, check_tagging_xml);
+routed_fuzz_entry!(fuzz_tls_load, synth_tls_load, check_tls_load);
 routed_fuzz_entry!(fuzz_traceparent, synth_traceparent, check_traceparent);
+routed_fuzz_entry!(fuzz_update_release, synth_update_release, check_update_release);
+routed_fuzz_entry!(fuzz_server_config, synth_server_config, check_server_config);
 routed_fuzz_entry!(fuzz_version_id, synth_version_id, check_version_id);
 
 #[cfg(test)]
@@ -3701,6 +3976,28 @@ mod tests {
             s3_server::versions::parse_id(&txt).is_some()
         }), "version_id synth must hit Some");
 
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_update_release(s);
+            let txt = String::from_utf8_lossy(&b);
+            s3_server::update::parse_sha256_file(&b).is_ok()
+                || s3_server::update::SemVer::parse(&txt).is_ok()
+                || s3_server::update::parse_ed25519_pubkey_text(&txt).is_ok()
+        }), "update_release synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_server_config(s);
+            let txt = String::from_utf8_lossy(&b);
+            s3_server::bucket_config::parse_manifest(&txt).is_ok()
+                || s3_server::sse::SseKmsStore::parse_toml(&b).is_ok()
+        }), "server_config synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
+            let b = guided::synth_tls_load(s);
+            let txt = String::from_utf8_lossy(&b);
+            txt.parse::<s3_server::tls::ClientCertMode>().is_ok()
+                || txt.contains("BEGIN CERTIFICATE")
+        }), "tls_load synth must hit Ok or PEM skeleton");
+
         let all_fuzzers: &[fn(&[u8])] = &[
             super::fuzz_acl_xml,
             super::fuzz_attrs_block,
@@ -3730,14 +4027,17 @@ mod tests {
             super::fuzz_raw_s3_key,
             super::fuzz_request_xml,
             super::fuzz_s3_target,
+            super::fuzz_server_config,
             super::fuzz_sigv4,
             super::fuzz_sse_headers,
             super::fuzz_sse_payload,
             super::fuzz_tagging_xml,
+            super::fuzz_tls_load,
             super::fuzz_traceparent,
+            super::fuzz_update_release,
             super::fuzz_version_id,
         ];
-        assert_eq!(all_fuzzers.len(), 34);
+        assert_eq!(all_fuzzers.len(), 37);
 
         for f in all_fuzzers {
             for tag in [0u8, 1, 2, 3, 4, 5, 8] {
@@ -3857,6 +4157,35 @@ mod tests {
             let bytes = std::fs::read(&path).expect("read compress corpus seed");
             super::check_compress(&bytes);
             super::fuzz_compress(&bytes);
+        }
+    }
+
+    #[test]
+    fn rc_fuzz_targets_oracles_and_corpus_seeds_pass() {
+        let targets: &[(&str, fn(&[u8]), fn(&[u8]))] = &[
+            ("update_release", super::check_update_release, super::fuzz_update_release),
+            ("server_config", super::check_server_config, super::fuzz_server_config),
+            ("tls_load", super::check_tls_load, super::fuzz_tls_load),
+        ];
+        for &(name, check_fn, fuzz_fn) in targets {
+            let corpus_dir = format!("{}/corpus/{}", env!("CARGO_MANIFEST_DIR"), name);
+            let mut entries: Vec<_> = std::fs::read_dir(&corpus_dir)
+                .unwrap_or_else(|e| panic!("read {} corpus dir: {}", name, e))
+                .filter_map(|e| Some(e.ok()?.path()))
+                .filter(|p| p.is_file())
+                .collect();
+            entries.sort();
+            assert!(
+                entries.len() >= 3,
+                "expected at least 3 corpus seeds for {}, got {}",
+                name,
+                entries.len()
+            );
+            for path in entries {
+                let bytes = std::fs::read(&path).expect("read corpus seed");
+                check_fn(&bytes);
+                fuzz_fn(&bytes);
+            }
         }
     }
 }

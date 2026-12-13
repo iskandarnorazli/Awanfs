@@ -62,7 +62,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-async fn spawn_server(dir: &Path) -> (String, s3_server::ServerHandle) {
+async fn spawn_server_with_state(dir: &Path) -> (String, Arc<S3ServiceState>, s3_server::ServerHandle) {
     let cfg = format!(
         "[[users]]\nname = \"alt\"\naccount = \"alt\"\nid = \"alt\"\ndisplay_name = \"alt\"\nemail = \"alt@example.com\"\naccess_key = \"{}\"\nsecret_key = \"{}\"\npolicy = '{{\"Statement\": {{\"Effect\": \"Allow\", \"Action\": \"s3:*\", \"Resource\": \"*\"}}}}'\n",
         AK_ALT, SK_ALT
@@ -78,9 +78,15 @@ async fn spawn_server(dir: &Path) -> (String, s3_server::ServerHandle) {
     let mut st = S3ServiceState::with_data_dir(dir);
     st.auth = AuthConfig { credentials: Some((AK_ROOT.to_string(), SK_ROOT.to_string())), allow_anonymous: false };
     *st.iam.write() = Some(iam);
+    let state = Arc::new(st);
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let handle = start_s3_reactor(addr, Arc::new(st)).await.unwrap();
-    (handle.local_addr.to_string(), handle)
+    let handle = start_s3_reactor(addr, Arc::clone(&state)).await.unwrap();
+    (handle.local_addr.to_string(), state, handle)
+}
+
+async fn spawn_server(dir: &Path) -> (String, s3_server::ServerHandle) {
+    let (h, _st, handle) = spawn_server_with_state(dir).await;
+    (h, handle)
 }
 
 fn status_xml(target: &str, prefix: &str) -> String {
@@ -328,4 +334,219 @@ async fn the_setting_and_its_removal_survive_a_restart() {
     assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/rs-src-153", b"").send().await.unwrap().status(), StatusCode::OK);
     let (_, body) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/rs-src-153?logging", b"")).await;
     assert!(!body.contains("LoggingEnabled"), "a recreated bucket starts without logging: {}", body);
+}
+
+fn extract_list_keys(xml: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Key>") {
+        let after = &rest[start + 5..];
+        let Some(end) = after.find("</Key>") else { break };
+        keys.push(after[..end].to_string());
+        rest = &after[end + 6..];
+    }
+    keys
+}
+
+/// #802: configured TargetBucket + TargetPrefix receives formatted S3 server access log objects
+/// after requests + flush, and the delivered objects survive a restart.
+#[tokio::test]
+async fn delivered_access_logs_appear_in_target_bucket_and_survive_restart() {
+    let dir = temp_dir("delivery_restart");
+    let c = reqwest::Client::new();
+    let log_key: String;
+    let first_body: String;
+    {
+        let (h, state, srv) = spawn_server_with_state(&dir).await;
+        for b in ["/dlv-src-802", "/dlv-dst-802"] {
+            assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, b, b"").send().await.unwrap().status(), StatusCode::OK);
+        }
+        let policy = log_policy("dlv-dst-802", "logs/", "dlv-src-802", "root");
+        assert_eq!(
+            signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/dlv-dst-802?policy", policy.as_bytes()).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/dlv-src-802?logging", status_xml("dlv-dst-802", "logs/").as_bytes())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Perform PUT, GET, HEAD, and a denied anonymous GET on the logged source bucket.
+        assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/dlv-src-802/hello.txt", b"hello-802").send().await.unwrap().status(), StatusCode::OK);
+        let resp = signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/dlv-src-802/hello.txt", b"").send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "hello-802");
+        assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::HEAD, &h, "/dlv-src-802/hello.txt", b"").send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(c.get(format!("http://{}/dlv-src-802/hello.txt", h)).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let delivered = state.flush_bucket_logs().await;
+        assert!(delivered >= 1, "expected at least one delivered log object, got {}", delivered);
+
+        let (s, list_xml) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/dlv-dst-802?list-type=2&prefix=logs%2F", b"")).await;
+        assert_eq!(s, StatusCode::OK, "{}", list_xml);
+        let keys = extract_list_keys(&list_xml);
+        assert_eq!(keys.len(), 1, "expected 1 log object under logs/, got {:?}\n{}", keys, list_xml);
+        log_key = keys[0].clone();
+        assert!(log_key.starts_with("logs/"), "unexpected log key: {}", log_key);
+        // Key suffix format: YYYY-MM-DD-HH-MM-SS-<UNIQUE>
+        let suffix = &log_key["logs/".len()..];
+        assert!(suffix.len() > 20 && suffix.as_bytes()[4] == b'-' && suffix.as_bytes()[7] == b'-' && suffix.as_bytes()[19] == b'-', "unexpected key format: {}", log_key);
+
+        let get_resp = signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, &format!("/dlv-dst-802/{}", log_key), b"").send().await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(get_resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("text/plain"));
+        first_body = get_resp.text().await.unwrap();
+        let lines: Vec<&str> = first_body.lines().collect();
+        assert!(lines.len() >= 4, "expected at least 4 log lines (PUT, GET, HEAD, denied GET), got {}:\n{}", lines.len(), first_body);
+        assert!(lines.iter().any(|l| l.contains(" dlv-src-802 ") && l.contains(" REST.PUT.OBJECT hello.txt ") && l.contains(" 200 ")), "missing PUT line:\n{}", first_body);
+        assert!(lines.iter().any(|l| l.contains(" dlv-src-802 ") && l.contains(" REST.GET.OBJECT hello.txt ") && l.contains(" 200 ")), "missing GET line:\n{}", first_body);
+        assert!(lines.iter().any(|l| l.contains(" dlv-src-802 ") && l.contains(" REST.HEAD.OBJECT hello.txt ") && l.contains(" 200 ")), "missing HEAD line:\n{}", first_body);
+        assert!(lines.iter().any(|l| l.contains(" dlv-src-802 ") && l.contains(" REST.GET.OBJECT hello.txt ") && l.contains(" 403 AccessDenied ")), "missing 403 line:\n{}", first_body);
+
+        srv.shutdown_gracefully(std::time::Duration::from_secs(10)).await;
+    }
+
+    // Restart and verify delivered log object persists and reads back identically.
+    {
+        let (h, _state, srv) = spawn_server_with_state(&dir).await;
+        let (s, list_xml) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/dlv-dst-802?list-type=2&prefix=logs%2F", b"")).await;
+        assert_eq!(s, StatusCode::OK);
+        let keys = extract_list_keys(&list_xml);
+        assert_eq!(keys, vec![log_key.clone()]);
+        let (s, body_after) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, &format!("/dlv-dst-802/{}", log_key), b"")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body_after, first_body);
+        srv.shutdown_gracefully(std::time::Duration::from_secs(10)).await;
+    }
+}
+
+/// #802: unconfigured buckets emit no log objects and keep `--access-log` and structured JSON
+/// request logs completely unaffected.
+#[tokio::test]
+async fn unconfigured_bucket_emits_no_log_objects_and_access_log_is_unaffected() {
+    let dir = temp_dir("unconfigured");
+    let (h, state, srv) = spawn_server_with_state(&dir).await;
+    let c = reqwest::Client::new();
+
+    let audit_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let json_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    {
+        let a = Arc::clone(&audit_lines);
+        *state.audit_log.write() = Some(Arc::new(move |l: &str| a.lock().unwrap().push(l.to_string())));
+        let j = Arc::clone(&json_lines);
+        *state.access_log.write() = Some(Arc::new(move |l: &str| j.lock().unwrap().push(l.to_string())));
+    }
+
+    for b in ["/unconf-src-802", "/unconf-dst-802"] {
+        assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, b, b"").send().await.unwrap().status(), StatusCode::OK);
+    }
+    audit_lines.lock().unwrap().clear();
+    json_lines.lock().unwrap().clear();
+
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/unconf-src-802/item.txt", b"payload").send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/unconf-src-802/item.txt", b"").send().await.unwrap().status(), StatusCode::OK);
+
+    assert_eq!(state.flush_bucket_logs().await, 0);
+
+    let (s, list_xml) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/unconf-dst-802?list-type=2", b"")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(extract_list_keys(&list_xml).is_empty(), "expected no log objects: {}", list_xml);
+
+    let got_audit = audit_lines.lock().unwrap().clone();
+    let got_json = json_lines.lock().unwrap().clone();
+    assert!(got_audit.len() >= 2, "expected --access-log lines to remain unaffected: {:?}", got_audit);
+    assert!(got_audit.iter().any(|l| l.contains(" unconf-src-802 ") && l.contains(" REST.PUT.OBJECT item.txt ")));
+    assert!(got_audit.iter().any(|l| l.contains(" unconf-src-802 ") && l.contains(" REST.GET.OBJECT item.txt ")));
+    assert!(got_json.len() >= 2, "expected structured JSON request logs to remain unaffected: {:?}", got_json);
+    assert!(got_json.iter().any(|l| l.contains("\"bucket\":\"unconf-src-802\"") && l.contains("\"key\":\"item.txt\"")));
+
+    srv.shutdown_gracefully(std::time::Duration::from_secs(10)).await;
+}
+
+/// #802: self-logging (TargetBucket == source_bucket) delivers logs without infinite recursion.
+#[tokio::test]
+async fn self_logging_does_not_recurse_infinitely() {
+    let dir = temp_dir("self_log");
+    let (h, state, srv) = spawn_server_with_state(&dir).await;
+    let c = reqwest::Client::new();
+
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/self-log-802", b"").send().await.unwrap().status(), StatusCode::OK);
+    let policy = log_policy("self-log-802", "self-logs/", "self-log-802", "root");
+    assert_eq!(
+        signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/self-log-802?policy", policy.as_bytes()).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/self-log-802?logging", status_xml("self-log-802", "self-logs/").as_bytes())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/self-log-802/data.txt", b"abc").send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.flush_bucket_logs().await, 1);
+    // Subsequent flushes with no new HTTP requests must deliver 0 objects (no recursive logging).
+    assert_eq!(state.flush_bucket_logs().await, 0);
+    assert_eq!(state.flush_bucket_logs().await, 0);
+
+    let (s, list_xml) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/self-log-802?list-type=2&prefix=self-logs%2F", b"")).await;
+    assert_eq!(s, StatusCode::OK);
+    let keys = extract_list_keys(&list_xml);
+    assert_eq!(keys.len(), 1, "expected exactly 1 self-log object, got {:?}", keys);
+
+    srv.shutdown_gracefully(std::time::Duration::from_secs(10)).await;
+}
+
+/// #802: clearing logging via `<BucketLoggingStatus/>` stops further log delivery.
+#[tokio::test]
+async fn disabling_logging_stops_delivery() {
+    let dir = temp_dir("disable_stop");
+    let (h, state, srv) = spawn_server_with_state(&dir).await;
+    let c = reqwest::Client::new();
+
+    for b in ["/stop-src-802", "/stop-dst-802"] {
+        assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, b, b"").send().await.unwrap().status(), StatusCode::OK);
+    }
+    let policy = log_policy("stop-dst-802", "logs/", "stop-src-802", "root");
+    assert_eq!(
+        signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/stop-dst-802?policy", policy.as_bytes()).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/stop-src-802?logging", status_xml("stop-dst-802", "logs/").as_bytes())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/stop-src-802/before.txt", b"1").send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.flush_bucket_logs().await, 1);
+
+    // Disable logging.
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/stop-src-802?logging", OFF.as_bytes()).send().await.unwrap().status(), StatusCode::OK);
+    // Drain any log line emitted by the PutBucketLogging request itself (if any).
+    let _ = state.flush_bucket_logs().await;
+    let (s, list_before) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/stop-dst-802?list-type=2&prefix=logs%2F", b"")).await;
+    assert_eq!(s, StatusCode::OK, "{}", list_before);
+    let count_before = extract_list_keys(&list_before).len();
+    assert_eq!(count_before, 1, "expected 1 log object before disabling, got {}", count_before);
+
+    // New requests after disabling must not deliver any log objects.
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::PUT, &h, "/stop-src-802/after.txt", b"2").send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/stop-src-802/after.txt", b"").send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.flush_bucket_logs().await, 0);
+
+    let (s, list_after) = status(signed(&c, AK_ROOT, SK_ROOT, Method::GET, &h, "/stop-dst-802?list-type=2&prefix=logs%2F", b"")).await;
+    assert_eq!(s, StatusCode::OK, "{}", list_after);
+    assert_eq!(extract_list_keys(&list_after).len(), count_before);
+
+    srv.shutdown_gracefully(std::time::Duration::from_secs(10)).await;
 }

@@ -182,20 +182,34 @@ ceph = ["test_s3::test_cors_origin_response", "test_s3::test_cors_origin_wildcar
 
 [[feature]]
 id = "bucket-logging"
-name = "Bucket server access logging (the setting and its checks; no log delivery yet)"
-status = "partial"
-issue = "#153"
-tracking_issue = "#802"
+name = "Bucket server access logging (PutBucketLogging, GetBucketLogging, and buffered log delivery)"
+status = "done"
+issue = "#802"
 area = "bucket-logging"
 design_section = "8.4"
 operations = ["PutBucketLogging", "GetBucketLogging"]
+drive = ["logging"]
+gaps = { ceph = "not needed: plain S3 bucket logging and delivery are verified by bucket_logging_test.rs and verify_drive.sh; ceph's bucket_logging suite tests RGW extensions (bucket-logging-rgw)", fuzz = "not needed: BucketLoggingStatus XML is parsed by bounded quick-xml and access log delivery writes fixed-format lines" }
 server_tests = [
   "server/tests/bucket_logging_test.rs::logging_is_set_checked_read_back_and_removed",
   "server/tests/bucket_logging_test.rs::every_wrong_part_of_the_target_policy_is_access_denied",
   "server/tests/bucket_logging_test.rs::a_logging_service_statement_grants_no_client_request",
   "server/tests/bucket_logging_test.rs::only_the_owner_sets_logging_and_another_account_may_log_here_when_allowed",
   "server/tests/bucket_logging_test.rs::the_setting_and_its_removal_survive_a_restart",
+  "server/tests/bucket_logging_test.rs::delivered_access_logs_appear_in_target_bucket_and_survive_restart",
+  "server/tests/bucket_logging_test.rs::unconfigured_bucket_emits_no_log_objects_and_access_log_is_unaffected",
+  "server/tests/bucket_logging_test.rs::self_logging_does_not_recurse_infinitely",
+  "server/tests/bucket_logging_test.rs::disabling_logging_stops_delivery",
 ]
+
+[[feature]]
+id = "bucket-logging-rgw"
+name = "Ceph RGW bucket logging extensions (journal mode, rollover, flush endpoint, filters)"
+status = "out-of-scope"
+issue = "#153"
+area = "bucket-logging"
+design_section = "9"
+decision = "https://github.com/iskandarnorazli/Awanfs/issues/153#issuecomment-7381103783"
 ceph = [
   "mark:bucket_logging",
   "mark:bucket_logging_cleanup",
