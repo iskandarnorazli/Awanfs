@@ -1275,6 +1275,45 @@ pub fn check_sse_headers(data: &[u8]) {
     let _ = (wr, r, cp);
 }
 
+/// Oracle for `compress` (#51, #501, #804):
+/// - `logical_size`, `decode`, and `decode_range` never panic on truncated headers,
+///   corrupt block tables, oversized block sizes/lengths, bad zstd frames/checksums, or trailing bytes.
+/// - Any payload that decodes whole also decodes every range identically to the slice of the whole object.
+/// - `encode` output always round-trips through `logical_size`, `decode`, and `decode_range`.
+pub fn check_compress(data: &[u8]) {
+    use s3_server::compress;
+
+    if data.len() < 16 {
+        let _ = compress::logical_size(data);
+        let _ = compress::decode(data);
+        let _ = compress::decode_range(data, 0, 1024);
+        return;
+    }
+
+    let (head, payload) = data.split_at(16);
+    let start = u64::from_le_bytes(head[0..8].try_into().unwrap()) % (1 << 20);
+    let end = u64::from_le_bytes(head[8..16].try_into().unwrap()) % (1 << 20);
+
+    let size_hdr = compress::logical_size(payload);
+    let range = compress::decode_range(payload, start, end);
+    if let Ok(whole) = compress::decode(payload) {
+        assert_eq!(size_hdr, Some(whole.len() as u64), "logical_size header must match decoded length");
+        let (part, _) = range.expect("a payload that decodes whole decodes by range");
+        let lo = (start as usize).min(whole.len());
+        let hi = (end as usize).min(whole.len()).max(lo);
+        assert_eq!(part, whole[lo..hi], "range {}..{} differs from the whole object", start, end);
+    }
+
+    if let Some(enc) = compress::encode(payload) {
+        assert_eq!(compress::logical_size(&enc), Some(payload.len() as u64));
+        assert_eq!(compress::decode(&enc).expect("encode output decodes"), payload);
+        let (part, _) = compress::decode_range(&enc, start, end).expect("encode output decodes by range");
+        let lo = (start as usize).min(payload.len());
+        let hi = (end as usize).min(payload.len()).max(lo);
+        assert_eq!(part, payload[lo..hi], "encoded range {}..{} differs from payload", start, end);
+    }
+}
+
 /// Oracle for `sse_payload` (#121):
 /// - Corrupted `AWE1` headers, truncated chunks, and arbitrary ciphertext never panic in `parse_awe1_header`,
 ///   `decrypt_full`, `decrypt_range_from_chunks`, or `Awe1ChunkTransform`.
@@ -2802,6 +2841,35 @@ pub mod guided {
         out
     }
 
+    pub fn synth_compress(seed: &[u8]) -> Vec<u8> {
+        use s3_server::compress;
+        let mut g = ByteGen::new(seed);
+        let motif_len = 1 + g.below(16);
+        let motif = g.raw_vec(motif_len);
+        let logical_len = match g.below(4) {
+            0 => 4096 + g.below(512),
+            1 => compress::BLOCK + 1 + g.below(256),
+            _ => 4096 + g.below(2048),
+        };
+        let mut raw = Vec::with_capacity(logical_len);
+        while raw.len() < logical_len {
+            raw.extend_from_slice(&motif);
+        }
+        raw.truncate(logical_len);
+        let mut enc = compress::encode(&raw).unwrap_or_else(|| {
+            let fallback = vec![b'A'; 4096];
+            compress::encode(&fallback).expect("repeating bytes always compress")
+        });
+        maybe_mutate(seed, &mut enc, &mut g);
+        let start = g.u64() % (logical_len as u64 + 64);
+        let end = g.u64() % (logical_len as u64 + 64);
+        let mut out = Vec::with_capacity(16 + enc.len());
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&end.to_le_bytes());
+        out.extend_from_slice(&enc);
+        out
+    }
+
     pub fn synth_sse_payload(seed: &[u8]) -> Vec<u8> {
         use s3_server::sse::{encrypt_full, SseDek};
         let mut g = ByteGen::new(seed);
@@ -2869,6 +2937,7 @@ routed_fuzz_entry!(fuzz_aws_chunked, synth_aws_chunked, check_aws_chunked);
 routed_fuzz_entry!(fuzz_bucket_policy, synth_bucket_policy, check_bucket_policy);
 routed_fuzz_entry!(fuzz_checksum_headers, synth_checksum_headers, check_checksum_headers);
 routed_fuzz_entry!(fuzz_classify, synth_classify, check_classify);
+routed_fuzz_entry!(fuzz_compress, synth_compress, check_compress);
 routed_fuzz_entry!(fuzz_copy_source, synth_copy_source, check_copy_source);
 routed_fuzz_entry!(fuzz_cors_xml, synth_cors_xml, check_cors_xml);
 routed_fuzz_entry!(fuzz_form_upload, synth_form_upload, check_form_upload);
@@ -3471,6 +3540,11 @@ mod tests {
         }), "sse_headers synth must hit Ok(Some(_))");
 
         assert!(seeds.iter().any(|s| {
+            let b = guided::synth_compress(s);
+            b.len() > 16 && s3_server::compress::decode(&b[16..]).is_ok()
+        }), "compress synth must hit Ok");
+
+        assert!(seeds.iter().any(|s| {
             parse_awe1_header(&guided::synth_sse_payload(s)).is_ok()
         }), "sse_payload synth must hit Ok");
 
@@ -3498,6 +3572,7 @@ mod tests {
             super::fuzz_bucket_policy,
             super::fuzz_checksum_headers,
             super::fuzz_classify,
+            super::fuzz_compress,
             super::fuzz_copy_source,
             super::fuzz_cors_xml,
             super::fuzz_form_upload,
@@ -3523,7 +3598,7 @@ mod tests {
             super::fuzz_traceparent,
             super::fuzz_version_id,
         ];
-        assert_eq!(all_fuzzers.len(), 32);
+        assert_eq!(all_fuzzers.len(), 33);
 
         for f in all_fuzzers {
             for tag in [0u8, 1, 2, 3, 4, 5, 8] {
@@ -3556,6 +3631,90 @@ mod tests {
             let r2 = s3_server::sim_joint::run_joint_fuzz_input_routed(&bytes, None)
                 .unwrap_or_else(|e| panic!("seed {} repeat failed: {}", path.display(), e));
             assert_eq!(r1, r2, "non-deterministic joint seed {}", path.display());
+        }
+    }
+
+    #[test]
+    fn compress_oracle_malformed_blocks_and_corpus_seeds_pass() {
+        use s3_server::compress::{self, CompressError, BLOCK, PREFIX_LEN};
+
+        // Valid multi-block payload spanning 3 blocks (across 64 KiB boundaries).
+        let raw: Vec<u8> = (0..(BLOCK * 2 + 137))
+            .map(|i| b"awanfs-zstd-block-compression-test-vector "[i % 42])
+            .collect();
+        let enc = compress::encode(&raw).expect("compressible multi-block payload");
+        assert_eq!(compress::logical_size(&enc), Some(raw.len() as u64));
+        assert_eq!(compress::decode(&enc).unwrap(), raw);
+
+        // 1. Truncated headers, block table, and frame payload.
+        for cut in [0, 1, 3, 4, 8, 16, PREFIX_LEN - 1, PREFIX_LEN, PREFIX_LEN + 4, enc.len() - 1] {
+            assert!(
+                matches!(compress::decode(&enc[..cut]), Err(CompressError::Malformed(_))),
+                "cut at {} must be Malformed",
+                cut
+            );
+            super::check_compress(&enc[..cut]);
+        }
+
+        // 2. Bad magic.
+        let mut bad_magic = enc.clone();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        assert!(matches!(compress::decode(&bad_magic), Err(CompressError::Malformed(_))));
+
+        // 3. Zero and oversized block sizes (> MAX_BLOCK = 16 MiB).
+        for bad_bs in [0u32, 16 * 1024 * 1024 + 1, u32::MAX] {
+            let mut b = enc.clone();
+            b[4..8].copy_from_slice(&bad_bs.to_le_bytes());
+            assert!(matches!(compress::decode(&b), Err(CompressError::Malformed(_))));
+        }
+
+        // 4. Mismatched block count and huge block count table overflow.
+        let mut bad_count = enc.clone();
+        bad_count[16..20].copy_from_slice(&99u32.to_le_bytes());
+        assert!(matches!(compress::decode(&bad_count), Err(CompressError::Malformed(_))));
+        let mut huge_count = enc.clone();
+        huge_count[4..8].copy_from_slice(&1u32.to_le_bytes());
+        huge_count[8..16].copy_from_slice(&(u32::MAX as u64).to_le_bytes());
+        huge_count[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(compress::decode(&huge_count), Err(CompressError::Malformed(_))));
+
+        // 5. Oversized block length running past payload.
+        let mut huge_frame = enc.clone();
+        huge_frame[PREFIX_LEN..PREFIX_LEN + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(compress::decode(&huge_frame), Err(CompressError::Malformed(_))));
+
+        // 6. Trailing bytes after the last block.
+        let mut trailing = enc.clone();
+        trailing.push(0xAA);
+        assert!(matches!(compress::decode(&trailing), Err(CompressError::Malformed(_))));
+
+        // 7. Corrupted zstd frame bytes / bad checksum inside block 0.
+        let mut bad_frame = enc.clone();
+        let last_idx = bad_frame.len() - 1;
+        bad_frame[last_idx] ^= 0xFF;
+        assert!(matches!(compress::decode(&bad_frame), Err(CompressError::BadBlock(_))));
+
+        // 8. Exercise check_compress and fuzz_compress on all malformed variants + corpus seeds.
+        for variant in [&bad_magic, &bad_count, &huge_count, &huge_frame, &trailing, &bad_frame] {
+            let mut framed = Vec::with_capacity(16 + variant.len());
+            framed.extend_from_slice(&(BLOCK as u64 - 5).to_le_bytes());
+            framed.extend_from_slice(&(BLOCK as u64 + 5).to_le_bytes());
+            framed.extend_from_slice(variant);
+            super::check_compress(&framed);
+        }
+
+        let corpus_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/compress");
+        let mut entries: Vec<_> = std::fs::read_dir(corpus_dir)
+            .expect("read compress corpus dir")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.is_file())
+            .collect();
+        entries.sort();
+        assert!(!entries.is_empty(), "expected compress corpus seeds");
+        for path in entries {
+            let bytes = std::fs::read(&path).expect("read compress corpus seed");
+            super::check_compress(&bytes);
+            super::fuzz_compress(&bytes);
         }
     }
 }
