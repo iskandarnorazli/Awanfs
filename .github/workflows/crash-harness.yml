@@ -1,0 +1,99 @@
+name: Crash and power-loss durability harness
+
+on:
+  pull_request:
+    paths:
+      - "tests/crash/**"
+      - ".github/workflows/crash-harness.yml"
+      - "server/src/volume.rs"
+      - "server/src/manifest.rs"
+      - "server/src/segment.rs"
+      - "server/src/segment_set.rs"
+      - "server/src/vfile.rs"
+      - "server/src/compaction.rs"
+      - "server/src/meta_index.rs"
+      - "server/src/meta_compaction.rs"
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: "Number of crash/restart cycles"
+        required: false
+        default: "4"
+      seed:
+        description: "Deterministic PRNG seed"
+        required: false
+        default: "768"
+  schedule:
+    - cron: "17 22 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crash-harness:
+    name: Linux crash harness (${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ ext4, xfs, btrfs ]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Crash harness unit self-tests
+        run: python3 -m unittest discover -s tests/crash -p "test_*.py" -v
+      - name: Install filesystem and device-mapper tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xfsprogs btrfs-progs dmsetup
+      - name: Report kernel and filesystem capabilities
+        run: python3 tests/crash/crash_harness.py --check-capabilities
+      - name: Build awanfs release binary
+        run: cargo build --locked --release --manifest-path server/Cargo.toml
+      - name: Run crash durability harness (${{ matrix.fs }}, --durability strict)
+        run: |
+          python3 tests/crash/crash_harness.py \
+            --awanfs-bin server/target/release/awanfs \
+            --fs "${{ matrix.fs }}" \
+            --fault-mode auto \
+            --durability strict \
+            --cycles "${{ inputs.cycles || '4' }}" \
+            --workers 4 \
+            --cycle-seconds 1.5 \
+            --seed "${{ inputs.seed || '768' }}" \
+            --image-mb 512 \
+            --log-dir "${{ runner.temp }}/crash-logs-${{ matrix.fs }}" \
+            --report-json "${{ runner.temp }}/crash-report-${{ matrix.fs }}.json"
+      - name: Run negative control (${{ matrix.fs }})
+        run: |
+          python3 tests/crash/crash_harness.py \
+            --awanfs-bin server/target/release/awanfs \
+            --fs "${{ matrix.fs }}" \
+            --fault-mode auto \
+            --durability strict \
+            --negative-control \
+            --cycles 2 \
+            --workers 4 \
+            --cycle-seconds 1.5 \
+            --seed "${{ inputs.seed || '768' }}" \
+            --image-mb 512 \
+            --log-dir "${{ runner.temp }}/crash-neg-logs-${{ matrix.fs }}" \
+            --report-json "${{ runner.temp }}/crash-neg-${{ matrix.fs }}.json"
+      - name: Upload crash harness logs and reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: crash-harness-${{ matrix.fs }}
+          path: |
+            ${{ runner.temp }}/crash-report-${{ matrix.fs }}.json
+            ${{ runner.temp }}/crash-neg-${{ matrix.fs }}.json
+            ${{ runner.temp }}/crash-logs-${{ matrix.fs }}
+            ${{ runner.temp }}/crash-neg-logs-${{ matrix.fs }}
+          if-no-files-found: ignore
