@@ -401,8 +401,7 @@ impl VolumePool {
         // Open one temporary `.ec.tmp` file per shard drive (drives 0..total_shards).
         let mut temp_files: Vec<Option<(PathBuf, PathBuf, File)>> = Vec::with_capacity(total_shards);
         let mut writable_drives = 0usize;
-        for shard_idx in 0..total_shards {
-            let slot = &self.drives[shard_idx];
+        for (shard_idx, slot) in self.drives.iter().enumerate().take(total_shards) {
             if !slot.is_available() {
                 temp_files.push(None);
                 continue;
