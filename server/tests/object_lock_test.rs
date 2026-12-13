@@ -897,3 +897,343 @@ fn grep_guard_no_retention_comparisons_outside_fsm_rs() {
         violations.join("\n")
     );
 }
+
+#[tokio::test]
+async fn compliance_retention_freezes_on_forward_clock_jump_and_recovers() {
+    let dir = temp_dir("clock_jump_comp");
+    // 2025-06-17T12:00:00Z = 1_750_161_600
+    let t0_sec = 1_750_161_600u64;
+    let sec = 1_000_000_000u64;
+    let (base, state, clock, handle) = spawn_clocked(Some(&dir), t0_sec, None, AuthConfig::open()).await;
+    let c = reqwest::Client::new();
+
+    // Create Object Lock bucket and upload an object with COMPLIANCE retention until +1 hour.
+    assert_eq!(
+        c.put(format!("{base}/jump-lock-bkt"))
+            .header("x-amz-bucket-object-lock-enabled", "true")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let body = b"immutable compliance record";
+    let put_res = c
+        .put(format!("{base}/jump-lock-bkt/record.bin"))
+        .header("content-md5", md5_b64(body))
+        .header("x-amz-object-lock-mode", "COMPLIANCE")
+        .header("x-amz-object-lock-retain-until-date", "2025-06-17T13:00:00Z")
+        .body(body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+    let vid = put_res
+        .headers()
+        .get("x-amz-version-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Jump wall clock forward by +2 hours (> 900s, past 13:00:00Z) WITHOUT advancing monotonic clock.
+    clock.jump_wall(7200 * sec);
+
+    // DELETE ?versionId= must be REFUSED (403 AccessDenied) because COMPLIANCE release is frozen.
+    let del_frozen = c
+        .delete(format!("{base}/jump-lock-bkt/record.bin?versionId={vid}"))
+        .header("x-amz-bypass-governance-retention", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_frozen.status(), StatusCode::FORBIDDEN);
+    assert!(state.is_clock_frozen());
+
+    // PUT ?retention trying to clear or downgrade to GOVERNANCE must also be REFUSED (403).
+    let downgrade_res = c
+        .put(format!("{base}/jump-lock-bkt/record.bin?retention&versionId={vid}"))
+        .header("x-amz-bypass-governance-retention", "true")
+        .body("<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2025-06-18T00:00:00Z</RetainUntilDate></Retention>")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downgrade_res.status(), StatusCode::FORBIDDEN);
+
+    // /_awanfs/metrics reports frozen=1 and events_total=1.
+    let metrics = c
+        .get(format!("{base}/_awanfs/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("awanfs_clock_jump_frozen 1"), "metrics: {metrics}");
+    assert!(
+        metrics.contains("awanfs_clock_jump_events_total 1"),
+        "metrics: {metrics}"
+    );
+
+    // Step wall clock back to true time (t0 + 10s) -> guard recovers, retention still active until 13:00:00Z.
+    clock.set_wall_only((t0_sec + 10) * sec);
+    let del_before_expiry = c
+        .delete(format!("{base}/jump-lock-bkt/record.bin?versionId={vid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_before_expiry.status(), StatusCode::FORBIDDEN);
+    assert!(!state.is_clock_frozen());
+
+    // Advance real time (wall + monotonic) past 13:00:00Z (+2 hours) -> COMPLIANCE genuinely expired -> delete succeeds!
+    clock.advance(7200 * sec);
+    let del_after_real_expiry = c
+        .delete(format!("{base}/jump-lock-bkt/record.bin?versionId={vid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_after_real_expiry.status(), StatusCode::NO_CONTENT);
+
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clock_checkpoint_restart_catches_warm_jump_and_persists_freeze() {
+    let dir = temp_dir("clock_cp_restart");
+    let t0_sec = 1_750_161_600u64; // 2025-06-17T12:00:00Z
+    let sec = 1_000_000_000u64;
+    let c = reqwest::Client::new();
+
+    // 1. Start server 1 with OS monotonic anchor (boot-A), create COMPLIANCE-locked object until 13:00:00Z.
+    let vid = {
+        let clock1 = Arc::new(ManualClock::with_os_anchor(
+            t0_sec * sec,
+            500 * sec,
+            Some("boot-A".to_string()),
+        ));
+        let state1 = Arc::new(S3ServiceState::with_data_dir_and_clock(
+            &dir,
+            Arc::clone(&clock1) as Arc<dyn Clock>,
+        ));
+        let handle1 = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state1))
+            .await
+            .unwrap();
+        let base1 = format!("http://{}", handle1.local_addr);
+
+        assert_eq!(
+            c.put(format!("{base1}/cp-bkt"))
+                .header("x-amz-bucket-object-lock-enabled", "true")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let body = b"survives restart clock jump";
+        let put = c
+            .put(format!("{base1}/cp-bkt/doc.bin"))
+            .header("content-md5", md5_b64(body))
+            .header("x-amz-object-lock-mode", "COMPLIANCE")
+            .header("x-amz-object-lock-retain-until-date", "2025-06-17T13:00:00Z")
+            .body(body.as_slice())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let vid = put
+            .headers()
+            .get("x-amz-version-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        clock1.advance(30 * sec);
+        state1.persist_clock_checkpoint().unwrap();
+        drop(handle1);
+        vid
+    };
+
+    // 2. Warm restart on same boot-A where wall jumped +2 hours while OS monotonic only moved +5s -> FROZEN on boot!
+    {
+        let clock2 = Arc::new(ManualClock::with_os_anchor(
+            (t0_sec + 30 + 7200) * sec,
+            (500 + 30 + 5) * sec,
+            Some("boot-A".to_string()),
+        ));
+        let state2 = Arc::new(S3ServiceState::with_data_dir_and_clock(
+            &dir,
+            Arc::clone(&clock2) as Arc<dyn Clock>,
+        ));
+        assert!(state2.is_clock_frozen(), "warm restart with +2h jump must boot frozen");
+        let handle2 = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state2))
+            .await
+            .unwrap();
+        let base2 = format!("http://{}", handle2.local_addr);
+
+        let del = c
+            .delete(format!("{base2}/cp-bkt/doc.bin?versionId={vid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::FORBIDDEN);
+        drop(handle2);
+    }
+
+    // 3. Cold reboot (boot-B) while wall clock is STILL jumped -> persisted frozen=true keeps COMPLIANCE frozen!
+    {
+        let clock3 = Arc::new(ManualClock::with_os_anchor(
+            (t0_sec + 30 + 7200) * sec,
+            10 * sec,
+            Some("boot-B".to_string()),
+        ));
+        let state3 = Arc::new(S3ServiceState::with_data_dir_and_clock(
+            &dir,
+            Arc::clone(&clock3) as Arc<dyn Clock>,
+        ));
+        assert!(state3.is_clock_frozen(), "persisted freeze must survive reboot while clock is still jumped");
+        let handle3 = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state3))
+            .await
+            .unwrap();
+        let base3 = format!("http://{}", handle3.local_addr);
+
+        let del = c
+            .delete(format!("{base3}/cp-bkt/doc.bin?versionId={vid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::FORBIDDEN);
+        drop(handle3);
+    }
+
+    // 4. Cold reboot (boot-C) after operator corrects wall clock back within 900s -> recovers cleanly!
+    {
+        let clock4 = Arc::new(ManualClock::with_os_anchor(
+            (t0_sec + 60) * sec,
+            10 * sec,
+            Some("boot-C".to_string()),
+        ));
+        let state4 = Arc::new(S3ServiceState::with_data_dir_and_clock(
+            &dir,
+            Arc::clone(&clock4) as Arc<dyn Clock>,
+        ));
+        assert!(!state4.is_clock_frozen(), "must recover once wall clock is corrected");
+        let handle4 = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state4))
+            .await
+            .unwrap();
+        let base4 = format!("http://{}", handle4.local_addr);
+
+        // Advance real time (wall + monotonic) past 13:00:00Z -> delete succeeds.
+        clock4.advance(7200 * sec);
+        let del = c
+            .delete(format!("{base4}/cp-bkt/doc.bin?versionId={vid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+        drop(handle4);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn warm_restart_after_24h_uptime_and_slow_boil_preserves_compliance_freeze() {
+    let dir = temp_dir("clock_hardening");
+    let t0_sec = 1_750_161_600u64; // 2025-06-17T12:00:00Z
+    let sec = 1_000_000_000u64;
+    let m0_sec = 500u64;
+    let c = reqwest::Client::new();
+
+    // 1. Start server 1, upload COMPLIANCE object locked until 2025-06-18T13:00:00Z (+25h).
+    let vid = {
+        let clock1 = Arc::new(ManualClock::with_os_anchor(
+            t0_sec * sec,
+            m0_sec * sec,
+            Some("boot-hardening".to_string()),
+        ));
+        let state1 = Arc::new(S3ServiceState::with_data_dir_and_clock(
+            &dir,
+            Arc::clone(&clock1) as Arc<dyn Clock>,
+        ));
+        let handle1 = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state1))
+            .await
+            .unwrap();
+        let base1 = format!("http://{}", handle1.local_addr);
+
+        assert_eq!(
+            c.put(format!("{base1}/hard-bkt"))
+                .header("x-amz-bucket-object-lock-enabled", "true")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let body = b"immutable across 24h uptime + warm restart";
+        let put = c
+            .put(format!("{base1}/hard-bkt/doc.bin"))
+            .header("content-md5", md5_b64(body))
+            .header("x-amz-object-lock-mode", "COMPLIANCE")
+            .header("x-amz-object-lock-retain-until-date", "2025-06-18T13:00:00Z")
+            .body(body.as_slice())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let vid = put
+            .headers()
+            .get("x-amz-version-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // 24h of normal uptime, then a runtime +2h wall jump (past 2025-06-18T13:00:00Z) -> Frozen!
+        clock1.advance(24 * 3600 * sec);
+        assert!(!state1.check_clock_jump());
+        state1.persist_clock_checkpoint().unwrap();
+
+        clock1.jump_wall(2 * 3600 * sec);
+        let del1 = c
+            .delete(format!("{base1}/hard-bkt/doc.bin?versionId={vid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del1.status(), StatusCode::FORBIDDEN);
+        assert!(state1.is_clock_frozen());
+        drop(handle1);
+        vid
+    };
+
+    // 2. Warm restart 5s later on same boot while still +2h ahead -> MUST remain Frozen and refuse delete!
+    {
+        let clock2 = Arc::new(ManualClock::with_os_anchor(
+            (t0_sec + 26 * 3600 + 5) * sec,
+            (m0_sec + 24 * 3600 + 5) * sec,
+            Some("boot-hardening".to_string()),
+        ));
+        let state2 = Arc::new(S3ServiceState::with_data_dir_and_clock(
+            &dir,
+            Arc::clone(&clock2) as Arc<dyn Clock>,
+        ));
+        assert!(
+            state2.is_clock_frozen(),
+            "warm restart after 24h uptime + 2h jump must keep guard Frozen"
+        );
+        let handle2 = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state2))
+            .await
+            .unwrap();
+        let base2 = format!("http://{}", handle2.local_addr);
+
+        let del2 = c
+            .delete(format!("{base2}/hard-bkt/doc.bin?versionId={vid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del2.status(), StatusCode::FORBIDDEN);
+        drop(handle2);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

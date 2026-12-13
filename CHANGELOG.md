@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Added
 - Per-bucket durability (`group`, `fast`, or `strict`, defaulting to global `--durability` / `AWANFS_DURABILITY`), persisted in `buckets.manifest` (`ConfigKind::Durability`), configurable via `CreateBucket` (`x-awanfs-durability`) and `GET`/`PUT`/`DELETE /{bucket}?durability`, surfaced via `HeadBucket` (`x-awanfs-durability`) and `/_awanfs/metrics` (`awanfs_bucket_durability_info`, `awanfs_durability_writes_total`), and verified with a mixed-mode TLA+ safety property in `verification/tla/GroupCommit.tla` (#359).
 
+### Security
+- Freeze lifecycle expiration (`lifecycle.rs`) and Object Lock `COMPLIANCE` retention release (`fsm.rs` / `s3_api.rs`) whenever forward wall-clock skew exceeds monotonic elapsed time by more than `900s` (15 minutes), backed by an atomic `<data-dir>/clock.checkpoint` (`tmp + fsync + rename`), structured stderr warnings, and `awanfs_clock_jump_frozen` / `awanfs_clock_jump_events_total` Prometheus metrics on `/_awanfs/metrics` (#800).
+
 ### Changed
 - Replace the generic `"An error occurred."` fallback in `S3ErrorCode::description` with explicit AWS S3 error descriptions for all 9 remaining variants (`AccessDenied`, `BucketAlreadyExists`, `BucketAlreadyOwnedByYou`, `InternalError`, `InvalidArgument`, `InvalidBucketName`, `InvalidDigest`, `MalformedXML`, `MethodNotAllowed`) and regenerate `docs/reference/error-codes.md` (#785).
 
