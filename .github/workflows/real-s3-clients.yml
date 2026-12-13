@@ -1,0 +1,145 @@
+name: Real-world S3 clients
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+  pull_request:
+    paths:
+      - "tests/real-clients/**"
+      - ".github/workflows/real-s3-clients.yml"
+
+permissions:
+  contents: read
+
+env:
+  RESTIC_VERSION: "0.17.3"
+  RCLONE_REL: v1.68.2
+
+jobs:
+  real-s3-clients:
+    name: Real-world S3 client integration suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+
+      - name: Self-test real-clients runner and negative controls
+        run: python3 -m unittest discover -s tests/real-clients -p "test_*.py" -v
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: real-client-bin-cache
+        with:
+          path: .tmp/real-client-bin
+          key: real-client-bin-${{ runner.os }}-${{ runner.arch }}-restic-${{ env.RESTIC_VERSION }}-rclone-${{ env.RCLONE_REL }}
+
+      - name: Install Python, CLI, and SDK dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/real-clients-venv
+          /tmp/real-clients-venv/bin/pip install --quiet --upgrade pip
+          /tmp/real-clients-venv/bin/pip install --quiet boto3 duckdb
+          echo "/tmp/real-clients-venv/bin" >> "$GITHUB_PATH"
+
+          mkdir -p .tmp/real-client-bin
+          if [ ! -x .tmp/real-client-bin/restic ]; then
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2" \
+              -o /tmp/restic.bz2
+            bunzip2 -c /tmp/restic.bz2 > .tmp/real-client-bin/restic
+            chmod +x .tmp/real-client-bin/restic
+          fi
+
+          if [ ! -x .tmp/real-client-bin/rclone ]; then
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://github.com/rclone/rclone/releases/download/${RCLONE_REL}/rclone-${RCLONE_REL}-linux-amd64.zip" \
+              -o /tmp/rclone.zip
+            unzip -q -j /tmp/rclone.zip "rclone-${RCLONE_REL}-linux-amd64/rclone" -d .tmp/real-client-bin
+            chmod +x .tmp/real-client-bin/rclone
+          fi
+          echo "$GITHUB_WORKSPACE/.tmp/real-client-bin" >> "$GITHUB_PATH"
+
+          (cd tests/real-clients/go-sdk && go mod tidy && go build -o real-go .)
+          (cd tests/real-clients/js-sdk && npm install --no-audit --no-fund --silent)
+
+      - name: Build AwanFS
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - name: Start AwanFS
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/awanfs-real-clients-data /tmp/awanfs-real-clients.log /tmp/awanfs-real-clients.pid
+          mkdir -p /tmp/awanfs-real-clients-data
+          AWANFS_ACCESS_KEY=realclientkey \
+          AWANFS_SECRET_KEY=realclientsecret \
+          AWANFS_LOG=off \
+            nohup ./server/target/release/awanfs \
+              --port 9000 \
+              --data-dir /tmp/awanfs-real-clients-data \
+              --auto-compaction off \
+              --region us-east-1 \
+              </dev/null >/tmp/awanfs-real-clients.log 2>&1 &
+          echo $! > /tmp/awanfs-real-clients.pid
+          for _ in $(seq 1 50); do
+            if curl -sf "http://127.0.0.1:9000/_awanfs/health/ready" >/dev/null; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "awanfs did not become ready" >&2
+          kill "$(cat /tmp/awanfs-real-clients.pid)" 2>/dev/null || true
+          wait "$(cat /tmp/awanfs-real-clients.pid)" 2>/dev/null || true
+          cat /tmp/awanfs-real-clients.log >&2 || true
+          exit 1
+
+      - name: Run real-world S3 client integration suite
+        run: |
+          /tmp/real-clients-venv/bin/python tests/real-clients/run_all.py \
+            --endpoint http://127.0.0.1:9000 \
+            --access-key realclientkey \
+            --secret-key realclientsecret \
+            --region us-east-1 \
+            --output /tmp/real-clients-results.jsonl \
+            --summary /tmp/real-clients-summary.md
+
+      - name: Stop AwanFS and publish summary
+        if: always()
+        run: |
+          if [ -f /tmp/awanfs-real-clients.pid ]; then
+            PID=$(cat /tmp/awanfs-real-clients.pid)
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+          fi
+          if [ -s /tmp/real-clients-summary.md ]; then
+            cat /tmp/real-clients-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          tail -n 30 /tmp/awanfs-real-clients.log || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: real-s3-clients-results
+          path: |
+            /tmp/real-clients-results.jsonl
+            /tmp/real-clients-summary.md
+            /tmp/awanfs-real-clients.log

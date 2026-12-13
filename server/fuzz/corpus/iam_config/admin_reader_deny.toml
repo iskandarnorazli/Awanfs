@@ -1,0 +1,13 @@
+[[users]]
+name = "admin"
+account = "app"
+access_key = "AKADMIN"
+secret_key = "SKADMINSECRET"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+
+[[users]]
+name = "reader"
+account = "app"
+access_key = "AKREADER"
+secret_key = "SKREADERSECRET"
+policy = '{"Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::fuzz-bkt","arn:aws:s3:::fuzz-bkt/public/*"]},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::fuzz-bkt/public/blocked.txt"}]}'
