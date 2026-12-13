@@ -2337,6 +2337,15 @@ test = ["server/tests/graceful_shutdown_test.rs::the_binary_stops_cleanly_on_sig
 internal = "S3_DATA_DIR and AWAN_S3_DATA_DIR are older names kept for deployments that set them; README documents --data-dir"
 
 [[setting]]
+id = "pool-dirs"
+flags = ["--pool-dirs"]
+env = ["AWANFS_POOL_DIRS"]
+default = "none: single --data-dir or in-memory"
+feature = "restart"
+what = "comma-separated drive directories for a multi-drive JBOD volume pool with hybrid Reed-Solomon erasure coding (#27); repeating --data-dir also enables pool mode"
+test = ["server/tests/multidrive_erasure_test.rs::jbod_small_objects_balanced_distribution_and_restart", "server/tests/multidrive_erasure_test.rs::multipart_large_object_reed_solomon_degraded_read_negative_control_and_restart"]
+
+[[setting]]
 id = "durability"
 flags = ["--durability"]
 env = ["AWANFS_DURABILITY"]

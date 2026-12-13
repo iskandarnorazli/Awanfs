@@ -53,6 +53,16 @@ pub(crate) fn internal_error_response(resource: &str, detail: &str) -> Response<
         .unwrap()
 }
 
+/// 503 ServiceUnavailable: e.g. M+1 erasure drives offline (#27).
+pub(crate) fn service_unavailable_response(resource: &str, detail: &str) -> Response<ResponseBody> {
+    let xml = s3_error_xml("ServiceUnavailable", detail, resource, "req-unavailable");
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(CONTENT_TYPE, "application/xml")
+        .body(full_body(Bytes::from(xml)))
+        .unwrap()
+}
+
 /// Single S3 `503 SlowDown` response builder so every path carries `Retry-After`.
 pub(crate) fn slow_down_with_req_id(resource: &str, msg: &str, req_id: &str) -> Response<ResponseBody> {
     let xml = s3_error_xml("SlowDown", msg, resource, req_id);
@@ -777,6 +787,9 @@ pub struct S3ServiceState {
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
     /// Global default durability mode (`--durability` / `AWANFS_DURABILITY`, #359).
     default_durability: std::sync::atomic::AtomicU8,
+    /// Optional multi-drive JBOD volume pool & Reed-Solomon erasure coding (#27).
+    /// `None` in single-drive and in-memory modes (zero overhead).
+    pub pool: Option<Arc<crate::pool::VolumePool>>,
 }
 
 #[inline]
@@ -1125,7 +1138,36 @@ impl S3ServiceState {
             sse_master_key: None,
             sse_kms_store: None,
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
+            pool: None,
         }
+    }
+
+    /// Opens a multi-drive JBOD volume pool, panicking when it cannot be served (#27).
+    pub fn with_pool_dirs(dirs: &[PathBuf]) -> Self {
+        Self::try_with_pool_dirs(dirs)
+            .unwrap_or_else(|e| panic!("cannot open volume pool: {}", e))
+    }
+
+    /// Opens a multi-drive JBOD volume pool with default Reed-Solomon settings (#27).
+    pub fn try_with_pool_dirs(dirs: &[PathBuf]) -> Result<Self, String> {
+        let cfg = crate::pool::PoolConfig::new(dirs.to_vec())?;
+        Self::try_with_pool_config(cfg, Arc::new(SystemClock), OpenLimits::default())
+    }
+
+    /// Opens a multi-drive JBOD volume pool with explicit `PoolConfig`, clock, and limits (#27).
+    pub fn try_with_pool_config(
+        config: crate::pool::PoolConfig,
+        clock: Arc<dyn Clock>,
+        limits: OpenLimits,
+    ) -> Result<Self, String> {
+        let primary = config
+            .dirs
+            .iter()
+            .find(|d| d.exists())
+            .or_else(|| config.dirs.first())
+            .ok_or_else(|| "volume pool requires at least 2 drive directories".to_string())?
+            .clone();
+        Self::try_with_storage_inner(&primary, Some(config), clock, limits)
     }
 
     /// Opens a data directory, panicking when it cannot be served; see `try_with_data_dir`.
@@ -1150,25 +1192,59 @@ impl S3ServiceState {
     /// As `try_with_data_dir_and_clock`, with the in-memory row count and the spill budget set,
     /// so a test reaches the spill index and its compactions with a few thousand objects.
     pub fn try_with_data_dir_limits(dir: &Path, clock: Arc<dyn Clock>, limits: OpenLimits) -> Result<Self, String> {
+        Self::try_with_storage_inner(dir, None, clock, limits)
+    }
+
+    fn try_with_storage_inner(
+        dir: &Path,
+        pool_config: Option<crate::pool::PoolConfig>,
+        clock: Arc<dyn Clock>,
+        limits: OpenLimits,
+    ) -> Result<Self, String> {
         let started_at_ns = clock.now_ns();
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&metrics)));
         let _ = std::fs::create_dir_all(dir);
         let work = Arc::new(WorkCounters::default());
+        let pool = match pool_config {
+            Some(cfg) => Some(Arc::new(crate::pool::VolumePool::new(cfg)?)),
+            None => None,
+        };
         // Every volume in id order; writes go to the last one (#37).
         let mut volumes: BTreeMap<u32, Arc<VolumeManager>> = BTreeMap::new();
-        let mut ids = volume_ids(dir);
-        if ids.is_empty() {
-            ids.push(1);
-        }
-        for id in ids {
-            // Every new volume grows as it is written (decision 52). A volume that is already a
-            // 32 GiB sparse file, from before that decision, is recognised by its length and
-            // stays sparse. `AWAN_SPARSE_VOLUME=1` still makes new ones sparse, for comparison.
-            let sparse = std::env::var("AWAN_SPARSE_VOLUME").ok().as_deref() == Some("1");
-            let mut vm = VolumeManager::open_mode_with_clock(dir, id, sparse, Arc::clone(&clock)).map_err(|e| format!("volume {}: {}", id, e))?;
-            vm.attach_work_counters(Arc::clone(&work));
-            volumes.insert(id, Arc::new(vm));
+        let sparse = std::env::var("AWAN_SPARSE_VOLUME").ok().as_deref() == Some("1");
+        if let Some(ref p) = pool {
+            for slot in p.drives() {
+                if !slot.is_available() {
+                    continue;
+                }
+                let mut ids = volume_ids(&slot.dir);
+                if ids.is_empty() {
+                    ids.push((slot.index as u32) + 1);
+                }
+                let mut max_id = (slot.index as u32) + 1;
+                for id in ids {
+                    let mut vm = VolumeManager::open_mode_with_clock(&slot.dir, id, sparse, Arc::clone(&clock))
+                        .map_err(|e| format!("drive {} volume {}: {}", slot.index, id, e))?;
+                    vm.attach_work_counters(Arc::clone(&work));
+                    volumes.insert(id, Arc::new(vm));
+                    max_id = max_id.max(id);
+                }
+                p.set_active_volume_id(slot.index, max_id);
+            }
+        } else {
+            let mut ids = volume_ids(dir);
+            if ids.is_empty() {
+                ids.push(1);
+            }
+            for id in ids {
+                // Every new volume grows as it is written (decision 52). A volume that is already a
+                // 32 GiB sparse file, from before that decision, is recognised by its length and
+                // stays sparse. `AWAN_SPARSE_VOLUME=1` still makes new ones sparse, for comparison.
+                let mut vm = VolumeManager::open_mode_with_clock(dir, id, sparse, Arc::clone(&clock)).map_err(|e| format!("volume {}: {}", id, e))?;
+                vm.attach_work_counters(Arc::clone(&work));
+                volumes.insert(id, Arc::new(vm));
+            }
         }
         let vol_mgr = volumes.values().next_back().cloned();
         let multipart = Arc::new(
@@ -1186,12 +1262,24 @@ impl S3ServiceState {
         engine.attach_spill_index(spill);
         let mut initial_vol_offset = 4096;
 
-        // 1. Replay buckets manifest
-        let manifest_path = dir.join("buckets.manifest");
+        // 1. Replay buckets manifest (in pool mode, pick the first online drive that has one).
+        let manifest_path = if let Some(ref p) = pool {
+            p.drives()
+                .iter()
+                .filter(|d| d.is_available())
+                .map(|d| d.dir.join("buckets.manifest"))
+                .find(|m| m.exists())
+                .unwrap_or_else(|| dir.join("buckets.manifest"))
+        } else {
+            dir.join("buckets.manifest")
+        };
         let bucket_store = crate::bucket_config::BucketConfigStore::open(
-            Some(manifest_path),
+            Some(manifest_path.clone()),
             crate::bucket_config::ValidatorRegistry::with_default_validators(),
         )?;
+        if let Some(ref p) = pool {
+            p.replicate_buckets_manifest(&manifest_path);
+        }
         let bucket_config_reader = bucket_store.reader();
         let bucket_config_metrics = bucket_store.metrics();
         let mut versioning_map: HashMap<u32, crate::versions::Versioning> = HashMap::new();
@@ -1580,6 +1668,23 @@ impl S3ServiceState {
             }
         }
 
+        // 3. In multi-drive pool mode, restore live erasure-coded object manifests (#27).
+        if let Some(ref p) = pool {
+            for rec in p.load_ec_manifests_at_boot() {
+                let _ = engine.put_object_at(
+                    rec.bucket_id,
+                    rec.key.as_bytes(),
+                    rec.vol_offset,
+                    rec.size,
+                    rec.etag_hi,
+                    rec.etag_lo,
+                    rec.part_count,
+                    rec.flags,
+                    rec.created_at_ns / 1_000_000,
+                );
+            }
+        }
+
         let payload_cache = Arc::new(PayloadCache::new(crate::memory::split_cache(crate::memory::effective().cache).1.min(usize::MAX as u64) as usize));
         payload_cache.set_reserved_bytes(attr_updates.estimated_bytes());
 
@@ -1653,6 +1758,7 @@ impl S3ServiceState {
             sse_master_key: None,
             sse_kms_store: None,
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
+            pool,
         })
     }
 
@@ -3220,6 +3326,14 @@ impl S3ServiceState {
 
     /// The bytes of an object, single or multipart, verified.
     pub fn read_object_bytes(&self, b_id: u32, key: &str, vol_offset: u64, size: u64, flags: u16) -> Result<Bytes, VolumeError> {
+        if let Some(ref pool) = self.pool {
+            if pool.is_ec_object(b_id, key) {
+                return pool
+                    .read_ec_object(b_id, key, &self.metrics)
+                    .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
+                    .ok_or(VolumeError::CorruptIndex);
+            }
+        }
         if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
             return self.load_compressed(b_id, vol_offset, size);
         }
@@ -3274,6 +3388,14 @@ impl S3ServiceState {
     ) -> Result<Bytes, VolumeError> {
         if start.checked_add(len).is_none_or(|end| end > size) {
             return Err(VolumeError::CorruptIndex);
+        }
+        if let Some(ref pool) = self.pool {
+            if pool.is_ec_object(b_id, key) {
+                return pool
+                    .read_ec_range(b_id, key, start, len, &self.metrics)
+                    .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
+                    .ok_or(VolumeError::CorruptIndex);
+            }
         }
         if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
             let full = self.load_compressed(b_id, vol_offset, size)?;
@@ -3737,6 +3859,48 @@ impl S3ServiceState {
         etag_lo: u64,
         created_at: Option<u64>,
     ) -> Result<(Arc<VolumeManager>, NeedleLocation, u64), VolumeError> {
+        if let Some(ref pool) = self.pool {
+            let mut attempts = 0;
+            loop {
+                let drive_idx = pool
+                    .select_drive_for_small_object()
+                    .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
+                let vol_id = pool
+                    .active_volume_id(drive_idx)
+                    .ok_or_else(no_volume_error)?;
+                let vm = self
+                    .volumes
+                    .read()
+                    .get(&vol_id)
+                    .cloned()
+                    .ok_or_else(no_volume_error)?;
+                if vm.format() < needed_format(flags, attrs) && attempts < 8 {
+                    attempts += 1;
+                    self.roll_pool_volume(pool, drive_idx, &vm)?;
+                    continue;
+                }
+                match vm.write_needle_with_attrs(b_id as u16, key, attrs, data, flags, etag_hi, etag_lo, created_at) {
+                    Ok(loc) => {
+                        let g = global_offset(vm.id(), loc.offset);
+                        self.streams.note_append(b_id, key, g);
+                        pool.record_small_object_write(drive_idx, loc.total_len);
+                        return Ok((vm, loc, g));
+                    }
+                    Err(VolumeError::VolumeFull { len, .. }) if len + crate::direct_io::SECTOR_SIZE as u64 > vm.max_span() => {
+                        return Err(VolumeError::VolumeFull { offset: 0, len });
+                    }
+                    Err(VolumeError::VolumeFull { .. }) if attempts < 8 => {
+                        attempts += 1;
+                        self.roll_pool_volume(pool, drive_idx, &vm)?;
+                    }
+                    Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                        self.streams.note_append(b_id, key, global_offset(loc.volume_id, loc.offset));
+                        return Err(VolumeError::AfterRecord { loc, flags, cause });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let mut attempts = 0;
         loop {
             let vm = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
@@ -3910,6 +4074,36 @@ impl S3ServiceState {
         self.active_volume_id.store(next_id, Ordering::SeqCst);
         // Only the active volume needs pooled write buffers (#527): rolling over retires the
         // full volume's pool and refuses any buffers returned later by in-flight writes.
+        if full.volume_event(crate::fsm::VolumeEvent::Roll).is_err() {
+            full.retire_write_buffers();
+        }
+        Ok(())
+    }
+
+    /// Rolls the active volume on one drive of a JBOD volume pool, advancing its volume id by
+    /// `pool.drive_count()` so volume ids stay disjoint across drives (#27).
+    fn roll_pool_volume(
+        &self,
+        pool: &crate::pool::VolumePool,
+        drive_idx: usize,
+        full: &Arc<VolumeManager>,
+    ) -> Result<(), VolumeError> {
+        let _g = self.roll_lock.lock();
+        if pool.active_volume_id(drive_idx) != Some(full.id()) {
+            return Ok(());
+        }
+        let next_id = full.id() + pool.drive_count() as u32;
+        let mut vm = VolumeManager::open_mode(full.dir(), next_id, false)?;
+        vm.attach_work_counters(full.work_counters());
+        vm.set_max_span(full.max_span());
+        vm.set_durability(full.durability());
+        let vm = Arc::new(vm);
+        if vm.durability() == Durability::Fast {
+            vm.start_flusher(std::time::Duration::from_secs(1));
+        }
+        let _ = full.flush_if_dirty();
+        self.volumes.write().insert(next_id, Arc::clone(&vm));
+        pool.set_active_volume_id(drive_idx, next_id);
         if full.volume_event(crate::fsm::VolumeEvent::Roll).is_err() {
             full.retire_write_buffers();
         }
@@ -5460,6 +5654,15 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str(&crate::build_info::metric());
     let _ = writeln!(out, "# HELP awanfs_profile The startup profile (#358).\n# TYPE awanfs_profile gauge\nawanfs_profile{{profile=\"{}\"}} 1", crate::profile::active().as_str());
+    let drives_online = match state.pool {
+        Some(ref pool) => pool.drives_online(),
+        None => usize::from(state.data_dir.is_some()),
+    };
+    let _ = writeln!(
+        out,
+        "# HELP awanfs_pool_drives_online Number of online storage drives in the volume pool (#27).\n# TYPE awanfs_pool_drives_online gauge\nawanfs_pool_drives_online {}",
+        drives_online
+    );
     state.metrics.render(&mut out);
     state.bucket_config_metrics.render(&mut out);
     state.events.render_metrics(&mut out);

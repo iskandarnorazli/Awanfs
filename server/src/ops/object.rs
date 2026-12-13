@@ -2422,6 +2422,31 @@ where
         }
         drop(ticket);
         state.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+        if let Some(ref pool) = state.pool {
+            if len >= pool.erasure_threshold() && stream_sse_attr.is_none() {
+                if let Ok(full_bytes) = vm.read_needle_unmapped_verified(b_id, loc.offset) {
+                    if let Err(e) = pool.write_ec_object_from_slice(
+                        b_id,
+                        key,
+                        &full_bytes,
+                        etag_hi,
+                        etag_lo,
+                        etag_hex.clone(),
+                        0,
+                        created_ns,
+                        flags,
+                        vol_offset,
+                    ) {
+                        return Ok(crate::s3_api::service_unavailable_response(
+                            key,
+                            &format!("could not stripe object across pool drives: {}", e),
+                        ));
+                    }
+                }
+            } else {
+                pool.delete_ec_object(b_id, key, created_ns);
+            }
+        }
         state.hook("put_stored", key);
         let stream_cksum_ref = stream_cksum_out.as_ref().map(|(a, v)| (*a, v.as_str()));
         let answer = if let Some((extra, ts)) = stamp {
@@ -2630,6 +2655,32 @@ where
             None => return Ok(internal_error_response(key, &format!("could not store the object: {:?}", e))),
         },
     };
+    if let Some(ref pool) = state.pool {
+        if payload_len >= pool.erasure_threshold()
+            && buf_sse_attr.is_none()
+            && flags & crate::meta_index::FLAG_COMPRESSED == 0
+        {
+            if let Err(e) = pool.write_ec_object_from_slice(
+                b_id,
+                key,
+                &stored_bytes,
+                etag_hi,
+                etag_lo,
+                final_etag_hex.clone(),
+                0,
+                created_ns,
+                flags,
+                vol_offset,
+            ) {
+                return Ok(crate::s3_api::service_unavailable_response(
+                    key,
+                    &format!("could not stripe object across pool drives: {}", e),
+                ));
+            }
+        } else {
+            pool.delete_ec_object(b_id, key, created_ns);
+        }
+    }
     state.hook("put_stored", key);
     let buf_cksum_ref = buf_cksum_out.as_ref().map(|(a, v)| (*a, v.as_str()));
     let answer = if let Some((extra, ts)) = stamp {
@@ -2921,6 +2972,28 @@ pub async fn get_or_head_object(
                         .body(body)
                         .or_500());
                 }
+                if !is_head {
+                    if let Some(ref pool) = state.pool {
+                        if pool.is_ec_object(b_id, key) {
+                            let len = range.end - range.start + 1;
+                            let sub_bytes = match pool.read_ec_range(b_id, key, range.start, len, &state.metrics) {
+                                Ok(Some(b)) => b,
+                                Ok(None) => return Ok(crate::s3_api::service_unavailable_response(key, "erasure-coded object metadata missing")),
+                                Err(e) => return Ok(crate::s3_api::service_unavailable_response(key, &format!("could not reconstruct erasure-coded range: {}", e))),
+                            };
+                            return Ok(with_expiration_header(with_tagging_count(Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .with_object_metadata(&view, &overrides)
+                                .header(ETAG, etag_val)
+                                .header(ACCEPT_RANGES, "bytes")
+                                .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
+                                .header(CONTENT_LENGTH, u64_header_value(len))
+                                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
+                                .body(full_body(sub_bytes))
+                                .or_500());
+                        }
+                    }
+                }
                 if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {
                     let len = range.end - range.start + 1;
                     let what = format!("{}/{}", bucket, key);
@@ -3102,6 +3175,27 @@ pub async fn get_or_head_object(
             .or_500());
     }
 
+    if !is_head {
+        if let Some(ref pool) = state.pool {
+            if pool.is_ec_object(b_id, key) {
+                let payload = match pool.read_ec_object(b_id, key, &state.metrics) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return Ok(crate::s3_api::service_unavailable_response(key, "erasure-coded object metadata missing")),
+                    Err(e) => return Ok(crate::s3_api::service_unavailable_response(key, &format!("could not reconstruct erasure-coded object: {}", e))),
+                };
+                return Ok(with_expiration_header(with_tagging_count(with_checksum_headers(Response::builder()
+                    .status(StatusCode::OK)
+                    .with_object_metadata(&view, &overrides)
+                    .header(ETAG, etag_val)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+                    .body(full_body(payload))
+                    .or_500());
+            }
+        }
+    }
+
     if is_multipart && !is_head {
         let extents = match state.multipart.get_completed_extents(b_id, key) {
             Some(e) => e,
@@ -3274,6 +3368,9 @@ pub async fn delete_object(
         }
         Err(crate::s3_api::DeleteError::Internal(e)) => return Ok(internal_error_response(key, &e)),
     };
+    if let Some(ref pool) = state.pool {
+        pool.delete_ec_object(b_id, key, state.clock.now_ns());
+    }
     let mut b = Response::builder().status(StatusCode::NO_CONTENT).header(CONTENT_LENGTH, "0");
     if let Some(m) = marker {
         b = b.header("x-amz-delete-marker", "true").header("x-amz-version-id", m);

@@ -339,6 +339,9 @@ pub async fn create_bucket(
                     default_lock_xml.as_bytes(),
                 );
             }
+            if let (Some(ref pool), Some(ref dir)) = (&state.pool, &state.data_dir) {
+                pool.replicate_buckets_manifest(&dir.join("buckets.manifest"));
+            }
             state.emit_bucket_config_event(id, bucket, "", crate::events::CommitKind::BucketCreate, 0);
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -631,6 +634,9 @@ pub async fn delete_bucket(
             state.versioning.write().remove(&b_id);
             state.bucket_created_ns.write().remove(&b_id);
             let _ = state.bucket_configs.lock().apply_bucket_delete(b_id, bucket, true);
+            if let (Some(ref pool), Some(ref dir)) = (&state.pool, &state.data_dir) {
+                pool.replicate_buckets_manifest(&dir.join("buckets.manifest"));
+            }
             state.emit_bucket_config_event(b_id, bucket, "", crate::events::CommitKind::BucketDelete, 0);
             Ok(Response::builder()
                 .status(StatusCode::NO_CONTENT)

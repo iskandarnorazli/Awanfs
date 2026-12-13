@@ -1122,6 +1122,35 @@ pub async fn complete_multipart_upload(
                 },
             };
             state.payload_cache.remove(b_id, manifest_offset);
+            if let Some(ref pool) = state.pool {
+                if total_size >= pool.erasure_threshold() && complete_sse.is_none() {
+                    let state_ref = &state;
+                    if let Err(e) = pool.write_ec_object_from_parts(
+                        b_id,
+                        key,
+                        &extents,
+                        total_size,
+                        hi,
+                        lo,
+                        composite_etag.clone(),
+                        created_ns,
+                        mp_flags,
+                        manifest_offset,
+                        |ext| {
+                            state_ref
+                                .part_bytes(b_id, ext)
+                                .map_err(|err| std::io::Error::other(format!("{:?}", err)))
+                        },
+                    ) {
+                        return Ok(crate::s3_api::service_unavailable_response(
+                            key,
+                            &format!("could not stripe multipart object across pool drives: {}", e),
+                        ));
+                    }
+                } else {
+                    pool.delete_ec_object(b_id, key, created_ns);
+                }
+            }
             if let Err(code) = state.multipart.commit_complete(upload_id, extents.clone()) {
                 let xml = s3_error_xml(code, "The upload was aborted or completed while this request ran.", key, "req-complete");
                 return Ok(Response::builder()

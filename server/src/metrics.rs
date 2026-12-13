@@ -56,6 +56,8 @@ pub struct Metrics {
     bytes_out: AtomicU64,
     tasks: RwLock<BTreeMap<String, Arc<TaskStats>>>,
     durability_writes: [AtomicU64; 3],
+    erasure_degraded_reads: AtomicU64,
+    erasure_reconstructions: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -66,6 +68,8 @@ impl Default for Metrics {
             bytes_out: AtomicU64::new(0),
             tasks: RwLock::new(BTreeMap::new()),
             durability_writes: std::array::from_fn(|_| AtomicU64::new(0)),
+            erasure_degraded_reads: AtomicU64::new(0),
+            erasure_reconstructions: AtomicU64::new(0),
         }
     }
 }
@@ -108,6 +112,22 @@ impl Metrics {
 
     pub fn record_durability_write(&self, mode: crate::volume::Durability) {
         self.durability_writes[mode.code() as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_erasure_degraded_read(&self) {
+        self.erasure_degraded_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_erasure_reconstruction(&self) {
+        self.erasure_reconstructions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn erasure_degraded_reads(&self) -> u64 {
+        self.erasure_degraded_reads.load(Ordering::Relaxed)
+    }
+
+    pub fn erasure_reconstructions(&self) -> u64 {
+        self.erasure_reconstructions.load(Ordering::Relaxed)
     }
 
     /// Requests of `op` answered so far, all status classes.
@@ -176,5 +196,15 @@ impl Metrics {
             let n = self.durability_writes[mode.code() as usize].load(Ordering::Relaxed);
             let _ = writeln!(out, "awanfs_durability_writes_total{{mode=\"{}\"}} {}", mode.as_str(), n);
         }
+        let _ = writeln!(
+            out,
+            "# HELP awanfs_erasure_degraded_reads_total GET requests served via Reed-Solomon reconstruction (#27).\n# TYPE awanfs_erasure_degraded_reads_total counter\nawanfs_erasure_degraded_reads_total {}",
+            self.erasure_degraded_reads.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP awanfs_erasure_reconstructions_total Erasure-coded stripes reconstructed from parity (#27).\n# TYPE awanfs_erasure_reconstructions_total counter\nawanfs_erasure_reconstructions_total {}",
+            self.erasure_reconstructions.load(Ordering::Relaxed)
+        );
     }
 }

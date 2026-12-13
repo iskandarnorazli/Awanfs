@@ -31,6 +31,8 @@ pub struct Options {
     pub help: bool,
     pub port: u16,
     pub data_dir: Option<PathBuf>,
+    /// Multiple drive directories for a JBOD volume pool + Reed-Solomon EC (#27).
+    pub pool_dirs: Vec<PathBuf>,
     pub listen: String,
     pub allow_anonymous: bool,
     pub profile_name: String,
@@ -78,6 +80,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             .and_then(|s| s.parse().ok())
             .unwrap_or(9000),
         data_dir: std::env::var("S3_DATA_DIR").ok().or_else(|| std::env::var("AWAN_S3_DATA_DIR").ok()).map(PathBuf::from),
+        pool_dirs: std::env::var("AWANFS_POOL_DIRS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+            .unwrap_or_default(),
         listen: std::env::var("AWANFS_LISTEN").ok().unwrap_or_else(|| "127.0.0.1".to_string()),
         allow_anonymous: std::env::var("AWANFS_ALLOW_ANONYMOUS").ok().as_deref() == Some("1"),
         profile_name: std::env::var("AWANFS_PROFILE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "default".to_string()),
@@ -245,7 +252,24 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             }
         } else if arg == "--data-dir" || arg == "-d" {
             if let Some(d) = args.next() {
-                o.data_dir = Some(PathBuf::from(d));
+                let p = PathBuf::from(d);
+                if let Some(prev) = o.data_dir.as_ref() {
+                    if o.pool_dirs.is_empty() {
+                        o.pool_dirs.push(prev.clone());
+                    }
+                    o.pool_dirs.push(p);
+                } else {
+                    o.data_dir = Some(p);
+                }
+            }
+        } else if arg == "--pool-dirs" {
+            if let Some(list) = args.next() {
+                o.pool_dirs = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
             }
         }
     }
