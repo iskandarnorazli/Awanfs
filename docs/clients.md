@@ -184,6 +184,14 @@ export AWS_SECRET_ACCESS_KEY="s3secret"
 s5cmd --endpoint-url http://127.0.0.1:9000 cp ./local-folder/ s3://my-bucket/
 ```
 
+## Conditional Writes and ETag Semantics
+
+AwanFS evaluates `If-Match`, `If-None-Match`, `If-Unmodified-Since`, and `If-Modified-Since` at commit time under the per-key lock on `PutObject`, `CompleteMultipartUpload`, and `CopyObject` (destination preconditions, alongside `x-amz-copy-source-if-*` for copy sources), plus conditional `DeleteObject` / `DeleteObjects` headers ([`server/src/precondition.rs`](../server/src/precondition.rs)).
+
+- **Plaintext content-MD5 ETags vs ABA rewrites:** For unencrypted single-part objects, AwanFS follows standard S3 semantics and sets the ETag to the quoted hex MD5 of the plaintext payload. Because the ETag is derived from content rather than a per-write nonce, overwriting a key with byte-identical plaintext produces the same ETag. If a concurrent writer performs an `A -> B -> A` rewrite between a client's read and its `If-Match: "<etag>"` write, the ETag still matches. Clients that need protection against identical-content ABA rewrites should enable bucket versioning (and check `x-amz-version-id`) or use SSE-C.
+- **SSE-C opaque ETags:** Objects encrypted with SSE-C (`x-amz-server-side-encryption-customer-*`) use an opaque ETag computed from the ciphertext and per-object nonce rather than the plaintext MD5, so each SSE-C write produces a distinct ETag even for identical plaintext.
+- **Weak ETag (`W/`) exclusion:** Precondition evaluation enforces RFC 7232 / S3 comparison rules. Strong comparison on `If-Match` excludes weak ETags (`W/"..."` and `w/"..."`), returning `412 PreconditionFailed`, while `If-None-Match` uses weak comparison and rejects a write with `412 PreconditionFailed` when the underlying ETag matches the live object.
+
 ## Migrating from MinIO / Ceph / AWS S3
 
 ### Wire Compatibility and Converter-Free Migration
