@@ -3,6 +3,7 @@
 //! Uses `hyper` + `hyper-util` + `http-body-util` already in `server/Cargo.toml`,
 //! avoiding any gRPC/tonic dependency.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,6 +28,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::cluster::raft::{ControlRaft, ControlTypeConfig};
+use crate::cluster::replication::{
+    FenceEpochRequest, FenceEpochResponse, ReplicaStore, ReplicateRequest, ReplicateResponse,
+};
 use crate::cluster::types::{ControlCommand, ControlResponse, NodeId};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -109,6 +113,22 @@ pub async fn send_client_write(addr: &str, cmd: &ControlCommand) -> Result<Contr
     post_json(addr, "/cluster/raft/write", cmd).await
 }
 
+/// Ship a [`ReplicateRequest`] mutation frame to a follower over HTTP/JSON (#799 Step 3).
+pub async fn send_replicate_frame(
+    addr: &str,
+    req: &ReplicateRequest,
+) -> Result<ReplicateResponse, String> {
+    post_json(addr, "/cluster/replication/append", req).await
+}
+
+/// Send an explicit epoch fence RPC to a follower over HTTP/JSON (#799 Step 3).
+pub async fn send_fence_epoch(
+    addr: &str,
+    req: &FenceEpochRequest,
+) -> Result<FenceEpochResponse, String> {
+    post_json(addr, "/cluster/replication/fence", req).await
+}
+
 impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
     async fn append_entries(
         &mut self,
@@ -174,6 +194,7 @@ fn text_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 async fn handle_rpc(
     req: Request<Incoming>,
     raft: ControlRaft,
+    replica_store: Arc<ReplicaStore>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -222,6 +243,31 @@ async fn handle_rpc(
                 Err(e) => Ok(text_response(StatusCode::CONFLICT, &e.to_string())),
             }
         }
+        "/cluster/replication/append" => {
+            let rpc: ReplicateRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let resp = match replica_store.apply_frame(rpc.frame, rpc.durability) {
+                Ok(ack) => ack,
+                Err(err) => ReplicateResponse::Rejected(err),
+            };
+            Ok(json_response(StatusCode::OK, &resp))
+        }
+        "/cluster/replication/fence" => {
+            let rpc: FenceEpochRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let resp = match replica_store.fence_epoch(rpc.partition, rpc.epoch) {
+                Ok(max_seen_epoch) => FenceEpochResponse::Fenced {
+                    partition: rpc.partition,
+                    max_seen_epoch,
+                },
+                Err(err) => FenceEpochResponse::Rejected(err),
+            };
+            Ok(json_response(StatusCode::OK, &resp))
+        }
         _ => Ok(text_response(StatusCode::NOT_FOUND, "unknown cluster rpc")),
     }
 }
@@ -230,6 +276,7 @@ async fn handle_rpc(
 pub async fn serve_rpc(
     listener: TcpListener,
     raft: ControlRaft,
+    replica_store: Arc<ReplicaStore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -245,9 +292,12 @@ pub async fn serve_rpc(
                     Err(_) => continue,
                 };
                 let raft_clone = raft.clone();
+                let store_clone = replica_store.clone();
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| handle_rpc(req, raft_clone.clone()));
+                    let svc = service_fn(move |req| {
+                        handle_rpc(req, raft_clone.clone(), store_clone.clone())
+                    });
                     let _ = server_http1::Builder::new().serve_connection(io, svc).await;
                 });
             }

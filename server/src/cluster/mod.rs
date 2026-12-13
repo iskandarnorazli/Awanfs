@@ -5,6 +5,7 @@
 
 pub mod gossip;
 pub mod raft;
+pub mod replication;
 pub mod rpc;
 pub mod state;
 pub mod types;
@@ -13,6 +14,11 @@ pub mod types;
 // continue to compile unchanged.
 pub use gossip::{ClusterMembership, GossipNodeInfo, HeartbeatMessage};
 pub use raft::{ControlPlaneConfig, ControlPlaneNode, ControlRaft, ControlTypeConfig};
+pub use replication::{
+    quorum_required_followers, FenceEpochRequest, FenceEpochResponse, PartitionReplicaState,
+    ReplicaStore, ReplicateRequest, ReplicateResponse, ReplicationError, ReplicationFaults,
+    ReplicationFrame, ReplicationOp, ReplicationReceipt, StoredObject,
+};
 pub use state::{assign_partitions, ClusterState};
 pub use types::{
     ClusterSnapshot, ControlCommand, ControlError, ControlResponse, Epoch, NodeId, NodeInfo,

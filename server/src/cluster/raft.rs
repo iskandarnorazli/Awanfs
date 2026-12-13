@@ -23,9 +23,15 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::cluster::replication::{
+    replicate_with_assignment, ReplicaStore, ReplicationError, ReplicationOp, ReplicationReceipt,
+};
 use crate::cluster::rpc::{serve_rpc, HttpNetworkFactory};
 use crate::cluster::state::ClusterState;
-use crate::cluster::types::{ClusterSnapshot, ControlCommand, ControlResponse, NodeId};
+use crate::cluster::types::{
+    ClusterSnapshot, ControlCommand, ControlResponse, NodeId, PartitionId,
+};
+use crate::volume::Durability;
 
 openraft::declare_raft_types!(
     pub ControlTypeConfig:
@@ -430,18 +436,19 @@ impl RaftStateMachine<ControlTypeConfig> for FileStateMachine {
     }
 }
 
-/// A running control-plane Raft member with its HTTP/JSON peer RPC listener.
+/// A running control-plane Raft member with its HTTP/JSON peer RPC listener and partition replica store.
 pub struct ControlPlaneNode {
     node_id: NodeId,
     addr: SocketAddr,
     raft: ControlRaft,
     sm: FileStateMachine,
+    replica_store: Arc<ReplicaStore>,
     shutdown_tx: watch::Sender<bool>,
     rpc_handle: JoinHandle<()>,
 }
 
 impl ControlPlaneNode {
-    /// Start a control-plane member storing Raft state in `<data_dir>/cluster/`.
+    /// Start a control-plane member storing Raft and replication state in `<data_dir>/cluster/`.
     pub async fn start(
         node_id: NodeId,
         bind_addr: SocketAddr,
@@ -451,6 +458,7 @@ impl ControlPlaneNode {
         let cluster_dir = data_dir.join("cluster");
         let log_store = FileLogStore::open(&cluster_dir)?;
         let sm = FileStateMachine::open(&cluster_dir)?;
+        let replica_store = Arc::new(ReplicaStore::open(&cluster_dir)?);
 
         let raft_cfg = Config {
             cluster_name: "awanfs-control".to_string(),
@@ -474,13 +482,19 @@ impl ControlPlaneNode {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let rpc_handle = tokio::spawn(serve_rpc(listener, raft.clone(), shutdown_rx));
+        let rpc_handle = tokio::spawn(serve_rpc(
+            listener,
+            raft.clone(),
+            replica_store.clone(),
+            shutdown_rx,
+        ));
 
         Ok(Self {
             node_id,
             addr,
             raft,
             sm,
+            replica_store,
             shutdown_tx,
             rpc_handle,
         })
@@ -496,6 +510,39 @@ impl ControlPlaneNode {
 
     pub fn raft(&self) -> &ControlRaft {
         &self.raft
+    }
+
+    pub fn replica_store(&self) -> &Arc<ReplicaStore> {
+        &self.replica_store
+    }
+
+    /// Replicate a partition mutation from this leader node to its replica set under `durability` (#799 Step 3).
+    pub async fn replicate_write(
+        &self,
+        partition: PartitionId,
+        op: ReplicationOp,
+        durability: Durability,
+        now_ms: u64,
+    ) -> Result<ReplicationReceipt, ReplicationError> {
+        let snap = self.read_state().await;
+        let Some(assignment) = snap.partitions.get(&partition) else {
+            return Err(ReplicationError::NoSuchPartition(partition));
+        };
+        let peer_addrs: BTreeMap<NodeId, String> = snap
+            .nodes
+            .iter()
+            .map(|(&id, info)| (id, info.addr.clone()))
+            .collect();
+        replicate_with_assignment(
+            self.node_id,
+            &self.replica_store,
+            assignment,
+            &peer_addrs,
+            op,
+            durability,
+            now_ms,
+        )
+        .await
     }
 
     /// Bootstrap a new cluster with the initial voting member set.

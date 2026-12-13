@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Add partition log shipping, 3-replica quorum durability (`fast`/`group`/`strict`), and epoch-fenced follower replay under `<data-dir>/cluster/replication/` (#799).
 - Add openraft multi-node control plane for membership, rack-aware partition map, and epoch-fenced leader leases (#799).
 - S3 static website hosting bucket configuration (`PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite` on `?website`), validating `<WebsiteConfiguration>` XML (`IndexDocument/Suffix`, optional `ErrorDocument/Key`, `RedirectAllRequestsTo`, and up to 50 `RoutingRules`), returning `404 NoSuchWebsiteConfiguration` when unset and `204 No Content` on delete, and persisting per-bucket configuration in `buckets.manifest` (`ConfigKind::Website`) across restart and compaction (#801).
 - Buffered S3 server access log object delivery into configured `TargetBucket`/`TargetPrefix` destinations (`<TargetPrefix><YYYY-MM-DD-HH-MM-SS>-<UNIQUE>`), with periodic background flushing, clean-shutdown flushing, non-recursive internal writes for self-logging buckets, and zero impact on `--access-log` or structured stderr JSON request logs when unconfigured (#802).

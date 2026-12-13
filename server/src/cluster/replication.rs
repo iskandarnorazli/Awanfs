@@ -1,0 +1,749 @@
+//! Partition log shipping, 3-replica quorum durability, and epoch fencing
+//! (`CLUSTERING.md` Sections 4, 5, 6, 9; `ClusterReplication.tla`; #799 Step 3).
+//!
+//! Never modifies volume or needle files (`FORMAT_VERSION` remains untouched).
+//! All replication state and watermarks live under `<data-dir>/cluster/replication/`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::cluster::rpc::send_replicate_frame;
+use crate::cluster::types::{Epoch, NodeId, PartitionAssignment, PartitionId};
+use crate::fsm::{
+    replica_log_step, ReplicaLogDecision, ReplicaLogEvent, ReplicaLogState, REPLICATION_SEQ_GAP,
+    STALE_EPOCH,
+};
+use crate::volume::Durability;
+
+/// Partition mutation shipped from leader to followers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicationOp {
+    Put {
+        key: String,
+        value: Vec<u8>,
+        etag: String,
+    },
+    Delete {
+        key: String,
+    },
+    ConditionalPut {
+        key: String,
+        value: Vec<u8>,
+        etag: String,
+        if_none_match: bool,
+        if_match: Option<String>,
+    },
+    ConditionalDelete {
+        key: String,
+        if_match: Option<String>,
+    },
+}
+
+/// Monotonically ordered, epoch-fenced replication log frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicationFrame {
+    pub partition: PartitionId,
+    pub epoch: Epoch,
+    pub seq: u64,
+    pub op: ReplicationOp,
+}
+
+/// Wire request for `POST /cluster/replication/append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicateRequest {
+    pub frame: ReplicationFrame,
+    pub durability: Durability,
+}
+
+/// Wire request for `POST /cluster/replication/fence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceEpochRequest {
+    pub partition: PartitionId,
+    pub epoch: Epoch,
+}
+
+/// Wire response for `POST /cluster/replication/fence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FenceEpochResponse {
+    Fenced {
+        partition: PartitionId,
+        max_seen_epoch: Epoch,
+    },
+    Rejected(ReplicationError),
+}
+
+/// Explicit replication, fencing, and quorum errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicationError {
+    StaleEpoch {
+        partition: PartitionId,
+        expected: Epoch,
+        got: Epoch,
+    },
+    OutOfOrderSeq {
+        partition: PartitionId,
+        expected: u64,
+        got: u64,
+    },
+    QuorumNotMet {
+        partition: PartitionId,
+        required_acks: usize,
+        received_acks: usize,
+        durability: Durability,
+        details: Vec<String>,
+    },
+    PreconditionFailed {
+        key: String,
+        reason: String,
+    },
+    NotLeader {
+        partition: PartitionId,
+        node_id: NodeId,
+        actual_leader: Option<NodeId>,
+    },
+    LeaseExpired {
+        partition: PartitionId,
+        epoch: Epoch,
+        now_ms: u64,
+        lease_expires_ms: u64,
+    },
+    NoSuchPartition(PartitionId),
+    InvalidArgument(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for ReplicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleEpoch {
+                partition,
+                expected,
+                got,
+            } => write!(
+                f,
+                "stale epoch for partition {partition}: expected >= {expected}, got {got}"
+            ),
+            Self::OutOfOrderSeq {
+                partition,
+                expected,
+                got,
+            } => write!(
+                f,
+                "out-of-order seq for partition {partition}: expected {expected}, got {got}"
+            ),
+            Self::QuorumNotMet {
+                partition,
+                required_acks,
+                received_acks,
+                durability,
+                details,
+            } => write!(
+                f,
+                "quorum not met for partition {partition} ({}): required {required_acks}, received {received_acks} ({})",
+                durability.as_str(),
+                details.join("; ")
+            ),
+            Self::PreconditionFailed { key, reason } => {
+                write!(f, "precondition failed for key {key}: {reason}")
+            }
+            Self::NotLeader {
+                partition,
+                node_id,
+                actual_leader,
+            } => write!(
+                f,
+                "node {node_id} is not leader for partition {partition} (actual: {actual_leader:?})"
+            ),
+            Self::LeaseExpired {
+                partition,
+                epoch,
+                now_ms,
+                lease_expires_ms,
+            } => write!(
+                f,
+                "lease expired for partition {partition} epoch {epoch}: now {now_ms} >= expires {lease_expires_ms}"
+            ),
+            Self::NoSuchPartition(p) => write!(f, "partition {p} does not exist"),
+            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::Storage(msg) => write!(f, "replication storage error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplicationError {}
+
+/// Wire response for `POST /cluster/replication/append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicateResponse {
+    Ack {
+        partition: PartitionId,
+        epoch: Epoch,
+        seq: u64,
+        duplicate: bool,
+        synced: bool,
+    },
+    Rejected(ReplicationError),
+}
+
+/// Receipt returned to a leader caller once the requested durability quorum is met.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationReceipt {
+    pub frame: ReplicationFrame,
+    pub acked_replicas: Vec<NodeId>,
+    pub required_acks: usize,
+}
+
+/// Fault-injection switches used exclusively by negative-control tests to prove
+/// that disabling epoch fencing or quorum wait breaks safety invariants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicationFaults {
+    pub disable_epoch_fencing: bool,
+    pub disable_quorum_wait: bool,
+}
+
+/// Materialized object state stored per key in a partition replica.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredObject {
+    pub value: Vec<u8>,
+    pub etag: String,
+    pub epoch: Epoch,
+    pub seq: u64,
+}
+
+/// Durable per-partition replication state persisted under `<data-dir>/cluster/replication/p<id>.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionReplicaState {
+    pub max_seen_epoch: Epoch,
+    pub applied_seq: u64,
+    pub log: Vec<ReplicationFrame>,
+    pub objects: BTreeMap<String, StoredObject>,
+}
+
+/// Number of follower acknowledgements required in addition to the leader's local write.
+///
+/// - `Fast`: 0 followers (leader local write only).
+/// - `Group`: `replica_count / 2` followers (1 follower in a 3-replica set -> 2 of 3 quorum).
+/// - `Strict`: `replica_count - 1` followers (all replicas in the set -> 3 of 3).
+pub fn quorum_required_followers(replica_count: usize, durability: Durability) -> usize {
+    match durability {
+        Durability::Fast => 0,
+        Durability::Group => replica_count / 2,
+        Durability::Strict => replica_count.saturating_sub(1),
+    }
+}
+
+fn atomic_write_partition(
+    repl_dir: &Path,
+    partition: PartitionId,
+    state: &PartitionReplicaState,
+    sync: bool,
+) -> io::Result<()> {
+    fs::create_dir_all(repl_dir)?;
+    let path = repl_dir.join(format!("p{partition}.json"));
+    let tmp_path = repl_dir.join(format!("p{partition}.json.tmp"));
+    let bytes = serde_json::to_vec(state)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        if sync {
+            f.sync_all()?;
+        }
+    }
+    fs::rename(&tmp_path, &path)?;
+    #[cfg(unix)]
+    if sync {
+        if let Ok(dir) = File::open(repl_dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn apply_op_to_objects(
+    objects: &mut BTreeMap<String, StoredObject>,
+    op: &ReplicationOp,
+    epoch: Epoch,
+    seq: u64,
+) {
+    match op {
+        ReplicationOp::Put { key, value, etag }
+        | ReplicationOp::ConditionalPut {
+            key, value, etag, ..
+        } => {
+            objects.insert(
+                key.clone(),
+                StoredObject {
+                    value: value.clone(),
+                    etag: etag.clone(),
+                    epoch,
+                    seq,
+                },
+            );
+        }
+        ReplicationOp::Delete { key } | ReplicationOp::ConditionalDelete { key, .. } => {
+            objects.remove(key);
+        }
+    }
+}
+
+fn check_precondition(
+    objects: &BTreeMap<String, StoredObject>,
+    op: &ReplicationOp,
+) -> Result<(), ReplicationError> {
+    match op {
+        ReplicationOp::Put { .. } | ReplicationOp::Delete { .. } => Ok(()),
+        ReplicationOp::ConditionalPut {
+            key,
+            if_none_match,
+            if_match,
+            ..
+        } => {
+            if *if_none_match && objects.contains_key(key) {
+                return Err(ReplicationError::PreconditionFailed {
+                    key: key.clone(),
+                    reason: "If-None-Match: * failed because key already exists".to_string(),
+                });
+            }
+            if let Some(expected) = if_match {
+                let current = objects.get(key).map(|o| o.etag.as_str());
+                if current != Some(expected.as_str()) {
+                    return Err(ReplicationError::PreconditionFailed {
+                        key: key.clone(),
+                        reason: format!(
+                            "If-Match failed: expected {expected:?}, current {current:?}"
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        ReplicationOp::ConditionalDelete { key, if_match } => {
+            if let Some(expected) = if_match {
+                let current = objects.get(key).map(|o| o.etag.as_str());
+                if current != Some(expected.as_str()) {
+                    return Err(ReplicationError::PreconditionFailed {
+                        key: key.clone(),
+                        reason: format!(
+                            "If-Match failed on delete: expected {expected:?}, current {current:?}"
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReplicaStoreInner {
+    partitions: BTreeMap<PartitionId, PartitionReplicaState>,
+    faults: ReplicationFaults,
+}
+
+/// Durable local replica log and materialized partition store under `<data-dir>/cluster/replication/`.
+#[derive(Debug)]
+pub struct ReplicaStore {
+    repl_dir: PathBuf,
+    inner: Mutex<ReplicaStoreInner>,
+}
+
+impl ReplicaStore {
+    /// Open or initialize a `ReplicaStore` under `<cluster_dir>/replication/`.
+    ///
+    /// Lazily avoids creating the `replication/` directory until the first replicated write
+    /// or epoch fence so pure control-plane operations create no extra files.
+    pub fn open(cluster_dir: &Path) -> io::Result<Self> {
+        let repl_dir = cluster_dir.join("replication");
+        let mut partitions = BTreeMap::new();
+        if repl_dir.is_dir() {
+            for entry in fs::read_dir(&repl_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(rest) = name_str
+                    .strip_prefix('p')
+                    .and_then(|s| s.strip_suffix(".json"))
+                {
+                    if let Ok(pid) = rest.parse::<PartitionId>() {
+                        let bytes = fs::read(entry.path())?;
+                        let state: PartitionReplicaState = serde_json::from_slice(&bytes)
+                            .map_err(|e| {
+                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                            })?;
+                        partitions.insert(pid, state);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            repl_dir,
+            inner: Mutex::new(ReplicaStoreInner {
+                partitions,
+                faults: ReplicationFaults::default(),
+            }),
+        })
+    }
+
+    /// Configure fault-injection flags for negative-control testing.
+    pub fn set_faults(&self, faults: ReplicationFaults) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.faults = faults;
+    }
+
+    pub fn faults(&self) -> ReplicationFaults {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.faults
+    }
+
+    /// Return a cloned snapshot of a partition's local replica state.
+    pub fn partition_state(&self, partition: PartitionId) -> PartitionReplicaState {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .partitions
+            .get(&partition)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Advance `max_seen_epoch` for `partition` and persist durably.
+    pub fn fence_epoch(&self, partition: PartitionId, epoch: Epoch) -> Result<Epoch, ReplicationError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let faults = guard.faults;
+        let state = guard.partitions.entry(partition).or_default();
+
+        if faults.disable_epoch_fencing {
+            state.max_seen_epoch = epoch;
+        } else {
+            let cur = ReplicaLogState {
+                max_seen_epoch: state.max_seen_epoch,
+                applied_seq: state.applied_seq,
+            };
+            match replica_log_step(cur, ReplicaLogEvent::AdvanceEpoch { epoch }) {
+                Ok(ReplicaLogDecision::EpochAdvanced(next)) => {
+                    state.max_seen_epoch = next.max_seen_epoch;
+                }
+                Ok(_) => {}
+                Err(refusal) if refusal.code == STALE_EPOCH.code => {
+                    return Err(ReplicationError::StaleEpoch {
+                        partition,
+                        expected: state.max_seen_epoch,
+                        got: epoch,
+                    });
+                }
+                Err(refusal) => {
+                    return Err(ReplicationError::InvalidArgument(refusal.why.to_string()));
+                }
+            }
+        }
+
+        atomic_write_partition(&self.repl_dir, partition, state, true)
+            .map_err(|e| ReplicationError::Storage(e.to_string()))?;
+        Ok(state.max_seen_epoch)
+    }
+
+    /// Follower path: enforce epoch fencing and sequence order via [`replica_log_step`],
+    /// apply the frame idempotently, and persist according to `durability`.
+    pub fn apply_frame(
+        &self,
+        frame: ReplicationFrame,
+        durability: Durability,
+    ) -> Result<ReplicateResponse, ReplicationError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let faults = guard.faults;
+        let partition = frame.partition;
+        let state = guard.partitions.entry(partition).or_default();
+        let sync = durability != Durability::Fast;
+
+        if faults.disable_epoch_fencing {
+            apply_op_to_objects(&mut state.objects, &frame.op, frame.epoch, frame.seq);
+            state.max_seen_epoch = frame.epoch;
+            state.applied_seq = frame.seq;
+            state.log.push(frame.clone());
+            atomic_write_partition(&self.repl_dir, partition, state, sync)
+                .map_err(|e| ReplicationError::Storage(e.to_string()))?;
+            return Ok(ReplicateResponse::Ack {
+                partition,
+                epoch: frame.epoch,
+                seq: frame.seq,
+                duplicate: false,
+                synced: sync,
+            });
+        }
+
+        let cur = ReplicaLogState {
+            max_seen_epoch: state.max_seen_epoch,
+            applied_seq: state.applied_seq,
+        };
+        match replica_log_step(
+            cur,
+            ReplicaLogEvent::ApplyFrame {
+                epoch: frame.epoch,
+                seq: frame.seq,
+            },
+        ) {
+            Ok(ReplicaLogDecision::IdempotentDuplicate(_)) => Ok(ReplicateResponse::Ack {
+                partition,
+                epoch: frame.epoch,
+                seq: frame.seq,
+                duplicate: true,
+                synced: sync,
+            }),
+            Ok(ReplicaLogDecision::Applied(next)) => {
+                apply_op_to_objects(&mut state.objects, &frame.op, frame.epoch, frame.seq);
+                state.max_seen_epoch = next.max_seen_epoch;
+                state.applied_seq = next.applied_seq;
+                state.log.push(frame.clone());
+                atomic_write_partition(&self.repl_dir, partition, state, sync)
+                    .map_err(|e| ReplicationError::Storage(e.to_string()))?;
+                Ok(ReplicateResponse::Ack {
+                    partition,
+                    epoch: frame.epoch,
+                    seq: frame.seq,
+                    duplicate: false,
+                    synced: sync,
+                })
+            }
+            Ok(ReplicaLogDecision::EpochAdvanced(_)) => {
+                Err(ReplicationError::InvalidArgument("unexpected EpochAdvanced".to_string()))
+            }
+            Err(refusal) if refusal.code == STALE_EPOCH.code => Err(ReplicationError::StaleEpoch {
+                partition,
+                expected: state.max_seen_epoch,
+                got: frame.epoch,
+            }),
+            Err(refusal) if refusal.code == REPLICATION_SEQ_GAP.code => {
+                Err(ReplicationError::OutOfOrderSeq {
+                    partition,
+                    expected: state.applied_seq.saturating_add(1),
+                    got: frame.seq,
+                })
+            }
+            Err(refusal) => Err(ReplicationError::InvalidArgument(refusal.why.to_string())),
+        }
+    }
+
+    /// Leader local path: check preconditions, assign monotonically increasing `(epoch, seq)`,
+    /// apply locally, and persist according to `durability`.
+    pub fn prepare_and_apply_leader_write(
+        &self,
+        partition: PartitionId,
+        epoch: Epoch,
+        op: ReplicationOp,
+        durability: Durability,
+    ) -> Result<ReplicationFrame, ReplicationError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let faults = guard.faults;
+        let state = guard.partitions.entry(partition).or_default();
+
+        if !faults.disable_epoch_fencing && (epoch == 0 || epoch < state.max_seen_epoch) {
+            return Err(ReplicationError::StaleEpoch {
+                partition,
+                expected: state.max_seen_epoch,
+                got: epoch,
+            });
+        }
+
+        check_precondition(&state.objects, &op)?;
+
+        let seq = state.applied_seq.saturating_add(1);
+        let frame = ReplicationFrame {
+            partition,
+            epoch,
+            seq,
+            op,
+        };
+
+        let sync = durability != Durability::Fast;
+        if !faults.disable_epoch_fencing {
+            let cur = ReplicaLogState {
+                max_seen_epoch: state.max_seen_epoch,
+                applied_seq: state.applied_seq,
+            };
+            match replica_log_step(cur, ReplicaLogEvent::ApplyFrame { epoch, seq }) {
+                Ok(ReplicaLogDecision::Applied(next)) => {
+                    state.max_seen_epoch = next.max_seen_epoch;
+                    state.applied_seq = next.applied_seq;
+                }
+                Err(refusal) if refusal.code == STALE_EPOCH.code => {
+                    return Err(ReplicationError::StaleEpoch {
+                        partition,
+                        expected: state.max_seen_epoch,
+                        got: epoch,
+                    });
+                }
+                other => {
+                    return Err(ReplicationError::InvalidArgument(format!(
+                        "unexpected leader fsm result: {other:?}"
+                    )));
+                }
+            }
+        } else {
+            state.max_seen_epoch = epoch;
+            state.applied_seq = seq;
+        }
+
+        apply_op_to_objects(&mut state.objects, &frame.op, epoch, seq);
+        state.log.push(frame.clone());
+        atomic_write_partition(&self.repl_dir, partition, state, sync)
+            .map_err(|e| ReplicationError::Storage(e.to_string()))?;
+
+        Ok(frame)
+    }
+}
+
+/// Leader log-shipping driver: validates leadership + lease, applies locally, ships
+/// `ReplicateRequest` frames over HTTP/JSON to followers, and waits for the durability quorum.
+pub async fn replicate_with_assignment(
+    local_node_id: NodeId,
+    local_store: &Arc<ReplicaStore>,
+    assignment: &PartitionAssignment,
+    peer_addrs: &BTreeMap<NodeId, String>,
+    op: ReplicationOp,
+    durability: Durability,
+    now_ms: u64,
+) -> Result<ReplicationReceipt, ReplicationError> {
+    if assignment.leader != Some(local_node_id) {
+        return Err(ReplicationError::NotLeader {
+            partition: assignment.partition,
+            node_id: local_node_id,
+            actual_leader: assignment.leader,
+        });
+    }
+    if now_ms >= assignment.lease_expires_ms {
+        return Err(ReplicationError::LeaseExpired {
+            partition: assignment.partition,
+            epoch: assignment.epoch,
+            now_ms,
+            lease_expires_ms: assignment.lease_expires_ms,
+        });
+    }
+
+    let frame = local_store.prepare_and_apply_leader_write(
+        assignment.partition,
+        assignment.epoch,
+        op,
+        durability,
+    )?;
+
+    let faults = local_store.faults();
+    let required_followers = if faults.disable_quorum_wait {
+        0
+    } else {
+        quorum_required_followers(assignment.replicas.len(), durability)
+    };
+    let required_total = required_followers + 1;
+
+    let mut acked_replicas = vec![local_node_id];
+    if required_followers == 0 {
+        return Ok(ReplicationReceipt {
+            frame,
+            acked_replicas,
+            required_acks: required_total,
+        });
+    }
+
+    let followers: Vec<(NodeId, Option<String>)> = assignment
+        .replicas
+        .iter()
+        .copied()
+        .filter(|id| *id != local_node_id)
+        .map(|id| (id, peer_addrs.get(&id).cloned()))
+        .collect();
+
+    if followers.len() < required_followers {
+        return Err(ReplicationError::QuorumNotMet {
+            partition: assignment.partition,
+            required_acks: required_total,
+            received_acks: acked_replicas.len(),
+            durability,
+            details: vec![format!(
+                "only {} follower(s) in replica set, need {required_followers}",
+                followers.len()
+            )],
+        });
+    }
+
+    let req = ReplicateRequest {
+        frame: frame.clone(),
+        durability,
+    };
+
+    let (tx, mut rx) = mpsc::channel::<(NodeId, Result<ReplicateResponse, String>)>(followers.len());
+    let total_followers = followers.len();
+
+    for (follower_id, maybe_addr) in followers {
+        let tx_clone = tx.clone();
+        let req_clone = req.clone();
+        tokio::spawn(async move {
+            let outcome = match maybe_addr {
+                Some(addr) => send_replicate_frame(&addr, &req_clone).await,
+                None => Err(format!("missing peer address for node {follower_id}")),
+            };
+            let _ = tx_clone.send((follower_id, outcome)).await;
+        });
+    }
+    drop(tx);
+
+    let mut received_responses = 0usize;
+    let mut details = Vec::new();
+    while received_responses < total_followers {
+        let Some((follower_id, outcome)) = rx.recv().await else {
+            break;
+        };
+        received_responses += 1;
+        match outcome {
+            Ok(ReplicateResponse::Ack { .. }) => {
+                acked_replicas.push(follower_id);
+                if acked_replicas.len() >= required_total {
+                    return Ok(ReplicationReceipt {
+                        frame,
+                        acked_replicas,
+                        required_acks: required_total,
+                    });
+                }
+            }
+            Ok(ReplicateResponse::Rejected(err @ ReplicationError::StaleEpoch { .. })) => {
+                return Err(err);
+            }
+            Ok(ReplicateResponse::Rejected(err)) => {
+                details.push(format!("node {follower_id} rejected: {err}"));
+            }
+            Err(transport_err) => {
+                details.push(format!("node {follower_id} unreachable: {transport_err}"));
+            }
+        }
+    }
+
+    Err(ReplicationError::QuorumNotMet {
+        partition: assignment.partition,
+        required_acks: required_total,
+        received_acks: acked_replicas.len(),
+        durability,
+        details,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorum_required_followers_matches_durability_modes() {
+        assert_eq!(quorum_required_followers(3, Durability::Fast), 0);
+        assert_eq!(quorum_required_followers(3, Durability::Group), 1);
+        assert_eq!(quorum_required_followers(3, Durability::Strict), 2);
+
+        assert_eq!(quorum_required_followers(5, Durability::Fast), 0);
+        assert_eq!(quorum_required_followers(5, Durability::Group), 2);
+        assert_eq!(quorum_required_followers(5, Durability::Strict), 4);
+    }
+}
