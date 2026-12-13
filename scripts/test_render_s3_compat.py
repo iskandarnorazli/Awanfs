@@ -100,6 +100,22 @@ class Render(unittest.TestCase):
         self.assertIn("python3 scripts/render_s3_compat.py", page)
         self.assertIn("Do not edit by hand", page)
 
+    def test_tracking_issue_overrides_display_link_while_preserving_since(self):
+        feats = [
+            {"id": "iam", "name": "Users and policies", "status": "partial", "issue": "#53", "tracking_issue": "#803"},
+            {"id": "anon", "name": "Anonymous edge", "status": "planned", "issue": "#122", "tracking_issue": "#123"},
+        ]
+        page = self.page(feats)
+        iam_row = self.row(page, "Users and policies")
+        self.assertIn("| 0.2.0 |", iam_row)
+        self.assertIn("what is missing: [#803](https://github.com/iskandarnorazli/Awanfs/issues/803)", iam_row)
+        self.assertNotIn("/issues/53", iam_row)
+
+        anon_row = self.row(page, "Anonymous edge")
+        self.assertIn("| 0.1.0 |", anon_row)
+        self.assertIn("not supported (planned, [#123](https://github.com/iskandarnorazli/Awanfs/issues/123))", anon_row)
+        self.assertNotIn("/issues/122", anon_row)
+
 
 if __name__ == "__main__":
     unittest.main()
