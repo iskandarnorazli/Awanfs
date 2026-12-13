@@ -1,0 +1,71 @@
+name: Fuzz RC
+
+# Extended multi-hour release-candidate libFuzzer campaign (#772):
+# runs on-demand via workflow_dispatch (default 14400s / 4h per target, -max_len=65536)
+# and weekly on schedule to deepen multi-compaction, multi-rotation, and large-document coverage.
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Seconds to fuzz each target (default: 14400 = 4h)"
+        required: false
+        default: "14400"
+        type: string
+      max_len:
+        description: "libFuzzer -max_len per input (default: 65536)"
+        required: false
+        default: "65536"
+        type: string
+  schedule:
+    - cron: "17 2 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-rc:
+    name: Fuzz RC ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ range, aws_chunked, sigv4, lifecycle_xml, attrs_block, attrs_values, form_upload, post_policy, cors_xml, object_lock_xml, request_xml, lifecycle_config_xml, tagging_xml, s3_target, iso8601, traceparent, version_id, parse_size, checksum_headers, list_buckets_query, raw_s3_key, classify, list_objects_query, object_attributes_header, meta_segment, copy_source, precondition_headers, sim_storage, sim_joint_storage, sse_headers, sse_payload, bucket_policy, acl_xml, authz, compress, iam_config, update_release, server_config, tls_load ]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server/fuzz
+      - name: Restore RC fuzz corpus cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: server/fuzz/rc_corpus/${{ matrix.target }}
+          key: fuzz-rc-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-rc-corpus-${{ matrix.target }}-
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run RC fuzz campaign
+        env:
+          INPUT_DURATION: ${{ inputs.duration_seconds }}
+          INPUT_MAX_LEN: ${{ inputs.max_len }}
+        run: |
+          secs="${INPUT_DURATION:-14400}"
+          max_len="${INPUT_MAX_LEN:-65536}"
+          case "$secs" in
+            ''|*[!0-9]*) echo "invalid duration_seconds: $secs" >&2; exit 2 ;;
+          esac
+          case "$max_len" in
+            ''|*[!0-9]*) echo "invalid max_len: $max_len" >&2; exit 2 ;;
+          esac
+          mkdir -p "server/fuzz/rc_corpus/${{ matrix.target }}"
+          cd server && cargo fuzz run ${{ matrix.target }} fuzz/rc_corpus/${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- -max_total_time="$secs" -max_len="$max_len" -rss_limit_mb=4096
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: rc-crash-${{ matrix.target }}
+          path: server/fuzz/artifacts/${{ matrix.target }}/

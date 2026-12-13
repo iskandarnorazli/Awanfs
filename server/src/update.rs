@@ -58,14 +58,14 @@ Environment:
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct UpdateArgs {
-    check: bool,
-    version: Option<String>,
-    force: bool,
-    help: bool,
+pub struct UpdateArgs {
+    pub check: bool,
+    pub version: Option<String>,
+    pub force: bool,
+    pub help: bool,
 }
 
-fn parse_args(args: &[String]) -> Result<UpdateArgs, String> {
+pub fn parse_args(args: &[String]) -> Result<UpdateArgs, String> {
     let mut out = UpdateArgs {
         check: false,
         version: None,
@@ -103,15 +103,15 @@ fn parse_args(args: &[String]) -> Result<UpdateArgs, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SemVer {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Option<String>,
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
 }
 
 impl SemVer {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let no_v = trimmed
             .strip_prefix('v')
@@ -152,7 +152,7 @@ impl SemVer {
         })
     }
 
-    fn tag(&self) -> String {
+    pub fn tag(&self) -> String {
         match &self.pre {
             Some(p) => format!("v{}.{}.{}-{}", self.major, self.minor, self.patch, p),
             None => format!("v{}.{}.{}", self.major, self.minor, self.patch),
@@ -194,12 +194,12 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
     a.split('.').count().cmp(&b.split('.').count())
 }
 
-fn normalize_version_tag(raw: &str) -> Result<String, String> {
+pub fn normalize_version_tag(raw: &str) -> Result<String, String> {
     let parsed = SemVer::parse(raw)?;
     Ok(parsed.tag())
 }
 
-fn release_asset_name(target: &str) -> Result<String, String> {
+pub fn release_asset_name(target: &str) -> Result<String, String> {
     let normalized = match target {
         "x86_64-pc-windows-msvc"
         | "x86_64-unknown-linux-gnu"
@@ -264,7 +264,7 @@ fn is_container_env() -> bool {
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn cgroup_mentions_container(cgroup: &str) -> bool {
+pub fn cgroup_mentions_container(cgroup: &str) -> bool {
     let lower = cgroup.to_ascii_lowercase();
     ["docker", "containerd", "kubepods", "podman", "lxc"]
         .iter()
@@ -398,14 +398,14 @@ fn build_tls_config(ca_file: Option<&Path>) -> Result<Arc<rustls::ClientConfig>,
     Ok(Arc::new(cfg))
 }
 
-struct ParsedHttpsUrl {
-    host: String,
-    port: u16,
-    authority: String,
-    path_and_query: String,
+pub struct ParsedHttpsUrl {
+    pub host: String,
+    pub port: u16,
+    pub authority: String,
+    pub path_and_query: String,
 }
 
-fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
+pub fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     if !url.starts_with("https://") {
         return Err(format!("refusing non-HTTPS URL: {}", url));
     }
@@ -437,7 +437,7 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     })
 }
 
-fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+pub fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
     let loc = location.trim();
     if loc.starts_with("https://") {
         return Ok(loc.to_string());
@@ -502,7 +502,7 @@ impl HttpsClient {
             .header("Host", &parsed.authority)
             .header(
                 "User-Agent",
-                format!("awanfs/{}", s3_server::build_info::VERSION),
+                format!("awanfs/{}", crate::build_info::VERSION),
             )
             .header("Connection", "close")
             .body(Empty::<Bytes>::new())
@@ -655,7 +655,7 @@ impl HttpsClient {
     }
 }
 
-fn extract_tag_from_location(location: &str) -> Option<String> {
+pub fn extract_tag_from_location(location: &str) -> Option<String> {
     let no_query = location.split(['?', '#']).next().unwrap_or(location);
     let trimmed = no_query.trim_end_matches('/');
     if let Some((_, tag)) = trimmed.rsplit_once("/tag/") {
@@ -666,7 +666,7 @@ fn extract_tag_from_location(location: &str) -> Option<String> {
     None
 }
 
-fn parse_sha256_file(raw: &[u8]) -> Result<String, String> {
+pub fn parse_sha256_file(raw: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| "invalid UTF-8 in .sha256 checksum file".to_string())?;
     let token = text
@@ -679,11 +679,11 @@ fn parse_sha256_file(raw: &[u8]) -> Result<String, String> {
     Ok(token.to_ascii_lowercase())
 }
 
-fn to_lower_hex(bytes: &[u8]) -> String {
+pub fn to_lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -713,7 +713,7 @@ fn parse_ed25519_pubkey(spec: &str) -> Result<[u8; 32], String> {
     parse_ed25519_pubkey_text(trimmed)
 }
 
-fn parse_ed25519_pubkey_text(text: &str) -> Result<[u8; 32], String> {
+pub fn parse_ed25519_pubkey_text(text: &str) -> Result<[u8; 32], String> {
     if text.len() == 64 {
         if let Some(bytes) = decode_hex(text) {
             if bytes.len() == 32 {
@@ -723,7 +723,7 @@ fn parse_ed25519_pubkey_text(text: &str) -> Result<[u8; 32], String> {
             }
         }
     }
-    if let Some(bytes) = s3_server::checksum::base64_decode(text) {
+    if let Some(bytes) = crate::checksum::base64_decode(text) {
         if bytes.len() == 32 {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&bytes);
@@ -733,7 +733,7 @@ fn parse_ed25519_pubkey_text(text: &str) -> Result<[u8; 32], String> {
     Err("AWANFS_UPDATE_PUBKEY must be a 32-byte Ed25519 public key (64 hex chars, base64, or file path)".to_string())
 }
 
-fn parse_ed25519_sig(raw: &[u8]) -> Result<[u8; 64], String> {
+pub fn parse_ed25519_sig(raw: &[u8]) -> Result<[u8; 64], String> {
     if raw.len() == 64 {
         let mut arr = [0u8; 64];
         arr.copy_from_slice(raw);
@@ -750,7 +750,7 @@ fn parse_ed25519_sig(raw: &[u8]) -> Result<[u8; 64], String> {
                 }
             }
         }
-        if let Some(bytes) = s3_server::checksum::base64_decode(trimmed) {
+        if let Some(bytes) = crate::checksum::base64_decode(trimmed) {
             if bytes.len() == 64 {
                 let mut arr = [0u8; 64];
                 arr.copy_from_slice(&bytes);
@@ -1000,9 +1000,9 @@ fn replace_executable_windows_swap(staging_path: &Path, target_exe: &Path) -> Re
 }
 
 async fn execute_update(opts: UpdateArgs) -> Result<(), String> {
-    let current_ver = SemVer::parse(s3_server::build_info::VERSION)?;
+    let current_ver = SemVer::parse(crate::build_info::VERSION)?;
     let current_tag = current_ver.tag();
-    let target = s3_server::build_info::target();
+    let target = crate::build_info::target();
     let asset_name = release_asset_name(&target)?;
 
     let exe_path = std::env::current_exe()

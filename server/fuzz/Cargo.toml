@@ -231,3 +231,21 @@ name = "iam_config"
 path = "fuzz_targets/iam_config.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "update_release"
+path = "fuzz_targets/update_release.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "server_config"
+path = "fuzz_targets/server_config.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tls_load"
+path = "fuzz_targets/tls_load.rs"
+test = false
+doc = false

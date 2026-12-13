@@ -2,9 +2,10 @@
 //! S3 Storage Server binary entry point
 
 mod admin_cli;
-mod update;
 #[cfg(windows)]
 mod winservice;
+
+use s3_server::update;
 
 use s3_server::S3ServiceState;
 use std::future::Future;

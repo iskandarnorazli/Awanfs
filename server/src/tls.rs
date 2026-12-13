@@ -17,6 +17,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
+/// Loads a certificate chain and its private key from in-memory PEM bytes.
+pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey, String> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("cert PEM: {}", e))?;
+    if chain.is_empty() {
+        return Err("cert PEM: no certificate in input".to_string());
+    }
+    let key_der = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("key PEM: {}", e))?;
+    let signing = rustls::crypto::ring::sign::any_supported_type(&key_der)
+        .map_err(|e| format!("key PEM: {}", e))?;
+    Ok(CertifiedKey::new(chain, signing))
+}
+
 /// Loads a certificate chain and its private key from PEM files.
 pub fn load_certified_key(cert: &Path, key: &Path) -> Result<CertifiedKey, String> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
@@ -181,6 +195,30 @@ impl std::str::FromStr for ClientCertMode {
             other => Err(format!("--client-cert must be optional or required, not {:?}", other)),
         }
     }
+}
+
+/// Builds a verifier for client certificates signed by a CA in in-memory PEM bytes.
+pub fn load_client_verifier_from_pem(
+    ca_pem: &[u8],
+    mode: ClientCertMode,
+) -> Result<Arc<dyn ClientCertVerifier>, String> {
+    let mut roots = RootCertStore::empty();
+    let mut n = 0usize;
+    for c in CertificateDer::pem_slice_iter(ca_pem) {
+        let c = c.map_err(|e| format!("client CA PEM: {}", e))?;
+        roots.add(c).map_err(|e| format!("client CA PEM: {}", e))?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err("client CA PEM: no certificate in input".to_string());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let b = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+    let b = match mode {
+        ClientCertMode::Optional => b.allow_unauthenticated(),
+        ClientCertMode::Required => b,
+    };
+    b.build().map_err(|e| format!("client CA PEM: {}", e))
 }
 
 /// Builds a verifier for client certificates signed by a CA in the PEM file `path`.
