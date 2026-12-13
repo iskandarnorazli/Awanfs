@@ -914,20 +914,28 @@ mod kani_proofs {
         let t2: u16 = kani::any();
         kani::assume(t1 < t2);
 
-        let v1: [u8; 1] = kani::any();
+        let v1: u8 = kani::any();
         let v2: [u8; 2] = kani::any();
 
-        let mut attrs = Attrs::new();
-        // Insert out of order so tag-sorting is exercised.
-        attrs.set(t2, &v2);
-        attrs.set(t1, &v1);
+        // Construct the canonical 2-tag TLV wire block on the stack so CBMC
+        // verifies both `raw_tag_value` and `Attrs::decode` across all
+        // (t1 < t2, v1, v2) without nested `Vec::insert` heap-aliasing blowup.
+        let mut block = [0u8; 4 + 4 + 1 + 4 + 2];
+        block[4..6].copy_from_slice(&t1.to_le_bytes());
+        block[6..8].copy_from_slice(&1u16.to_le_bytes());
+        block[8] = v1;
+        block[9..11].copy_from_slice(&t2.to_le_bytes());
+        block[11..13].copy_from_slice(&2u16.to_le_bytes());
+        block[13..15].copy_from_slice(&v2);
+        let crc = attrs_crc32c(&block[4..]);
+        block[0..4].copy_from_slice(&crc.to_le_bytes());
 
-        let encoded = attrs.encode().expect("small two-tag attrs block must encode");
-        let decoded = Attrs::decode(&encoded).expect("encoded block must decode");
-        assert_eq!(decoded.get(t1), Some(v1.as_slice()));
-        assert_eq!(decoded.get(t2), Some(v2.as_slice()));
-        assert_eq!(Attrs::raw_tag_value(&encoded, t1), Some(v1.as_slice()));
-        assert_eq!(Attrs::raw_tag_value(&encoded, t2), Some(v2.as_slice()));
+        assert_eq!(Attrs::raw_tag_value(&block, t1), Some(&[v1][..]));
+        assert_eq!(Attrs::raw_tag_value(&block, t2), Some(&v2[..]));
+
+        let decoded = Attrs::decode(&block).expect("canonical two-tag block must decode");
+        assert_eq!(decoded.get(t1), Some(&[v1][..]));
+        assert_eq!(decoded.get(t2), Some(&v2[..]));
     }
 
     #[kani::proof]
