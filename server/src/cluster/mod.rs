@@ -6,6 +6,7 @@
 pub mod gossip;
 pub mod raft;
 pub mod replication;
+pub mod router;
 pub mod rpc;
 pub mod state;
 pub mod types;
@@ -16,8 +17,13 @@ pub use gossip::{ClusterMembership, GossipNodeInfo, HeartbeatMessage};
 pub use raft::{ControlPlaneConfig, ControlPlaneNode, ControlRaft, ControlTypeConfig};
 pub use replication::{
     quorum_required_followers, FenceEpochRequest, FenceEpochResponse, PartitionReplicaState,
-    ReplicaStore, ReplicateRequest, ReplicateResponse, ReplicationError, ReplicationFaults,
-    ReplicationFrame, ReplicationOp, ReplicationReceipt, StoredObject,
+    ReplicaStatusRequest, ReplicaStatusResponse, ReplicaStore, ReplicateRequest, ReplicateResponse,
+    ReplicationError, ReplicationFaults, ReplicationFrame, ReplicationOp, ReplicationReceipt,
+    StoredObject,
+};
+pub use router::{
+    partition_for_key, scoped_key, ClusterRequest, ClusterResponse, ClusterRouter, ForwardRequest,
+    ReadConsistency, ReadIndexRequest, ReadIndexResponse, RouterError, RouterFaults,
 };
 pub use state::{assign_partitions, ClusterState};
 pub use types::{

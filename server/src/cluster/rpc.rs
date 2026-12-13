@@ -29,7 +29,12 @@ use tokio::sync::watch;
 
 use crate::cluster::raft::{ControlRaft, ControlTypeConfig};
 use crate::cluster::replication::{
-    FenceEpochRequest, FenceEpochResponse, ReplicaStore, ReplicateRequest, ReplicateResponse,
+    FenceEpochRequest, FenceEpochResponse, ReplicaStatusRequest, ReplicaStatusResponse,
+    ReplicaStore, ReplicateRequest, ReplicateResponse,
+};
+use crate::cluster::router::{
+    ClusterResponse, ClusterRouter, ForwardRequest, ReadIndexRequest, ReadIndexResponse,
+    RouterError,
 };
 use crate::cluster::types::{ControlCommand, ControlResponse, NodeId};
 
@@ -129,6 +134,30 @@ pub async fn send_fence_epoch(
     post_json(addr, "/cluster/replication/fence", req).await
 }
 
+/// Query a replica's partition watermark and missing frames over HTTP/JSON (#799 Step 4).
+pub async fn send_replica_status(
+    addr: &str,
+    req: &ReplicaStatusRequest,
+) -> Result<ReplicaStatusResponse, String> {
+    post_json(addr, "/cluster/replication/status", req).await
+}
+
+/// Forward a client S3 operation to a partition leader over HTTP/JSON (#799 Step 4).
+pub async fn send_forward_request(
+    addr: &str,
+    req: &ForwardRequest,
+) -> Result<Result<ClusterResponse, RouterError>, String> {
+    post_json(addr, "/cluster/router/forward", req).await
+}
+
+/// Query a partition leader's read-index (`epoch`, `applied_seq`) for follower reads (#799 Step 4).
+pub async fn send_read_index(
+    addr: &str,
+    req: &ReadIndexRequest,
+) -> Result<Result<ReadIndexResponse, RouterError>, String> {
+    post_json(addr, "/cluster/router/read-index", req).await
+}
+
 impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
     async fn append_entries(
         &mut self,
@@ -195,6 +224,7 @@ async fn handle_rpc(
     req: Request<Incoming>,
     raft: ControlRaft,
     replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -268,6 +298,30 @@ async fn handle_rpc(
             };
             Ok(json_response(StatusCode::OK, &resp))
         }
+        "/cluster/replication/status" => {
+            let rpc: ReplicaStatusRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let resp = replica_store.status_since(rpc.partition, rpc.since_seq);
+            Ok(json_response(StatusCode::OK, &resp))
+        }
+        "/cluster/router/forward" => {
+            let rpc: ForwardRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let resp = router.handle_forwarded(rpc).await;
+            Ok(json_response(StatusCode::OK, &resp))
+        }
+        "/cluster/router/read-index" => {
+            let rpc: ReadIndexRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let resp = router.handle_read_index(rpc).await;
+            Ok(json_response(StatusCode::OK, &resp))
+        }
         _ => Ok(text_response(StatusCode::NOT_FOUND, "unknown cluster rpc")),
     }
 }
@@ -277,6 +331,7 @@ pub async fn serve_rpc(
     listener: TcpListener,
     raft: ControlRaft,
     replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -293,10 +348,16 @@ pub async fn serve_rpc(
                 };
                 let raft_clone = raft.clone();
                 let store_clone = replica_store.clone();
+                let router_clone = router.clone();
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
-                        handle_rpc(req, raft_clone.clone(), store_clone.clone())
+                        handle_rpc(
+                            req,
+                            raft_clone.clone(),
+                            store_clone.clone(),
+                            router_clone.clone(),
+                        )
                     });
                     let _ = server_http1::Builder::new().serve_connection(io, svc).await;
                 });

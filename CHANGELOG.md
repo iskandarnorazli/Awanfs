@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Add cluster-wide S3 request routing and leader forwarding, read-index follower reads, automatic epoch-fenced leader failover with log reconciliation, and linearizable conditional `PUT`/`DELETE` CAS (`If-None-Match: *`, `If-Match`) across failover (#799).
 - Multi-drive JBOD volume pools (`--pool-dirs` / repeatable `--data-dir` / `AWANFS_POOL_DIRS`) and hybrid SIMD Reed-Solomon (`K+M`) erasure coding: small objects write whole `FORMAT_VERSION = 3` needles across least-loaded drives without chunk-splitting write amplification, large objects (`>= 5 MiB`) stripe into per-drive CRC32C-verified `.ec` sidecar shards surviving up to `M` drive dropouts with transparent reconstruction on `GET`/`Range GET`, clean `503 ServiceUnavailable` on `M+1` failures, and `awanfs_erasure_degraded_reads_total`, `awanfs_erasure_reconstructions_total`, and `awanfs_pool_drives_online` metrics on `/_awanfs/metrics` (#27).
 - Add partition log shipping, 3-replica quorum durability (`fast`/`group`/`strict`), and epoch-fenced follower replay under `<data-dir>/cluster/replication/` (#799).
 - Add openraft multi-node control plane for membership, rack-aware partition map, and epoch-fenced leader leases (#799).
