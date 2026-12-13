@@ -20,6 +20,151 @@ fn body(i: usize) -> Vec<u8> {
     (0..20_000).map(|j| ((j * 7 + i * 13) % 251) as u8).collect()
 }
 
+async fn probe_awanfs_ready(c: &reqwest::Client, url: &str) -> bool {
+    let Ok(resp) = c.get(format!("{}/_awanfs/health/ready", url)).send().await else {
+        return false;
+    };
+    if resp.status() != StatusCode::OK || !resp.headers().contains_key("x-awanfs-profile") {
+        return false;
+    }
+    resp.text().await.map(|b| b.trim() == "ready").unwrap_or(false)
+}
+
+async fn wait_up(
+    c: &reqwest::Client,
+    url: &str,
+    child: &mut std::process::Child,
+    stderr_path: &std::path::Path,
+) -> Result<(), String> {
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().map_err(|e| format!("try_wait failed: {}", e))? {
+            let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+            return Err(format!("server exited early with {}: {}", status, stderr.trim()));
+        }
+        if probe_awanfs_ready(c, url).await {
+            if let Some(status) = child.try_wait().map_err(|e| format!("try_wait failed: {}", e))? {
+                let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+                return Err(format!("server exited early with {}: {}", status, stderr.trim()));
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+    Err(format!("server did not become ready at {}: {}", url, stderr.trim()))
+}
+
+async fn spawn_mock_http_once(response: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{}", addr), handle)
+}
+
+#[tokio::test]
+async fn probe_awanfs_ready_rejects_404_and_non_awanfs_responses() {
+    let c = reqwest::Client::new();
+
+    // Unrelated listener answering 404 (the #765 failure mode).
+    let (url_404, h1) = spawn_mock_http_once(
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+    )
+    .await;
+    assert!(
+        !probe_awanfs_ready(&c, &url_404).await,
+        "404 from an unrelated listener must not count as ready"
+    );
+    let _ = h1.await;
+
+    // AwanFS not yet ready (503).
+    let (url_503, h2) = spawn_mock_http_once(
+        "HTTP/1.1 503 Service Unavailable\r\nX-Awanfs-Profile: default\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot ready\n",
+    )
+    .await;
+    assert!(
+        !probe_awanfs_ready(&c, &url_503).await,
+        "503 must not count as ready"
+    );
+    let _ = h2.await;
+
+    // Non-AwanFS server answering 200 without x-awanfs-profile and ready body.
+    let (url_other_200, h3) = spawn_mock_http_once(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )
+    .await;
+    assert!(
+        !probe_awanfs_ready(&c, &url_other_200).await,
+        "200 from a non-AwanFS server must not count as ready"
+    );
+    let _ = h3.await;
+
+    // Genuine AwanFS /_awanfs/health/ready response.
+    let (url_ready, h4) = spawn_mock_http_once(
+        "HTTP/1.1 200 OK\r\nX-Awanfs-Profile: default\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\nConnection: close\r\n\r\nready\n",
+    )
+    .await;
+    assert!(
+        probe_awanfs_ready(&c, &url_ready).await,
+        "200 with x-awanfs-profile and 'ready' body must count as ready"
+    );
+    let _ = h4.await;
+
+    // Live in-process AwanFS reactor must also satisfy probe_awanfs_ready.
+    let dir = temp_dir("probe_live");
+    let state = Arc::new(S3ServiceState::with_data_dir(&dir));
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let handle = start_s3_reactor(addr, Arc::clone(&state)).await.unwrap();
+    let live_url = format!("http://{}", handle.local_addr);
+    assert!(
+        probe_awanfs_ready(&c, &live_url).await,
+        "live AwanFS reactor /_awanfs/health/ready must satisfy probe_awanfs_ready"
+    );
+    let _ = handle.shutdown_gracefully(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn wait_up_fails_fast_when_child_exits_early() {
+    use std::process::{Command, Stdio};
+    let dir = temp_dir("wait_up_early_exit");
+    let stderr_path = dir.join("server.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let (url_404, h) = spawn_mock_http_once(
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+    )
+    .await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_awanfs"))
+        .arg("--unknown-flag-for-wait-up-test")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+    let c = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let err = wait_up(&c, &url_404, &mut child, &stderr_path)
+        .await
+        .expect_err("wait_up must fail when child exits early");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "wait_up must fail fast on early child exit, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.contains("server exited early"),
+        "expected early-exit diagnostic, got: {}",
+        err
+    );
+    h.abort();
+}
+
 #[tokio::test]
 async fn requests_in_flight_finish_and_survive_a_restart() {
     let dir = temp_dir("inflight");
@@ -74,29 +219,22 @@ async fn requests_in_flight_finish_and_survive_a_restart() {
 async fn the_binary_stops_cleanly_on_sigterm() {
     use std::process::{Command, Stdio};
     let dir = temp_dir("sigterm");
+    let stderr_path = dir.join("server.stderr");
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let start = || {
+        let stderr_file = std::fs::File::create(&stderr_path).unwrap();
         Command::new(env!("CARGO_BIN_EXE_awanfs"))
             .args(["--port", &port.to_string(), "--data-dir", dir.to_str().unwrap(), "--allow-anonymous", "--durability", "fast"])
             .env("AWANFS_LOG", "off")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .unwrap()
     };
     let url = format!("http://127.0.0.1:{}", port);
     let c = reqwest::Client::new();
-    let wait_up = |c: reqwest::Client, url: String| async move {
-        for _ in 0..200 {
-            if c.get(format!("{}/_awanfs/health/live", url)).send().await.is_ok() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("server did not start");
-    };
     let mut child = start();
-    wait_up(c.clone(), url.clone()).await;
+    wait_up(&c, &url, &mut child, &stderr_path).await.unwrap();
     assert_eq!(c.put(format!("{}/gs-bkt", url)).send().await.unwrap().status(), StatusCode::OK);
     let puts: Vec<_> = (0..20)
         .map(|i| {
@@ -118,7 +256,7 @@ async fn the_binary_stops_cleanly_on_sigterm() {
 
     // fast mode syncs only once a second; the final sync on stop keeps what was acknowledged.
     let mut child = start();
-    wait_up(c.clone(), url.clone()).await;
+    wait_up(&c, &url, &mut child, &stderr_path).await.unwrap();
     for i in acked {
         let res = c.get(format!("{}/gs-bkt/o{}", url, i)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "acknowledged o{}", i);
