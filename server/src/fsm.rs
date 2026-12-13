@@ -3078,3 +3078,198 @@ mod durability_tests {
         assert_eq!(plan.waiters, WaiterSet { waiting: vec![(9, 4)], elected: Some(5) });
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_retention_mode() -> RetentionMode {
+        if kani::any() {
+            RetentionMode::Governance
+        } else {
+            RetentionMode::Compliance
+        }
+    }
+
+    fn any_clock_guard_state() -> ClockGuardState {
+        if kani::any() {
+            ClockGuardState::Normal
+        } else {
+            ClockGuardState::Frozen
+        }
+    }
+
+    #[kani::proof]
+    fn proof_clock_guard_step_threshold_and_reset() {
+        let state = any_clock_guard_state();
+        let wall_delta_ns: u64 = kani::any();
+        let mono_delta_ns: u64 = kani::any();
+
+        let sampled = clock_guard_step(
+            state,
+            ClockGuardEvent::Sample {
+                wall_delta_ns,
+                mono_delta_ns,
+            },
+        );
+        let jump_exceeds = wall_delta_ns.saturating_sub(mono_delta_ns) > CLOCK_JUMP_THRESHOLD_NS;
+        assert_eq!(
+            sampled,
+            if jump_exceeds {
+                ClockGuardState::Frozen
+            } else {
+                ClockGuardState::Normal
+            }
+        );
+
+        let reset = clock_guard_step(state, ClockGuardEvent::Reset);
+        assert_eq!(reset, ClockGuardState::Normal);
+    }
+
+    #[kani::proof]
+    fn proof_compliance_lock_cannot_be_shortened_cleared_or_deleted() {
+        let held: u64 = kani::any();
+        let now: u64 = kani::any();
+        let clock_frozen: bool = kani::any();
+        let legal_hold: bool = kani::any();
+        let bypass: bool = kani::any();
+        let new_until: u64 = kani::any();
+        let new_mode = any_retention_mode();
+
+        let lock = Lock {
+            retention: Some((RetentionMode::Compliance, held)),
+            legal_hold,
+        };
+
+        let is_active = held > now || clock_frozen;
+        if is_active {
+            // Active COMPLIANCE (including under clock freeze) can never be deleted, even with bypass.
+            assert_eq!(
+                lock.may_delete_with_clock(now, bypass, clock_frozen),
+                Err(ACCESS_DENIED)
+            );
+            // Active COMPLIANCE can never be cleared.
+            assert_eq!(
+                lock_step_with_clock(
+                    lock,
+                    LockEvent::ClearRetention {
+                        bypass_governance: bypass,
+                    },
+                    now,
+                    clock_frozen,
+                ),
+                Err(ACCESS_DENIED)
+            );
+            // Active COMPLIANCE can only be extended in COMPLIANCE mode with until > now && until >= held.
+            let res = lock_step_with_clock(
+                lock,
+                LockEvent::PutRetention {
+                    mode: new_mode,
+                    until: new_until,
+                    bypass_governance: bypass,
+                },
+                now,
+                clock_frozen,
+            );
+            if new_until <= now {
+                assert_eq!(res, Err(INVALID_ARGUMENT));
+            } else if new_mode == RetentionMode::Compliance && new_until >= held {
+                assert_eq!(
+                    res,
+                    Ok(Lock {
+                        retention: Some((RetentionMode::Compliance, new_until)),
+                        legal_hold,
+                    })
+                );
+            } else {
+                assert_eq!(res, Err(ACCESS_DENIED));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_governance_lock_bypass_and_legal_hold_invariants() {
+        let held: u64 = kani::any();
+        let now: u64 = kani::any();
+        let clock_frozen: bool = kani::any();
+        let legal_hold: bool = kani::any();
+        let bypass: bool = kani::any();
+        let new_hold: bool = kani::any();
+
+        let lock = Lock {
+            retention: Some((RetentionMode::Governance, held)),
+            legal_hold,
+        };
+
+        // Legal hold always blocks deletion regardless of bypass or clock freeze.
+        if legal_hold {
+            assert_eq!(
+                lock.may_delete_with_clock(now, bypass, clock_frozen),
+                Err(ACCESS_DENIED)
+            );
+        } else if held > now {
+            if bypass {
+                assert_eq!(lock.may_delete_with_clock(now, true, clock_frozen), Ok(()));
+            } else {
+                assert_eq!(
+                    lock.may_delete_with_clock(now, false, clock_frozen),
+                    Err(ACCESS_DENIED)
+                );
+            }
+        } else {
+            assert_eq!(lock.may_delete_with_clock(now, bypass, clock_frozen), Ok(()));
+        }
+
+        // Legal hold transitions always succeed and never mutate retention.
+        assert_eq!(
+            lock_step_with_clock(lock, LockEvent::PutLegalHold { on: new_hold }, now, clock_frozen),
+            Ok(Lock {
+                retention: lock.retention,
+                legal_hold: new_hold,
+            })
+        );
+    }
+
+    #[kani::proof]
+    fn proof_group_commit_step_monotonic_and_poison_sticky() {
+        let state = SyncState {
+            synced: kani::any(),
+            syncing: kani::any(),
+            poisoned: kani::any(),
+        };
+        let seq: u64 = kani::any();
+        let target: u64 = kani::any();
+        let tag: u8 = kani::any();
+        kani::assume(tag < 5);
+        let event = match tag {
+            0 => SyncEvent::Request { seq },
+            1 => SyncEvent::Check { seq },
+            2 => SyncEvent::Synced { target },
+            3 => SyncEvent::SyncFailed,
+            _ => SyncEvent::SyncerFinished,
+        };
+
+        let (next, action) = group_commit_step(state, event);
+
+        // Synced watermark never decreases.
+        assert!(next.synced >= state.synced);
+
+        // Poison is sticky and freezes synced watermark.
+        if state.poisoned {
+            assert!(next.poisoned);
+            assert_eq!(next.synced, state.synced);
+        }
+
+        // Durable is only reported when seq <= state.synced.
+        if action == SyncAction::Durable {
+            assert!(matches!(event, SyncEvent::Request { .. } | SyncEvent::Check { .. }));
+            assert!(seq <= state.synced);
+        }
+
+        // StartSync requires not syncing, not poisoned, and sets syncing = true.
+        if action == SyncAction::StartSync {
+            assert!(!state.syncing && !state.poisoned);
+            assert!(next.syncing);
+        }
+    }
+}

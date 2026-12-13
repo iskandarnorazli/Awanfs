@@ -748,3 +748,206 @@ fn regression_nightly_seed_882_trailing_gap_replay_from() {
     run_joint_ops(882, 65536, &ops, None)
         .expect("shrunk nightly seed 882 must not diverge");
 }
+
+#[test]
+fn sim_fs_levels_trace_matches_committed_tlc_trace_data() {
+    // #807: Emit a deterministic transition trace from real VolumeManager<SimFs> +
+    // MetaStore<SimFs> execution and verify it matches verification/tla/LevelsTraceData.tla,
+    // which TLC replays against Levels.tla (plus a negative control with an illegal step).
+    struct TraceStep {
+        op: &'static str,
+        key: u8,
+        level: u8,
+        vals: [u64; 3],
+        counts: [usize; 3],
+    }
+
+    let dir = PathBuf::from("sim/tlc_trace");
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000_000_000));
+    let work = Arc::new(WorkCounters::default());
+    let fs = Arc::new(SimFs::new());
+    let vm = open_sim_volume(&fs, &dir, 1, 256 * 1024, Arc::clone(&clock), &work).unwrap();
+    let mut meta = MetaStore::open(Arc::clone(&fs), &dir, Arc::clone(&work)).unwrap();
+    let policy = Policy {
+        l0_trigger: 2,
+        level1_bytes: 1,
+        ratio: 2,
+        segment_bytes: 1024 * 1024,
+        max_level: 2,
+    };
+
+    let mut memtable: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+    let mut write_seq = 0u64;
+    let mut steps: Vec<TraceStep> = Vec::new();
+
+    let observe = |mem: &BTreeMap<Vec<u8>, Entry>, store: &MetaStore<SimFs>| -> ([u64; 3], [usize; 3]) {
+        let mut vals = [0u64; 3];
+        for k in 1u8..=3u8 {
+            let sk = sort_key_for(k);
+            let v = match mem.get(&sk) {
+                Some(Entry::Row(m)) => m.etag_hi,
+                Some(Entry::Tombstone) => 0,
+                None => store
+                    .segments()
+                    .get(&sk)
+                    .unwrap()
+                    .map(|m| m.etag_hi)
+                    .unwrap_or(0),
+            };
+            vals[(k - 1) as usize] = v;
+        }
+        let levels = store.segments().levels();
+        let counts = [
+            levels.first().map_or(0, Vec::len),
+            levels.get(1).map_or(0, Vec::len),
+            levels.get(2).map_or(0, Vec::len),
+        ];
+        (vals, counts)
+    };
+
+    let do_put = |k: u8,
+                  write_seq: &mut u64,
+                  memtable: &mut BTreeMap<Vec<u8>, Entry>,
+                  meta: &MetaStore<SimFs>,
+                  steps: &mut Vec<TraceStep>| {
+        *write_seq += 1;
+        let seq = *write_seq;
+        let payload = payload_bytes(64, seq);
+        let key_str = key_name(k);
+        let loc = vm
+            .write_needle_with_attrs(BUCKET_ID, &key_str, &[], &payload, AWAN_FLAG_ACTIVE, seq, 64, None)
+            .unwrap();
+        vm.sync_now().unwrap();
+        let g = global_offset(1, loc.offset);
+        memtable.insert(sort_key_for(k), Entry::Row(meta_from_put(g, 64, seq, clock.now_ns())));
+        let (vals, counts) = observe(memtable, meta);
+        steps.push(TraceStep { op: "Put", key: k, level: 0, vals, counts });
+    };
+
+    let do_del = |k: u8,
+                  write_seq: &mut u64,
+                  memtable: &mut BTreeMap<Vec<u8>, Entry>,
+                  meta: &MetaStore<SimFs>,
+                  steps: &mut Vec<TraceStep>| {
+        *write_seq += 1;
+        let key_str = key_name(k);
+        let _ = vm
+            .write_needle_with_attrs(BUCKET_ID, &key_str, &[], &[], AWAN_FLAG_TOMBSTONE, 0, 0, None)
+            .unwrap();
+        vm.sync_now().unwrap();
+        memtable.insert(sort_key_for(k), Entry::Tombstone);
+        let (vals, counts) = observe(memtable, meta);
+        steps.push(TraceStep { op: "Del", key: k, level: 0, vals, counts });
+    };
+
+    let do_flush = |memtable: &mut BTreeMap<Vec<u8>, Entry>,
+                    meta: &mut MetaStore<SimFs>,
+                    steps: &mut Vec<TraceStep>| {
+        let rf = ReplayFrom { volume_id: 1, offset: vm.offset() };
+        let entries: Vec<SegEntry> = memtable
+            .iter()
+            .map(|(sk, &e)| SegEntry { key: sk.clone(), entry: e })
+            .collect();
+        meta.flush(&entries, rf, clock.now_ns()).unwrap();
+        memtable.clear();
+        let (vals, counts) = observe(memtable, meta);
+        steps.push(TraceStep { op: "Flush", key: 0, level: 0, vals, counts });
+    };
+
+    let do_compact = |memtable: &BTreeMap<Vec<u8>, Entry>,
+                      meta: &mut MetaStore<SimFs>,
+                      steps: &mut Vec<TraceStep>| {
+        let job = meta
+            .compact(&policy, clock.now_ns())
+            .unwrap()
+            .expect("expected a scheduled compaction job");
+        let (vals, counts) = observe(memtable, meta);
+        if job.from == 0 {
+            steps.push(TraceStep { op: "CompactL0", key: 0, level: 0, vals, counts });
+        } else {
+            steps.push(TraceStep { op: "CompactLevel", key: 0, level: job.from, vals, counts });
+        }
+    };
+
+    // Workload exercising Put (create/overwrite/resurrect), Del (bottom + above L2),
+    // Flush, CompactL0, and CompactLevel(1).
+    do_put(1, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_put(2, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_flush(&mut memtable, &mut meta, &mut steps);
+    do_put(2, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_del(1, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_flush(&mut memtable, &mut meta, &mut steps);
+    do_compact(&memtable, &mut meta, &mut steps); // CompactL0 -> L1
+    do_compact(&memtable, &mut meta, &mut steps); // CompactLevel(1) -> L2
+    do_put(3, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_del(2, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_flush(&mut memtable, &mut meta, &mut steps);
+    do_put(1, &mut write_seq, &mut memtable, &meta, &mut steps);
+    do_flush(&mut memtable, &mut meta, &mut steps);
+    do_compact(&memtable, &mut meta, &mut steps); // CompactL0 -> L1 (must retain key 2 tombstone over L2)
+    do_compact(&memtable, &mut meta, &mut steps); // CompactLevel(1) -> L2 (drops key 2 tombstone at bottom)
+
+    assert_eq!(steps.len(), 15);
+    assert_eq!(steps.last().unwrap().vals, [7, 0, 5]);
+    assert_eq!(steps.last().unwrap().counts, [0, 0, 1]);
+
+    let format_steps = |list: &[TraceStep]| -> String {
+        let mut out = String::new();
+        for (idx, s) in list.iter().enumerate() {
+            let comma = if idx + 1 < list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "  [op |-> \"{}\", key |-> {}, level |-> {}, vals |-> <<{}, {}, {}>>, counts |-> <<{}, {}, {}>>]{}\n",
+                s.op, s.key, s.level, s.vals[0], s.vals[1], s.vals[2], s.counts[0], s.counts[1], s.counts[2], comma
+            ));
+        }
+        out
+    };
+
+    // Negative control: corrupt the second CompactL0 step (index 13) so key 2 resurrects its
+    // deleted L2 value (3 instead of 0), simulating premature tombstone dropping.
+    let mut illegal_steps: Vec<TraceStep> = steps
+        .iter()
+        .map(|s| TraceStep {
+            op: s.op,
+            key: s.key,
+            level: s.level,
+            vals: s.vals,
+            counts: s.counts,
+        })
+        .collect();
+    assert_eq!(illegal_steps[13].op, "CompactL0");
+    assert_eq!(illegal_steps[13].vals[1], 0);
+    illegal_steps[13].vals[1] = 3;
+
+    let rendered = format!(
+        "------------------------- MODULE LevelsTraceData -------------------------\n\
+         \\* Auto-verified by server/tests/sim_joint_storage_test.rs::sim_fs_levels_trace_matches_committed_tlc_trace_data (#807).\n\
+         \\* Do not hand-edit; run with UPDATE_TLC_TRACE=1 if the deterministic SimFs trace changes.\n\
+         ValidTrace == <<\n\
+         {}>>\n\
+         \n\
+         IllegalTrace == <<\n\
+         {}>>\n\
+         =============================================================================\n",
+        format_steps(&steps),
+        format_steps(&illegal_steps),
+    );
+
+    let trace_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("verification")
+        .join("tla")
+        .join("LevelsTraceData.tla");
+
+    if std::env::var("UPDATE_TLC_TRACE").ok().as_deref() == Some("1") {
+        std::fs::write(&trace_path, &rendered).unwrap();
+    }
+
+    let committed = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", trace_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        committed, rendered,
+        "verification/tla/LevelsTraceData.tla is out of sync with real SimFs DST execution; re-run with UPDATE_TLC_TRACE=1 and re-verify with verification/run_tlc.sh"
+    );
+}

@@ -3519,3 +3519,22 @@ pub fn inspect_data_dir_read_only(dir: &Path) -> Result<DataDirInspection, Strin
         totals,
     })
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_global_split_offset_roundtrip() {
+        let volume_id: u32 = kani::any();
+        let offset: u64 = kani::any();
+        // volume_id is 1-based and fits in the upper 24 bits (64 - VOLUME_SHIFT = 24).
+        kani::assume(volume_id >= 1 && volume_id <= (1u32 << (64 - VOLUME_SHIFT)));
+        kani::assume(offset < (1u64 << VOLUME_SHIFT));
+
+        let g = global_offset(volume_id, offset);
+        let (vol_back, off_back) = split_offset(g);
+        assert_eq!(vol_back, volume_id);
+        assert_eq!(off_back, offset);
+    }
+}

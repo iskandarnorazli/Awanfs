@@ -5673,3 +5673,39 @@ async fn handle_s3_inner(
     };
     crate::ops::execute(state, validated).await
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_parse_range_header_bounds_and_no_panic() {
+        let object_size: u64 = kani::any();
+        let raw: [u8; 14] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 14);
+
+        if let Ok(header) = std::str::from_utf8(&raw[..len]) {
+            if let Ok(Some(range)) = parse_range_header(header, object_size) {
+                assert!(object_size > 0);
+                assert!(range.start <= range.end);
+                assert!(range.end < object_size);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn proof_range_number_digits_never_overflows() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            let parsed = range_number(s);
+            let all_digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            assert_eq!(parsed.is_some(), all_digits);
+        }
+    }
+}
