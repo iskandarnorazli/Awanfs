@@ -798,7 +798,26 @@ def run_crash_loop(
             t.join(timeout=5.0)
 
         tag_gen += 1
-        endpoint = controller.restart()
+        try:
+            endpoint = controller.restart()
+        except RuntimeError as exc:
+            violation = Violation(
+                kind="unrecoverable_after_crash",
+                key="<server>",
+                detail=str(exc),
+            )
+            cycle_reports.append(
+                {
+                    "cycle": cycle_idx,
+                    "checked_keys": 0,
+                    "acked_puts_cumulative": oracle.acked_puts,
+                    "acked_deletes_cumulative": oracle.acked_deletes,
+                    "failed_ops_cumulative": oracle.failed_ops,
+                    "violations": [asdict(violation)],
+                }
+            )
+            break
+
         violations, checked_keys = _verify_recovery(endpoint, bucket, oracle)
         cycle_reports.append(
             {

@@ -467,6 +467,32 @@ class CrashHarnessUnitTests(unittest.TestCase):
             finally:
                 ctrl.kill()
 
+    def test_e2e_unrecoverable_restart_recorded_as_violation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def fail_restart(_store: MockS3Store, _restart_num: int):
+                raise RuntimeError("awanfs exited early with code 2: volume 3: InvalidSuperblock")
+
+            ctrl = InProcessMockServerController(Path(tmp), on_before_restart=fail_restart)
+            try:
+                report = crash_harness.run_crash_loop(
+                    controller=ctrl,
+                    bucket="crash-unrec-bkt",
+                    cycles=2,
+                    workers=2,
+                    cycle_seconds=0.3,
+                    seed=771,
+                    size_choices=[64],
+                )
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["total_violations"], 1)
+                self.assertEqual(len(report["cycles"]), 1)
+                v = report["cycles"][0]["violations"][0]
+                self.assertEqual(v["kind"], "unrecoverable_after_crash")
+                self.assertEqual(v["key"], "<server>")
+                self.assertIn("InvalidSuperblock", v["detail"])
+            finally:
+                ctrl.kill()
+
 
 if __name__ == "__main__":
     unittest.main()
