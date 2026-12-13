@@ -659,9 +659,13 @@ class AwanfsServerController:
                 pass
             self.log_file = None
 
-    def kill(self) -> None:
-        if self.loop_device is not None:
-            self.loop_device.begin_power_cut()
+    def kill(self, inject_power_cut: bool = True) -> None:
+        # Exact xfstests dm-flakey power-cut ordering:
+        # 1. SIGKILL awanfs FIRST so it cannot acknowledge any request while
+        #    dm-flakey is dropping writes (drop_writes returns 0 to fdatasync).
+        # 2. Switch dm-flakey to drop_writes so any un-fsynced dirty pages
+        #    remaining in the Linux kernel page cache are discarded on umount.
+        had_proc = self.proc is not None
         if self.proc is not None:
             if self.proc.poll() is None:
                 if hasattr(signal, "SIGKILL"):
@@ -678,6 +682,8 @@ class AwanfsServerController:
                     self.proc.wait(timeout=5)
             self.proc = None
         self._close_log()
+        if inject_power_cut and had_proc and self.loop_device is not None:
+            self.loop_device.begin_power_cut()
 
     def restart(self) -> str:
         if self.loop_device is not None:
@@ -997,7 +1003,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return exit_code
     finally:
         if controller is not None:
-            controller.kill()
+            controller.kill(inject_power_cut=False)
         if loop_device is not None:
             loop_device.teardown()
         shutil.rmtree(work_dir, ignore_errors=True)

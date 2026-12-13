@@ -290,6 +290,49 @@ class CrashHarnessUnitTests(unittest.TestCase):
         self.assertIn("silent_data_corruption", kinds)
         self.assertIn("orphan_index_entry", kinds)
 
+    def test_dm_flakey_power_cut_kills_process_before_drop_writes(self):
+        events: List[str] = []
+
+        class FakeProc:
+            pid = 999999
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                events.append("kill_proc")
+
+            def wait(self, timeout=None):
+                events.append("wait_proc")
+                return -9
+
+        class FakeLoopDevice:
+            def begin_power_cut(self):
+                events.append("begin_power_cut")
+
+            def remount_after_crash(self):
+                events.append("remount_after_crash")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = crash_harness.AwanfsServerController(
+                binary=Path(tmp) / "awanfs",
+                data_dir=Path(tmp) / "data",
+                log_dir=Path(tmp) / "logs",
+                loop_device=FakeLoopDevice(),
+            )
+            ctrl.proc = FakeProc()
+            # On POSIX, patch os.kill so we don't signal a real PID.
+            orig_os_kill = os.kill if hasattr(os, "kill") else None
+            try:
+                if hasattr(os, "kill") and hasattr(crash_harness.signal, "SIGKILL"):
+                    os.kill = lambda _pid, _sig: events.append("kill_proc")
+                ctrl.kill()
+            finally:
+                if orig_os_kill is not None:
+                    os.kill = orig_os_kill
+
+        self.assertEqual(events, ["kill_proc", "wait_proc", "begin_power_cut"])
+
     def test_e2e_crash_loop_passes_on_clean_store(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctrl = InProcessMockServerController(Path(tmp))
