@@ -914,25 +914,20 @@ mod kani_proofs {
         let t2: u16 = kani::any();
         kani::assume(t1 < t2);
 
-        let v1_buf: [u8; 1] = kani::any();
-        let len1: usize = kani::any();
-        kani::assume(len1 <= 1);
-
-        let v2_buf: [u8; 1] = kani::any();
-        let len2: usize = kani::any();
-        kani::assume(len2 <= 1);
+        let v1: [u8; 1] = kani::any();
+        let v2: [u8; 2] = kani::any();
 
         let mut attrs = Attrs::new();
         // Insert out of order so tag-sorting is exercised.
-        attrs.set(t2, &v2_buf[..len2]);
-        attrs.set(t1, &v1_buf[..len1]);
+        attrs.set(t2, &v2);
+        attrs.set(t1, &v1);
 
         let encoded = attrs.encode().expect("small two-tag attrs block must encode");
         let decoded = Attrs::decode(&encoded).expect("encoded block must decode");
-        assert_eq!(decoded.get(t1), Some(&v1_buf[..len1]));
-        assert_eq!(decoded.get(t2), Some(&v2_buf[..len2]));
-        assert_eq!(Attrs::raw_tag_value(&encoded, t1), Some(&v1_buf[..len1]));
-        assert_eq!(Attrs::raw_tag_value(&encoded, t2), Some(&v2_buf[..len2]));
+        assert_eq!(decoded.get(t1), Some(v1.as_slice()));
+        assert_eq!(decoded.get(t2), Some(v2.as_slice()));
+        assert_eq!(Attrs::raw_tag_value(&encoded, t1), Some(v1.as_slice()));
+        assert_eq!(Attrs::raw_tag_value(&encoded, t2), Some(v2.as_slice()));
     }
 
     #[kani::proof]
