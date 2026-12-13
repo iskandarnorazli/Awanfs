@@ -747,13 +747,24 @@ TOML
     grep -q AccessDenied "$EVID/iam-w-put.err"
   ); }
 
+j_website() {
+  S3 create-bucket --bucket verify-website &&
+  ! S3 get-bucket-website --bucket verify-website 2>"$EVID/website-404.err" && grep -q NoSuchWebsiteConfiguration "$EVID/website-404.err" &&
+  S3 put-bucket-website --bucket verify-website --website-configuration '{"IndexDocument":{"Suffix":"index.html"},"ErrorDocument":{"Key":"404.html"},"RoutingRules":[{"Condition":{"KeyPrefixEquals":"docs/"},"Redirect":{"ReplaceKeyPrefixWith":"v2/docs/","HttpRedirectCode":"301"}}]}' &&
+  S3 get-bucket-website --bucket verify-website --query 'IndexDocument.Suffix' --output text | grep -qx index.html &&
+  S3 get-bucket-website --bucket verify-website --query 'ErrorDocument.Key' --output text | grep -qx 404.html &&
+  S3 put-bucket-website --bucket verify-website --website-configuration '{"RedirectAllRequestsTo":{"HostName":"example.org","Protocol":"https"}}' &&
+  S3 get-bucket-website --bucket verify-website --query 'RedirectAllRequestsTo.HostName' --output text | grep -qx example.org &&
+  S3 delete-bucket-website --bucket verify-website &&
+  ! S3 get-bucket-website --bucket verify-website 2>"$EVID/website-gone.err" && grep -q NoSuchWebsiteConfiguration "$EVID/website-gone.err"; }
+
 # Refuse to run a journey whose && chain is split by a `local x;` (see the note above md5q).
 masked=$(sed -n '/^j_buckets()/,/^start || exit 1/p' "$0" | grep -nE '^[[:space:]]+local [^;]*;|&& *local ' || true)
 [ -z "$masked" ] || { echo "a journey splits its && chain with local:"; echo "$masked"; exit 2; }
 
 start || exit 1
 check doctor doctor
-features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging compression mtls iam)
+features=("$@"); [ ${#features[@]} -eq 0 ] && features=(buckets objects ranges multipart copy versioning listing tagging cors checksums trailer_sig metadata bucket_tagging list_buckets v1_prefix checksums_extra suspended restart quickstart conditional lock post lifecycle access cross_account root_recovery delete_bucket_acl encryption logging compression mtls iam website)
 [[ " ${features[*]} " == *" buckets "* ]] || check buckets j_buckets
 for f in "${features[@]}"; do check "$f" "j_$f"; done
 ls -la "$DATA" >"$EVID/data-dir.txt" 2>&1

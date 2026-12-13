@@ -188,8 +188,8 @@ async fn warp_prepare_and_cleanup_trailing_slash_requests_succeed_without_weaken
     let body = res.text().await.unwrap();
     assert!(body.contains("<DeleteResult"), "expected DeleteResult XML, got: {}", body);
 
-    // 8. object-lock (#120), policy, acl (#122), and encryption (#121) are now implemented; unimplemented
-    // sub-resources like website still answer 501 NotImplemented (Decision 61).
+    // 8. object-lock (#120), policy, acl (#122), encryption (#121), and website (#801) are now implemented;
+    // unimplemented sub-resources like notification still answer 501 NotImplemented (Decision 61).
     let lock_res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?object-lock=", b"")
         .send()
         .await
@@ -230,13 +230,25 @@ async fn warp_prepare_and_cleanup_trailing_slash_requests_succeed_without_weaken
         enc_body
     );
 
-    let res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?website=", b"")
+    let web_res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?website=", b"")
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "expected 501 for /warp-benchmark-bucket/?website=");
+    assert_eq!(web_res.status(), StatusCode::NOT_FOUND, "expected 404 for /warp-benchmark-bucket/?website=");
+    let web_body = web_res.text().await.unwrap();
+    assert!(
+        web_body.contains("<Code>NoSuchWebsiteConfiguration</Code>"),
+        "expected NoSuchWebsiteConfiguration for /warp-benchmark-bucket/?website=, got: {}",
+        web_body
+    );
+
+    let res = signed(&c, "warpkey", "warpsecret", Method::GET, &host, "/warp-benchmark-bucket/?notification=", b"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "expected 501 for /warp-benchmark-bucket/?notification=");
     let body = res.text().await.unwrap();
-    assert!(body.contains("<Code>NotImplemented</Code>"), "expected NotImplemented for /warp-benchmark-bucket/?website=, got: {}", body);
+    assert!(body.contains("<Code>NotImplemented</Code>"), "expected NotImplemented for /warp-benchmark-bucket/?notification=, got: {}", body);
 
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

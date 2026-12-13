@@ -37,10 +37,11 @@ pub enum ConfigKind {
     Tagging = 10,
     Versioning = 11,
     Durability = 12,
+    Website = 13,
 }
 
 impl ConfigKind {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
 
     pub const ALL: &'static [ConfigKind] = &[
         ConfigKind::Owner,
@@ -56,6 +57,7 @@ impl ConfigKind {
         ConfigKind::Tagging,
         ConfigKind::Versioning,
         ConfigKind::Durability,
+        ConfigKind::Website,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -73,6 +75,7 @@ impl ConfigKind {
             ConfigKind::Tagging => "tagging",
             ConfigKind::Versioning => "versioning",
             ConfigKind::Durability => "durability",
+            ConfigKind::Website => "website",
         }
     }
 
@@ -91,6 +94,7 @@ impl ConfigKind {
             "tagging" => Some(ConfigKind::Tagging),
             "versioning" => Some(ConfigKind::Versioning),
             "durability" => Some(ConfigKind::Durability),
+            "website" => Some(ConfigKind::Website),
             _ => None,
         }
     }
@@ -438,6 +442,25 @@ impl ValidatorRegistry {
                 ))
             }),
         );
+        reg.register(
+            ConfigKind::Website,
+            Arc::new(|bytes: &[u8]| {
+                let xml_str = std::str::from_utf8(bytes).map_err(|_| ConfigError::Rejected {
+                    status: 400,
+                    code: "MalformedXML",
+                    message: "Website configuration is not valid UTF-8".to_string(),
+                })?;
+                let cfg = crate::website::parse_website_xml(xml_str).map_err(|r| ConfigError::Rejected {
+                    status: r.status,
+                    code: r.code,
+                    message: r.why.to_string(),
+                })?;
+                Ok(ParsedConfig::with_parsed(
+                    Bytes::copy_from_slice(bytes),
+                    Arc::new(cfg),
+                ))
+            }),
+        );
         reg
     }
 
@@ -586,6 +609,12 @@ impl BucketConfig {
 
     pub fn durability_or(&self, default: crate::volume::Durability) -> crate::volume::Durability {
         self.explicit_durability().unwrap_or(default)
+    }
+
+    pub fn website(&self) -> Option<&crate::website::WebsiteConfig> {
+        self.get(ConfigKind::Website)
+            .and_then(|p| p.parsed.as_ref())
+            .and_then(|a| a.downcast_ref::<crate::website::WebsiteConfig>())
     }
 }
 

@@ -477,6 +477,140 @@ pub async fn delete_bucket_durability(
     }
 }
 
+pub async fn get_bucket_website(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+    bucket: &str,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let cfg = state.bucket_config_reader.load_bucket(b_id);
+    let parsed = cfg.as_ref().and_then(|c| c.get(crate::bucket_config::ConfigKind::Website));
+    match parsed {
+        Some(p) => {
+            let body = match p
+                .parsed
+                .as_ref()
+                .and_then(|a| a.downcast_ref::<crate::website::WebsiteConfig>())
+            {
+                Some(w) => Bytes::from(crate::website::website_xml(w)),
+                None => p.raw.clone(),
+            };
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(body))
+                .or_500())
+        }
+        None => {
+            let xml = s3_error_xml(
+                "NoSuchWebsiteConfiguration",
+                "The specified bucket does not have a website configuration",
+                bucket,
+                "req-website",
+            );
+            Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500())
+        }
+    }
+}
+
+pub async fn put_bucket_website(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+    bucket: &str,
+    path: &str,
+    body: hyper::body::Incoming,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let (body_bytes, _body_guard) = match read_body_admitted(
+        &state.body_budget,
+        &state.work,
+        body,
+        MAX_XML_BODY,
+        None,
+        state.body_idle_timeout(),
+        path,
+    )
+    .await?
+    {
+        Ok(b) => b,
+        Err(resp) => return Ok(resp),
+    };
+    if body_bytes.is_empty() {
+        return Ok(bad_request(
+            "MalformedXML",
+            "The XML you provided was not well-formed or did not validate against our published schema.",
+            bucket,
+        ));
+    }
+    let res = {
+        let mut bc = state.bucket_configs.lock();
+        let res = bc.put_config(b_id, crate::bucket_config::ConfigKind::Website, &body_bytes);
+        if res.is_ok() {
+            state.emit_bucket_config_event(
+                b_id,
+                bucket,
+                "website",
+                crate::events::CommitKind::BucketConfig,
+                body_bytes.len() as u64,
+            );
+        }
+        res
+    };
+    match res {
+        Ok(()) => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_LENGTH, "0")
+            .body(empty_body())
+            .or_500()),
+        Err(e) => {
+            let xml = s3_error_xml(e.code(), &e.to_string(), bucket, "req-website");
+            Ok(Response::builder()
+                .status(StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST))
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500())
+        }
+    }
+}
+
+pub async fn delete_bucket_website(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+    bucket: &str,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let res = {
+        let mut bc = state.bucket_configs.lock();
+        let res = bc.delete_config(b_id, crate::bucket_config::ConfigKind::Website);
+        if res.is_ok() {
+            state.emit_bucket_config_event(
+                b_id,
+                bucket,
+                "website",
+                crate::events::CommitKind::BucketConfig,
+                0,
+            );
+        }
+        res
+    };
+    match res {
+        Ok(()) => Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(CONTENT_LENGTH, "0")
+            .body(empty_body())
+            .or_500()),
+        Err(e) => {
+            let xml = s3_error_xml(e.code(), &e.to_string(), bucket, "req-website");
+            Ok(Response::builder()
+                .status(StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500())
+        }
+    }
+}
+
 pub async fn delete_bucket(
     state: Arc<S3ServiceState>,
     b_id: u32,

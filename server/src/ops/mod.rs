@@ -142,6 +142,9 @@ pub enum Operation {
     GetBucketDurability,
     PutBucketDurability,
     DeleteBucketDurability,
+    GetBucketWebsite,
+    PutBucketWebsite,
+    DeleteBucketWebsite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,6 +702,30 @@ pub const OPS: &[OpSpec] = &[
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
+    OpSpec {
+        op: Operation::GetBucketWebsite,
+        name: "GetBucketWebsite",
+        iam_action: Some("s3:GetBucketWebsite"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::PutBucketWebsite,
+        name: "PutBucketWebsite",
+        iam_action: Some("s3:PutBucketWebsite"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::DeleteBucketWebsite,
+        name: "DeleteBucketWebsite",
+        iam_action: Some("s3:DeleteBucketWebsite"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
 ];
 
 // `OPS` is a static table with one row per `Operation` variant, so the lookup cannot miss;
@@ -738,10 +765,10 @@ const BUILT_SUBRESOURCES: &[&str] = &[
     "encryption",
     "logging",
     "durability",
+    "website",
 ];
 
 const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
-    "website",
     "notification",
     "replication",
     "accelerate",
@@ -840,6 +867,9 @@ pub fn classify(
             (&Method::GET, ["durability"]) => Ok(Operation::GetBucketDurability),
             (&Method::PUT, ["durability"]) => Ok(Operation::PutBucketDurability),
             (&Method::DELETE, ["durability"]) => Ok(Operation::DeleteBucketDurability),
+            (&Method::GET, ["website"]) => Ok(Operation::GetBucketWebsite),
+            (&Method::PUT, ["website"]) => Ok(Operation::PutBucketWebsite),
+            (&Method::DELETE, ["website"]) => Ok(Operation::DeleteBucketWebsite),
             (&Method::OPTIONS, []) => Ok(Operation::CorsPreflight),
             (&Method::GET, ["location"]) => Ok(Operation::GetBucketLocation),
             (&Method::GET, ["uploads"]) => Ok(Operation::ListMultipartUploads),
@@ -2256,6 +2286,9 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::GetBucketDurability => bucket::get_bucket_durability(state, bucket_id!()).await,
         Operation::PutBucketDurability => bucket::put_bucket_durability(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketDurability => bucket::delete_bucket_durability(state, bucket_id!(), bucket).await,
+        Operation::GetBucketWebsite => bucket::get_bucket_website(state, bucket_id!(), bucket).await,
+        Operation::PutBucketWebsite => bucket::put_bucket_website(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::DeleteBucketWebsite => bucket::delete_bucket_website(state, bucket_id!(), bucket).await,
         Operation::ListObjects => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, false, iam.as_deref()).await,
         Operation::ListObjectsV2 => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, true, iam.as_deref()).await,
         Operation::ListObjectVersions => bucket::list_object_versions(state, bucket_id!(), bucket, &c.query_map, iam.as_deref()).await,
@@ -2482,6 +2515,9 @@ mod tests {
             (Operation::GetBucketDurability, Method::GET, Some("bkt"), None, "durability", None),
             (Operation::PutBucketDurability, Method::PUT, Some("bkt"), None, "durability", None),
             (Operation::DeleteBucketDurability, Method::DELETE, Some("bkt"), None, "durability", None),
+            (Operation::GetBucketWebsite, Method::GET, Some("bkt"), None, "website", None),
+            (Operation::PutBucketWebsite, Method::PUT, Some("bkt"), None, "website", None),
+            (Operation::DeleteBucketWebsite, Method::DELETE, Some("bkt"), None, "website", None),
         ]
     }
 
@@ -2516,7 +2552,6 @@ mod tests {
             (Method::PUT, Some("bkt"), None, "fooBar"),
             (Method::GET, Some("bkt"), Some("obj"), "fooBar"),
             (Method::PUT, Some("bkt"), Some("obj"), "fooBar"),
-            (Method::GET, Some("bkt"), None, "website"),
             (Method::GET, Some("bkt"), None, "notification"),
             (Method::GET, Some("bkt"), None, "replication"),
             (Method::GET, Some("bkt"), None, "accelerate"),

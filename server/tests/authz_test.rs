@@ -60,7 +60,8 @@ fn op_class(op: Operation) -> OpClass {
         | Operation::GetPublicAccessBlock
         | Operation::GetBucketEncryption
         | Operation::GetBucketLogging
-        | Operation::GetBucketDurability => OpClass::Read,
+        | Operation::GetBucketDurability
+        | Operation::GetBucketWebsite => OpClass::Read,
         Operation::GetBucketAcl
         | Operation::GetObjectAcl => OpClass::ReadAcl,
         Operation::PutBucketAcl
@@ -99,7 +100,9 @@ fn op_class(op: Operation) -> OpClass {
         | Operation::DeleteBucketEncryption
         | Operation::PutBucketLogging
         | Operation::PutBucketDurability
-        | Operation::DeleteBucketDurability => OpClass::BucketAdmin,
+        | Operation::DeleteBucketDurability
+        | Operation::PutBucketWebsite
+        | Operation::DeleteBucketWebsite => OpClass::BucketAdmin,
     }
 }
 
@@ -1528,6 +1531,9 @@ fn expected_aws_iam_action(op: Operation) -> Option<&'static str> {
         Operation::GetBucketDurability => Some("s3:ListBucket"),
         Operation::PutBucketDurability => Some("s3:CreateBucket"),
         Operation::DeleteBucketDurability => Some("s3:CreateBucket"),
+        Operation::GetBucketWebsite => Some("s3:GetBucketWebsite"),
+        Operation::PutBucketWebsite => Some("s3:PutBucketWebsite"),
+        Operation::DeleteBucketWebsite => Some("s3:DeleteBucketWebsite"),
     }
 }
 
