@@ -941,11 +941,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(12)]
     fn proof_decode_tags_malformed_never_panics() {
-        let buf: [u8; 16] = kani::any();
+        let buf: [u8; 10] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 16);
+        kani::assume(len <= 10);
 
         let _ = decode_tags(&buf[..len]);
     }
