@@ -12,6 +12,9 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Changed
+- Replace the generic `"An error occurred."` fallback in `S3ErrorCode::description` with explicit AWS S3 error descriptions for all 9 remaining variants (`AccessDenied`, `BucketAlreadyExists`, `BucketAlreadyOwnedByYou`, `InternalError`, `InvalidArgument`, `InvalidBucketName`, `InvalidDigest`, `MalformedXML`, `MethodNotAllowed`) and regenerate `docs/reference/error-codes.md` (#785).
+
 ## [0.1.1] - 2026-12-08
 
 ### Fixed
