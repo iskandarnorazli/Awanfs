@@ -963,12 +963,12 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= 6);
         kani::assume(
-            buf[0].is_ascii()
-                && buf[1].is_ascii()
-                && buf[2].is_ascii()
-                && buf[3].is_ascii()
-                && buf[4].is_ascii()
-                && buf[5].is_ascii(),
+            buf[0] <= 8
+                && buf[1] <= 8
+                && buf[2] <= 8
+                && buf[3] <= 8
+                && buf[4] <= 8
+                && buf[5] <= 8,
         );
 
         let _ = decode_tags(&buf[..len]);

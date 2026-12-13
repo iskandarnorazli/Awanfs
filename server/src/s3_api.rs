@@ -411,11 +411,11 @@ pub struct ByteRange {
 
 #[allow(clippy::result_unit_err)] // Public parser signature asserted with Err(()) by existing tests and fuzzers
 pub fn parse_range_header(header: &str, object_size: u64) -> Result<Option<ByteRange>, ()> {
-    let header = header.trim();
+    let header = header.trim_ascii();
     if !header.starts_with("bytes=") {
         return Ok(None);
     }
-    let spec = &header["bytes=".len()..].trim();
+    let spec = &header["bytes=".len()..].trim_ascii();
     if spec.contains(',') {
         return Err(());
     }
