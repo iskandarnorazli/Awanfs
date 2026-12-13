@@ -734,6 +734,8 @@ pub struct S3ServiceState {
     pub versions: Arc<RwLock<crate::versions::VersionStore>>,
     /// Single clock for the server (#158).
     pub clock: Arc<dyn Clock>,
+    /// Forward wall-clock jump guard backed by `<data-dir>/clock.checkpoint` (#800).
+    pub clock_guard: Arc<crate::clock::ClockGuard>,
     /// Time the server started (used as fallback CreationDate for legacy buckets).
     pub started_at_ns: u64,
     /// Bucket creation timestamps (ns since Unix epoch) from `buckets.manifest`.
@@ -1092,6 +1094,7 @@ impl S3ServiceState {
             versioning: Arc::new(RwLock::new(HashMap::new())),
             versions: Arc::new(RwLock::new(crate::versions::VersionStore::default())),
             clock,
+            clock_guard: Arc::new(crate::clock::ClockGuard::lazy()),
             started_at_ns,
             bucket_created_ns: Arc::new(RwLock::new(HashMap::new())),
             scheduler,
@@ -1142,6 +1145,7 @@ impl S3ServiceState {
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&metrics)));
         let _ = std::fs::create_dir_all(dir);
+        let clock_guard = Arc::new(crate::clock::ClockGuard::open(&*clock, Some(dir))?);
         let work = Arc::new(WorkCounters::default());
         // Every volume in id order; writes go to the last one (#37).
         let mut volumes: BTreeMap<u32, Arc<VolumeManager>> = BTreeMap::new();
@@ -1615,6 +1619,7 @@ impl S3ServiceState {
             versioning: Arc::new(RwLock::new(versioning_map)),
             versions: Arc::new(RwLock::new(version_store)),
             clock,
+            clock_guard,
             started_at_ns,
             bucket_created_ns: Arc::new(RwLock::new(bucket_created_ns)),
             scheduler,
@@ -1760,7 +1765,8 @@ impl S3ServiceState {
         if let Some(ref v) = unv_target {
             let lock = self.version_lock_for(b_id, key, v)?;
             let now_sec = self.clock.now_ns() / 1_000_000_000;
-            if lock.may_delete(now_sec, false).is_err() {
+            let clock_frozen = self.check_clock_jump();
+            if lock.may_delete_with_clock(now_sec, false, clock_frozen).is_err() {
                 return Err(DeleteError::AccessDenied);
             }
         }
@@ -2006,7 +2012,11 @@ impl S3ServiceState {
         if !target.marker {
             let lock = self.version_lock_for(b_id, key, &target)?;
             let now_sec = self.clock.now_ns() / 1_000_000_000;
-            if lock.may_delete(now_sec, bypass_governance).is_err() {
+            let clock_frozen = self.check_clock_jump();
+            if lock
+                .may_delete_with_clock(now_sec, bypass_governance, clock_frozen)
+                .is_err()
+            {
                 return Err(DeleteError::AccessDenied);
             }
         }
@@ -2395,6 +2405,10 @@ impl S3ServiceState {
 
     /// Returns whether lifecycle expiration may remove the current (unversioned or head) object of `key`.
     pub fn may_lifecycle_delete_current(&self, b_id: u32, key: &str, now_sec: u64) -> bool {
+        let clock_frozen = self.check_clock_jump();
+        if clock_frozen {
+            return false;
+        }
         let head = {
             let vs = self.versions.read();
             if vs.has(b_id, key) {
@@ -2415,7 +2429,7 @@ impl S3ServiceState {
             return true;
         }
         match self.version_lock_for(b_id, key, &v) {
-            Ok(lock) => lock.may_delete(now_sec, false).is_ok(),
+            Ok(lock) => lock.may_delete_with_clock(now_sec, false, clock_frozen).is_ok(),
             Err(_) => false,
         }
     }
@@ -2742,6 +2756,34 @@ impl S3ServiceState {
                 now_ms,
                 budget,
             )))
+        });
+    }
+
+    /// Samples the wall clock against the monotonic anchor via `fsm::clock_guard_step` (#800).
+    /// Returns `true` when forward wall-clock skew exceeds 900s and freeze is active.
+    pub fn check_clock_jump(&self) -> bool {
+        self.clock_guard.check(&*self.clock)
+    }
+
+    /// Returns whether the clock-jump freeze guard is currently active (#800).
+    pub fn is_clock_frozen(&self) -> bool {
+        self.clock_guard.is_frozen()
+    }
+
+    /// Samples the clock guard and atomically persists `<data-dir>/clock.checkpoint` (#800).
+    pub fn persist_clock_checkpoint(&self) -> std::io::Result<()> {
+        self.clock_guard.persist_checkpoint(&*self.clock)
+    }
+
+    /// Registers the periodic clock-jump check and `clock.checkpoint` persistence task (#800).
+    pub fn start_clock_checkpoint(self: &Arc<Self>, every: std::time::Duration) {
+        let weak = Arc::downgrade(self);
+        self.scheduler.register("clock_checkpoint", every, move |_budget| {
+            let Some(state) = weak.upgrade() else { return Ok(false) };
+            if let Err(e) = state.persist_clock_checkpoint() {
+                eprintln!("clock checkpoint tick failed: {}", e);
+            }
+            Ok(false)
         });
     }
 
@@ -3888,7 +3930,10 @@ impl S3ServiceState {
             after_record: false,
         })?;
         let now_sec = self.clock.now_ns() / 1_000_000_000;
-        if let Err(refusal) = crate::fsm::lock_step(current_lock, event, now_sec) {
+        let clock_frozen = self.check_clock_jump();
+        if let Err(refusal) =
+            crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
+        {
             return Err(SetAttrError::Refused {
                 refusal,
                 delete_marker: dm_info,
@@ -5204,6 +5249,7 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     state.metrics.render(&mut out);
     state.bucket_config_metrics.render(&mut out);
     state.events.render_metrics(&mut out);
+    state.clock_guard.render_metrics(&mut out);
     {
         let mut total_objects = 0u64;
         let mut total_bytes = 0u64;

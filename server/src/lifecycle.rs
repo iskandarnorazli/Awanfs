@@ -625,6 +625,9 @@ pub async fn run_lifecycle_sweep_async(
     now_epoch_ms: u64,
     budget: usize,
 ) -> bool {
+    if state.check_clock_jump() {
+        return false;
+    }
     let disable_prefix = FAULT_DISABLE_PREFIX_CHECK.load(Ordering::Relaxed);
     let now_sec = now_epoch_ms / 1000;
     let day_seconds = state.lifecycle_day_seconds.load(Ordering::Relaxed).max(1);
