@@ -584,9 +584,281 @@ pub fn upload_step(state: UploadState, event: UploadEvent) -> Result<UploadState
     }
 }
 
+pub const PARTITION_NOT_REPLICA: Refusal =
+    refuse_because("AccessDenied", 403, "candidate is not a replica of this partition");
+pub const LEASE_ACTIVE: Refusal =
+    refuse_because("Conflict", 409, "partition lease is still active");
+pub const NOT_PARTITION_LEADER: Refusal =
+    refuse_because("AccessDenied", 403, "node is not the current partition leader");
+pub const STALE_EPOCH: Refusal =
+    refuse_because("Conflict", 409, "request epoch does not match current partition epoch");
+pub const LEASE_EXPIRED: Refusal =
+    refuse_because("Conflict", 409, "partition lease has already expired");
+
+/// Partition leader lease and fencing epoch state (`CLUSTERING.md` 4.4, `ClusterReplication.tla`, #799 Step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PartitionLeaseState {
+    pub leader: Option<u64>,
+    pub epoch: u64,
+    pub lease_expires_ms: u64,
+}
+
+/// Events for [`partition_lease_step`] (#799 Step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionLeaseEvent {
+    /// A candidate replica requests leadership for `lease_duration_ms` starting at `now_ms`.
+    Acquire {
+        candidate: u64,
+        is_replica: bool,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    },
+    /// The current leader renews its active lease at `epoch`.
+    Renew {
+        leader: u64,
+        epoch: u64,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    },
+    /// The current leader voluntarily releases leadership (preserving `epoch` for monotonic fencing).
+    Release {
+        leader: u64,
+        epoch: u64,
+    },
+}
+
+/// Pure partition leader lease and epoch fencing transition (`CLUSTERING.md` 4.4, #799 Step 2).
+///
+/// Enforces `WaitLeaseExpiryOnFailover` and `AtMostOneActiveLeader`:
+/// - `Acquire` succeeds only if `is_replica`, `lease_duration_ms > 0`, and either no leader is held
+///   or `now_ms >= state.lease_expires_ms`. On success, `epoch` strictly increments by 1.
+/// - `Renew` succeeds only for the exact current `(leader, epoch)` while `now_ms < state.lease_expires_ms`
+///   and `lease_duration_ms > 0`; it extends `lease_expires_ms` without decreasing it.
+/// - `Release` clears `leader` and `lease_expires_ms` only for the exact current `(leader, epoch)`
+///   while preserving `epoch` so the next `Acquire` still increments strictly.
+pub fn partition_lease_step(
+    state: PartitionLeaseState,
+    event: PartitionLeaseEvent,
+) -> Result<PartitionLeaseState, Refusal> {
+    match event {
+        PartitionLeaseEvent::Acquire {
+            candidate,
+            is_replica,
+            now_ms,
+            lease_duration_ms,
+        } => {
+            if !is_replica {
+                return Err(PARTITION_NOT_REPLICA);
+            }
+            if lease_duration_ms == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if state.leader.is_some() && now_ms < state.lease_expires_ms {
+                return Err(LEASE_ACTIVE);
+            }
+            let next_epoch = state.epoch.checked_add(1).ok_or(INVALID_ARGUMENT)?;
+            Ok(PartitionLeaseState {
+                leader: Some(candidate),
+                epoch: next_epoch,
+                lease_expires_ms: now_ms.saturating_add(lease_duration_ms),
+            })
+        }
+        PartitionLeaseEvent::Renew {
+            leader,
+            epoch,
+            now_ms,
+            lease_duration_ms,
+        } => {
+            if lease_duration_ms == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            if state.leader != Some(leader) {
+                return Err(NOT_PARTITION_LEADER);
+            }
+            if epoch != state.epoch {
+                return Err(STALE_EPOCH);
+            }
+            if now_ms >= state.lease_expires_ms {
+                return Err(LEASE_EXPIRED);
+            }
+            Ok(PartitionLeaseState {
+                leader: Some(leader),
+                epoch: state.epoch,
+                lease_expires_ms: state.lease_expires_ms.max(now_ms.saturating_add(lease_duration_ms)),
+            })
+        }
+        PartitionLeaseEvent::Release { leader, epoch } => {
+            if state.leader != Some(leader) {
+                return Err(NOT_PARTITION_LEADER);
+            }
+            if epoch != state.epoch {
+                return Err(STALE_EPOCH);
+            }
+            Ok(PartitionLeaseState {
+                leader: None,
+                epoch: state.epoch,
+                lease_expires_ms: 0,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_lease_every_pair_is_decided() {
+        let no_leader = PartitionLeaseState { leader: None, epoch: 0, lease_expires_ms: 0 };
+        let released = PartitionLeaseState { leader: None, epoch: 3, lease_expires_ms: 0 };
+        let active = PartitionLeaseState { leader: Some(1), epoch: 3, lease_expires_ms: 5_000 };
+        let states = [no_leader, released, active];
+
+        let events = [
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: false, now_ms: 6_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: true, now_ms: 6_000, lease_duration_ms: 0 },
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: true, now_ms: 4_999, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Acquire { candidate: 2, is_replica: true, now_ms: 5_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 3, now_ms: 2_000, lease_duration_ms: 0 },
+            PartitionLeaseEvent::Renew { leader: 2, epoch: 3, now_ms: 2_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 2, now_ms: 2_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 3, now_ms: 5_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Renew { leader: 1, epoch: 3, now_ms: 3_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::Release { leader: 2, epoch: 3 },
+            PartitionLeaseEvent::Release { leader: 1, epoch: 2 },
+            PartitionLeaseEvent::Release { leader: 1, epoch: 3 },
+        ];
+
+        for state in states {
+            for event in events {
+                let res = partition_lease_step(state, event);
+                match (state.leader, event) {
+                    (_, PartitionLeaseEvent::Acquire { is_replica: false, .. }) => {
+                        assert_eq!(res, Err(PARTITION_NOT_REPLICA));
+                    }
+                    (_, PartitionLeaseEvent::Acquire { lease_duration_ms: 0, .. })
+                    | (_, PartitionLeaseEvent::Renew { lease_duration_ms: 0, .. }) => {
+                        assert_eq!(res, Err(INVALID_ARGUMENT));
+                    }
+                    (Some(_), PartitionLeaseEvent::Acquire { now_ms, .. }) if now_ms < state.lease_expires_ms => {
+                        assert_eq!(res, Err(LEASE_ACTIVE));
+                    }
+                    (_, PartitionLeaseEvent::Acquire { candidate, now_ms, lease_duration_ms, .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: Some(candidate),
+                                epoch: state.epoch + 1,
+                                lease_expires_ms: now_ms + lease_duration_ms,
+                            })
+                        );
+                    }
+                    (leader, PartitionLeaseEvent::Renew { leader: req_leader, .. })
+                        if leader != Some(req_leader) =>
+                    {
+                        assert_eq!(res, Err(NOT_PARTITION_LEADER));
+                    }
+                    (_, PartitionLeaseEvent::Renew { epoch, .. }) if epoch != state.epoch => {
+                        assert_eq!(res, Err(STALE_EPOCH));
+                    }
+                    (_, PartitionLeaseEvent::Renew { now_ms, .. }) if now_ms >= state.lease_expires_ms => {
+                        assert_eq!(res, Err(LEASE_EXPIRED));
+                    }
+                    (_, PartitionLeaseEvent::Renew { leader, now_ms, lease_duration_ms, .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: Some(leader),
+                                epoch: state.epoch,
+                                lease_expires_ms: state.lease_expires_ms.max(now_ms + lease_duration_ms),
+                            })
+                        );
+                    }
+                    (leader, PartitionLeaseEvent::Release { leader: req_leader, .. })
+                        if leader != Some(req_leader) =>
+                    {
+                        assert_eq!(res, Err(NOT_PARTITION_LEADER));
+                    }
+                    (_, PartitionLeaseEvent::Release { epoch, .. }) if epoch != state.epoch => {
+                        assert_eq!(res, Err(STALE_EPOCH));
+                    }
+                    (_, PartitionLeaseEvent::Release { .. }) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: None,
+                                epoch: state.epoch,
+                                lease_expires_ms: 0,
+                            })
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_lease_unexpired_blocks_handover() {
+        let s0 = PartitionLeaseState::default();
+        let s1 = partition_lease_step(
+            s0,
+            PartitionLeaseEvent::Acquire {
+                candidate: 1,
+                is_replica: true,
+                now_ms: 1_000,
+                lease_duration_ms: 3_000,
+            },
+        )
+        .expect("initial acquire must succeed");
+        assert_eq!(s1, PartitionLeaseState { leader: Some(1), epoch: 1, lease_expires_ms: 4_000 });
+
+        // Negative control: candidate 2 (or even 1) cannot acquire before 4_000ms.
+        for candidate in [1, 2] {
+            for t in [1_000, 2_500, 3_999] {
+                assert_eq!(
+                    partition_lease_step(
+                        s1,
+                        PartitionLeaseEvent::Acquire {
+                            candidate,
+                            is_replica: true,
+                            now_ms: t,
+                            lease_duration_ms: 3_000,
+                        },
+                    ),
+                    Err(LEASE_ACTIVE)
+                );
+            }
+        }
+
+        // At exact expiry (4_000ms), handover succeeds with strictly monotonic epoch 2.
+        let s2 = partition_lease_step(
+            s1,
+            PartitionLeaseEvent::Acquire {
+                candidate: 2,
+                is_replica: true,
+                now_ms: 4_000,
+                lease_duration_ms: 3_000,
+            },
+        )
+        .expect("acquire at lease expiry must succeed");
+        assert_eq!(s2, PartitionLeaseState { leader: Some(2), epoch: 2, lease_expires_ms: 7_000 });
+
+        // Planned release preserves epoch 2 so the next leader gets epoch 3.
+        let s3 = partition_lease_step(s2, PartitionLeaseEvent::Release { leader: 2, epoch: 2 })
+            .expect("release must succeed");
+        assert_eq!(s3, PartitionLeaseState { leader: None, epoch: 2, lease_expires_ms: 0 });
+        let s4 = partition_lease_step(
+            s3,
+            PartitionLeaseEvent::Acquire {
+                candidate: 3,
+                is_replica: true,
+                now_ms: 4_500,
+                lease_duration_ms: 3_000,
+            },
+        )
+        .expect("acquire after release must succeed");
+        assert_eq!(s4, PartitionLeaseState { leader: Some(3), epoch: 3, lease_expires_ms: 7_500 });
+    }
 
     #[test]
     fn stream_every_pair_is_decided() {

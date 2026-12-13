@@ -1,0 +1,256 @@
+//! Internal HTTP/JSON RPC transport for the `openraft` control plane (#799 Step 2).
+//!
+//! Uses `hyper` + `hyper-util` + `http-body-util` already in `server/Cargo.toml`,
+//! avoiding any gRPC/tonic dependency.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use openraft::error::{
+    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+};
+use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use openraft::BasicNode;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use crate::cluster::raft::{ControlRaft, ControlTypeConfig};
+use crate::cluster::types::{ControlCommand, ControlResponse, NodeId};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Factory creating HTTP/JSON [`HttpNetwork`] clients to peer control-plane nodes.
+#[derive(Debug, Default, Clone)]
+pub struct HttpNetworkFactory;
+
+impl RaftNetworkFactory<ControlTypeConfig> for HttpNetworkFactory {
+    type Network = HttpNetwork;
+
+    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
+        HttpNetwork {
+            addr: node.addr.clone(),
+        }
+    }
+}
+
+/// HTTP/JSON Raft RPC client targeting one peer address (`host:port`).
+#[derive(Debug, Clone)]
+pub struct HttpNetwork {
+    addr: String,
+}
+
+async fn post_json<Req, Resp>(addr: &str, path: &str, payload: &Req) -> Result<Resp, String>
+where
+    Req: Serialize,
+    Resp: DeserializeOwned,
+{
+    let body_bytes = serde_json::to_vec(payload).map_err(|e| format!("encode rpc: {e}"))?;
+
+    let stream = tokio::time::timeout(RPC_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("connect timeout to {addr}"))?
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = tokio::time::timeout(
+        RPC_TIMEOUT,
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    .map_err(|_| format!("handshake timeout to {addr}"))?
+    .map_err(|e| format!("handshake {addr}: {e}"))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("host", addr)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body_bytes)))
+        .map_err(|e| format!("build request: {e}"))?;
+
+    let resp = tokio::time::timeout(RPC_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| format!("request timeout to {addr}{path}"))?
+        .map_err(|e| format!("send request {addr}{path}: {e}"))?;
+
+    let status = resp.status();
+    let resp_bytes = tokio::time::timeout(RPC_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| format!("read body timeout from {addr}{path}"))?
+        .map_err(|e| format!("read body {addr}{path}: {e}"))?
+        .to_bytes();
+
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&resp_bytes);
+        return Err(format!("peer {addr}{path} returned {status}: {text}"));
+    }
+
+    serde_json::from_slice(&resp_bytes).map_err(|e| format!("decode rpc response: {e}"))
+}
+
+/// Forward a [`ControlCommand`] to a remote control-plane node over HTTP/JSON.
+pub async fn send_client_write(addr: &str, cmd: &ControlCommand) -> Result<ControlResponse, String> {
+    post_json(addr, "/cluster/raft/write", cmd).await
+}
+
+impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<ControlTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        let res: Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>> =
+            post_json(&self.addr, "/cluster/raft/append", &rpc)
+                .await
+                .map_err(|e| RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e))))?;
+        res.map_err(|e| RPCError::RemoteError(RemoteError::new(0, e)))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<ControlTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<
+        InstallSnapshotResponse<NodeId>,
+        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
+    > {
+        let res: Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>> =
+            post_json(&self.addr, "/cluster/raft/snapshot", &rpc)
+                .await
+                .map_err(|e| RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e))))?;
+        res.map_err(|e| RPCError::RemoteError(RemoteError::new(0, e)))
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<NodeId>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        let res: Result<VoteResponse<NodeId>, RaftError<NodeId>> =
+            post_json(&self.addr, "/cluster/raft/vote", &rpc)
+                .await
+                .map_err(|e| RPCError::Network(NetworkError::new(&std::io::Error::other(e))))?;
+        res.map_err(|e| RPCError::RemoteError(RemoteError::new(0, e)))
+    }
+}
+
+fn json_response<T: Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
+    match serde_json::to_vec(val) {
+        Ok(bytes) => Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(bytes)))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+        Err(e) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Full::new(Bytes::from(e.to_string())))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+    }
+}
+
+fn text_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::from(msg.to_string())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}
+
+async fn handle_rpc(
+    req: Request<Incoming>,
+    raft: ControlRaft,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    if method == Method::GET && path == "/cluster/health" {
+        return Ok(text_response(StatusCode::OK, "ok"));
+    }
+    if method != Method::POST {
+        return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "POST required"));
+    }
+
+    let body = req.into_body().collect().await?.to_bytes();
+
+    match path.as_str() {
+        "/cluster/raft/vote" => {
+            let rpc: VoteRequest<NodeId> = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let res = raft.vote(rpc).await;
+            Ok(json_response(StatusCode::OK, &res))
+        }
+        "/cluster/raft/append" => {
+            let rpc: AppendEntriesRequest<ControlTypeConfig> = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let res = raft.append_entries(rpc).await;
+            Ok(json_response(StatusCode::OK, &res))
+        }
+        "/cluster/raft/snapshot" => {
+            let rpc: InstallSnapshotRequest<ControlTypeConfig> = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let res = raft.install_snapshot(rpc).await;
+            Ok(json_response(StatusCode::OK, &res))
+        }
+        "/cluster/raft/write" => {
+            let cmd: ControlCommand = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            match raft.client_write(cmd).await {
+                Ok(resp) => Ok(json_response(StatusCode::OK, &resp.data)),
+                Err(e) => Ok(text_response(StatusCode::CONFLICT, &e.to_string())),
+            }
+        }
+        _ => Ok(text_response(StatusCode::NOT_FOUND, "unknown cluster rpc")),
+    }
+}
+
+/// Serve internal cluster RPCs until `shutdown_rx` becomes `true`.
+pub async fn serve_rpc(
+    listener: TcpListener,
+    raft: ControlRaft,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let raft_clone = raft.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| handle_rpc(req, raft_clone.clone()));
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    }
+}
