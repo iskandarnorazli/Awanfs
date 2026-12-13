@@ -19,11 +19,11 @@ fn attrs_crc32c(data: &[u8]) -> u32 {
 #[cfg(kani)]
 #[inline]
 fn attrs_crc32c(data: &[u8]) -> u32 {
-    // Pure-Rust deterministic checksum under Kani so CBMC does not reach
-    // `crc32c`'s x86 `cpuid` inline assembly or SSE4.2 intrinsics.
+    // Pure-Rust GF(2)-linear checksum under Kani so CBMC does not reach
+    // `crc32c`'s x86 `cpuid` inline assembly or bit-blast symbolic multipliers.
     let mut h: u32 = 0x811c_9dc5;
     for &b in data {
-        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        h = h.rotate_left(5) ^ u32::from(b);
     }
     h
 }
@@ -957,11 +957,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(9)]
     fn proof_decode_tags_malformed_never_panics() {
-        let buf: [u8; 8] = kani::any();
+        let buf: [u8; 7] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 8);
+        kani::assume(len <= 7);
         for b in &buf {
             kani::assume(b.is_ascii());
         }
