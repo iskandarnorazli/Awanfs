@@ -55,6 +55,7 @@ pub struct Metrics {
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     tasks: RwLock<BTreeMap<String, Arc<TaskStats>>>,
+    durability_writes: [AtomicU64; 3],
 }
 
 impl Default for Metrics {
@@ -64,6 +65,7 @@ impl Default for Metrics {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             tasks: RwLock::new(BTreeMap::new()),
+            durability_writes: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -102,6 +104,10 @@ impl Metrics {
         let slot = LATENCY_BUCKETS.iter().position(|&b| seconds <= b).unwrap_or(LATENCY_BUCKETS.len());
         stats.buckets[slot].fetch_add(1, Ordering::Relaxed);
         stats.sum_us.fetch_add((seconds * 1e6) as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_durability_write(&self, mode: crate::volume::Durability) {
+        self.durability_writes[mode.code() as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Requests of `op` answered so far, all status classes.
@@ -160,6 +166,15 @@ impl Metrics {
             let _ = writeln!(out, "awanfs_background_tick_seconds_bucket{{task=\"{}\",le=\"+Inf\"}} {}", name, total);
             let _ = writeln!(out, "awanfs_background_tick_seconds_sum{{task=\"{}\"}} {}", name, s.sum_us.load(Ordering::Relaxed) as f64 / 1e6);
             let _ = writeln!(out, "awanfs_background_tick_seconds_count{{task=\"{}\"}} {}", name, total);
+        }
+        out.push_str("# HELP awanfs_durability_writes_total Object writes committed by effective durability mode (#359).\n# TYPE awanfs_durability_writes_total counter\n");
+        for mode in [
+            crate::volume::Durability::Group,
+            crate::volume::Durability::Fast,
+            crate::volume::Durability::Strict,
+        ] {
+            let n = self.durability_writes[mode.code() as usize].load(Ordering::Relaxed);
+            let _ = writeln!(out, "awanfs_durability_writes_total{{mode=\"{}\"}} {}", mode.as_str(), n);
         }
     }
 }

@@ -36,10 +36,11 @@ pub enum ConfigKind {
     ObjectLock = 9,
     Tagging = 10,
     Versioning = 11,
+    Durability = 12,
 }
 
 impl ConfigKind {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 
     pub const ALL: &'static [ConfigKind] = &[
         ConfigKind::Owner,
@@ -54,6 +55,7 @@ impl ConfigKind {
         ConfigKind::ObjectLock,
         ConfigKind::Tagging,
         ConfigKind::Versioning,
+        ConfigKind::Durability,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -70,6 +72,7 @@ impl ConfigKind {
             ConfigKind::ObjectLock => "object-lock",
             ConfigKind::Tagging => "tagging",
             ConfigKind::Versioning => "versioning",
+            ConfigKind::Durability => "durability",
         }
     }
 
@@ -87,6 +90,7 @@ impl ConfigKind {
             "object-lock" => Some(ConfigKind::ObjectLock),
             "tagging" => Some(ConfigKind::Tagging),
             "versioning" => Some(ConfigKind::Versioning),
+            "durability" => Some(ConfigKind::Durability),
             _ => None,
         }
     }
@@ -392,6 +396,26 @@ impl ValidatorRegistry {
                 ))
             }),
         );
+        reg.register(
+            ConfigKind::Durability,
+            Arc::new(|bytes: &[u8]| {
+                let s = std::str::from_utf8(bytes).map_err(|_| ConfigError::Rejected {
+                    status: 400,
+                    code: "InvalidArgument",
+                    message: "Durability configuration is not valid UTF-8".to_string(),
+                })?;
+                let trimmed = s.trim();
+                let mode = crate::volume::Durability::parse(trimmed).ok_or_else(|| ConfigError::Rejected {
+                    status: 400,
+                    code: "InvalidArgument",
+                    message: format!("Invalid durability mode '{}': expected group, fast, or strict", trimmed),
+                })?;
+                Ok(ParsedConfig::with_parsed(
+                    Bytes::copy_from_slice(trimmed.as_bytes()),
+                    Arc::new(mode),
+                ))
+            }),
+        );
         reg
     }
 
@@ -523,6 +547,17 @@ impl BucketConfig {
         self.get(ConfigKind::Encryption)
             .and_then(|p| p.parsed.as_ref())
             .and_then(|a| a.downcast_ref::<crate::sse::BucketEncryptionConfig>())
+    }
+
+    pub fn explicit_durability(&self) -> Option<crate::volume::Durability> {
+        self.get(ConfigKind::Durability)
+            .and_then(|p| p.parsed.as_ref())
+            .and_then(|a| a.downcast_ref::<crate::volume::Durability>())
+            .copied()
+    }
+
+    pub fn durability_or(&self, default: crate::volume::Durability) -> crate::volume::Durability {
+        self.explicit_durability().unwrap_or(default)
     }
 }
 

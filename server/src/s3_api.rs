@@ -769,6 +769,8 @@ pub struct S3ServiceState {
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     /// Optional named SSE-KMS keys loaded from `--sse-kms-keys-file` (#121 PR 3/3).
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
+    /// Global default durability mode (`--durability` / `AWANFS_DURABILITY`, #359).
+    default_durability: std::sync::atomic::AtomicU8,
 }
 
 #[inline]
@@ -1113,6 +1115,7 @@ impl S3ServiceState {
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
             sse_kms_store: None,
+            default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
         }
     }
 
@@ -1632,6 +1635,7 @@ impl S3ServiceState {
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
             sse_kms_store: None,
+            default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
         })
     }
 
@@ -1780,7 +1784,7 @@ impl S3ServiceState {
                 self.hook("delete_marker_written", key);
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
                 let late = self
-                    .make_durable(&vm, loc.seq)
+                    .make_durable(&vm, b_id, loc.seq)
                     .await
                     .err()
                     .map(|e| format!("could not sync the delete: {:?}", e));
@@ -1834,7 +1838,7 @@ impl S3ServiceState {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
                 self.add_dead_bytes(loc.total_len);
                 let l = self
-                    .make_durable(&vm, loc.seq)
+                    .make_durable(&vm, b_id, loc.seq)
                     .await
                     .err()
                     .map(|e| format!("could not sync the delete: {:?}", e));
@@ -1932,7 +1936,7 @@ impl S3ServiceState {
             Ok((vm, loc, _)) => {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
                 self.add_dead_bytes(loc.total_len);
-                self.make_durable(&vm, loc.seq)
+                self.make_durable(&vm, b_id, loc.seq)
                     .await
                     .err()
                     .map(|e| format!("could not sync the delete: {:?}", e))
@@ -3122,10 +3126,41 @@ impl S3ServiceState {
         }
     }
 
-    /// Waits until the volume write numbered `seq` is as durable as the volume's mode
-    /// promises (#29, #557). Only an elected syncer runs on the blocking pool.
-    pub async fn make_durable(&self, vm: &Arc<VolumeManager>, seq: u64) -> Result<(), VolumeError> {
-        let r = vm.make_durable_async(seq).await;
+    /// Global default durability mode (`--durability` / `AWANFS_DURABILITY`, #359).
+    pub fn default_durability(&self) -> Durability {
+        Durability::from_code(self.default_durability.load(Ordering::Relaxed))
+    }
+
+    /// Effective durability mode for `b_id`, falling back to `default_durability()` when unset (#359).
+    pub fn bucket_durability(&self, b_id: u32) -> Durability {
+        self.bucket_config_reader
+            .load_bucket(b_id)
+            .and_then(|cfg| cfg.explicit_durability())
+            .unwrap_or_else(|| self.default_durability())
+    }
+
+    /// Effective durability mode and whether it came from a per-bucket override (`true`) or the
+    /// global default (`false`) (#359).
+    pub fn bucket_durability_with_source(&self, b_id: u32) -> (Durability, bool) {
+        if let Some(mode) = self
+            .bucket_config_reader
+            .load_bucket(b_id)
+            .and_then(|cfg| cfg.explicit_durability())
+        {
+            (mode, true)
+        } else {
+            (self.default_durability(), false)
+        }
+    }
+
+    /// Waits until the volume write numbered `seq` is as durable as bucket `b_id`'s effective
+    /// durability mode promises (#29, #359, #557). Only an elected syncer runs on the blocking pool.
+    pub async fn make_durable(&self, vm: &Arc<VolumeManager>, b_id: u32, seq: u64) -> Result<(), VolumeError> {
+        let mode = self.bucket_durability(b_id);
+        let r = vm.make_durable_async_with_mode(seq, mode).await;
+        if r.is_ok() {
+            self.metrics.record_durability_write(mode);
+        }
         // A failed sync poisoned the volume (#542): roll over now, so the next write does not
         // first run into the refusal.
         if r.is_err() && vm.phase() == crate::fsm::VolumePhase::Poisoned {
@@ -3136,8 +3171,9 @@ impl S3ServiceState {
         r
     }
 
-    /// Sets the durability mode of the open volume; `Fast` also starts its flusher.
+    /// Sets the global default durability mode and updates the open volume; `Fast` also starts its flusher.
     pub fn set_durability(&self, mode: Durability) {
+        self.default_durability.store(mode.code(), Ordering::Relaxed);
         if let Some(vm) = self.volume_manager.read().clone() {
             vm.set_durability(mode);
             if mode == Durability::Fast {
@@ -3296,7 +3332,7 @@ impl S3ServiceState {
             }
             Err(e) => return Err(e),
         };
-        if let Err(e) = self.make_durable(&vm, loc.seq).await {
+        if let Err(e) = self.make_durable(&vm, dst_b_id, loc.seq).await {
             self.note_record(dst_b_id, &loc);
             return Err(VolumeError::AfterRecord {
                 loc,
@@ -3401,7 +3437,7 @@ impl S3ServiceState {
             }
             Err(e) => return Err(e),
         };
-        if let Err(e) = self.make_durable(&vm, loc.seq).instrument(tracing::info_span!("volume.sync")).await {
+        if let Err(e) = self.make_durable(&vm, b_id, loc.seq).instrument(tracing::info_span!("volume.sync")).await {
             // The needle is whole in the volume; only its sync failed (#184).
             self.note_record(b_id, &loc);
             return Err(VolumeError::AfterRecord { loc, flags, cause: format!("could not sync the object: {:?}", e) });
@@ -3644,11 +3680,9 @@ impl S3ServiceState {
         if vm.durability() == Durability::Fast {
             vm.start_flusher(std::time::Duration::from_secs(1));
         }
-        // A sealed volume in `fast` mode gets one last sync, so its tail is not left to the
-        // flusher alone.
-        if full.durability() == Durability::Fast {
-            let _ = full.flush_if_dirty();
-        }
+        // A sealed volume gets one last sync if dirty, so any trailing `fast` writes (global
+        // or per-bucket, #359) are not left to the flusher alone.
+        let _ = full.flush_if_dirty();
         self.volumes.write().insert(next_id, Arc::clone(&vm));
         *self.volume_manager.write() = Some(vm);
         self.active_volume_id.store(next_id, Ordering::SeqCst);
@@ -4109,7 +4143,7 @@ impl S3ServiceState {
             Ok((vm, loc, g)) => {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
                 let l = self
-                    .make_durable(&vm, loc.seq)
+                    .make_durable(&vm, b_id, loc.seq)
                     .await
                     .err()
                     .map(|e| format!("could not sync attribute update: {:?}", e));
@@ -4575,7 +4609,7 @@ impl S3ServiceState {
             }
             Err(e) => return Err(e),
         };
-        if let Err(e) = self.make_durable(&vm, loc.seq).await {
+        if let Err(e) = self.make_durable(&vm, dst_b_id, loc.seq).await {
             self.note_record(dst_b_id, &loc);
             return Err(VolumeError::AfterRecord {
                 loc,
@@ -5238,7 +5272,8 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
                             .replace('\n', "\\n");
                         format!("namespace=\"{}\",bucket=\"{}\"", escaped_ns, entry.name)
                     };
-                    usage_rows.push((entry.namespace.clone(), entry.name.clone(), labels, cur, all_ver));
+                    let (dur_mode, dur_explicit) = state.bucket_durability_with_source(b_id);
+                    usage_rows.push((entry.namespace.clone(), entry.name.clone(), labels, cur, all_ver, dur_mode, dur_explicit));
                 }
             }
         }
@@ -5254,20 +5289,31 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
             total_bytes
         );
         out.push_str("# HELP awanfs_bucket_objects Current live objects in the bucket.\n# TYPE awanfs_bucket_objects gauge\n");
-        for (_, _, labels, cur, _) in &usage_rows {
+        for (_, _, labels, cur, _, _, _) in &usage_rows {
             let _ = writeln!(out, "awanfs_bucket_objects{{{}}} {}", labels, cur.objects);
         }
         out.push_str("# HELP awanfs_bucket_bytes Current live payload bytes in the bucket.\n# TYPE awanfs_bucket_bytes gauge\n");
-        for (_, _, labels, cur, _) in &usage_rows {
+        for (_, _, labels, cur, _, _, _) in &usage_rows {
             let _ = writeln!(out, "awanfs_bucket_bytes{{{}}} {}", labels, cur.bytes);
         }
         out.push_str("# HELP awanfs_bucket_all_versions_objects Total live non-marker object versions in the bucket.\n# TYPE awanfs_bucket_all_versions_objects gauge\n");
-        for (_, _, labels, _, all_ver) in &usage_rows {
+        for (_, _, labels, _, all_ver, _, _) in &usage_rows {
             let _ = writeln!(out, "awanfs_bucket_all_versions_objects{{{}}} {}", labels, all_ver.objects);
         }
         out.push_str("# HELP awanfs_bucket_all_versions_bytes Total live non-marker object version bytes in the bucket.\n# TYPE awanfs_bucket_all_versions_bytes gauge\n");
-        for (_, _, labels, _, all_ver) in &usage_rows {
+        for (_, _, labels, _, all_ver, _, _) in &usage_rows {
             let _ = writeln!(out, "awanfs_bucket_all_versions_bytes{{{}}} {}", labels, all_ver.bytes);
+        }
+        out.push_str("# HELP awanfs_bucket_durability_info Effective durability mode for each bucket (#359).\n# TYPE awanfs_bucket_durability_info gauge\n");
+        for (_, _, labels, _, _, dur_mode, dur_explicit) in &usage_rows {
+            let source = if *dur_explicit { "bucket" } else { "default" };
+            let _ = writeln!(
+                out,
+                "awanfs_bucket_durability_info{{{},mode=\"{}\",source=\"{}\"}} 1",
+                labels,
+                dur_mode.as_str(),
+                source
+            );
         }
     }
     let used: u64 = state.volumes.read().values().map(|v| v.offset()).sum();

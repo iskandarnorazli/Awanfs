@@ -445,7 +445,15 @@ impl Durability {
         }
     }
 
-    fn code(self) -> u8 {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Durability::Group => "group",
+            Durability::Fast => "fast",
+            Durability::Strict => "strict",
+        }
+    }
+
+    pub(crate) fn code(self) -> u8 {
         match self {
             Durability::Group => 0,
             Durability::Fast => 1,
@@ -453,7 +461,7 @@ impl Durability {
         }
     }
 
-    fn from_code(c: u8) -> Self {
+    pub(crate) fn from_code(c: u8) -> Self {
         match c {
             1 => Durability::Fast,
             2 => Durability::Strict,
@@ -938,6 +946,7 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     /// Format version in the superblock: what the needles of this volume may use (FORMAT.md).
     format: u32,
     durability: std::sync::atomic::AtomicU8,
+    flusher_started: AtomicBool,
     /// Sequence number of the last write whose needle and journal record are written.
     written_seq: AtomicU64,
     /// Highest byte offset of a needle whose header+payload landed in the volume (excluding
@@ -1255,6 +1264,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             journal,
             journal_end: Mutex::new(journal_len),
             durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
+            flusher_started: AtomicBool::new(false),
             written_seq: AtomicU64::new(0),
             committed_end: AtomicU64::new(scan_offset),
             sync_state: Mutex::new(SyncInner::default()),
@@ -1526,10 +1536,19 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         self.sync_files()
     }
 
-    /// Returns once the write numbered `seq` is as durable as the mode promises: on disk for
-    /// `Group` and `Strict`, immediately for `Fast`. Blocking; call it off the async executor.
+    /// Returns once the write numbered `seq` is as durable as the volume's mode promises: on
+    /// disk for `Group` and `Strict`, immediately for `Fast`. Blocking; call it off the async
+    /// executor.
     pub fn make_durable(&self, seq: u64) -> Result<(), VolumeError> {
-        match crate::fsm::durability_route(self.durability()) {
+        self.make_durable_with_mode(seq, self.durability())
+    }
+
+    /// Returns once the write numbered `seq` is as durable as `mode` promises (#359).
+    /// `Fast` returns immediately without advancing `synced` or waking group-commit waiters,
+    /// so concurrent `Group` and `Strict` writes on the same volume keep their full sync
+    /// guarantee. Blocking; call it off the async executor.
+    pub fn make_durable_with_mode(&self, seq: u64, mode: Durability) -> Result<(), VolumeError> {
+        match crate::fsm::durability_route(mode) {
             crate::fsm::DurabilityRoute::Done => Ok(()),
             crate::fsm::DurabilityRoute::SyncNow => {
                 // A write durable before a failure stays durable, even when this sync fails or
@@ -1567,12 +1586,26 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         }
     }
 
-    /// Asynchronously waits until the write numbered `seq` is as durable as the mode promises.
-    /// Only an elected `syncer` runs `sync_files` on the blocking pool; waiting `Group` writers
-    /// suspend on targeted Tokio wakers instead of consuming blocking-pool threads (#557).
+    /// Asynchronously waits until the write numbered `seq` is as durable as the volume's mode
+    /// promises. Only an elected `syncer` runs `sync_files` on the blocking pool; waiting `Group`
+    /// writers suspend on targeted Tokio wakers instead of consuming blocking-pool threads (#557).
     pub async fn make_durable_async(self: &Arc<Self>, seq: u64) -> Result<(), VolumeError> {
-        match crate::fsm::durability_route(self.durability()) {
-            crate::fsm::DurabilityRoute::Done => Ok(()),
+        self.make_durable_async_with_mode(seq, self.durability()).await
+    }
+
+    /// Asynchronously waits until the write numbered `seq` is as durable as `mode` promises (#359).
+    /// `Fast` ensures the background flusher is running and returns immediately without advancing
+    /// `synced` or shortening the wait for any concurrent `Group` or `Strict` write.
+    pub async fn make_durable_async_with_mode(
+        self: &Arc<Self>,
+        seq: u64,
+        mode: Durability,
+    ) -> Result<(), VolumeError> {
+        match crate::fsm::durability_route(mode) {
+            crate::fsm::DurabilityRoute::Done => {
+                self.start_flusher(std::time::Duration::from_secs(1));
+                Ok(())
+            }
             crate::fsm::DurabilityRoute::SyncNow => {
                 let blocking = Arc::clone(self);
                 tokio::task::spawn_blocking(move || {
@@ -1616,16 +1649,18 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         Ok(true)
     }
 
-    /// Starts a thread that calls `flush_if_dirty` every `every` while the volume is alive.
+    /// Starts at most one thread that calls `flush_if_dirty` every `every` while the volume is
+    /// alive. Safe to call repeatedly (idempotent) when global or per-bucket `Fast` writes land.
     pub fn start_flusher(self: &Arc<Self>, every: std::time::Duration) {
+        if self.flusher_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || loop {
             std::thread::sleep(every);
             match weak.upgrade() {
                 Some(vm) => {
-                    if vm.durability() == Durability::Fast {
-                        let _ = vm.flush_if_dirty();
-                    }
+                    let _ = vm.flush_if_dirty();
                 }
                 None => return,
             }

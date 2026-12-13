@@ -139,6 +139,9 @@ pub enum Operation {
     DeleteBucketEncryption,
     GetBucketLogging,
     PutBucketLogging,
+    GetBucketDurability,
+    PutBucketDurability,
+    DeleteBucketDurability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,6 +675,30 @@ pub const OPS: &[OpSpec] = &[
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
+    OpSpec {
+        op: Operation::GetBucketDurability,
+        name: "GetBucketDurability",
+        iam_action: Some("s3:ListBucket"),
+        acl_permission: Some(AclPermission::Read),
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::PutBucketDurability,
+        name: "PutBucketDurability",
+        iam_action: Some("s3:CreateBucket"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
+    OpSpec {
+        op: Operation::DeleteBucketDurability,
+        name: "DeleteBucketDurability",
+        iam_action: Some("s3:CreateBucket"),
+        acl_permission: None,
+        target: TargetKind::Bucket,
+        requires_existing_bucket: true,
+    },
 ];
 
 // `OPS` is a static table with one row per `Operation` variant, so the lookup cannot miss;
@@ -710,6 +737,7 @@ const BUILT_SUBRESOURCES: &[&str] = &[
     "publicAccessBlock",
     "encryption",
     "logging",
+    "durability",
 ];
 
 const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
@@ -809,6 +837,9 @@ pub fn classify(
             (&Method::DELETE, ["encryption"]) => Ok(Operation::DeleteBucketEncryption),
             (&Method::GET, ["logging"]) => Ok(Operation::GetBucketLogging),
             (&Method::PUT, ["logging"]) => Ok(Operation::PutBucketLogging),
+            (&Method::GET, ["durability"]) => Ok(Operation::GetBucketDurability),
+            (&Method::PUT, ["durability"]) => Ok(Operation::PutBucketDurability),
+            (&Method::DELETE, ["durability"]) => Ok(Operation::DeleteBucketDurability),
             (&Method::OPTIONS, []) => Ok(Operation::CorsPreflight),
             (&Method::GET, ["location"]) => Ok(Operation::GetBucketLocation),
             (&Method::GET, ["uploads"]) => Ok(Operation::ListMultipartUploads),
@@ -2221,7 +2252,10 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         }
         Operation::CreateBucket => bucket::create_bucket(state, bucket, &path, &c.parts.headers, writer_account, iam.as_deref(), c.body).await,
         Operation::DeleteBucket => bucket::delete_bucket(state, bucket_id!(), bucket).await,
-        Operation::HeadBucket => bucket::head_bucket().await,
+        Operation::HeadBucket => bucket::head_bucket(state, bucket_id!()).await,
+        Operation::GetBucketDurability => bucket::get_bucket_durability(state, bucket_id!()).await,
+        Operation::PutBucketDurability => bucket::put_bucket_durability(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
+        Operation::DeleteBucketDurability => bucket::delete_bucket_durability(state, bucket_id!(), bucket).await,
         Operation::ListObjects => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, false, iam.as_deref()).await,
         Operation::ListObjectsV2 => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, true, iam.as_deref()).await,
         Operation::ListObjectVersions => bucket::list_object_versions(state, bucket_id!(), bucket, &c.query_map, iam.as_deref()).await,
@@ -2445,6 +2479,9 @@ mod tests {
             (Operation::GetBucketLogging, Method::GET, Some("bkt"), None, "logging", None),
             (Operation::PutBucketLogging, Method::PUT, Some("bkt"), None, "logging", None),
             (Operation::DeleteBucketEncryption, Method::DELETE, Some("bkt"), None, "encryption", None),
+            (Operation::GetBucketDurability, Method::GET, Some("bkt"), None, "durability", None),
+            (Operation::PutBucketDurability, Method::PUT, Some("bkt"), None, "durability", None),
+            (Operation::DeleteBucketDurability, Method::DELETE, Some("bkt"), None, "durability", None),
         ]
     }
 

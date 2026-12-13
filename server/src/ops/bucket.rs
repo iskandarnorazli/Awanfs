@@ -183,6 +183,20 @@ pub async fn create_bucket(
         Err(refusal) => return Ok(refusal_response(refusal, bucket)),
     };
 
+    let explicit_durability = match headers.get("x-awanfs-durability").and_then(|v| v.to_str().ok()) {
+        Some(raw) => match crate::volume::Durability::parse(raw.trim()) {
+            Some(mode) => Some(mode),
+            None => {
+                return Ok(bad_request(
+                    "InvalidArgument",
+                    "Invalid x-awanfs-durability header: expected group, fast, or strict",
+                    bucket,
+                ));
+            }
+        },
+        None => None,
+    };
+
     let explicit_ownership = match headers.get("x-amz-object-ownership").and_then(|v| v.to_str().ok()) {
         Some(raw) => match crate::acl::parse_ownership_str(raw) {
             Some(o) => Some(o),
@@ -288,6 +302,13 @@ pub async fn create_bucket(
             let created_ns = state.clock.now_ns();
             state.bucket_created_ns.write().insert(id, created_ns);
             let _ = state.bucket_configs.lock().apply_bucket_create(id, bucket, created_ns, caller_owner, "");
+            if let Some(dur) = explicit_durability {
+                let _ = state.bucket_configs.lock().put_config(
+                    id,
+                    crate::bucket_config::ConfigKind::Durability,
+                    dur.as_str().as_bytes(),
+                );
+            }
             if let Some(own) = explicit_ownership {
                 let own_xml = crate::acl::render_ownership_xml(own);
                 let _ = state.bucket_configs.lock().put_config(
@@ -342,12 +363,116 @@ pub async fn create_bucket(
     }
 }
 
-pub async fn head_bucket() -> Result<Response<ResponseBody>, hyper::Error> {
+pub async fn head_bucket(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let mode = state.bucket_durability(b_id);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
+        .header("x-awanfs-durability", mode.as_str())
         .body(empty_body())
         .or_500())
+}
+
+pub async fn get_bucket_durability(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let (mode, explicit) = state.bucket_durability_with_source(b_id);
+    let source = if explicit { "bucket" } else { "default" };
+    let body = format!("{}\n", mode.as_str());
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .header("x-awanfs-durability", mode.as_str())
+        .header("x-awanfs-durability-source", source)
+        .body(full_body(Bytes::from(body)))
+        .or_500())
+}
+
+pub async fn put_bucket_durability(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+    bucket: &str,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    body: hyper::body::Incoming,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let raw_bytes: Bytes = if let Some(h) = headers.get("x-awanfs-durability") {
+        let _ = read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await?;
+        Bytes::copy_from_slice(h.as_bytes())
+    } else {
+        match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+            Ok((b, _guard)) => b,
+            Err(resp) => return Ok(resp),
+        }
+    };
+    if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(bad_request(
+            "InvalidArgument",
+            "Missing durability mode: expected group, fast, or strict",
+            bucket,
+        ));
+    }
+    let res = state.bucket_configs.lock().put_config(
+        b_id,
+        crate::bucket_config::ConfigKind::Durability,
+        &raw_bytes,
+    );
+    match res {
+        Ok(()) => {
+            let mode = state.bucket_durability(b_id);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, "0")
+                .header("x-awanfs-durability", mode.as_str())
+                .header("x-awanfs-durability-source", "bucket")
+                .body(empty_body())
+                .or_500())
+        }
+        Err(e) => {
+            let xml = s3_error_xml(e.code(), &e.to_string(), bucket, "req-dur-err");
+            Ok(Response::builder()
+                .status(StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST))
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500())
+        }
+    }
+}
+
+pub async fn delete_bucket_durability(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+    bucket: &str,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let res = state
+        .bucket_configs
+        .lock()
+        .delete_config(b_id, crate::bucket_config::ConfigKind::Durability);
+    match res {
+        Ok(()) => {
+            let mode = state.bucket_durability(b_id);
+            Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(CONTENT_LENGTH, "0")
+                .header("x-awanfs-durability", mode.as_str())
+                .header("x-awanfs-durability-source", "default")
+                .body(empty_body())
+                .or_500())
+        }
+        Err(e) => {
+            let xml = s3_error_xml(e.code(), &e.to_string(), bucket, "req-dur-err");
+            Ok(Response::builder()
+                .status(StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500())
+        }
+    }
 }
 
 pub async fn delete_bucket(
