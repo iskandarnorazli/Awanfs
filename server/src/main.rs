@@ -67,7 +67,8 @@ Subcommands (first argument only):
 Options:
   -p, --port <PORT>                Listen port (default: 9000, or S3_PORT / AWAN_S3_PORT)
       --listen <ADDR>              Bind address (default: 127.0.0.1, or AWANFS_LISTEN)
-  -d, --data-dir <DIR>             Volume data directory (default: S3_DATA_DIR / AWAN_S3_DATA_DIR, or in-memory)
+  -d, --data-dir <DIR>             Volume data directory (repeatable for a multi-drive JBOD pool; or S3_DATA_DIR / AWAN_S3_DATA_DIR, or in-memory)
+      --pool-dirs <D1,D2,...>      Comma-separated drive directories for a JBOD volume pool + Reed-Solomon EC (or AWANFS_POOL_DIRS)
       --durability <MODE>          group (default), fast, or strict (or AWANFS_DURABILITY)
       --cert <PATH>                TLS certificate PEM path (or AWANFS_TLS_CERT)
       --key <PATH>                 TLS private key PEM path (or AWANFS_TLS_KEY)
@@ -354,51 +355,65 @@ async fn serve_inner(
     let profile = c.profile;
     let s3_role = if admin_addr.is_some() { s3_server::reactor::ListenerRole::S3Only } else { s3_server::reactor::ListenerRole::All };
     s3_server::volume::set_verify_payloads_at_boot(o.verify_payloads_at_boot);
-    let data_dir_lock = match o.data_dir {
-        Some(ref dir) => {
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                return Err(ServeError::exit(2, format!("cannot create {}: {}", dir.display(), e)));
+    let lock_dirs: Vec<std::path::PathBuf> = if o.pool_dirs.len() >= 2 {
+        o.pool_dirs.clone()
+    } else if let Some(ref dir) = o.data_dir {
+        vec![dir.clone()]
+    } else {
+        Vec::new()
+    };
+    let mut data_dir_locks = Vec::with_capacity(lock_dirs.len());
+    for dir in &lock_dirs {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return Err(ServeError::exit(2, format!("cannot create {}: {}", dir.display(), e)));
+        }
+        let lock_path = dir.join(".awanfs.lock");
+        let lock_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(ServeError::exit(2, format!("cannot open {}: {}", lock_path.display(), e)));
             }
-            let lock_path = dir.join(".awanfs.lock");
-            let lock_file = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    return Err(ServeError::exit(2, format!("cannot open {}: {}", lock_path.display(), e)));
-                }
-            };
-            match lock_file.try_lock() {
-                Ok(()) => Some((lock_path, lock_file)),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(ServeError::exit(
-                        2,
-                        format!(
-                            "cannot lock {}: another awanfs process is running on {}",
-                            lock_path.display(),
-                            dir.display()
-                        ),
-                    ));
-                }
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(ServeError::exit(2, format!("cannot lock {}: {}", lock_path.display(), e)));
-                }
+        };
+        match lock_file.try_lock() {
+            Ok(()) => data_dir_locks.push((lock_path, lock_file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ServeError::exit(
+                    2,
+                    format!(
+                        "cannot lock {}: another awanfs process is running on {}",
+                        lock_path.display(),
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(ServeError::exit(2, format!("cannot lock {}: {}", lock_path.display(), e)));
             }
         }
-        None => None,
-    };
-    let mut state = match o.data_dir {
-        Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
+    }
+    let mut state = if o.pool_dirs.len() >= 2 {
+        match S3ServiceState::try_with_pool_dirs(&o.pool_dirs) {
             Ok(s) => s,
             Err(e) => {
-                return Err(ServeError::exit(2, format!("cannot serve {}: {}", dir.display(), e)));
+                return Err(ServeError::exit(2, format!("cannot serve pool: {}", e)));
             }
-        },
-        None => S3ServiceState::new(),
+        }
+    } else {
+        match o.data_dir {
+            Some(ref dir) => match S3ServiceState::try_with_data_dir(dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot serve {}: {}", dir.display(), e)));
+                }
+            },
+            None => S3ServiceState::new(),
+        }
     };
     state.sse_master_key = c.sse_master_key;
     state.sse_kms_store = c.sse_kms_store;
@@ -590,7 +605,7 @@ async fn serve_inner(
     if let Err(e) = state_for_stop.sync_all_volumes() {
         return Err(ServeError::exit(1, format!("final sync failed: {:?}", e)));
     }
-    if let Some((lock_path, lock_file)) = data_dir_lock {
+    for (lock_path, lock_file) in data_dir_locks {
         drop(lock_file);
         let _ = std::fs::remove_file(lock_path);
     }
