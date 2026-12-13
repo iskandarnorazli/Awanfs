@@ -5920,9 +5920,12 @@ mod kani_proofs {
         let object_size: u64 = kani::any();
         let mut raw = *b"bytes=0000";
         let suffix: [u8; 4] = kani::any();
-        for b in &suffix {
-            kani::assume(b.is_ascii());
-        }
+        kani::assume(
+            suffix[0].is_ascii()
+                && suffix[1].is_ascii()
+                && suffix[2].is_ascii()
+                && suffix[3].is_ascii(),
+        );
         raw[6..10].copy_from_slice(&suffix);
         let len: usize = kani::any();
         kani::assume(len <= 10);
@@ -5942,9 +5945,9 @@ mod kani_proofs {
         let raw: [u8; 4] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= 4);
-        for b in &raw {
-            kani::assume(b.is_ascii());
-        }
+        kani::assume(
+            raw[0].is_ascii() && raw[1].is_ascii() && raw[2].is_ascii() && raw[3].is_ascii(),
+        );
 
         if let Ok(s) = std::str::from_utf8(&raw[..len]) {
             let parsed = range_number(s);

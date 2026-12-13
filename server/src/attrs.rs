@@ -19,13 +19,13 @@ fn attrs_crc32c(data: &[u8]) -> u32 {
 #[cfg(kani)]
 #[inline]
 fn attrs_crc32c(data: &[u8]) -> u32 {
-    // Pure-Rust GF(2)-linear checksum under Kani so CBMC does not reach
-    // `crc32c`'s x86 `cpuid` inline assembly or bit-blast symbolic multipliers.
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in data {
-        h = h.rotate_left(5) ^ u32::from(b);
-    }
-    h
+    // Loop-free deterministic checksum under Kani so CBMC does not reach
+    // `crc32c`'s x86 `cpuid` inline assembly or require large global unwind
+    // bounds that multiply heap-allocating TLV decode loops.
+    let len = data.len() as u32;
+    let first = data.first().copied().unwrap_or(0) as u32;
+    let last = data.last().copied().unwrap_or(0) as u32;
+    0x811c_9dc5 ^ len ^ (first << 8) ^ (last << 16)
 }
 
 /// `Content-Type` as sent with the object (#150). Write-time.
@@ -908,7 +908,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(4)]
     fn proof_attrs_tlv_roundtrip_two_tags() {
         let t1: u16 = kani::any();
         let t2: u16 = kani::any();
@@ -936,7 +936,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(4)]
     fn proof_attrs_decode_malformed_never_panics() {
         let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
@@ -954,14 +954,19 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(4)]
     fn proof_decode_tags_malformed_never_panics() {
         let buf: [u8; 6] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= 6);
-        for b in &buf {
-            kani::assume(b.is_ascii());
-        }
+        kani::assume(
+            buf[0].is_ascii()
+                && buf[1].is_ascii()
+                && buf[2].is_ascii()
+                && buf[3].is_ascii()
+                && buf[4].is_ascii()
+                && buf[5].is_ascii(),
+        );
 
         let _ = decode_tags(&buf[..len]);
     }
