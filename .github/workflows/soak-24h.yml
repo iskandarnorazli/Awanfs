@@ -152,6 +152,10 @@ jobs:
             sudo umount /tmp/awanfs-enospc
           fi
 
+      - name: Prune logs before state artifact upload
+        if: always()
+        run: rm -rf "${{ runner.temp }}/soak-state/logs"
+
       - name: Upload stage ${{ inputs.stage }} state and report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

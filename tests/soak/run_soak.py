@@ -701,6 +701,7 @@ class AwanfsProcess:
         data_dir: Optional[Path] = None,
         pool_dirs: Optional[Sequence[Path]] = None,
         extra_args: Optional[Sequence[str]] = None,
+        discard_logs: bool = False,
     ) -> None:
         self.binary = binary
         self.port = port
@@ -708,6 +709,7 @@ class AwanfsProcess:
         self.data_dir = data_dir
         self.pool_dirs = list(pool_dirs) if pool_dirs else None
         self.extra_args = list(extra_args) if extra_args else []
+        self.discard_logs = discard_logs
         self.proc: Optional[subprocess.Popen[bytes]] = None
         self._log_fp: Optional[Any] = None
 
@@ -741,14 +743,24 @@ class AwanfsProcess:
         env["AWANFS_SECRET_KEY"] = DEFAULT_SECRET_KEY
         env["AWANFS_REGION"] = DEFAULT_REGION
 
-        # Never pipe stderr unread (see AGENTS.md #135): send stdout/stderr to a file.
-        self._log_fp = open(self.log_file, "ab")
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=self._log_fp,
-            stderr=subprocess.STDOUT,
-            env=env,
-        )
+        # Never pipe stderr unread (see AGENTS.md #135): in multi-hour stage runs discard
+        # per-request stderr to DEVNULL so 15M+ requests never fill the runner disk.
+        if self.discard_logs:
+            self._log_fp = None
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+        else:
+            self._log_fp = open(self.log_file, "ab")
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=self._log_fp,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
 
         client = S3Client(self.endpoint)
         deadline = time.monotonic() + ready_timeout_s
@@ -1022,6 +1034,7 @@ def run_single_node_soak(
         log_file=log_dir / "single-node.log",
         data_dir=data_dir,
         extra_args=["--reclaim-within", "5s", "--allow-small-parts"],
+        discard_logs=(duration_seconds > 120.0),
     )
     srv.start()
     client = S3Client(srv.endpoint)
@@ -1045,8 +1058,10 @@ def run_single_node_soak(
         t_start = time.monotonic()
         midpoint = t_start + (duration_seconds * 0.5)
         t_end = t_start + duration_seconds
+        sample_interval = max(2.0, min(30.0, duration_seconds / 600.0))
         restarted = False
-        last_sample = t_start - 10.0
+        last_sample = t_start - sample_interval
+        last_heartbeat = t_start
         gen_counter = 1
 
         while time.monotonic() < t_end:
@@ -1133,7 +1148,7 @@ def run_single_node_soak(
                     integrity_failures += 1
                     errors.append(f"ListObjectsV2 returned HTTP {l_st}")
 
-            if now - last_sample >= 2.0 and srv.proc is not None:
+            if now - last_sample >= sample_interval and srv.proc is not None:
                 rss_mb, fd_count = sample_process_resources(srv.proc.pid)
                 metrics = client.scrape_metrics()
                 p99_ms = compute_percentile(latencies_window, 99.0) if latencies_window else 0.0
@@ -1149,6 +1164,16 @@ def run_single_node_soak(
                     )
                 )
                 last_sample = now
+                if now - last_heartbeat >= 300.0:
+                    free_mb = shutil.disk_usage(data_dir).free / (1024 * 1024)
+                    total_ops = sum(ops_count.values())
+                    print(
+                        f"[soak single-node] elapsed={int(now - t_start)}s/{int(duration_seconds)}s "
+                        f"ops={total_ops} rss={rss_mb:.1f}MiB fds={fd_count} p99={p99_ms:.2f}ms "
+                        f"free={free_mb:.0f}MiB errors={integrity_failures}",
+                        flush=True,
+                    )
+                    last_heartbeat = now
 
         # Compaction reclamation verification: write + delete a 512 KiB object, wait for --reclaim-within 5s.
         reclaim_key = "reclaim/ephemeral.bin"
@@ -1205,6 +1230,7 @@ def run_jbod_ec_and_cluster_phase(
         log_file=log_dir / "jbod-ec.log",
         pool_dirs=pool_dirs,
         extra_args=["--reclaim-within", "10s"],
+        discard_logs=(duration_seconds > 120.0),
     )
     srv.start()
     client = S3Client(srv.endpoint)
@@ -1313,7 +1339,9 @@ def run_jbod_ec_and_cluster_phase(
         # 4. Continue soak loop for remaining duration (if stage mode > 10s).
         rng = random.Random(seed + 100)
         t_end = t_start + duration_seconds
-        last_sample = t_start - 10.0
+        sample_interval = max(2.0, min(30.0, duration_seconds / 600.0))
+        last_sample = t_start - sample_interval
+        last_heartbeat = t_start
         gen = 2
         while time.monotonic() < t_end:
             now = time.monotonic()
@@ -1333,7 +1361,7 @@ def run_jbod_ec_and_cluster_phase(
                 integrity_failures += 1
                 errors.append(f"JBOD soak GET {key} failed or corrupted (HTTP {g_st})")
 
-            if now - last_sample >= 2.0 and srv.proc is not None:
+            if now - last_sample >= sample_interval and srv.proc is not None:
                 rss_mb, fd_count = sample_process_resources(srv.proc.pid)
                 p99_ms = compute_percentile(latencies, 99.0) if latencies else 0.0
                 latencies.clear()
@@ -1346,6 +1374,15 @@ def run_jbod_ec_and_cluster_phase(
                     )
                 )
                 last_sample = now
+                if now - last_heartbeat >= 300.0:
+                    free_mb = shutil.disk_usage(pool_base_dir).free / (1024 * 1024)
+                    print(
+                        f"[soak jbod-ec] elapsed={int(now - t_start)}s/{int(duration_seconds)}s "
+                        f"ops={gen * 2} rss={rss_mb:.1f}MiB fds={fd_count} p99={p99_ms:.2f}ms "
+                        f"free={free_mb:.0f}MiB errors={integrity_failures}",
+                        flush=True,
+                    )
+                    last_heartbeat = now
 
         # Warm restart on 4 pool dirs and verify persistence
         srv.stop()
