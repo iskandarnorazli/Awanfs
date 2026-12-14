@@ -1,0 +1,175 @@
+name: Chained 24h soak and ENOSPC recovery
+
+on:
+  pull_request:
+    paths:
+      - "tests/soak/**"
+      - ".github/workflows/soak-24h.yml"
+      - "docs/how-to/enospc-recovery.md"
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Soak stage (1-2: single-node + ENOSPC; 3-5: multi-drive JBOD/EC + cluster)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+      duration_minutes:
+        description: "Duration per stage in minutes (default 290 = 4h50m; 5 stages = 24h10m)"
+        required: false
+        default: "290"
+        type: string
+      chain:
+        description: "Automatically dispatch stage N+1 when stage N < 5 passes"
+        required: false
+        default: true
+        type: boolean
+      previous_run_id:
+        description: "GitHub Actions run_id of previous stage to resume state from (stage > 1)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  soak-short:
+    name: Short soak + JBOD/EC + ENOSPC recovery (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+
+      - name: Soak driver unit tests
+        run: python3 -m unittest tests/soak/test_run_soak.py -v
+
+      - name: Soak ceiling negative controls
+        run: python3 tests/soak/run_soak.py --negative-control
+
+      - name: Build awanfs release binary
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - name: Mount 32 MiB tmpfs for Linux ENOSPC exhaustion & recovery test
+        run: |
+          sudo mkdir -p /tmp/awanfs-enospc
+          sudo mount -t tmpfs -o size=32M tmpfs /tmp/awanfs-enospc
+          sudo chmod 777 /tmp/awanfs-enospc
+
+      - name: Run short soak (single-node + ENOSPC + 4-drive JBOD/EC + multi-node cluster)
+        run: |
+          python3 tests/soak/run_soak.py \
+            --mode short \
+            --short-seconds 15 \
+            --awanfs-bin server/target/release/awanfs \
+            --enospc-dir /tmp/awanfs-enospc \
+            --report-json "${{ runner.temp }}/soak-short-report.json"
+
+      - name: Unmount ENOSPC tmpfs
+        if: always()
+        run: |
+          if mountpoint -q /tmp/awanfs-enospc; then
+            sudo umount /tmp/awanfs-enospc
+          fi
+
+      - name: Upload short soak report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soak-short-report
+          path: ${{ runner.temp }}/soak-short-report.json
+          if-no-files-found: ignore
+
+  soak-stage:
+    name: Chained 24h soak stage ${{ inputs.stage }}/5
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+
+      - name: Soak driver unit tests and negative controls
+        run: |
+          python3 -m unittest tests/soak/test_run_soak.py -v
+          python3 tests/soak/run_soak.py --negative-control
+
+      - name: Build awanfs release binary
+        run: cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml
+
+      - name: Restore previous stage state artifact
+        if: inputs.stage != '1' && inputs.previous_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev_stage=$(( ${{ inputs.stage }} - 1 ))
+          mkdir -p "${{ runner.temp }}/soak-state"
+          gh run download "${{ inputs.previous_run_id }}" \
+            -n "soak-stage-${prev_stage}" \
+            -D "${{ runner.temp }}/soak-state"
+
+      - name: Mount 32 MiB tmpfs for stage 2 ENOSPC test
+        if: inputs.stage == '2'
+        run: |
+          sudo mkdir -p /tmp/awanfs-enospc
+          sudo mount -t tmpfs -o size=32M tmpfs /tmp/awanfs-enospc
+          sudo chmod 777 /tmp/awanfs-enospc
+
+      - name: Run soak stage ${{ inputs.stage }}/5
+        run: |
+          mkdir -p "${{ runner.temp }}/soak-state"
+          extra_args=()
+          if [ "${{ inputs.stage }}" = "2" ]; then
+            extra_args+=(--enospc-dir /tmp/awanfs-enospc)
+          fi
+          python3 tests/soak/run_soak.py \
+            --mode stage \
+            --stage "${{ inputs.stage }}" \
+            --duration-minutes "${{ inputs.duration_minutes }}" \
+            --awanfs-bin server/target/release/awanfs \
+            --state-dir "${{ runner.temp }}/soak-state" \
+            --report-json "${{ runner.temp }}/soak-state/stage-${{ inputs.stage }}-report.json" \
+            "${extra_args[@]}"
+
+      - name: Unmount ENOSPC tmpfs
+        if: always() && inputs.stage == '2'
+        run: |
+          if mountpoint -q /tmp/awanfs-enospc; then
+            sudo umount /tmp/awanfs-enospc
+          fi
+
+      - name: Upload stage ${{ inputs.stage }} state and report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soak-stage-${{ inputs.stage }}
+          path: ${{ runner.temp }}/soak-state
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Dispatch next soak stage
+        if: success() && inputs.chain == true && inputs.stage != '5'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          next_stage=$(( ${{ inputs.stage }} + 1 ))
+          gh workflow run soak-24h.yml \
+            --ref "${{ github.ref_name }}" \
+            -f stage="${next_stage}" \
+            -f duration_minutes="${{ inputs.duration_minutes }}" \
+            -f chain="true" \
+            -f previous_run_id="${{ github.run_id }}"
