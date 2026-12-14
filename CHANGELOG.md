@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Add chained 5-stage 24h GitHub Actions soak workflow (`.github/workflows/soak-24h.yml`), stdlib single-node and 4-drive JBOD/Reed-Solomon EC + multi-node cluster soak driver with RSS/FD/p99/integrity ceiling guards and real Linux `tmpfs` `ENOSPC` exhaustion & compaction recovery verification (`tests/soak/run_soak.py`, `tests/soak/test_run_soak.py`), and `ENOSPC` recovery runbook (`docs/how-to/enospc-recovery.md`) (#769).
 - Add multi-node deterministic simulation testing (DST) across 3-node and 4-node virtual clusters with seeded partitions, drops, duplicates, crash-restarts, failovers, repairs, rebalances, TLA+ invariant/oracle checks, and negative-control tests (`cluster_dst_test`), plus the `cluster_rpc` libFuzzer target for cluster RPC JSON decoding and FSM invariants (#799).
 - Add leader-driven background anti-entropy catch-up repair (frame streaming and snapshot fallback with state-digest verification), rack-aware two-phase partition rebalancing (`rebalance_move_step`), and graceful `epoch + 1` lease handover (`TransferLease`) for node join and drain (#799).
 - Add cluster-wide S3 request routing and leader forwarding, read-index follower reads, automatic epoch-fenced leader failover with log reconciliation, and linearizable conditional `PUT`/`DELETE` CAS (`If-None-Match: *`, `If-Match`) across failover (#799).

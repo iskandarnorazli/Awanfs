@@ -18,6 +18,7 @@
 - [Durability, Compaction, Scrub, and Memory Budget](how-to/memory-and-durability.md)
 - [Upgrade and Roll Back](how-to/upgrade.md)
 - [Backup & Restore](how-to/backup.md)
+- [Recover from Disk Full (ENOSPC)](how-to/enospc-recovery.md)
 - [Troubleshoot Refused Requests and Startup Failures](how-to/troubleshooting.md)
 - [Migrate from MinIO](migrate-from-minio.md)
 - [Migrate from Garage, SeaweedFS & RustFS](migrate-from-s3-stores.md)
