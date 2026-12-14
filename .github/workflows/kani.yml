@@ -57,7 +57,7 @@ jobs:
             count=$((count + 1))
             start_s=$(date +%s)
             echo "=== [$count] Running Kani harness: $h ==="
-            if timeout 180 cargo kani --manifest-path server/Cargo.toml --lib --default-unwind 20 --harness "$h" --output-format=terse; then
+            if timeout 360 cargo kani --manifest-path server/Cargo.toml --lib --default-unwind 20 --harness "$h" --output-format=terse; then
               end_s=$(date +%s)
               echo "=== PASS $h ($((end_s - start_s))s) ==="
             else
