@@ -31,6 +31,7 @@ A release's date is the day its tag is pushed.
 - Wire parent-directory `sync_dir` on volume creation and manifest flushes, and expand the `SimFs` DST fault model with un-fsynced directory-entry / torn-rename recovery and combined S3 stateful DST (#771).
 
 ### Fixed
+- Prevent online compaction (`compact_oldest_volume`, `perform_online_compaction`, `auto_compact_once`) from sealing or deleting active JBOD pool volumes on drives `0..N-2`, and apply `set_volume_span` (`--volume-size`) across every open pool drive volume (#838).
 - Preserve the `-<part_count>` multipart ETag suffix in `ListObjects` (v1) and `ListObjectsV2` (v2) responses so listed ETags match `CompleteMultipartUpload` and `HeadObject` (#821).
 - Fix `glob_match` in IAM identity and bucket policy evaluation so wildcard `*` patterns match keys or strings containing literal `*` characters (#803).
 
