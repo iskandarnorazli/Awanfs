@@ -296,3 +296,104 @@ async fn multipart_large_object_reed_solomon_degraded_read_negative_control_and_
     assert_eq!(sha256_hex(&restarted_bytes), expected_sha, "EC object must persist across restart");
     handle2.shutdown();
 }
+
+/// Regression test for #838: compaction in multi-drive JBOD pool mode must never seal or delete
+/// any drive's currently active volume (`drives[0..N-1]`), and `set_volume_span` must apply to all
+/// pool volumes so rollover + compaction works cleanly across every drive.
+#[tokio::test]
+async fn jbod_pool_compaction_never_seals_active_drive_volumes() {
+    let dirs = temp_pool_dirs("compact_active", 4);
+    let (state, url, handle) = start_pool(&dirs).await;
+    state.set_volume_span(256 * 1024); // 256 KiB per volume so rollover triggers quickly
+
+    let c = reqwest::Client::new();
+    assert_eq!(
+        c.put(format!("{}/pool-compact", url)).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // 1. Write 8 small objects (2 per drive) so all 4 drives have live data in volumes 1..=4.
+    let mut expected = std::collections::HashMap::new();
+    for i in 0..8usize {
+        let key = format!("k-{:02}.bin", i);
+        let body = make_payload(16 * 1024, (i + 1) as u8);
+        let resp = c
+            .put(format!("{}/pool-compact/{}", url, key))
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "initial PUT {} failed", key);
+        expected.insert(key, sha256_hex(&body));
+    }
+
+    // 2. Run compaction while volumes 1..=4 are ALL active on drives 0..=3.
+    // Before #838, compact_oldest_volume only skipped drive 3 (vol 4) and sealed/deleted vol 1!
+    for _ in 0..4 {
+        let report = state.compact_oldest_volume().await.unwrap();
+        assert_eq!(
+            report.live_needles_copied + report.live_needles_cloned,
+            0,
+            "must not compact any active pool volume before rollover"
+        );
+    }
+
+    // 3. Subsequent PUTs across all 4 drives must ALL return 200 OK (never HTTP 500).
+    for i in 0..16usize {
+        let key = format!("k-{:02}.bin", i % 8);
+        let body = make_payload(16 * 1024, (i + 50) as u8);
+        let resp = c
+            .put(format!("{}/pool-compact/{}", url, key))
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "post-compaction PUT {} failed (active pool volume was deleted!)",
+            key
+        );
+        expected.insert(key, sha256_hex(&body));
+    }
+
+    // 4. Write enough 64 KiB objects to trigger rollover on at least one drive (256 KiB span),
+    // proving set_volume_span applied to pool volumes and compaction safely compacts only sealed ones.
+    for i in 0..24usize {
+        let key = format!("roll-{:02}.bin", i % 6);
+        let body = make_payload(64 * 1024, (i + 100) as u8);
+        let resp = c
+            .put(format!("{}/pool-compact/{}", url, key))
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "rollover PUT {} failed", key);
+        expected.insert(key, sha256_hex(&body));
+    }
+
+    let vols_before = state.volume_ids();
+    assert!(
+        vols_before.len() > 4,
+        "expected rollover beyond 4 initial pool volumes with 256 KiB span, got {:?}",
+        vols_before
+    );
+    let _ = state.compact_oldest_volume().await.unwrap();
+
+    // Every live object must remain 100% intact and readable, and new writes must still succeed.
+    for (key, want_sha) in &expected {
+        let resp = c.get(format!("{}/pool-compact/{}", url, key)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {} failed", key);
+        let got = resp.bytes().await.unwrap();
+        assert_eq!(&sha256_hex(&got), want_sha, "SHA-256 mismatch on {}", key);
+    }
+    let final_put = c
+        .put(format!("{}/pool-compact/after-compact.bin", url))
+        .body(make_payload(8192, 0xAA))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(final_put.status(), StatusCode::OK);
+
+    handle.shutdown();
+}
