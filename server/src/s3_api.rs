@@ -1303,6 +1303,7 @@ impl S3ServiceState {
         let mut pending_updates: HashMap<(u32, u64, u64), Vec<crate::fsm::KeyAttrUpdate>> = HashMap::new();
         let mut updated_keys: HashMap<(u32, u64), String> = HashMap::new();
         let mut unver_base_ns: HashMap<(u32, u64), u64> = HashMap::new();
+        let mut pool_key_latest_ns: HashMap<(u32, u64), u64> = HashMap::new();
         let mut ignored_attr_updates: u64 = 0;
         for vm in volumes.values() {
             initial_vol_offset = vm.offset().max(4096);
@@ -1468,6 +1469,14 @@ impl S3ServiceState {
                     }
                     version_store.tidy(b, &key);
                     return Ok(());
+                }
+                if pool.is_some() {
+                    if let Some(&prev_ns) = pool_key_latest_ns.get(&(b, kh)) {
+                        if n.created_at_ns < prev_ns {
+                            return Ok(());
+                        }
+                    }
+                    pool_key_latest_ns.insert((b, kh), n.created_at_ns);
                 }
                 if flags & AWAN_FLAG_TOMBSTONE != 0 {
                     if let Some(removed) = pending_updates.remove(&(b, kh, 0)) {
