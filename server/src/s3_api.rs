@@ -2039,6 +2039,10 @@ impl S3ServiceState {
                 self.payload_cache.remove(b_id, off);
                 let dead_bytes = self.needle_total_len(off, old_flags, key.len(), sz);
                 self.add_dead_bytes(dead_bytes);
+                if old_flags & AWAN_FLAG_MULTIPART != 0 {
+                    self.multipart.remove_completed_extents(b_id, key);
+                    self.reclaim_dead_multipart_if_durable(b_id, off, old_flags, late.is_none());
+                }
             }
         }
         match late {
@@ -2237,6 +2241,7 @@ impl S3ServiceState {
         event: Option<VersionCommitEventSpec>,
     ) -> Result<(), i32> {
         let mut restore_multipart = None;
+        let synced = event.as_ref().is_some_and(|s| s.acked);
         let dead = {
             let mut engine = self.engine.write();
             let before = engine.get_object(b_id, key.as_bytes()).ok().map(|m| null_version_of(&m));
@@ -2316,6 +2321,8 @@ impl S3ServiceState {
             if let Some(ext) = self.manifest_extents(b_id, vol_offset) {
                 self.multipart.restore_completed(b_id, key, ext);
             }
+        } else {
+            self.multipart.remove_completed_extents(b_id, key);
         }
         for v in dead {
             let retired = self.attr_updates.remove_target(b_id, key, v.id(), Some(&self.payload_cache));
@@ -2324,6 +2331,7 @@ impl S3ServiceState {
                 self.payload_cache.remove(b_id, v.vol_offset);
                 let dead_bytes = self.needle_total_len(v.vol_offset, v.flags, key.len(), v.size);
                 self.add_dead_bytes(dead_bytes);
+                self.reclaim_dead_multipart_if_durable(b_id, v.vol_offset, v.flags, synced);
             }
         }
         if let crate::versions::Event::Remove(id) = ev {
@@ -2337,6 +2345,22 @@ impl S3ServiceState {
     pub fn manifest_extents(&self, b_id: u32, vol_offset: u64) -> Option<Vec<PartExtent>> {
         let bytes = self.read_stored(b_id, vol_offset).ok()?;
         decode_extents_manifest(&self.multipart.staging_dir, &bytes).ok().map(|(_, e)| e)
+    }
+
+    /// Reclaims `.staging/<upload_id>` files and `staged_mmaps` for a dead multipart manifest
+    /// needle when the superseding write/tombstone is durable on disk (`synced` and non-`Fast`
+    /// durability). In `Fast` mode or on late sync failure, `compact_oldest_volume` reclaims
+    /// the staging directory once the old volume is unlinked (#843).
+    fn reclaim_dead_multipart_if_durable(&self, b_id: u32, vol_offset: u64, old_flags: u16, synced: bool) {
+        if old_flags & AWAN_FLAG_MULTIPART == 0 || vol_offset == 0 || !synced {
+            return;
+        }
+        if self.bucket_durability(b_id) == crate::volume::Durability::Fast {
+            return;
+        }
+        if let Some(extents) = self.manifest_extents(b_id, vol_offset) {
+            self.multipart.reclaim_extents(&extents);
+        }
     }
 
     /// Reads one multipart part without creating an mmap in `staged_mmaps` (#155).
@@ -2499,6 +2523,14 @@ impl S3ServiceState {
             }
         }
         self.retire_unversioned_overwrite(b_id, key, old_info, vol_offset, created_ns, flags);
+        if let Some((prev_off, _, old_flags)) = old_info {
+            if prev_off > 0 && prev_off != vol_offset && old_flags & AWAN_FLAG_MULTIPART != 0 {
+                if flags & AWAN_FLAG_MULTIPART == 0 {
+                    self.multipart.remove_completed_extents(b_id, key);
+                }
+                self.reclaim_dead_multipart_if_durable(b_id, prev_off, old_flags, acked);
+            }
+        }
         Ok(())
     }
 
@@ -3195,6 +3227,7 @@ impl S3ServiceState {
             })?;
 
             let mut report = CompactionReport::default();
+            let mut dead_multipart_extents: Vec<Vec<PartExtent>> = Vec::new();
             let mut written: BTreeMap<u32, Arc<VolumeManager>> = BTreeMap::new();
             let mut throttle = crate::throttle::Throttle::new(self.compaction_rate.load(Ordering::Relaxed));
             for (b_id, key, local, size, flags, crc, created_at, hdr) in needles {
@@ -3270,6 +3303,13 @@ impl S3ServiceState {
                 let current = self.engine.read().get_object(b_id, key.as_bytes()).map(|m| m.vol_offset == g_old).unwrap_or(false);
                 let live = current || self.versions.read().holds_offset(b_id, &key, g_old);
                 if !live {
+                    if flags & AWAN_FLAG_MULTIPART != 0 {
+                        if let Ok(raw) = old.read_needle_bytes(old_id, local, crc) {
+                            if let Ok((_, extents)) = decode_extents_manifest(&self.multipart.staging_dir, &raw) {
+                                dead_multipart_extents.push(extents);
+                            }
+                        }
+                    }
                     report.dead_needles_reclaimed += 1;
                     continue;
                 }
@@ -3306,11 +3346,11 @@ impl S3ServiceState {
                     .await
                     .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))??;
             }
-            Ok::<CompactionReport, VolumeError>(report)
+            Ok::<(CompactionReport, Vec<Vec<PartExtent>>), VolumeError>((report, dead_multipart_extents))
         }
         .await;
-        let mut report = match outcome {
-            Ok(report) => report,
+        let (mut report, dead_multipart_extents) = match outcome {
+            Ok(pair) => pair,
             Err(e) => {
                 // The volume stays sealed; the next pass starts again (#539).
                 let failed = old.volume_event(crate::fsm::VolumeEvent::CompactFailed);
@@ -3326,6 +3366,9 @@ impl S3ServiceState {
         drop(old);
         report.volume_removed = std::fs::remove_file(dir.join(format!("volume_{:04}.dat", old_id))).is_ok();
         let _ = std::fs::remove_file(dir.join(format!("volume_{:04}.idx", old_id)));
+        for extents in dead_multipart_extents {
+            self.multipart.reclaim_extents(&extents);
+        }
         let _ = self.total_volume_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(reclaimed)));
         self.tombstone_bytes.store(0, Ordering::Relaxed);
         Ok(report)
