@@ -397,3 +397,77 @@ async fn jbod_pool_compaction_never_seals_active_drive_volumes() {
 
     handle.shutdown();
 }
+
+/// Regression test for #840: in multi-drive JBOD pool mode, overwrites and deletes of the same
+/// key can land on drives with lower volume IDs than earlier writes. Boot replay must order by
+/// `created_at_ns` so newer overwrites never revert to stale versions and deleted keys never
+/// resurrect after restart.
+#[tokio::test]
+async fn jbod_boot_replay_preserves_latest_overwrite_and_delete_across_drives() {
+    let dirs = temp_pool_dirs("replay_order", 4);
+    let (state, url, handle) = start_pool(&dirs).await;
+    let c = reqwest::Client::new();
+    assert_eq!(
+        c.put(format!("{}/pool-replay", url)).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let mut expected = std::collections::HashMap::new();
+    // Overwrite 12 keys multiple rounds with alternating sizes (4 KiB vs 16 KiB) so the same key
+    // lands on different drives (and thus different volume IDs 1..=4) across rounds.
+    for round in 0..5usize {
+        for i in 0..12usize {
+            let key = format!("obj-{:02}.bin", i);
+            let len = if (round + i) % 2 == 0 { 4096 } else { 16384 };
+            let body = make_payload(len, ((round * 31 + i) & 0xff) as u8);
+            let resp = c
+                .put(format!("{}/pool-replay/{}", url, key))
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            expected.insert(key, (len, sha256_hex(&body)));
+        }
+    }
+
+    // Delete 4 of the keys after they have versions on multiple drives.
+    let deleted_keys = ["obj-00.bin", "obj-03.bin", "obj-07.bin", "obj-11.bin"];
+    for k in deleted_keys {
+        let resp = c
+            .delete(format!("{}/pool-replay/{}", url, k))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        expected.remove(k);
+    }
+
+    // Restart the 4-drive pool server and verify boot replay.
+    handle.shutdown();
+    drop(state);
+    let (_state2, url2, handle2) = start_pool(&dirs).await;
+
+    for (key, (want_len, want_sha)) in &expected {
+        let resp = c.get(format!("{}/pool-replay/{}", url2, key)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {} after restart failed", key);
+        let got = resp.bytes().await.unwrap();
+        assert_eq!(
+            (got.len(), sha256_hex(&got)),
+            (*want_len, want_sha.clone()),
+            "key {} reverted to stale version after JBOD restart!",
+            key
+        );
+    }
+    for k in deleted_keys {
+        let resp = c.get(format!("{}/pool-replay/{}", url2, k)).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "deleted key {} resurrected after JBOD restart!",
+            k
+        );
+    }
+
+    handle2.shutdown();
+}
