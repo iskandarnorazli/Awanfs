@@ -4,7 +4,7 @@
 
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,6 +13,10 @@ use memmap2::Mmap;
 use crate::xml::xml_escape;
 
 pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024; // 5 MiB
+/// Maximum cached mmap handles kept in `MultipartManager::staged_mmaps` (#843).
+pub const MAX_STAGED_MMAPS: usize = 512;
+/// Maximum completed/aborted upload IDs retained for idempotent retry checks (#843).
+pub const MAX_FINISHED_UPLOADS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartExtent {
@@ -85,6 +89,8 @@ pub struct MultipartManager {
     pub enforce_min_part_size: AtomicBool,
     pub staging_dir: PathBuf,
     pub staged_mmaps: RwLock<HashMap<PathBuf, Arc<Mmap>>>,
+    staged_mmaps_order: RwLock<VecDeque<PathBuf>>,
+    finished_uploads_order: RwLock<VecDeque<String>>,
     pub work: Arc<crate::work::WorkCounters>,
     pub clock: Arc<dyn Clock>,
 }
@@ -116,6 +122,8 @@ impl MultipartManager {
             enforce_min_part_size: AtomicBool::new(false),
             staging_dir,
             staged_mmaps: RwLock::new(HashMap::new()),
+            staged_mmaps_order: RwLock::new(VecDeque::new()),
+            finished_uploads_order: RwLock::new(VecDeque::new()),
             work: Arc::new(crate::work::WorkCounters::default()),
             clock: Arc::new(SystemClock),
         }
@@ -175,7 +183,19 @@ impl MultipartManager {
         }
         let file = std::fs::File::open(path)?;
         let mmap = Arc::new(unsafe { Mmap::map(&file)? });
-        guard.insert(path.to_path_buf(), Arc::clone(&mmap));
+        let key = path.to_path_buf();
+        guard.insert(key.clone(), Arc::clone(&mmap));
+        let mut order = self.staged_mmaps_order.write();
+        order.push_back(key);
+        while guard.len() > MAX_STAGED_MMAPS {
+            if let Some(oldest) = order.pop_front() {
+                if oldest.as_path() != path {
+                    guard.remove(&oldest);
+                }
+            } else {
+                break;
+            }
+        }
         Ok(mmap)
     }
 
@@ -527,8 +547,10 @@ impl MultipartManager {
         }
         let mut uploads = self.uploads.write();
         let upload = uploads.remove(upload_id).ok_or("NoSuchUpload")?;
+        drop(uploads);
         let upload_dir = self.staging_dir.join(&upload.upload_id);
         let _ = std::fs::remove_dir_all(&upload_dir);
+        self.record_finished_upload(upload_id);
         Ok(())
     }
 
@@ -638,6 +660,7 @@ impl MultipartManager {
         }
         let upload = self.uploads.write().remove(upload_id).ok_or("NoSuchUpload")?;
         self.completed_extents.write().insert((upload.bucket_id, upload.key.clone()), extents);
+        self.record_finished_upload(upload_id);
         Ok(())
     }
 
@@ -671,6 +694,95 @@ impl MultipartManager {
     /// Re-registers a completed object's extents (used when recovery replays its manifest needle).
     pub fn restore_completed(&self, bucket_id: u32, key: &str, extents: Vec<PartExtent>) {
         self.completed_extents.write().insert((bucket_id, key.to_string()), extents);
+    }
+
+    /// Removes cached live extents for `(bucket_id, key)` when the key is deleted or overwritten
+    /// by a non-multipart object (#843).
+    pub fn remove_completed_extents(&self, bucket_id: u32, key: &str) {
+        self.completed_extents.write().remove(&(bucket_id, key.to_string()));
+    }
+
+    /// Records a finished (completed or aborted) upload ID and evicts oldest finished entries
+    /// beyond `MAX_FINISHED_UPLOADS` so `upload_states` and `completed_results` stay bounded (#843).
+    fn record_finished_upload(&self, upload_id: &str) {
+        let mut evicted = Vec::new();
+        {
+            let mut order = self.finished_uploads_order.write();
+            order.push_back(upload_id.to_string());
+            while order.len() > MAX_FINISHED_UPLOADS {
+                if let Some(old) = order.pop_front() {
+                    evicted.push(old);
+                }
+            }
+        }
+        if evicted.is_empty() {
+            return;
+        }
+        let active = self.uploads.read();
+        let to_drop: Vec<String> = evicted.into_iter().filter(|id| !active.contains_key(id)).collect();
+        drop(active);
+        if to_drop.is_empty() {
+            return;
+        }
+        {
+            let mut results = self.completed_results.write();
+            for id in &to_drop {
+                results.remove(id);
+            }
+        }
+        {
+            let mut states = self.upload_states.write();
+            for id in &to_drop {
+                states.remove(id);
+            }
+        }
+    }
+
+    /// Evicts cached `staged_mmaps` for `extents` and removes their `.staging/<upload_id>`
+    /// directories under `self.staging_dir` (#843). Only direct children whose directory name
+    /// satisfies `is_valid_upload_id` (#501) are ever removed. Returns bytes reclaimed on disk.
+    pub fn reclaim_extents(&self, extents: &[PartExtent]) -> u64 {
+        let mut upload_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut exact_paths: Vec<PathBuf> = Vec::new();
+        for ext in extents {
+            if let Some(ref p) = ext.staged_path {
+                exact_paths.push(p.clone());
+                if let Some(parent) = p.parent() {
+                    let valid_child = parent.parent() == Some(self.staging_dir.as_path())
+                        && parent
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(upload_id_is_path_safe);
+                    if valid_child {
+                        upload_dirs.insert(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+        if !exact_paths.is_empty() || !upload_dirs.is_empty() {
+            let mut mmaps = self.staged_mmaps.write();
+            for p in &exact_paths {
+                mmaps.remove(p);
+            }
+            if !upload_dirs.is_empty() {
+                mmaps.retain(|k, _| k.parent().is_none_or(|parent| !upload_dirs.contains(parent)));
+            }
+            let mut order = self.staged_mmaps_order.write();
+            order.retain(|p| mmaps.contains_key(p));
+        }
+
+        let mut reclaimed = 0u64;
+        for dir in upload_dirs {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        reclaimed = reclaimed.saturating_add(meta.len());
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        reclaimed
     }
 }
 
