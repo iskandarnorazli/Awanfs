@@ -2642,9 +2642,40 @@ impl S3ServiceState {
 
     /// Compacts the oldest volume. With a single volume, seals it first (the next writes go
     /// to a new one). See `compact_oldest_volume`.
+    /// Returns `true` when `vol_id` is an active write volume (either the single-drive active
+    /// volume or any pool drive's active volume, #838).
+    fn is_active_volume(&self, vol_id: u32) -> bool {
+        if let Some(ref pool) = self.pool {
+            if pool.is_active_volume_id(vol_id) {
+                return true;
+            }
+        }
+        self.volume_manager
+            .read()
+            .as_ref()
+            .map(|v| v.id() == vol_id)
+            .unwrap_or(false)
+    }
+
     pub async fn perform_online_compaction(&self) -> Result<CompactionReport, VolumeError> {
         if self.data_dir.is_none() {
             return Ok(CompactionReport::default());
+        }
+        if let Some(ref pool) = self.pool {
+            let has_sealed = self
+                .volumes
+                .read()
+                .keys()
+                .any(|&id| !pool.is_active_volume_id(id));
+            if !has_sealed {
+                let oldest = self.volumes.read().values().next().cloned();
+                if let Some(vm) = oldest {
+                    if let Some(drive_idx) = pool.drive_index_for_active_volume(vm.id()) {
+                        self.roll_pool_volume(pool, drive_idx, &vm)?;
+                    }
+                }
+            }
+            return self.compact_oldest_volume().await;
         }
         let active = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
         if self.volumes.read().keys().next() == Some(&active.id()) {
@@ -2705,12 +2736,12 @@ impl S3ServiceState {
         if let Some(r) = self.reclaim_once().await? {
             return Ok(Some(r));
         }
-        let active = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
-        let oldest = match self.volumes.read().keys().next().copied() {
-            Some(id) => id,
+        let oldest_vm = match self.volumes.read().values().next().cloned() {
+            Some(v) => v,
             None => return Ok(None),
         };
-        if oldest == active.id() && active.offset() < min_bytes {
+        let oldest = oldest_vm.id();
+        if self.is_active_volume(oldest) && oldest_vm.offset() < min_bytes {
             return Ok(None);
         }
         let (dead, used) = self.volume_usage(oldest)?;
@@ -3114,10 +3145,15 @@ impl S3ServiceState {
     /// A volume file that cannot be removed (Windows, while a read still maps it) stays on
     /// disk; replaying it on boot is harmless because every copy is newer.
     pub async fn compact_oldest_volume(&self) -> Result<CompactionReport, VolumeError> {
-        let active = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
-        let old = match self.volumes.read().values().next().cloned() {
-            Some(v) if v.id() != active.id() => v,
-            _ => return Ok(CompactionReport::default()),
+        let old = match self
+            .volumes
+            .read()
+            .values()
+            .find(|v| !self.is_active_volume(v.id()))
+            .cloned()
+        {
+            Some(v) => v,
+            None => return Ok(CompactionReport::default()),
         };
         let old_id = old.id();
         // A write that reserved an offset in this volume and has not written its header would
@@ -4678,9 +4714,12 @@ impl S3ServiceState {
         self.volumes.read().get(&id).map(|v| v.writers_in_flight())
     }
 
-    /// Sets the span of the active volume and of every volume opened after it. Tests use a
-    /// small span to make rollover happen.
+    /// Sets the span of the active volume(s) and of every volume opened after them. Tests and
+    /// `--volume-size` use this to control rollover size across both single-drive and JBOD pools (#838).
     pub fn set_volume_span(&self, span: u64) {
+        for vm in self.volumes.read().values() {
+            vm.set_max_span(span);
+        }
         if let Some(vm) = self.volume_manager.read().clone() {
             vm.set_max_span(span);
         }

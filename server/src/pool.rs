@@ -233,6 +233,21 @@ impl VolumePool {
             .map(|s| s.active_volume_id.load(Ordering::Acquire))
     }
 
+    /// Returns `true` if `vol_id` is currently the active write volume on any drive in the pool (#838).
+    pub fn is_active_volume_id(&self, vol_id: u32) -> bool {
+        self.drives
+            .iter()
+            .any(|s| s.active_volume_id.load(Ordering::Acquire) == vol_id)
+    }
+
+    /// Returns the drive index whose active write volume is `vol_id`, if any (#838).
+    pub fn drive_index_for_active_volume(&self, vol_id: u32) -> Option<usize> {
+        self.drives
+            .iter()
+            .find(|s| s.active_volume_id.load(Ordering::Acquire) == vol_id)
+            .map(|s| s.index)
+    }
+
     pub fn set_drive_offline(&self, drive_idx: usize, offline: bool) {
         if let Some(slot) = self.drives.get(drive_idx) {
             slot.online.store(!offline, Ordering::Release);

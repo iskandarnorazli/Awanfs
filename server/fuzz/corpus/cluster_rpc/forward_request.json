@@ -1,0 +1,1 @@
+{"request":{"ConditionalPut":{"bucket":"bkt","key":"k2","value":[1,2,3],"etag":"e2","if_none_match":true,"if_match":null,"durability":"Strict"}},"now_ms":1500,"hop":1}

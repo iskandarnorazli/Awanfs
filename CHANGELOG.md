@@ -14,6 +14,7 @@ A release's date is the day its tag is pushed.
 
 ### Added
 - Add chained 5-stage 24h GitHub Actions soak workflow (`.github/workflows/soak-24h.yml`), stdlib single-node and 4-drive JBOD/Reed-Solomon EC + multi-node cluster soak driver with RSS/FD/p99/integrity ceiling guards and real Linux `tmpfs` `ENOSPC` exhaustion & compaction recovery verification (`tests/soak/run_soak.py`, `tests/soak/test_run_soak.py`), and `ENOSPC` recovery runbook (`docs/how-to/enospc-recovery.md`) (#769).
+- Add multi-node deterministic simulation testing (DST) across 3-node and 4-node virtual clusters with seeded partitions, drops, duplicates, crash-restarts, failovers, repairs, rebalances, TLA+ invariant/oracle checks, and negative-control tests (`cluster_dst_test`), plus the `cluster_rpc` libFuzzer target for cluster RPC JSON decoding and FSM invariants (#799).
 - Add leader-driven background anti-entropy catch-up repair (frame streaming and snapshot fallback with state-digest verification), rack-aware two-phase partition rebalancing (`rebalance_move_step`), and graceful `epoch + 1` lease handover (`TransferLease`) for node join and drain (#799).
 - Add cluster-wide S3 request routing and leader forwarding, read-index follower reads, automatic epoch-fenced leader failover with log reconciliation, and linearizable conditional `PUT`/`DELETE` CAS (`If-None-Match: *`, `If-Match`) across failover (#799).
 - Multi-drive JBOD volume pools (`--pool-dirs` / repeatable `--data-dir` / `AWANFS_POOL_DIRS`) and hybrid SIMD Reed-Solomon (`K+M`) erasure coding: small objects write whole `FORMAT_VERSION = 3` needles across least-loaded drives without chunk-splitting write amplification, large objects (`>= 5 MiB`) stripe into per-drive CRC32C-verified `.ec` sidecar shards surviving up to `M` drive dropouts with transparent reconstruction on `GET`/`Range GET`, clean `503 ServiceUnavailable` on `M+1` failures, and `awanfs_erasure_degraded_reads_total`, `awanfs_erasure_reconstructions_total`, and `awanfs_pool_drives_online` metrics on `/_awanfs/metrics` (#27).
@@ -31,6 +32,7 @@ A release's date is the day its tag is pushed.
 - Wire parent-directory `sync_dir` on volume creation and manifest flushes, and expand the `SimFs` DST fault model with un-fsynced directory-entry / torn-rename recovery and combined S3 stateful DST (#771).
 
 ### Fixed
+- Prevent online compaction (`compact_oldest_volume`, `perform_online_compaction`, `auto_compact_once`) from sealing or deleting active JBOD pool volumes on drives `0..N-2`, and apply `set_volume_span` (`--volume-size`) across every open pool drive volume (#838).
 - Preserve the `-<part_count>` multipart ETag suffix in `ListObjects` (v1) and `ListObjectsV2` (v2) responses so listed ETags match `CompleteMultipartUpload` and `HeadObject` (#821).
 - Fix `glob_match` in IAM identity and bucket policy evaluation so wildcard `*` patterns match keys or strings containing literal `*` characters (#803).
 

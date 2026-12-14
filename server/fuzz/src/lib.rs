@@ -2031,6 +2031,210 @@ pub fn check_form_upload(data: &[u8]) {
     assert!(parser.buffered_bytes() <= bound);
 }
 
+/// Oracle for `cluster_rpc` (#799 Step 7):
+/// - JSON deserialization of all cluster RPC request/response structs never panics on arbitrary
+///   bytes and round-trips deterministically on `Ok`.
+/// - Arbitrary state/event sequences into `replica_log_step`, `partition_lease_step`, and
+///   `rebalance_move_step` never panic and preserve core fencing, monotonicity, and cutover
+///   invariants.
+pub fn check_cluster_rpc(data: &[u8]) {
+    use s3_server::cluster::replication::{
+        FenceEpochRequest, FenceEpochResponse, InstallReplicaSnapshotRequest,
+        InstallReplicaSnapshotResponse, ReplicaStatusRequest, ReplicaStatusResponse,
+        ReplicateRequest, ReplicateResponse, ReplicationFrame,
+    };
+    use s3_server::cluster::router::{
+        ClusterRequest, ClusterResponse, ForwardRequest, ReadIndexRequest, ReadIndexResponse,
+    };
+    use s3_server::cluster::state::ClusterState;
+    use s3_server::cluster::types::{ClusterSnapshot, ControlCommand, ControlResponse};
+    use s3_server::fsm::{
+        partition_lease_step, rebalance_move_step, replica_log_step, PartitionLeaseEvent,
+        PartitionLeaseState, RebalanceMoveEvent, RebalanceMovePhase, ReplicaLogDecision,
+        ReplicaLogEvent, ReplicaLogState, INVALID_ARGUMENT, LEASE_ACTIVE, REBALANCE_NOT_CAUGHT_UP,
+        REBALANCE_TERMINAL, STALE_EPOCH,
+    };
+
+    macro_rules! check_json_rt {
+        ($ty:ty) => {
+            if let Ok(val) = serde_json::from_slice::<$ty>(data) {
+                let encoded =
+                    serde_json::to_vec(&val).expect("re-serialize decoded cluster rpc");
+                let decoded: $ty = serde_json::from_slice(&encoded)
+                    .expect("re-deserialize cluster rpc roundtrip");
+                assert_eq!(val, decoded);
+            }
+        };
+    }
+
+    check_json_rt!(ReplicateRequest);
+    check_json_rt!(ReplicateResponse);
+    check_json_rt!(FenceEpochRequest);
+    check_json_rt!(FenceEpochResponse);
+    check_json_rt!(ReplicaStatusRequest);
+    check_json_rt!(ReplicaStatusResponse);
+    check_json_rt!(InstallReplicaSnapshotRequest);
+    check_json_rt!(InstallReplicaSnapshotResponse);
+    check_json_rt!(ForwardRequest);
+    check_json_rt!(ReadIndexRequest);
+    check_json_rt!(ReadIndexResponse);
+    check_json_rt!(ClusterRequest);
+    check_json_rt!(ClusterResponse);
+    check_json_rt!(ControlCommand);
+    check_json_rt!(ControlResponse);
+    check_json_rt!(ReplicationFrame);
+    check_json_rt!(ClusterSnapshot);
+
+    if let Ok(req) = serde_json::from_slice::<InstallReplicaSnapshotRequest>(data) {
+        let d1 = req.state.state_digest();
+        let d2 = req.state.state_digest();
+        assert_eq!(d1, d2, "state_digest must be deterministic");
+    }
+
+    if let Ok(cmd) = serde_json::from_slice::<ControlCommand>(data) {
+        let mut st = ClusterState::default();
+        let _resp = st.apply(cmd);
+    }
+
+    // Drive arbitrary event sequences into replica_log_step, partition_lease_step, and
+    // rebalance_move_step, asserting safety invariants on every transition.
+    let mut repl_state = ReplicaLogState::default();
+    let mut lease_state = PartitionLeaseState::default();
+    let mut reb_phase = RebalanceMovePhase::Planned;
+
+    for chunk in data.chunks(4).take(64) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let b3 = *chunk.get(3).unwrap_or(&0);
+
+        // 1. replica_log_step: epoch fencing and monotonic max_seen_epoch.
+        let epoch = u64::from(b1 % 8);
+        let seq = u64::from(b2 % 16);
+        let repl_ev = if b0 & 1 == 0 {
+            ReplicaLogEvent::ApplyFrame { epoch, seq }
+        } else {
+            ReplicaLogEvent::AdvanceEpoch { epoch }
+        };
+        let repl_res = replica_log_step(repl_state, repl_ev);
+        if epoch == 0 || epoch < repl_state.max_seen_epoch {
+            assert_eq!(
+                repl_res,
+                Err(STALE_EPOCH),
+                "replica_log_step must always fence epoch={epoch} < max_seen={}",
+                repl_state.max_seen_epoch
+            );
+        } else if matches!(repl_ev, ReplicaLogEvent::ApplyFrame { seq: 0, .. }) {
+            assert_eq!(repl_res, Err(INVALID_ARGUMENT));
+        }
+        match repl_res {
+            Ok(
+                ReplicaLogDecision::Applied(next)
+                | ReplicaLogDecision::IdempotentDuplicate(next)
+                | ReplicaLogDecision::EpochAdvanced(next),
+            ) => {
+                assert!(
+                    next.max_seen_epoch >= repl_state.max_seen_epoch,
+                    "max_seen_epoch must never decrease"
+                );
+                repl_state = next;
+            }
+            Err(_) => {}
+        }
+
+        // 2. partition_lease_step: monotonic epoch and WaitLeaseExpiryOnFailover.
+        let candidate = u64::from((b1 % 4) + 1);
+        let is_replica = (b2 & 1) == 1;
+        let now_ms = u64::from(b2) * 50;
+        let lease_duration_ms = u64::from(b3 % 8) * 100;
+        let lease_ev = match (b0 >> 1) % 4 {
+            0 => PartitionLeaseEvent::Acquire {
+                candidate,
+                is_replica,
+                now_ms,
+                lease_duration_ms,
+            },
+            1 => PartitionLeaseEvent::Renew {
+                leader: candidate,
+                epoch: lease_state.epoch.saturating_sub(u64::from(b3 & 1)),
+                now_ms,
+                lease_duration_ms,
+            },
+            2 => PartitionLeaseEvent::Release {
+                leader: candidate,
+                epoch: lease_state.epoch,
+            },
+            _ => PartitionLeaseEvent::Transfer {
+                from_leader: lease_state.leader.unwrap_or(candidate),
+                from_epoch: lease_state.epoch,
+                to_leader: candidate,
+                to_is_replica: is_replica,
+                now_ms,
+                lease_duration_ms,
+            },
+        };
+        let lease_res = partition_lease_step(lease_state, lease_ev);
+        if let PartitionLeaseEvent::Acquire {
+            is_replica: true,
+            now_ms: t,
+            lease_duration_ms: d,
+            ..
+        } = lease_ev
+        {
+            if d > 0 && lease_state.leader.is_some() && t < lease_state.lease_expires_ms {
+                assert_eq!(
+                    lease_res,
+                    Err(LEASE_ACTIVE),
+                    "partition_lease_step must refuse Acquire before lease expiry"
+                );
+            }
+        }
+        match lease_res {
+            Ok(next) => {
+                assert!(
+                    next.epoch >= lease_state.epoch,
+                    "partition lease epoch must be monotonic"
+                );
+                if matches!(
+                    lease_ev,
+                    PartitionLeaseEvent::Acquire { .. } | PartitionLeaseEvent::Transfer { .. }
+                ) {
+                    assert_eq!(next.epoch, lease_state.epoch + 1);
+                }
+                lease_state = next;
+            }
+            Err(_) => {}
+        }
+
+        // 3. rebalance_move_step: never cut over before CaughtUp; terminal states stay terminal.
+        let reb_ev = match (b0 >> 3) % 4 {
+            0 => RebalanceMoveEvent::StartCatchUp,
+            1 => RebalanceMoveEvent::CatchUpVerified,
+            2 => RebalanceMoveEvent::CommitCutover,
+            _ => RebalanceMoveEvent::Abort,
+        };
+        let reb_res = rebalance_move_step(reb_phase, reb_ev);
+        if matches!(
+            (reb_phase, reb_ev),
+            (
+                RebalanceMovePhase::Planned | RebalanceMovePhase::CatchingUp,
+                RebalanceMoveEvent::CommitCutover
+            )
+        ) {
+            assert_eq!(reb_res, Err(REBALANCE_NOT_CAUGHT_UP));
+        }
+        if matches!(
+            reb_phase,
+            RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted
+        ) {
+            assert_eq!(reb_res, Err(REBALANCE_TERMINAL));
+        }
+        if let Ok(next_phase) = reb_res {
+            reb_phase = next_phase;
+        }
+    }
+}
+
 fn format_iso8601_epoch_check(epoch: u64) -> Option<String> {
     let days = (epoch / 86_400) as i64;
     let rem = epoch % 86_400;
@@ -2893,6 +3097,42 @@ pub mod guided {
         out
     }
 
+    pub fn synth_cluster_rpc(seed: &[u8]) -> Vec<u8> {
+        let mut g = ByteGen::new(seed);
+        let part = g.below(16) as u32;
+        let ep = 1 + g.below(8) as u64;
+        let seq = 1 + g.below(32) as u64;
+        let key = format!("bkt/{}", g.ascii_ident(2, 8));
+        let etag = format!("etag-{}", g.u16());
+        let mut out = match g.below(8) {
+            0 => format!(
+                "{{\"frame\":{{\"partition\":{part},\"epoch\":{ep},\"seq\":{seq},\"op\":{{\"Put\":{{\"key\":\"{key}\",\"value\":[1,2,3],\"etag\":\"{etag}\"}}}}}},\"durability\":\"Group\"}}"
+            )
+            .into_bytes(),
+            1 => format!("{{\"partition\":{part},\"epoch\":{ep}}}").into_bytes(),
+            2 => format!("{{\"partition\":{part},\"since_seq\":{seq}}}").into_bytes(),
+            3 => format!(
+                "{{\"partition\":{part},\"state\":{{\"max_seen_epoch\":{ep},\"applied_seq\":{seq},\"log\":[],\"objects\":{{}}}},\"durability\":\"Group\"}}"
+            )
+            .into_bytes(),
+            4 => format!(
+                "{{\"request\":{{\"Put\":{{\"bucket\":\"bkt\",\"key\":\"k\",\"value\":[65,66],\"etag\":\"{etag}\",\"durability\":\"Group\"}}}},\"now_ms\":1000,\"hop\":1}}"
+            )
+            .into_bytes(),
+            5 => format!("{{\"partition\":{part},\"now_ms\":1000}}").into_bytes(),
+            6 => format!(
+                "{{\"AcquireLease\":{{\"partition\":{part},\"candidate\":1,\"now_ms\":1000,\"lease_duration_ms\":3000}}}}"
+            )
+            .into_bytes(),
+            _ => format!(
+                "{{\"partition\":{part},\"epoch\":{ep},\"seq\":{seq},\"op\":{{\"Delete\":{{\"key\":\"{key}\"}}}}}}"
+            )
+            .into_bytes(),
+        };
+        maybe_mutate(seed, &mut out, &mut g);
+        out
+    }
+
     pub fn synth_checksum_headers(seed: &[u8]) -> Vec<u8> {
         let mut g = ByteGen::new(seed);
         let use_sha = g.bool();
@@ -3369,6 +3609,7 @@ routed_fuzz_entry!(fuzz_tls_load, synth_tls_load, check_tls_load);
 routed_fuzz_entry!(fuzz_traceparent, synth_traceparent, check_traceparent);
 routed_fuzz_entry!(fuzz_update_release, synth_update_release, check_update_release);
 routed_fuzz_entry!(fuzz_server_config, synth_server_config, check_server_config);
+routed_fuzz_entry!(fuzz_cluster_rpc, synth_cluster_rpc, check_cluster_rpc);
 routed_fuzz_entry!(fuzz_version_id, synth_version_id, check_version_id);
 
 #[cfg(test)]
@@ -4007,6 +4248,7 @@ mod tests {
             super::fuzz_bucket_policy,
             super::fuzz_checksum_headers,
             super::fuzz_classify,
+            super::fuzz_cluster_rpc,
             super::fuzz_compress,
             super::fuzz_copy_source,
             super::fuzz_cors_xml,
@@ -4037,7 +4279,7 @@ mod tests {
             super::fuzz_update_release,
             super::fuzz_version_id,
         ];
-        assert_eq!(all_fuzzers.len(), 37);
+        assert_eq!(all_fuzzers.len(), 38);
 
         for f in all_fuzzers {
             for tag in [0u8, 1, 2, 3, 4, 5, 8] {
@@ -4166,6 +4408,7 @@ mod tests {
             ("update_release", super::check_update_release, super::fuzz_update_release),
             ("server_config", super::check_server_config, super::fuzz_server_config),
             ("tls_load", super::check_tls_load, super::fuzz_tls_load),
+            ("cluster_rpc", super::check_cluster_rpc, super::fuzz_cluster_rpc),
         ];
         for &(name, check_fn, fuzz_fn) in targets {
             let corpus_dir = format!("{}/corpus/{}", env!("CARGO_MANIFEST_DIR"), name);
