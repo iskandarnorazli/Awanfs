@@ -63,6 +63,9 @@ pub const ERR_PRECONDITION: i32 = -4;
 pub const ERR_CAPACITY: i32 = -5;
 pub const ERR_INVALID_ARG: i32 = -6;
 pub const ERR_SPILL: i32 = -7;
+
+/// Maximum bucket id representable in `NeedleHeader.bucket_id` (`u16`).
+pub const MAX_BUCKET_ID: u32 = u16::MAX as u32;
 pub const ERR_PANIC: i32 = -999;
 
 pub const AWAN_OK: i32 = OK;
@@ -392,8 +395,11 @@ impl StorageEngine {
         if let Some(&id) = self.bucket_names.get(namespace).and_then(|m| m.get(name)) {
             return Ok(id);
         }
+        if self.next_bucket_id > MAX_BUCKET_ID {
+            return Err(ERR_CAPACITY);
+        }
         let id = self.next_bucket_id;
-        self.next_bucket_id += 1;
+        self.next_bucket_id = id.saturating_add(1);
         self.bucket_names
             .entry(namespace.to_string())
             .or_default()
@@ -419,7 +425,7 @@ impl StorageEngine {
     pub fn restore_bucket_in(&mut self, id: u32, namespace: &str, name: &str) {
         let _heap_guard = crate::memory::BootHeapGuard::enter(crate::memory::BootHeapPart::HotTable);
         if id >= self.next_bucket_id {
-            self.next_bucket_id = id + 1;
+            self.next_bucket_id = id.saturating_add(1);
         }
         self.bucket_names
             .entry(namespace.to_string())
@@ -478,10 +484,14 @@ impl StorageEngine {
             return Ok(());
         }
         if let Some(ref spill) = self.spill_index {
-            if let Ok(Some(mut meta)) = spill.get(bucket_id, key) {
-                meta.vol_offset = new_offset;
-                let _ = spill.put(bucket_id, key, &meta);
-                return Ok(());
+            match spill.get(bucket_id, key) {
+                Ok(Some(mut meta)) => {
+                    meta.vol_offset = new_offset;
+                    spill.put(bucket_id, key, &meta).map_err(|_| ERR_SPILL)?;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(_) => return Err(ERR_SPILL),
             }
         }
         Err(ERR_NOT_FOUND)
@@ -768,11 +778,15 @@ impl StorageEngine {
         }
 
         if let Some(ref spill) = self.spill_index {
-            if let Ok(Some(meta)) = spill.get(bucket_id, key) {
-                let flags = unpack_flags(meta.bucket_flags);
-                if flags & FLAG_ACTIVE != 0 && flags & FLAG_TOMBSTONE == 0 {
-                    return Ok(meta);
+            match spill.get(bucket_id, key) {
+                Ok(Some(meta)) => {
+                    let flags = unpack_flags(meta.bucket_flags);
+                    if flags & FLAG_ACTIVE != 0 && flags & FLAG_TOMBSTONE == 0 {
+                        return Ok(meta);
+                    }
                 }
+                Ok(None) => {}
+                Err(_) => return Err(ERR_SPILL),
             }
         }
 
@@ -822,12 +836,19 @@ impl StorageEngine {
         }
     }
 
-    /// Up to `limit` live objects of a bucket whose keys start with `prefix` and sort after
-    /// `after` (exclusive), in key order, with their keys. In-memory rows and the spill index
-    /// are merged; spilled rows have no key in the arena, which is why this returns keys.
-    pub fn list_keys(&self, bucket_id: u32, prefix: &[u8], after: &[u8], limit: usize) -> Vec<(Vec<u8>, ObjectMeta)> {
+    /// Fallible variant of `list_keys` that propagates spill-segment corruption or I/O errors
+    /// as `Err(ERR_SPILL)` instead of silently omitting spilled keys.
+    pub fn try_list_keys(
+        &self,
+        bucket_id: u32,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, ObjectMeta)>, i32> {
         use std::ops::Bound;
-        let Some(bucket) = self.buckets.get(&bucket_id) else { return Vec::new() };
+        let Some(bucket) = self.buckets.get(&bucket_id) else {
+            return Ok(Vec::new());
+        };
         let mut merged: BTreeMap<Vec<u8>, ObjectMeta> = BTreeMap::new();
         let lower = if after >= prefix { Bound::Excluded(after.to_vec()) } else { Bound::Included(prefix.to_vec()) };
         for (k, &row_idx) in bucket.key_index.range::<Vec<u8>, _>((lower, Bound::Unbounded)) {
@@ -844,29 +865,37 @@ impl StorageEngine {
         }
         if let Some(ref spill) = self.spill_index {
             let sa = if after.is_empty() { None } else { Some(after) };
-            if let Ok(items) = spill.scan_prefix(bucket_id, prefix, sa, limit) {
-                for (k, meta) in items {
-                    let flags = unpack_flags(meta.bucket_flags);
-                    if flags & FLAG_ACTIVE != 0 && flags & FLAG_TOMBSTONE == 0 && k.as_slice() > after {
-                        merged.insert(k, meta);
-                    }
+            let items = spill.scan_prefix(bucket_id, prefix, sa, limit).map_err(|_| ERR_SPILL)?;
+            for (k, meta) in items {
+                let flags = unpack_flags(meta.bucket_flags);
+                if flags & FLAG_ACTIVE != 0 && flags & FLAG_TOMBSTONE == 0 && k.as_slice() > after {
+                    merged.entry(k).or_insert(meta);
                 }
             }
         }
-        merged.into_iter().take(limit).collect()
+        Ok(merged.into_iter().take(limit).collect())
     }
 
-    pub fn scan_objects(
+    /// Up to `limit` live objects of a bucket whose keys start with `prefix` and sort after
+    /// `after` (exclusive), in key order, with their keys. In-memory rows and the spill index
+    /// are merged; spilled rows have no key in the arena, which is why this returns keys.
+    pub fn list_keys(&self, bucket_id: u32, prefix: &[u8], after: &[u8], limit: usize) -> Vec<(Vec<u8>, ObjectMeta)> {
+        self.try_list_keys(bucket_id, prefix, after, limit).unwrap_or_default()
+    }
+
+    /// Fallible variant of `scan_objects` that returns `Err(ERR_SPILL)` if scanning the spill
+    /// index hits a corrupt metadata segment or I/O failure.
+    pub fn try_scan_objects(
         &self,
         bucket_id: u32,
         prefix: &[u8],
         start_after: &[u8],
         max_keys: usize,
         out_records: &mut [ObjectMeta],
-    ) -> usize {
+    ) -> Result<usize, i32> {
         let bucket = match self.buckets.get(&bucket_id) {
             Some(b) => b,
-            None => return 0,
+            None => return Ok(0),
         };
 
         if self.spill_index.is_none() {
@@ -898,7 +927,7 @@ impl StorageEngine {
                     count += 1;
                 }
             }
-            return count;
+            return Ok(count);
         }
 
         // When spill index is attached, merge sorted in-memory keys and spilled keys
@@ -919,12 +948,13 @@ impl StorageEngine {
 
         if let Some(ref spill) = self.spill_index {
             let sa_opt = if start_after.is_empty() { None } else { Some(start_after) };
-            if let Ok(spilled_items) = spill.scan_prefix(bucket_id, prefix, sa_opt, max_keys) {
-                for (k, meta) in spilled_items {
-                    let flags = unpack_flags(meta.bucket_flags);
-                    if flags & FLAG_ACTIVE != 0 && flags & FLAG_TOMBSTONE == 0 {
-                        merged.insert(k, meta);
-                    }
+            let spilled_items = spill
+                .scan_prefix(bucket_id, prefix, sa_opt, max_keys)
+                .map_err(|_| ERR_SPILL)?;
+            for (k, meta) in spilled_items {
+                let flags = unpack_flags(meta.bucket_flags);
+                if flags & FLAG_ACTIVE != 0 && flags & FLAG_TOMBSTONE == 0 {
+                    merged.entry(k).or_insert(meta);
                 }
             }
         }
@@ -938,7 +968,19 @@ impl StorageEngine {
             count += 1;
         }
 
-        count
+        Ok(count)
+    }
+
+    pub fn scan_objects(
+        &self,
+        bucket_id: u32,
+        prefix: &[u8],
+        start_after: &[u8],
+        max_keys: usize,
+        out_records: &mut [ObjectMeta],
+    ) -> usize {
+        self.try_scan_objects(bucket_id, prefix, start_after, max_keys, out_records)
+            .unwrap_or(0)
     }
 }
 

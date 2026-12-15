@@ -1411,6 +1411,12 @@ pub async fn upload_part_copy(
         } else {
             match engine.get_object(src_b_id, src_key.as_bytes()) {
                 Ok(m) => Some(m),
+                Err(crate::meta_index::ERR_SPILL) => {
+                    return Ok(internal_error_response(
+                        src_key,
+                        "Metadata index read failed while locating copy source.",
+                    ));
+                }
                 Err(_) => {
                     let xml = s3_error_xml("NoSuchKey", "Source object does not exist", src_key, "req-upc");
                     return Ok(Response::builder()
