@@ -1,8 +1,6 @@
 # Clustering: several nodes, one namespace (#52)
 
-**Status: approved by the owner on 2026-11-17 (decision 64).** Nothing here is built. Cluster
-code starts after #26 (metadata segments) lands; until then AwanFS stays single node
-(decision 5). Section 10 records the owner's answers.
+**Status: approved by the owner on 2026-11-17 (decision 64); tracked in `#799`.** The Raft control plane, partition log shipping, failover CAS router, anti-entropy repair/rebalance, deterministic cluster simulation (`cluster_dst_test`), and `ClusterReplication.tla` model are implemented in `server/src/cluster/` behind the non-default `--features cluster` Cargo feature (`#873`). Default single-node release binaries exclude `cluster/` and `openraft` until end-to-end `main.rs` + `VolumeManager` integration lands. Section 10 records the owner's answers.
 
 This replaces `DISTRIBUTED_TOPOLOGY.md`, which came from awan-lang.
 

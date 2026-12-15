@@ -19,12 +19,13 @@ take which issue is in [`AGENTS.md`](AGENTS.md).
 
 Phase 5 was added on 2026-12-04 (owner): distribution work was filed under Phase 2 and moved to its own milestone. It runs before Phase 4.
 
-## Status (2026-11-13)
+## Status (2026-12-15)
 
-- **Phase 1:** done except #57 (multipart throughput on Linux CI).
-- **Phase 2:** done except #58 (benchmark methodology for public claims) and S3 conformance: tracker #123, with area issues #111-#122 (335 of 886 ceph s3-tests pass, 2026-11-19). Closed: #113, #114, #115, #116, #117, #140, #152, #160. Open: #111 (multipart), #112 (conditional), #118 (lifecycle), #119 (POST object), #120 (object lock), #121 (encryption), #122 (policies, ACLs, anonymous access). A second suite (Mint, #278) and a feature registry (#277) are next.
-- **Phase 3:** done (#13, #28, #31, #50, #51) except #26 (its last gate tests in PR #343), #104 (`unmeasured`, decision 32) and #322 (decision 69: step 1 waits on #326 and #316; checkpoint boot moved here from #26).
-- **Phase 4:** design approved ([`CLUSTERING.md`](CLUSTERING.md), decision 64); no code before #26 lands.
+- **Phase 1:** done (including `#29` durability modes, `#35` auth, `#36` streaming, `#37` volume rollover, `#38` recovery, `#14` safe compaction, and `#846`/`#848`/`#851` forensic hardening).
+- **Phase 2:** done (`688` Ceph `s3-tests` passing on every PR; `54` tracked features in `features.toml`: `39` supported, `4` partial, `1` not supported, `10` out of scope; MinIO Mint, `#30` TLS + `#360` mTLS/SPIFFE IAM, `#53` IAM, `#800` clock-jump freeze, `#801` static website, `#802` buffered bucket access logging, `#359` per-bucket durability).
+- **Phase 3:** done (`#13`, `#26` leveled metadata segments, `#28` compaction throttle, `#31` versioning, `#50` format version 3, `#51` compression, `#322` partitioned metadata store, and `#27` single-node multi-drive JBOD + hybrid Reed-Solomon erasure coding via `--pool-dirs`).
+- **Phase 5 (Distribution & DX):** done (`v0.1.0`/`v0.1.1` releases, `install.sh`/`install.ps1`, `crates.io`, `ghcr.io` multi-arch distroless containers, `.deb`/`.rpm`, Helm, Compose, Windows Service, docs site, client & ecosystem matrices).
+- **Phase 4 (Multi-Node Clustering, `#799`):** design approved ([`CLUSTERING.md`](CLUSTERING.md), Decision 64); Raft control plane, log shipping, failover CAS router, repair/rebalance, DST, and TLA+ model are implemented behind the non-default `--features cluster` Cargo feature (`#873`) pending end-to-end `main.rs` + `VolumeManager` integration.
 
 ## Order inside and across phases
 

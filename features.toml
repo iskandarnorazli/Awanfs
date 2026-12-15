@@ -163,22 +163,31 @@ ceph = [
 [[feature]]
 id = "anonymous-bucket-gone"
 name = "Anonymous DELETE on non-existent bucket (authorization precedence)"
-status = "planned"
+status = "done"
 issue = "#122"
-tracking_issue = "#123"
 area = "anonymous-bucket-gone"
 design_section = "5"
 ceph = ["test_s3::test_object_delete_key_bucket_gone"]
+server_tests = [
+  "server/tests/access_control_test.rs::ownership_controls_pab_expected_owner_anonymous_and_100_continue",
+]
+drive = ["access"]
+gaps = { fuzz = "not needed: pure status precedence in ops/mod.rs without a custom parser" }
 
 [[feature]]
 id = "anonymous-cors"
 name = "Anonymous GET CORS response on public-read buckets"
-status = "planned"
+status = "done"
 issue = "#122"
-tracking_issue = "#123"
 area = "anonymous-cors"
 design_section = "5"
 ceph = ["test_s3::test_cors_origin_response", "test_s3::test_cors_origin_wildcard"]
+server_tests = [
+  "server/tests/cors_test.rs::test_cors_origin_response",
+  "server/tests/cors_test.rs::test_cors_origin_wildcard",
+]
+drive = ["cors"]
+fuzz = ["cors_xml"]
 
 [[feature]]
 id = "bucket-logging"
@@ -806,9 +815,8 @@ fuzz = ["bucket_policy"]
 [[feature]]
 id = "acl-ownership"
 name = "Bucket/object ACLs and Object Ownership Controls"
-status = "partial"
+status = "done"
 issue = "#122"
-tracking_issue = "#123"
 area = "acl-ownership"
 design_section = "5"
 operations = [
@@ -2173,14 +2181,45 @@ fuzz = ["classify"]
 
 [[feature]]
 id = "erasure-coding"
-name = "Erasure coding and cluster gossip heartbeat scaffold"
-status = "planned"
-issue = "#799"
+name = "Multi-drive JBOD volume pools and hybrid Reed-Solomon erasure coding (--pool-dirs)"
+status = "done"
+issue = "#27"
 user_visible = false
+gaps = { ceph = "not needed: multi-drive JBOD/EC is transparent to the S3 API and verified by multidrive_erasure_test, jbod_ec_hardening_test, and pool_ops_cli_test", fuzz = "not needed: AWEC headers and stripe CRCs are fixed binary headers verified by scrub and unit tests" }
 server_tests = [
   "server/tests/erasure_coding_test.rs::test_erasure_coding_8_plus_4_roundtrip_and_fault_tolerance",
   "server/tests/erasure_coding_test.rs::test_erasure_coding_4_plus_2_roundtrip_and_loss",
+  "server/tests/multidrive_erasure_test.rs::jbod_small_objects_balanced_distribution_and_restart",
+  "server/tests/multidrive_erasure_test.rs::multipart_large_object_reed_solomon_degraded_read_negative_control_and_restart",
+  "server/tests/jbod_ec_hardening_test.rs::ec_overwrite_cleans_up_old_shards_and_manifests",
+  "server/tests/jbod_ec_hardening_test.rs::versioned_ec_objects_preserve_versions_delete_markers_and_version_delete_across_restart",
+  "server/tests/jbod_ec_hardening_test.rs::copy_object_overwrites_ec_with_small_and_copies_from_degraded_large_ec_source",
+  "server/tests/pool_ops_cli_test.rs::black_box_pool_dirs_server_and_multi_drive_inspect_volume",
+]
+
+[[feature]]
+id = "clock-jump-freeze"
+name = "Forward wall-clock jump freeze (> 15 min) protecting Object Lock COMPLIANCE and Lifecycle expiration"
+status = "done"
+issue = "#800"
+user_visible = false
+gaps = { ceph = "not needed: operator clock-skew guard is internal durability hardening outside ceph s3-tests", fuzz = "not needed: clock.checkpoint is bounded JSON verified fail-closed on parse errors" }
+server_tests = [
+  "server/tests/sandbox_clock_creds_security_test.rs::clock_guard_triggers_independently_on_each_wired_surface",
+  "server/tests/sandbox_clock_creds_security_test.rs::lifecycle_mpu_abort_respects_lock_key_and_clock_freeze",
+  "server/tests/pool_multipart_clock_dst_test.rs::dst_clock_guard_forward_jumps_freeze_lifecycle_and_compliance_lock",
+]
+
+[[feature]]
+id = "multi-node-clustering"
+name = "Multi-node Raft control plane, 3-replica quorum log shipping, and linearizable CAS failover (feature-gated cluster)"
+status = "planned"
+issue = "#799"
+tracking_issue = "#799"
+user_visible = false
+server_tests = [
   "server/tests/erasure_coding_test.rs::test_cluster_heartbeat_protocol_and_failure_detection",
+  "server/tests/cluster_security_hardening_test.rs::replica_log_step_enforces_seq_gap_across_epoch_transitions",
 ]
 
 [[feature]]
