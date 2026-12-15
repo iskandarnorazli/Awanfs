@@ -509,7 +509,7 @@ impl VolumePool {
                     && fs::rename(&tmp_path, &final_path).is_ok()
                     && final_path
                         .parent()
-                        .map_or(true, |p| crate::vfile::sync_dir_path(p).is_ok())
+                        .is_none_or(|p| crate::vfile::sync_dir_path(p).is_ok())
                 {
                     committed_shards += 1;
                     let shard_bytes = total_size.div_ceil(k as u64);
