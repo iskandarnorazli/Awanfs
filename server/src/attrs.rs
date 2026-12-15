@@ -1003,10 +1003,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(4)]
     fn proof_decode_tags_malformed_never_panics() {
         // 8 unrestricted bytes (0..=255) covers count=0, count=1 with arbitrary UTF-8
         // key/value bytes including invalid 0x80..=0xFF sequences, and high-byte counts/lengths (#868).
+        // For len <= 8, rest <= 6 so count <= 1; unwind(4) covers every loop iteration cleanly.
         let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= 8);

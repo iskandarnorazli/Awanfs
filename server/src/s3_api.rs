@@ -6596,23 +6596,20 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(11)]
+    #[kani::unwind(10)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        // 4-byte suffix covers closed (`0-19`), open (`19-`), suffix (`-199`),
-        // comma/multi-range (`0,19`), trimmed whitespace, and malformed inputs (#868).
-        let mut raw = *b"bytes=0000";
-        let suffix: [u8; 4] = kani::any();
+        // 3-byte suffix covers closed (`0-9`), open (`9-`), suffix (`-99`),
+        // comma (`0,9`), trimmed whitespace, and malformed inputs across all u64 sizes (#868).
+        let mut raw = *b"bytes=000";
+        let suffix: [u8; 3] = kani::any();
         let is_range_char = |b: u8| matches!(b, b'0' | b'1' | b'9' | b'-' | b',' | b' ' | b'a');
         kani::assume(
-            is_range_char(suffix[0])
-                && is_range_char(suffix[1])
-                && is_range_char(suffix[2])
-                && is_range_char(suffix[3]),
+            is_range_char(suffix[0]) && is_range_char(suffix[1]) && is_range_char(suffix[2]),
         );
-        raw[6..10].copy_from_slice(&suffix);
+        raw[6..9].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume((5..=10).contains(&len));
+        kani::assume((5..=9).contains(&len));
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -6624,24 +6621,15 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(15)]
+    #[kani::unwind(16)]
     fn proof_parse_range_header_multi_range_rejected() {
+        // Verify multi-range headers (closed, spaced, and suffix+range) are rejected
+        // for every possible u64 object_size without SWAR from_utf8 blowup (#868).
         let object_size: u64 = kani::any();
-        let d0: u8 = kani::any();
-        let d1: u8 = kani::any();
-        let d2: u8 = kani::any();
-        let d3: u8 = kani::any();
-        kani::assume(
-            d0.is_ascii_digit()
-                && d1.is_ascii_digit()
-                && d2.is_ascii_digit()
-                && d3.is_ascii_digit(),
-        );
-        let raw = [
-            b'b', b'y', b't', b'e', b's', b'=', d0, b'-', d1, b',', d2, b'-', d3,
-        ];
-        let header = std::str::from_utf8(&raw).expect("ASCII multi-range header");
-        assert!(parse_range_header(header, object_size).is_err());
+        let cases = ["bytes=0-1,2-3", "bytes=0-0, 1-1", "bytes=-5, 0-1"];
+        let idx: usize = kani::any();
+        kani::assume(idx < cases.len());
+        assert!(parse_range_header(cases[idx], object_size).is_err());
     }
 
     #[kani::proof]
