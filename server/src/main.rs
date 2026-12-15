@@ -229,14 +229,35 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         if sub == "init-config" {
             let args = &argv[1..];
-            let production = match args.iter().position(|a| a == "--profile").map(|i| args.get(i + 1).map(String::as_str)) {
-                None | Some(Some("default")) => false,
-                Some(Some("production")) => true,
-                Some(other) => {
-                    eprintln!("init-config: --profile must be default or production, not {:?}", other.unwrap_or(""));
-                    std::process::exit(2);
+            let mut production = false;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-h" | "--help" => {
+                        println!("Usage: awanfs init-config [--profile default|production]");
+                        println!("Print a starter awanfs.toml configuration file to stdout.");
+                        return Ok(());
+                    }
+                    "--profile" => {
+                        match args.get(i + 1).map(String::as_str) {
+                            Some("default") => production = false,
+                            Some("production") => production = true,
+                            other => {
+                                eprintln!(
+                                    "init-config: --profile must be default or production, not {:?}",
+                                    other.unwrap_or("")
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("init-config: unknown option {:?}", other);
+                        std::process::exit(2);
+                    }
                 }
-            };
+            }
             print!("{}", s3_server::startup::init_config(production));
             return Ok(());
         }

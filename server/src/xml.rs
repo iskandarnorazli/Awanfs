@@ -118,39 +118,6 @@ pub struct S3ObjectEntry<'a> {
     pub owner_display_name: &'a str,
 }
 
-/// ListObjectVersions for a bucket without versioning: each object is its only version, id
-/// "null", as S3 answers for unversioned buckets (#31). Versioned buckets come with #31.
-pub fn list_object_versions_xml(bucket: &str, prefix: &str, key_marker: &str, max_keys: u32, is_truncated: bool, contents: &[S3ObjectEntry]) -> String {
-    let mut out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-        <ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n  \
-          <Name>{}</Name>\n  <Prefix>{}</Prefix>\n  <KeyMarker>{}</KeyMarker>\n  <VersionIdMarker></VersionIdMarker>\n  \
-          <MaxKeys>{}</MaxKeys>\n  <IsTruncated>{}</IsTruncated>\n",
-        xml_escape(bucket),
-        xml_escape(prefix),
-        xml_escape(key_marker),
-        max_keys,
-        is_truncated
-    );
-    for obj in contents {
-        out.push_str("  <Version>\n");
-        out.push_str(&format!("    <Key>{}</Key>\n", xml_escape(obj.key)));
-        out.push_str("    <VersionId>null</VersionId>\n    <IsLatest>true</IsLatest>\n");
-        out.push_str(&format!("    <LastModified>{}</LastModified>\n", obj.last_modified));
-        out.push_str(&format!("    <ETag>\"{}\"</ETag>\n", obj.etag));
-        out.push_str(&format!("    <Size>{}</Size>\n", obj.size));
-        out.push_str("    <StorageClass>STANDARD</StorageClass>\n");
-        out.push_str(&format!(
-            "    <Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>\n",
-            xml_escape(obj.owner_id),
-            xml_escape(obj.owner_display_name)
-        ));
-        out.push_str("  </Version>\n");
-    }
-    out.push_str("</ListVersionsResult>");
-    out
-}
-
 /// One entry of a ListObjectVersions answer (#31).
 pub struct VersionListing {
     pub key: String,
@@ -338,58 +305,6 @@ pub fn list_objects_v1_xml(
         out.push_str(&format!("  <NextMarker>{}</NextMarker>\n", xml_escape(m)));
     }
     contents_and_prefixes(&mut out, contents, prefixes, true);
-    out.push_str("</ListBucketResult>");
-    out
-}
-
-#[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
-pub fn list_objects_v2_xml(
-    bucket: &str,
-    prefix: &str,
-    start_after: &str,
-    max_keys: u32,
-    is_truncated: bool,
-    next_continuation_token: Option<&str>,
-    contents: &[S3ObjectEntry],
-    common_prefixes: &[&str],
-) -> String {
-    let mut out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-        <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n  \
-          <Name>{}</Name>\n  \
-          <Prefix>{}</Prefix>\n  \
-          <StartAfter>{}</StartAfter>\n  \
-          <MaxKeys>{}</MaxKeys>\n  \
-          <KeyCount>{}</KeyCount>\n  \
-          <IsTruncated>{}</IsTruncated>\n",
-        xml_escape(bucket),
-        xml_escape(prefix),
-        xml_escape(start_after),
-        max_keys,
-        contents.len() + common_prefixes.len(),
-        is_truncated
-    );
-
-    if let Some(token) = next_continuation_token {
-        out.push_str(&format!("  <NextContinuationToken>{}</NextContinuationToken>\n", xml_escape(token)));
-    }
-
-    for obj in contents {
-        out.push_str("  <Contents>\n");
-        out.push_str(&format!("    <Key>{}</Key>\n", xml_escape(obj.key)));
-        out.push_str(&format!("    <LastModified>{}</LastModified>\n", obj.last_modified));
-        out.push_str(&format!("    <ETag>\"{}\"</ETag>\n", obj.etag));
-        out.push_str(&format!("    <Size>{}</Size>\n", obj.size));
-        out.push_str("    <StorageClass>STANDARD</StorageClass>\n");
-        out.push_str("  </Contents>\n");
-    }
-
-    for cp in common_prefixes {
-        out.push_str("  <CommonPrefixes>\n");
-        out.push_str(&format!("    <Prefix>{}</Prefix>\n", xml_escape(cp)));
-        out.push_str("  </CommonPrefixes>\n");
-    }
-
     out.push_str("</ListBucketResult>");
     out
 }

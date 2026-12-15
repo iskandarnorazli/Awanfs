@@ -236,11 +236,7 @@ fn hash_canonical_headers(
 }
 
 pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::sse::ct_eq(a.as_bytes(), b.as_bytes())
 }
 
 struct Parsed<'a> {

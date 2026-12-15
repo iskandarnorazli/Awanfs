@@ -212,6 +212,8 @@ impl MultipartManager {
             return Ok(Arc::clone(m));
         }
         let file = std::fs::File::open(path)?;
+        // SAFETY: completed multipart part files under `.staging/` are written atomically via
+        // temporary-file rename and are never mutated or truncated in place once published.
         let mmap = Arc::new(unsafe { Mmap::map(&file)? });
         let key = path.to_path_buf();
         guard.insert(key.clone(), Arc::clone(&mmap));
@@ -834,7 +836,19 @@ impl MultipartManager {
                     }
                 }
             }
-            let _ = std::fs::remove_dir_all(&dir);
+            if let Err(err) = std::fs::remove_dir_all(&dir) {
+                // On Windows, an in-flight reader holding an Arc<Mmap> briefly locks the file.
+                // Retry once after yielding before warning so reclamation failures are visible.
+                std::thread::yield_now();
+                if let Err(retry_err) = std::fs::remove_dir_all(&dir) {
+                    tracing::warn!(
+                        path = %dir.display(),
+                        first_error = %err,
+                        retry_error = %retry_err,
+                        "reclaim_extents: could not remove staging directory"
+                    );
+                }
+            }
         }
         reclaimed
     }

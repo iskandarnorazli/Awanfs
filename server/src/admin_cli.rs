@@ -4,18 +4,19 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::StatusCode;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use s3_server::scrub::ScrubReport;
 use s3_server::volume::{inspect_data_dir_read_only, DataDirInspection};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_STATUS_URL: &str = "http://127.0.0.1:9000";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn print_status_help() {
+pub(crate) fn print_status_help() {
     println!(
         "\
 Usage: awanfs status [OPTIONS]
@@ -34,7 +35,7 @@ Exit codes:
     );
 }
 
-pub fn print_inspect_volume_help() {
+pub(crate) fn print_inspect_volume_help() {
     println!(
         "\
 Usage: awanfs inspect-volume <DATA_DIR>... [OPTIONS]
@@ -102,11 +103,89 @@ struct HttpAnswer {
     body: Bytes,
 }
 
+async fn fetch_endpoint_https(base_url: &str, path: &str) -> Result<HttpAnswer, String> {
+    let full = format!("{}{}", base_url, path);
+    let uri: hyper::Uri = full
+        .parse()
+        .map_err(|e| format!("invalid URL {}: {}", full, e))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("missing host in URL {}", full))?
+        .to_string();
+    let port = uri.port_u16().unwrap_or(443);
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .unwrap_or_else(|| host.clone());
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS config error: {}", e))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = rustls_pki_types::ServerName::try_from(host.clone())
+        .map_err(|e| format!("invalid TLS host {:?}: {}", host, e))?;
+
+    let tcp = tokio::time::timeout(REQUEST_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| format!("timed out connecting to {}", full))?
+        .map_err(|e| format!("cannot connect to {}: {}", full, e))?;
+    let tls = tokio::time::timeout(REQUEST_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| format!("TLS handshake timed out for {}", full))?
+        .map_err(|e| format!("TLS handshake failed for {}: {}", full, e))?;
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| format!("HTTP handshake failed for {}: {}", full, e))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = hyper::Request::get(path_and_query)
+        .header(hyper::header::HOST, authority)
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| format!("failed to build request for {}: {}", full, e))?;
+    let resp = tokio::time::timeout(REQUEST_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| format!("timed out waiting for response from {}", full))?
+        .map_err(|e| format!("request failed for {}: {}", full, e))?;
+    let status = resp.status();
+    let profile_header = resp
+        .headers()
+        .get("x-awanfs-profile")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let collected = tokio::time::timeout(REQUEST_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| format!("timed out reading response from {}", full))?
+        .map_err(|e| format!("error reading response from {}: {}", full, e))?;
+    Ok(HttpAnswer {
+        status,
+        profile_header,
+        body: collected.to_bytes(),
+    })
+}
+
 async fn fetch_endpoint(
     client: &Client<hyper_util::client::legacy::connect::HttpConnector, Empty<Bytes>>,
     base_url: &str,
     path: &str,
 ) -> Result<HttpAnswer, String> {
+    if base_url.starts_with("https://") {
+        return fetch_endpoint_https(base_url, path).await;
+    }
     let full = format!("{}{}", base_url, path);
     let uri: hyper::Uri = full
         .parse()
@@ -313,7 +392,7 @@ fn print_status_human(s: &StatusSummary) {
     }
 }
 
-pub fn run_status(args: &[String]) -> i32 {
+pub(crate) fn run_status(args: &[String]) -> i32 {
     let mut url = DEFAULT_STATUS_URL.to_string();
     let mut json = false;
     let mut i = 0;
@@ -349,9 +428,9 @@ pub fn run_status(args: &[String]) -> i32 {
             return 2;
         }
     };
-    if parsed_uri.scheme_str() != Some("http") {
+    if !matches!(parsed_uri.scheme_str(), Some("http") | Some("https")) {
         eprintln!(
-            "unsupported URL scheme in {:?}: status requires an http:// URL",
+            "unsupported URL scheme in {:?}: status requires an http:// or https:// URL",
             url
         );
         return 2;
@@ -583,7 +662,7 @@ fn print_pool_inspect_human(pool_report: &PoolInspection) {
     );
 }
 
-pub fn run_inspect_volume(args: &[String]) -> i32 {
+pub(crate) fn run_inspect_volume(args: &[String]) -> i32 {
     let mut dirs: Vec<String> = Vec::new();
     let mut force_pool_format = false;
     let mut json = false;

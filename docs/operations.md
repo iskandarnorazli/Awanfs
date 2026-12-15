@@ -48,4 +48,4 @@ Modules in [`server/src/`](../server/src/):
 - [`server/src/s3_api.rs`](../server/src/s3_api.rs): S3 REST API router supporting Virtual-Host and Path-Style routing, bucket CRUD, object CRUD, RFC 9110 Range GETs, and commit-time key-locked conditional writes and deletes.
 - [`server/src/sigv4.rs`](../server/src/sigv4.rs): AWS Signature Version 4 HMAC-SHA256 signature calculator, chunked streaming decoder, and presigned URL validator.
 - [`server/src/compaction.rs`](../server/src/compaction.rs): Automated volume garbage collection copying live needles into fresh volume files to reclaim tombstoned storage.
-- [`server/src/mvcc.rs`](../server/src/mvcc.rs): Multi-version concurrency control providing read-isolation for in-flight requests while new versions are written.
+- [`server/src/volume.rs`](../server/src/volume.rs): Append-only needle volume manager and `VolumeEvent` lifecycle providing read isolation for in-flight requests during rollover and compaction.

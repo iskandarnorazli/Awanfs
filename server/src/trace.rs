@@ -7,12 +7,13 @@
 //! the request continues the caller's trace. Off by default: with no subscriber installed the
 //! span macros do nothing.
 
+use crate::clock::{Clock, SystemClock};
 use crate::request_log::json_escape;
 use bytes::Bytes;
 use http_body_util::Full;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -41,17 +42,13 @@ struct SpanData {
     attributes: Vec<(String, String)>,
 }
 
-fn now_ns() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
-}
-
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Distinct ids without a random-number crate: xxh3 of time, a counter and the process id.
-fn random_u64() -> u64 {
+fn random_u64(now_ns: u64) -> u64 {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut buf = [0u8; 24];
-    buf[..8].copy_from_slice(&now_ns().to_le_bytes());
+    buf[..8].copy_from_slice(&now_ns.to_le_bytes());
     buf[8..16].copy_from_slice(&n.to_le_bytes());
     buf[16..20].copy_from_slice(&std::process::id().to_le_bytes());
     xxhash_rust::xxh3::xxh3_64(&buf).max(1)
@@ -116,6 +113,13 @@ impl Visit for Fields<'_> {
 /// The layer that records spans and hands closed ones to the exporter.
 pub struct OtlpLayer {
     tx: mpsc::Sender<ExportSpan>,
+    clock: Arc<dyn Clock>,
+}
+
+impl OtlpLayer {
+    pub fn new(tx: mpsc::Sender<ExportSpan>, clock: Arc<dyn Clock>) -> Self {
+        Self { tx, clock }
+    }
 }
 
 impl<S> Layer<S> for OtlpLayer
@@ -126,6 +130,7 @@ where
         let Some(span) = ctx.span(id) else { return };
         let mut attributes = Vec::new();
         attrs.record(&mut Fields(&mut attributes));
+        let now_ns = self.clock.now_ns();
         let parent = span.parent().and_then(|p| p.extensions().get::<SpanData>().map(|d| (d.trace_id, d.span_id)));
         let (trace_id, parent_id) = match parent {
             Some((t, s)) => (t, Some(s)),
@@ -133,14 +138,20 @@ where
                 Some((t, s)) => (t, Some(s)),
                 None => {
                     let mut t = [0u8; 16];
-                    t[..8].copy_from_slice(&random_u64().to_be_bytes());
-                    t[8..].copy_from_slice(&random_u64().to_be_bytes());
+                    t[..8].copy_from_slice(&random_u64(now_ns).to_be_bytes());
+                    t[8..].copy_from_slice(&random_u64(now_ns).to_be_bytes());
                     (t, None)
                 }
             },
         };
         attributes.retain(|(k, v)| k != "traceparent" && !v.is_empty());
-        span.extensions_mut().insert(SpanData { trace_id, span_id: random_u64().to_be_bytes(), parent_id, start_ns: now_ns(), attributes });
+        span.extensions_mut().insert(SpanData {
+            trace_id,
+            span_id: random_u64(now_ns).to_be_bytes(),
+            parent_id,
+            start_ns: now_ns,
+            attributes,
+        });
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
@@ -161,7 +172,7 @@ where
             parent_id: d.parent_id,
             name: span.name().to_string(),
             start_ns: d.start_ns,
-            end_ns: now_ns(),
+            end_ns: self.clock.now_ns(),
             attributes: d.attributes.clone(),
             server: span.parent().is_none(),
         });
@@ -205,9 +216,13 @@ pub fn otlp_json(service: &str, spans: &[ExportSpan]) -> String {
 /// inside a tokio runtime. Spans are sent every second or every 256 spans; a full queue
 /// (4096) drops spans rather than slow requests.
 pub fn init(endpoint: &str, service: &str) -> Result<(), String> {
+    init_with_clock(endpoint, service, Arc::new(SystemClock))
+}
+
+pub fn init_with_clock(endpoint: &str, service: &str, clock: Arc<dyn Clock>) -> Result<(), String> {
     use tracing_subscriber::layer::SubscriberExt;
     let (tx, mut rx) = mpsc::channel::<ExportSpan>(4096);
-    let subscriber = tracing_subscriber::registry().with(OtlpLayer { tx });
+    let subscriber = tracing_subscriber::registry().with(OtlpLayer::new(tx, clock));
     tracing::subscriber::set_global_default(subscriber).map_err(|e| e.to_string())?;
     let url: hyper::Uri = format!("{}/v1/traces", endpoint.trim_end_matches('/')).parse().map_err(|e| format!("OTLP endpoint: {}", e))?;
     let service = service.to_string();
