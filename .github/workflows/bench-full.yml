@@ -93,7 +93,7 @@ jobs:
           [ -z "$asset" ] && asset=$(gh release view "$tag" -R rustfs/rustfs --json assets --jq '.assets[].name' | grep -Ei "$want" | head -1)
           if [ -z "$asset" ]; then echo "::warning::no RustFS asset for $RUNNER_OS in $tag"; exit 0; fi
           gh release download "$tag" -R rustfs/rustfs -p "$asset" -D "$RUNNER_TEMP/rustfs-dl"
-          (cd "$RUNNER_TEMP/rustfs-dl" && unzip -q -o "$asset")
+          (cd "$RUNNER_TEMP/rustfs-dl" && (python3 -m zipfile -e "$asset" . 2>/dev/null || python -m zipfile -e "$asset" .))
           found=$(find "$RUNNER_TEMP/rustfs-dl" -type f -name "$bin" | head -1)
           if [ -z "$found" ]; then echo "::warning::$bin not in $asset"; exit 0; fi
           cp "$found" ".tmp/rustfs/$bin"

@@ -87,5 +87,6 @@ jobs:
             --manifest-path server/Cargo.toml \
             --test concurrent_io_test \
             --test versioning_stream_race_test \
-            --test compaction_inflight_test \
+            --test bucket_config_test \
+            --test payload_cache_test \
             --test scheduler_test
