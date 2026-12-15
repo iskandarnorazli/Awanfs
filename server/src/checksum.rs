@@ -257,6 +257,41 @@ pub fn requested_checksum(headers: &HeaderMap) -> Result<Option<(ChecksumAlgorit
     Ok(chosen.map(|alg| (alg, expected_value)))
 }
 
+/// Extracts and validates an `x-amz-checksum-<alg>` trailer from `aws-chunked` trailing headers.
+/// Returns `Ok(None)` when no checksum trailer is present, `Ok(Some((alg, value)))` when valid,
+/// or an S3 error code (`"InvalidRequest"` / `"BadDigest"`) on conflict or malformed digest.
+pub fn parse_trailer_checksum(
+    trailers: &[(String, String)],
+    declared_alg: Option<ChecksumAlgorithm>,
+) -> Result<Option<(ChecksumAlgorithm, String)>, &'static str> {
+    let mut found: Option<(ChecksumAlgorithm, String)> = None;
+    for (name, val) in trailers {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "x-amz-checksum-type" {
+            continue;
+        }
+        let Some(suffix) = lower.strip_prefix("x-amz-checksum-") else {
+            continue;
+        };
+        let alg = ChecksumAlgorithm::from_header_name(suffix).ok_or("InvalidRequest")?;
+        if let Some(exp_alg) = declared_alg {
+            if exp_alg != alg {
+                return Err("InvalidRequest");
+            }
+        }
+        if found.is_some() {
+            return Err("InvalidRequest");
+        }
+        let trimmed = val.trim();
+        let decoded = base64_decode(trimmed).ok_or("BadDigest")?;
+        if decoded.len() != alg.digest_len() {
+            return Err("BadDigest");
+        }
+        found = Some((alg, trimmed.to_string()));
+    }
+    Ok(found)
+}
+
 /// Computes an S3 multipart `COMPOSITE` checksum: `base64(alg(concat(parts)))-N`.
 pub fn composite(alg: ChecksumAlgorithm, part_checksums: &[Vec<u8>]) -> String {
     let mut h = Checksum::new(alg);

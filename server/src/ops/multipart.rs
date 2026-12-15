@@ -286,16 +286,31 @@ pub async fn upload_part(
             .body(full_body(Bytes::from(xml)))
             .or_500());
     }
-    let part_num: u32 = match query_map["partNumber"].parse() {
-        Ok(n) => n,
-        Err(_) => {
-            let xml = s3_error_xml("InvalidArgument", "Invalid partNumber", key, "req-up-part");
+    let part_num: u32 = match query_map["partNumber"].parse::<u32>() {
+        Ok(n) if (1..=10_000).contains(&n) => n,
+        _ => {
+            let xml = s3_error_xml("InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive", key, "req-up-part");
             return Ok(Response::builder()
                 .status(StatusCode::BAD_REQUEST)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(full_body(Bytes::from(xml)))
                 .or_500());
         }
+    };
+    let content_md5_hdr = match headers.get("content-md5") {
+        Some(v) => {
+            let s = v.to_str().unwrap_or("");
+            if crate::checksum::base64_decode(s).is_none_or(|b| b.len() != 16) {
+                let xml = s3_error_xml("InvalidDigest", "The Content-MD5 you specified was invalid.", key, "req-up-part");
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
+            }
+            Some(s.to_string())
+        }
+        None => None,
     };
 
     let is_chunked = crate::auth::is_aws_chunked(headers);
@@ -419,12 +434,24 @@ pub async fn upload_part(
             .filter(|(a, _)| a.uses_opaque_etag())
             .map(|(_, d)| crate::sse::SsecPartEtag::new(d, part_num));
         let mut cksum_hasher = req_checksum.as_ref().map(|(alg, _)| crate::checksum::Checksum::new(*alg));
+        let trailer_cksum_slot: std::sync::Arc<parking_lot::Mutex<Option<(crate::checksum::ChecksumAlgorithm, String)>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let declared_cksum_alg = req_checksum.as_ref().map(|(alg, _)| *alg);
         let mut body = body;
         let cache = &state.sigv4_cache;
         let mut decoder = is_chunked.then(|| {
             let mut verifier = chunk_verifier.take();
+            let slot = std::sync::Arc::clone(&trailer_cksum_slot);
             crate::aws_chunked::ChunkedDecoder::with_check(move |ev: crate::aws_chunked::ChunkCheck<'_>| {
-                verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
+                if let Some(v) = verifier.as_mut() {
+                    v.check_event(cache, ev)?;
+                }
+                if let crate::aws_chunked::ChunkCheck::Trailers(trailers) = ev {
+                    if let Some(parsed) = crate::checksum::parse_trailer_checksum(trailers, declared_cksum_alg)? {
+                        *slot.lock() = Some(parsed);
+                    }
+                }
+                Ok(())
             })
         });
         let idle_timeout = state.body_idle_timeout();
@@ -577,6 +604,7 @@ pub async fn upload_part(
                                 break 'drain crate::fsm::PartPipelineEvent::HashError;
                             }
                         }
+                        let trailer_cksum = trailer_cksum_slot.lock().take();
                         if let (Some((alg, expected_opt)), Some(h)) = (req_checksum.as_ref(), cksum_hasher.take()) {
                             let got = h.finish_base64();
                             if let Some(expected) = expected_opt {
@@ -588,7 +616,28 @@ pub async fn upload_part(
                                     break 'drain crate::fsm::PartPipelineEvent::HashError;
                                 }
                             }
+                            if let Some((t_alg, ref t_val)) = trailer_cksum {
+                                if t_alg != *alg || &got != t_val {
+                                    failure = Some(PipelineFailure::BadRequest(
+                                        "BadDigest",
+                                        "The checksum you specified did not match what we received.".to_string(),
+                                    ));
+                                    break 'drain crate::fsm::PartPipelineEvent::HashError;
+                                }
+                            }
                             stream_cksum_out = Some((*alg, got));
+                        }
+                        if let Some(ref want_md5) = content_md5_hdr {
+                            if let Some(m) = md5.as_ref() {
+                                let raw: [u8; 16] = m.clone().finalize().into();
+                                if crate::digest::base64_encode(&raw) != *want_md5 {
+                                    failure = Some(PipelineFailure::BadRequest(
+                                        "BadDigest",
+                                        "The Content-MD5 you specified did not match what we received.".to_string(),
+                                    ));
+                                    break 'drain crate::fsm::PartPipelineEvent::HashError;
+                                }
+                            }
                         }
                         if let Some(sender) = tx.take() {
                             let sent_tail = if !cur_buf.is_empty() {
@@ -728,11 +777,21 @@ pub async fn upload_part(
             .body(full_body(Bytes::from(xml)))
             .or_500());
     }
+    let mut buf_trailer_cksum: Option<(crate::checksum::ChecksumAlgorithm, String)> = None;
+    let declared_buf_alg = req_checksum.as_ref().map(|(alg, _)| *alg);
     let decoded_bytes = if is_chunked {
         let mut verifier = chunk_verifier.take();
         let cache = &state.sigv4_cache;
         match crate::aws_chunked::decode_aws_chunked_with_check(&raw_bytes, |ev| {
-            verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
+            if let Some(v) = verifier.as_mut() {
+                v.check_event(cache, ev)?;
+            }
+            if let crate::aws_chunked::ChunkCheck::Trailers(trailers) = ev {
+                if let Some(parsed) = crate::checksum::parse_trailer_checksum(trailers, declared_buf_alg)? {
+                    buf_trailer_cksum = Some(parsed);
+                }
+            }
+            Ok(())
         }) {
             Ok(b) => b,
             Err(e) => {
@@ -761,10 +820,29 @@ pub async fn upload_part(
                 return Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key));
             }
         }
+        if let Some((t_alg, ref t_val)) = buf_trailer_cksum {
+            if t_alg != alg || &got != t_val {
+                return Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key));
+            }
+        }
         Some((alg, got))
+    } else if let Some((t_alg, t_val)) = buf_trailer_cksum {
+        let mut h = crate::checksum::Checksum::new(t_alg);
+        h.update(&decoded_bytes);
+        let got = h.finish_base64();
+        if got != t_val {
+            return Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key));
+        }
+        Some((t_alg, got))
     } else {
         None
     };
+    if let Some(ref want_md5) = content_md5_hdr {
+        let (_, _, _, plain_raw_md5) = compute_md5(&decoded_bytes);
+        if crate::digest::base64_encode(&plain_raw_md5) != *want_md5 {
+            return Ok(bad_request("BadDigest", "The Content-MD5 you specified did not match what we received.", key));
+        }
+    }
     let (hi, lo, hex, raw_md5, write_bytes) = if let Some((ref attr, ref dek)) = upload_sse {
         let part_prefix = match crate::sse::random_bytes::<4>() {
             Ok(p) => p,
@@ -1097,6 +1175,17 @@ pub async fn complete_multipart_upload(
                 Ok(r) => r,
                 Err(code) => return Ok(engine_error_response(code, key)),
             };
+            let complete_claim = match state.multipart.try_claim_complete(upload_id) {
+                Ok(c) => c,
+                Err(code) => {
+                    let xml = s3_error_xml(code, "The upload was aborted or completed while this request ran.", key, "req-complete");
+                    return Ok(Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header(CONTENT_TYPE, "application/xml")
+                        .body(full_body(Bytes::from(xml)))
+                        .or_500());
+                }
+            };
             let manifest = Bytes::from(encode_extents_manifest(&state.multipart.staging_dir, total_size, &extents));
             let old_info = state
                 .engine
@@ -1151,7 +1240,7 @@ pub async fn complete_multipart_upload(
                     pool.delete_ec_object(b_id, key, created_ns);
                 }
             }
-            if let Err(code) = state.multipart.commit_complete(upload_id, extents.clone()) {
+            if let Err(code) = complete_claim.commit(extents.clone()) {
                 let xml = s3_error_xml(code, "The upload was aborted or completed while this request ran.", key, "req-complete");
                 return Ok(Response::builder()
                     .status(StatusCode::NOT_FOUND)
