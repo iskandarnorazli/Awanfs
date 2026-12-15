@@ -101,7 +101,7 @@ pub async fn put_bucket_logging(
         }
     };
     let target_policy = state.bucket_config_reader.load_bucket(target_id).and_then(|c| c.bucket_policy());
-    let now = state.clock.now_ns() / 1_000_000_000;
+    let now = state.sample_clock().0 / 1_000_000_000;
     if !logging_service_may_write(target_policy.as_deref(), &cfg.target_bucket, &cfg.target_prefix, bucket, bucket_owner, now) {
         return Ok(access_denied(bucket));
     }

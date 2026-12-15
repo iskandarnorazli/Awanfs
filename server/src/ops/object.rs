@@ -323,7 +323,7 @@ pub(super) fn apply_lock_headers_and_default(
         return Ok(());
     };
 
-    let now_ns = state.clock.now_ns();
+    let (now_ns, _clock_frozen) = state.sample_clock();
     let now_sec = now_ns / 1_000_000_000;
     let final_retention = if let Some(ref ret) = requested.retention {
         Some(ret.clone())
@@ -1648,6 +1648,12 @@ pub async fn copy_object(
     copy_attrs_obj.remove(crate::attrs::TAG_RETENTION);
     copy_attrs_obj.remove(crate::attrs::TAG_LEGAL_HOLD);
     copy_attrs_obj.remove(crate::attrs::TAG_SSE);
+    if src_flags & AWAN_FLAG_MULTIPART != 0 {
+        copy_attrs_obj.remove(crate::attrs::TAG_PART_SIZES);
+        if copy_attrs_obj.checksum().is_some_and(|(_, ct, _)| ct == "COMPOSITE") {
+            copy_attrs_obj.remove(crate::attrs::TAG_CHECKSUM);
+        }
+    }
     if let Err(resp) = apply_lock_headers_and_default(&state, b_id, key, headers, &mut copy_attrs_obj, true, false) {
         return Ok(resp);
     }
@@ -1711,6 +1717,9 @@ pub async fn copy_object(
                 (hi, lo)
             };
             (Bytes::from(ct), hi, lo)
+        } else if src_flags & AWAN_FLAG_MULTIPART != 0 {
+            let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
+            (plain, hi, lo)
         } else {
             (plain, src_etag_hi, src_etag_lo)
         }
@@ -1802,7 +1811,11 @@ pub async fn copy_object(
             )
             .await
         {
-            Ok((o, f)) => (o, f, None),
+            Ok((o, f, ehi, elo)) => {
+                dst_etag_hi = ehi;
+                dst_etag_lo = elo;
+                (o, f, None)
+            }
             // Indexed as on success, then answered 500 (#184, owner decision 4B).
             Err(e) => match S3ServiceState::late_record(&e) {
                 Some((o, f)) => (o, f, Some(e)),
@@ -2238,12 +2251,24 @@ where
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
         let mut digest = Some(crate::digest::StreamingDigest::new_md5_only());
         let mut cksum_hasher = req_checksum.as_ref().map(|(alg, _)| crate::checksum::Checksum::new(*alg));
+        let trailer_cksum_slot: std::sync::Arc<parking_lot::Mutex<Option<(crate::checksum::ChecksumAlgorithm, String)>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let declared_cksum_alg = req_checksum.as_ref().map(|(alg, _)| *alg);
         let mut body = body;
         let cache = &state.sigv4_cache;
         let mut decoder = is_chunked.then(|| {
             let mut verifier = chunk_verifier.take();
+            let slot = std::sync::Arc::clone(&trailer_cksum_slot);
             crate::aws_chunked::ChunkedDecoder::with_check(move |ev: crate::aws_chunked::ChunkCheck<'_>| {
-                verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
+                if let Some(v) = verifier.as_mut() {
+                    v.check_event(cache, ev)?;
+                }
+                if let crate::aws_chunked::ChunkCheck::Trailers(trailers) = ev {
+                    if let Some(parsed) = crate::checksum::parse_trailer_checksum(trailers, declared_cksum_alg)? {
+                        *slot.lock() = Some(parsed);
+                    }
+                }
+                Ok(())
             })
         });
         let idle_timeout = state.body_idle_timeout();
@@ -2493,11 +2518,23 @@ where
                     } else {
                         (etag_hi, etag_lo, etag_hex)
                     };
+                    let trailer_cksum = trailer_cksum_slot.lock().take();
                     let stream_cksum_out = match (req_checksum.as_ref(), cksum_hasher.take()) {
                         (Some((alg, expected_opt)), Some(h)) => {
                             let got = h.finish_base64();
                             if let Some(expected) = expected_opt {
                                 if &got != expected {
+                                    drop(writer);
+                                    pipe.abort(
+                                        crate::fsm::PipelineEvent::HashError,
+                                        key,
+                                        Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key)),
+                                    );
+                                    continue;
+                                }
+                            }
+                            if let Some((t_alg, ref t_val)) = trailer_cksum {
+                                if t_alg != *alg || &got != t_val {
                                     drop(writer);
                                     pipe.abort(
                                         crate::fsm::PipelineEvent::HashError,
@@ -2673,6 +2710,10 @@ where
         }
         state.hook("put_stored", key);
         let stream_cksum_ref = stream_cksum_out.as_ref().map(|(a, v)| (*a, v.as_str()));
+        let need_cksum_delta = late.is_none()
+            && stream_cksum_out.is_some()
+            && req_checksum.as_ref().is_some_and(|(_, exp)| exp.is_none());
+        let mut committed_vid_for_cksum: Option<String> = None;
         let answer = if let Some((extra, ts)) = stamp {
             match finish_version_put(
                 &state,
@@ -2691,6 +2732,7 @@ where
                 late.is_none(),
             ) {
                 Ok(vid) => {
+                    committed_vid_for_cksum = Some(vid.clone());
                     let resp_vid = (extra & crate::meta_index::FLAG_NULL_ID == 0).then_some(vid.as_str());
                     let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, len, &put_attrs_map, created_ns);
                     with_expiration(put_ok_response(&etag_hex, resp_vid, stream_cksum_ref, stream_sse_attr.as_ref()), exp)
@@ -2702,6 +2744,28 @@ where
             let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, len, &put_attrs_map, created_ns);
             with_expiration(resp, exp)
         };
+        if need_cksum_delta && answer.status() == StatusCode::OK {
+            if let Some((alg, ref val)) = stream_cksum_out {
+                let mut ck_update = crate::attrs::Attrs::new();
+                ck_update.set_checksum(alg, "FULL_OBJECT", val);
+                if let Ok((key_state, target_vid, resp_vid, base_upper_ns, dm_info, _)) =
+                    state.resolve_attr_target_locked(b_id, key, committed_vid_for_cksum.as_deref())
+                {
+                    let _ = state
+                        .set_attribute_group_locked(
+                            b_id,
+                            key,
+                            key_state,
+                            target_vid,
+                            resp_vid,
+                            base_upper_ns,
+                            dm_info,
+                            ck_update,
+                        )
+                        .await;
+                }
+            }
+        }
         return Ok(after_late_failure(key, late, answer));
     }
     let (raw_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_OBJECT_BODY + CHUNK_FRAMING_SLACK, expected_len.map(|n| n as u64), state.body_idle_timeout(), path).await? {
@@ -2738,11 +2802,21 @@ where
         }
     }
 
+    let mut buf_trailer_cksum: Option<(crate::checksum::ChecksumAlgorithm, String)> = None;
+    let declared_buf_alg = req_checksum.as_ref().map(|(alg, _)| *alg);
     let decoded_bytes = if is_chunked {
         let mut verifier = chunk_verifier.take();
         let cache = &state.sigv4_cache;
         match crate::aws_chunked::decode_aws_chunked_with_check(&raw_bytes, |ev| {
-            verifier.as_mut().map_or(Ok(()), |v| v.check_event(cache, ev))
+            if let Some(v) = verifier.as_mut() {
+                v.check_event(cache, ev)?;
+            }
+            if let crate::aws_chunked::ChunkCheck::Trailers(trailers) = ev {
+                if let Some(parsed) = crate::checksum::parse_trailer_checksum(trailers, declared_buf_alg)? {
+                    buf_trailer_cksum = Some(parsed);
+                }
+            }
+            Ok(())
         }) {
             Ok(b) => b,
             Err(e) => {
@@ -2816,7 +2890,20 @@ where
                 return Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key));
             }
         }
+        if let Some((t_alg, ref t_val)) = buf_trailer_cksum {
+            if t_alg != alg || &got != t_val {
+                return Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key));
+            }
+        }
         Some((alg, got))
+    } else if let Some((t_alg, t_val)) = buf_trailer_cksum {
+        let mut h = crate::checksum::Checksum::new(t_alg);
+        h.update(&decoded_bytes);
+        let got = h.finish_base64();
+        if got != t_val {
+            return Ok(bad_request("BadDigest", "The checksum you specified did not match what we received.", key));
+        }
+        Some((t_alg, got))
     } else {
         None
     };
