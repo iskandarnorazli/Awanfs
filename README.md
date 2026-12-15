@@ -34,16 +34,16 @@
 
 ## Single-Node Maturity & Compatibility
 
-AwanFS targets **single-node S3 deployments** (Phases 1-3 storage and operations core, plus Phase 5 packaging and DX). Multi-node clustering, replication, and erasure coding are planned for **Phase 4** ([`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md), `#52`).
+AwanFS targets **single-node S3 deployments** (Phases 1-3 storage and operations core, Phase 5 packaging and DX, plus single-node multi-drive JBOD volume pools with hybrid Reed-Solomon erasure coding via `--pool-dirs`, `#27`). Multi-node clustering and cross-node replication are tracked under **Phase 4** ([`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md), `#799`) and gated behind the non-default `cluster` Cargo feature until wired into `main.rs`.
 
 | Area | Status Today | Details |
 | :--- | :--- | :--- |
-| **Storage & Durability** | Single-node core implemented | 4096-byte sector-aligned format-3 WORM needle volumes (`32 GiB` rollover, auto-compaction, `--reclaim-within`, scrub), 64-byte columnar `ObjectMeta` index with leveled spill segments, and `--durability group\|fast\|strict` (`group` default, syncing every PUT before HTTP 200). |
-| **S3 API Conformance** | `688` Ceph `s3-tests` passing on PRs | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) tracks 51 features from `features.toml` (`29` supported, `9` partial, `4` not supported, `9` out of scope); [`tests/s3tests/passing.txt`](tests/s3tests/passing.txt), [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md), [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md). `PutBucketLogging` / `GetBucketLogging` stores and checks configuration without delivering access-log objects yet. |
+| **Storage & Durability** | Single-node & multi-drive JBOD/EC implemented | 4096-byte sector-aligned format-3 WORM needle volumes (`32 GiB` rollover, auto-compaction, `--reclaim-within`, background scrub), `--pool-dirs` multi-drive JBOD pools with hybrid Reed-Solomon erasure coding (`#27`), 64-byte columnar `ObjectMeta` index with leveled spill segments, global and per-bucket `--durability group\|fast\|strict` (`group` default, `#359`), and forward wall-clock jump freeze (`#800`). |
+| **S3 API Conformance** | `688` Ceph `s3-tests` passing on PRs | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) tracks 54 features from `features.toml` (`39` supported, `4` partial, `1` not supported, `10` out of scope), including static website hosting (`#801`), buffered bucket server access log delivery (`#802`), Object Lock, lifecycle, SSE-S3/KMS/C, ACLs/ownership, policies, and multipart uploads; [`tests/s3tests/passing.txt`](tests/s3tests/passing.txt), [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md), [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md). |
 | **Clients & SDKs** | `109 / 110` matrix tasks passing | [`docs/client-compatibility.md`](docs/client-compatibility.md) verifies 10 clients/SDKs (`aws-cli`, `boto3`, `rclone`, `s3cmd`, `mc`, Go, JS, Java, .NET, Rust; `s3cmd` presigned SigV2 out of scope) plus MinIO Mint (`522 / 656` passing); [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) covers 9 data/backup adapters (`9 / 9`). |
-| **Security & Operations** | Hardened single-node runtime | SigV4 header/query/`aws-chunked` auth, TOML IAM policies (`--config`, `#53`), TLS/mTLS, SSE-S3/KMS/C, Linux `--sandbox` (Landlock + seccomp), Distroless UID `10001` container, native Windows Service, Prometheus/Grafana, and OTLP traces. |
+| **Security & Operations** | Hardened single-node runtime | SigV4 header/query/`aws-chunked` auth, TOML IAM policies (`--config`, `#53`), TLS/mTLS + SPIFFE IAM (`#360`), SSE-S3/KMS (with multi-key rotation & live hot-reload)/C, Linux `--sandbox` (Landlock + seccomp), Distroless UID `10001` container, native Windows Service, Prometheus/Grafana, and OTLP traces. |
 | **Migration** | CI-verified over S3 API | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md) and [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) (Garage, SeaweedFS, RustFS). |
-| **Clustering (Phase 4)** | Planned (`#52`) | Cross-node replication and multi-drive erasure coding are not implemented yet. |
+| **Multi-Node Clustering (Phase 4)** | Feature-gated / planned (`#799`) | Single-node multi-drive JBOD and hybrid Reed-Solomon erasure coding (`--pool-dirs`, `#27`) are live; cross-node Raft replication and failover routing (`#799`) are gated behind `--features cluster` pending end-to-end `main.rs` wiring. |
 
 ## Measured Benchmarks
 
@@ -173,7 +173,6 @@ Full table and defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) a
 ## Contributors
 
 - **Iskandar Norazli** ([@iskandarnorazli](https://github.com/iskandarnorazli)): creator and maintainer
-- **Antigravity**: AI engineering contributor (implementation, testing, verification, benchmarks, and documentation)
 
 ## License
 

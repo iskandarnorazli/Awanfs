@@ -68,7 +68,7 @@
 - **Scenario:** Client A downloads `GET /bucket/weights.bin` while Client B issues `PUT /bucket/weights.bin` or `DELETE /bucket/weights.bin`.
 - **Contract:**
   1. Overwrites and deletes never mutate an existing volume needle in place; every `PUT` appends a new needle to the active volume and updates the metadata index under a striped per-key async mutex (`key_locks`, 256 stripes, only acquired at commit for streamed PUTs per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 51).
-  2. Buffered `GET`s (`<= 4 MiB`) load or cache immutable `Bytes` before responding; streamed `GET`s (`> 4 MiB`) read from the snapshotted needle offset/staged part files via `PreadBody`. Note: `MvccStore` ([`server/src/mvcc.rs`](server/src/mvcc.rs)) is unit-tested standalone in `edge_cases_test.rs::test_mvcc_isolation_and_negative_control` and tombstoned on deletes, rather than pinning on the `GET` read path.
+  2. Buffered `GET`s (`<= 4 MiB`) load or cache immutable `Bytes` before responding; streamed `GET`s (`> 4 MiB`) read from the snapshotted needle offset/staged part files via `PreadBody`, while volume lifetime safety during compaction is governed by the `VolumeEvent` FSM (`server/src/fsm.rs`, `server/src/volume.rs`).
   3. Online compaction only compacts sealed non-active older volumes when `writers_in_flight() == 0`, syncs copied live needles before removing the old volume (`server/tests/compaction_safety_test.rs`, `server/tests/compaction_inflight_test.rs`). On Windows, if a reader mapping keeps an old `.dat` file open, `remove_file` is skipped safely and replay still converges to the newer copies.
 
 ### Edge Case 7: `Expect: 100-continue` Early Gate ([`objects`](features.toml#L930))
@@ -81,7 +81,7 @@
 ### Edge Case 8: `aws-chunked` Streaming Payload Framing ([`sigv4-auth`](features.toml#L1014))
 - **Scenario:** Clients upload using `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (or `-TRAILER`) / `Content-Encoding: aws-chunked`.
 - **Contract:**
-  - [`ChunkedDecoder`](server/src/aws_chunked.rs) incrementally strips `<hex-len>[;chunk-signature=<sig>]\r\n<payload>\r\n` frames and verifies each chunk's chained `HMAC-SHA256` signature via `ChunkVerifier` (`403 SignatureDoesNotMatch` on mismatch, `400 MalformedChunkHeader` / `400 IncompleteBody` on bad framing or truncation; trailing headers after the `0`-size chunk are ignored).
+  - [`ChunkedDecoder`](server/src/aws_chunked.rs) incrementally strips `<hex-len>[;chunk-signature=<sig>]\r\n<payload>\r\n` frames, verifies each chunk's chained `HMAC-SHA256` signature via `ChunkVerifier`, and verifies declared trailing `x-amz-checksum-*` values (`403 SignatureDoesNotMatch` on bad chunk signature, `400 BadDigest` on bad trailing checksum, `400 MalformedChunkHeader` / `400 IncompleteBody` on bad framing or truncation; `#851`).
   - Decoded payload bytes only are hashed for MD5 `ETag`, `CRC32C`, and `ObjectMeta.size` (`server/tests/chunk_signature_test.rs`, `server/tests/multipart_sigv4_test.rs`).
 
 ### Edge Case 9: Multipart Upload Anomalies (`EntityTooSmall`, Out-of-Order, Resent Parts) ([`multipart`](features.toml#L536))
@@ -175,16 +175,13 @@ All XML error bodies carry `Content-Type: application/xml`, HTTP header `x-amz-r
 | **`412 Precondition Failed`** | `PreconditionFailed` | `If-Match`, `If-None-Match: *` (`PUT`), `If-Unmodified-Since`, or `x-amz-copy-source-if-*` condition failed. |
 | **`416 Range Not Satisfiable`** | `InvalidRange` | `Range` start `>=` object size, `start > end`, suffix `0`, multi-range, range on 0-byte object, or invalid `x-amz-copy-source-range`. |
 | **`500 Internal Server Error`** | `InternalError` | Disk I/O, index/CRC, sync (`AfterRecord`), or volume rollover failure. |
-| **`501 Not Implemented`** | `NotImplemented` | Sub-resource or operation is not implemented (`?acl`, `?policy`, `?encryption`, `?object-lock`, `?logging`, etc., `ARCHITECTURE.md` Decision 61). |
-| **`503 Service Unavailable`** | `SlowDown` | `--memory-budget` in-flight bodies half exhausted after 100 ms wait, or index reached capacity without spill. |
+| **`501 Not Implemented`** | `NotImplemented` | Sub-resource or operation is out of scope (`?notification`, `?replication`, `?select`, etc., `ARCHITECTURE.md` Decision 61). |
+| **`503 Service Unavailable`** | `SlowDown` | `--memory-budget` in-flight bodies half exhausted after 100 ms wait, or index reached capacity without spill (carries `Retry-After: 1`). |
 
 ---
 
-## Not yet
+## Not yet / Remaining boundaries
 
-- **Checkpoint boot recovery (`#322`):** Boot currently clears `meta/` segments and rebuilds from `volume_*.dat`; booting from per-partition manifest checkpoints belongs to the partitioned store work ([`ARCHITECTURE.md`](ARCHITECTURE.md) Decisions 59 & 69).
-- **Skip gaps via `.idx` during volume scan (`#38`):** `.idx` journals are written, while boot recovery currently scans `.dat` needle headers directly.
-- **`503 SlowDown` `Retry-After` guidance (`#356`):** `503 SlowDown` is emitted without a `Retry-After` header today.
-- **Large-object background scrubbing (`#155`)** and **Copy-on-write / zero-copy `CopyObject` ref-counting (`#104`)**: Currently `CopyObject` writes a new needle and `> 4 MiB` GET ranges are not checksummed during transfer.
-- **Attribute-update needles Stage 2 (`#150`):** Tag/attribute updates and compaction ordering work for `tags`, while object lock/ACL attributes await `#120`/`#122`.
-- **Remaining S3 features:** Multipart edge cases ([`multipart`](features.toml#L536), `#111`), conditional `PUT If-Match`/`DELETE` ([`conditional`](features.toml#L470), `#112`), periodic persisted lifecycle sweeps ([`lifecycle`](features.toml#L150), `#118`), `PostObject` ([`post-object`](features.toml#L180), `#119`), Object Lock ([`object-lock`](features.toml#L162), `#120`), SSE ([`encryption`](features.toml#L133), `#121`), Policies/ACLs/Anonymous access ([`policy`](features.toml#L327), [`acl-ownership`](features.toml#L379), `#122`), and Bucket Logging ([`bucket-logging`](features.toml#L88), `#153`).
+- **Multi-node cross-host clustering (`#799`):** Raft control plane, log shipping, and failover routing live behind `--features cluster` pending end-to-end `main.rs` + `VolumeManager` wiring (single-node multi-drive JBOD + Reed-Solomon EC via `--pool-dirs`, `#27`, is live today with `.ec` shard scrubbing).
+- **Copy-on-write / zero-copy `CopyObject` ref-counting (`#104`):** `CopyObject` writes a new needle (and copies across degraded EC sources transparently, `#862`).
+- **Remaining partial conformance edge cases (`#123`):** `headers`, `post-object`, `policy`, and `anonymous-and-presigned` remaining cases tracked in [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md) (`688` Ceph `s3-tests` passing).

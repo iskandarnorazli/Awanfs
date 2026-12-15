@@ -467,6 +467,8 @@ Tests follow two rules: no wall-clock thresholds, and a test that fails before t
 
 ## 1. Architectural Invariants
 
+> **Historical pre-PoC overview note:** Sections 1 through 4 below preserve the original pre-PoC architectural sketch (`@flat`/`@arena`, `io_uring`, ART, 32 GiB sparse mmap, `16/48` `vol_offset`, retired tag `0x0014`). Where they differ from Section 0's numbered decisions or [`FORMAT.md`](FORMAT.md), Section 0 and the Rust server win: the live Rust implementation uses `BTreeMap` + leveled `SpillIndex` segments (Decision 59), `24/40` `vol_offset` packing (`volume_id` up to 24 bits), growing format-3 volumes with positioned page-cache reads (Decisions 52 and 58), no `io_uring` or `mvcc.rs`, and attribute tags `0x0020`/`0x0021` for checksums and multipart part sizes.
+
 Awan Storage is built on six non-negotiable systems engineering invariants:
 1. **Zero Dynamic Allocation on the Hot Path:** Every network packet, HTTP header, chunk buffer, and metadata record operates within preallocated `@arena` slabs and bounded LRU caches (<= 16 MiB) initialized at startup.
 2. **Columnar Metadata Layout (`@flat`):** All object metadata is lowered automatically into contiguous primitive arrays (Struct-of-Arrays) paired with an append-only Key String Arena and an Adaptive Radix Tree (ART) prefix index.

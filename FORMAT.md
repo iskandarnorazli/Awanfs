@@ -23,7 +23,11 @@ All integers are little-endian. Sectors are 4096 bytes.
 | `metadata.db` | The redb spill index of servers before #26 stage 6. A server since then deletes it at boot: it was rebuilt from the volumes at every boot, so nothing in it is needed (decision 59). |
 | `meta/seg_<seq>.seg` | A metadata segment (#26, decision 59): sorted rows of the metadata index, immutable once written. `<seq>` is 16 lowercase hex digits. Below. The server's spill index since #26 stage 6; it clears them at boot and rebuilds them from the volumes. Booting from the manifest's checkpoint moved to the partitioned store (#322). |
 | `meta/manifest.0`, `meta/manifest.1` | The metadata manifest's two slots (#26 stage 4): which segments are live, their levels (stage 5), and the log position they cover. Below. |
-| `.staging/upload-<hex>/part_NNNNN.dat` | Multipart part files; the parts of completed objects stay here. |
+| `.staging/upload-<hex>/part_NNNNN.dat` | Multipart part files; reclaimed on durable overwrite, delete, version delete, and compaction (#843). |
+| `.awanfs.lock` | Exclusive OS advisory lock file held while a server owns this data/pool directory (`flock` on Unix, `LockFileEx` on Windows); `awanfs inspect-volume` refuses while held. |
+| `clock.checkpoint` | Atomic JSON monotonic-anchored wall-clock checkpoint for `#800` forward clock-jump freeze (> 900s skew). Below. |
+| `ec/<ec_id>.ec`, `ec/manifests/<ec_id>.json` | Hybrid Reed-Solomon erasure-coded shard files (`AWEC` header + per-stripe CRC32C) and replicated JSON object manifests on multi-drive `--pool-dirs` setups (#27). Below. |
+| `cluster/*.json`, `cluster/replication/*` | Feature-gated (`--features cluster`) Raft control-plane snapshots and epoch-fenced partition replication logs (#799, #873); absent in default single-node binaries. |
 
 ## Metadata segment (`meta/seg_<seq>.seg`, #26 stage 2)
 
@@ -399,6 +403,8 @@ Text log, one record per line (`\n`-terminated). Writes append and `sync_all` be
 | `object-lock` | 64 KiB | Canonical XML of the parsed form |
 | `tagging` | 64 KiB | Canonical XML of the parsed form |
 | `versioning` | 64 KiB | Canonical XML of the parsed form |
+| `durability` | 64 KiB | Plain text mode (`group`, `fast`, or `strict`; `x-awanfs-durability` on `HeadBucket`, #359) |
+| `website` | 64 KiB | Canonical `<WebsiteConfiguration>` XML (`?website`, #801) |
 
 ### Replay and compaction
 
@@ -406,3 +412,30 @@ Text log, one record per line (`\n`-terminated). Writes append and `sync_all` be
 - A torn last line (not terminated by `\n` and failing syntax or base64 checks) is ignored with a warning.
 - A corrupt line in the middle stops startup with the 1-based line number.
 - At startup, when dead records strictly outnumber live records, `buckets.manifest` is rewritten to `buckets.manifest.tmp`, synced, and renamed into place.
+
+## Monotonic clock checkpoint (`clock.checkpoint`, #800)
+
+JSON object written atomically via `clock.checkpoint.tmp`, `sync_all`, `rename`, and parent `sync_dir` (`server/src/clock.rs`). Stores `version` (`1`), `last_persisted_wall_ns`, `monotonic_uptime_delta`, optional same-boot anchor fields (`anchor_wall_ns`, `anchor_os_monotonic_ns`, `os_boot_id`), and `frozen`. A corrupt or unreadable checkpoint is treated fail-closed as an error at startup so tampering cannot clear a persisted freeze.
+
+## Multi-drive erasure-coded shards (`ec/<ec_id>.ec` and `ec/manifests/<ec_id>.json`, #27)
+
+On `--pool-dirs` / repeated `--data-dir` pools, objects at or above the erasure threshold (`5 MiB`) stripe across drives into sidecar shard files under `<drive>/ec/<ec_id>.ec` paired with JSON `EcObjectRecord` manifests replicated under `<drive>/ec/manifests/<ec_id>.json` (`server/src/pool.rs`):
+
+| Bytes | Field |
+|---|---|
+| `0..4` | Magic `AWEC` |
+| `4..8` | Format version (`u32`, `1`) |
+| `8..10` | `shard_idx` (`u16`) |
+| `10..12` | `data_shards` (`u16`, `K`) |
+| `12..14` | `parity_shards` (`u16`, `M`) |
+| `14..18` | `stripe_count` (`u32`) |
+| `18..26` | `original_size` (`u64`) |
+| `26..30` | `stripe_data_size` (`u32`) |
+| `30..32` | Reserved (`0`) |
+
+Immediately following the 32-byte header are `stripe_count` sequential stripe records, each encoded as `len (u32) | crc32c (u32) | shard_bytes[len]`. Background scrubbing (`VolumePool::scrub_ec_shards`) verifies the `AWEC` header and every stripe's Castagnoli CRC32C across all online drives.
+
+## Data-directory lock (`.awanfs.lock`) and feature-gated cluster state (`cluster/`)
+
+- **`.awanfs.lock`:** Held with an exclusive non-blocking OS lock (`flock` on Unix, `LockFileEx` on Windows) on every open data or pool directory for the server's lifetime so two server processes cannot corrupt the same volumes and `awanfs inspect-volume` refuses concurrent inspection.
+- **`cluster/` (`--features cluster`, #799, #873):** Experimental multi-node Raft control-plane JSON snapshots (`cluster/*.json`) and epoch-fenced partition replication frames (`cluster/replication/`). Excluded from default single-node release builds (`default = []`).

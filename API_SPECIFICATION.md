@@ -9,7 +9,7 @@
 AwanFS (`awanfs`) implements the subset of the **Amazon S3 REST API (`2006-03-01`)** routed in [`server/src/ops/mod.rs`](server/src/ops/mod.rs) and tracked in [`features.toml`](features.toml) ([`operation-table`](features.toml#L1153)).
 
 - **Tested S3 clients:** AWS CLI (`scripts/verify_drive.sh`, `server/tests/test_aws_cli.py`), Python `boto3` (`server/tests/test_boto3_compat.py` and the `ceph/s3-tests` suite in `tests/s3tests/`), Rust `reqwest` (`server/tests/`), and MinIO `warp put` (`.github/workflows/ci.yml`).
-- **Unimplemented sub-resources and verbs:** Requests carrying an unimplemented sub-resource (such as `?acl`, `?policy`, `?encryption`, `?object-lock`, `?retention`, `?legal-hold`, `?logging`, `?website`, `?notification`, `?replication`, `?select`, `?parts`) answer `501 NotImplemented` per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 61 (`server/src/ops/mod.rs:413-465`). Unsupported HTTP verbs on a known resource answer `405 MethodNotAllowed`.
+- **Unimplemented / out-of-scope sub-resources and verbs:** Requests carrying an out-of-scope sub-resource (such as `?notification`, `?replication`, `?select`, `?accelerate`, `?analytics`, `?metrics`, `?inventory`, `?intelligent-tiering`, `?requestPayment`, `?torrent`) answer `501 NotImplemented` per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 61 (`server/src/ops/mod.rs`). Unsupported HTTP verbs on a known resource answer `405 MethodNotAllowed`.
 
 ### 1.1 Dual Addressing Styles (Path-Style & Virtual-Hosted-Style)
 
@@ -64,7 +64,7 @@ For `Expect: 100-continue` (`server/tests/s3_details_test.rs`), request classifi
 | HTTP Verb | Path & Query Parameters | S3 Operation | Execution & Validation Contract |
 | :--- | :--- | :--- | :--- |
 | **`POST`** | `/{bucket}/{key}?uploads` | `CreateMultipartUpload` | Generates upload ID `upload-{:016x}` (`MultipartManager::create_upload`) and creates `.staging/upload-<hex>/`. Captures `Content-Type`, metadata, `x-amz-tagging`, and optional `x-amz-checksum-algorithm` / `x-amz-checksum-type`. Returns `200 OK` `<InitiateMultipartUploadResult>` XML. |
-| **`PUT`** | `/{bucket}/{key}?partNumber={N}&uploadId={ID}` | `UploadPart` | Validates `1 <= partNumber <= 10,000` (`400 InvalidArgument`; for buffered parts checked after reading body, for `> 4 MiB` streamed parts after streaming to staging) and `404 NoSuchUpload` if unknown. Writes part payload to `.staging/<uploadId>/part_{NNNNN}.dat` via atomic `.partial-*` rename. Supports `aws-chunked`, `Content-MD5`, and `x-amz-checksum-*`. Returns `200 OK` with `ETag: "<part-md5>"`. |
+| **`PUT`** | `/{bucket}/{key}?partNumber={N}&uploadId={ID}` | `UploadPart` | Validates `1 <= partNumber <= 10,000` (`400 InvalidArgument`), `Content-Length` (`411 MissingContentLength`), `Content-MD5` (`400 InvalidDigest`/`BadDigest`), and `404 NoSuchUpload` if unknown before committing staged data. Writes part payload to `.staging/<uploadId>/part_{NNNNN}.dat` via atomic `.partial-*` rename. Supports `aws-chunked` (including trailing `x-amz-checksum-*` verification) and `x-amz-checksum-*`. Returns `200 OK` with `ETag: "<part-md5>"`. |
 | **`PUT`** | `/{bucket}/{key}?partNumber={N}&uploadId={ID}` (+ `x-amz-copy-source`) | `UploadPartCopy` | Copies a full source object or `x-amz-copy-source-range: bytes=start-end` byte slice (including `?versionId`) and `x-amz-copy-source-if-*` preconditions into `.staging/<uploadId>/part_{NNNNN}.dat`. Returns `200 OK` `<CopyPartResult>` XML. |
 | **`POST`** | `/{bucket}/{key}?uploadId={ID}` | `CompleteMultipartUpload` | Parses `<CompleteMultipartUpload>` XML (`<= 16 MiB`; `1..=10000` `<Part>` elements). Accepts non-decreasing `PartNumber` (`400 InvalidPartOrder` if decreasing; consecutive duplicate `PartNumber` uses last ETag), verifies each part exists and `<ETag>` matches (`400 InvalidPart`), enforces every part except the final part `>= 5 MiB` unless `--allow-small-parts` (`400 EntityTooSmall`), computes `"<md5(raw_part1_md5 || ... || raw_partK_md5)>-<K>"` plus composite/full-object checksum, writes an `AWNMPU1` manifest needle to the active volume (keeping part payloads in `.staging/`), and returns `200 OK` `<CompleteMultipartUploadResult>` XML (idempotent on duplicate `CompleteMultipartUpload` for the same `uploadId`). |
 | **`DELETE`** | `/{bucket}/{key}?uploadId={ID}` | `AbortMultipartUpload` | Removes staged `.staging/<uploadId>/` directory and marks upload aborted. Returns `204 No Content` (`404 NoSuchUpload` if unknown or already completed/aborted). |
@@ -77,9 +77,10 @@ For `Expect: 100-continue` (`server/tests/s3_details_test.rs`), request classifi
 | :--- | :--- | :--- | :--- |
 | **`PUT`/`GET`** | `/{bucket}?versioning` | `PutBucketVersioning` / `GetBucketVersioning` | Persists `Enabled` / `Suspended` status in `buckets.manifest`. |
 | **`PUT`/`GET`/`DELETE`** | `/{bucket}?tagging` | `PutBucketTagging` / `GetBucketTagging` / `DeleteBucketTagging` | Bucket tags (`<= 50` tags) persisted in `buckets.manifest`; `GET` returns `404 NoSuchTagSet` when unset; `PUT` returns `204`, `DELETE` returns `204`. |
-| **`PUT`/`GET`/`DELETE`** | `/{bucket}/{key}?tagging` (+ `?versionId`) | `PutObjectTagging` / `GetObjectTagging` / `DeleteObjectTagging` | Object tags (`<= 10` tags) stored in needle attributes block (`FLAG_ATTRS`). Note: attribute-update rewrite/replay stage 2 (`#150`) is still partial for some update cases (`tag_count` / `GetObjectTagging` tested in `tagging_test.rs`). |
+| **`PUT`/`GET`/`DELETE`** | `/{bucket}/{key}?tagging` (+ `?versionId`) | `PutObjectTagging` / `GetObjectTagging` / `DeleteObjectTagging` | Object tags (`<= 10` tags) stored in needle attributes block (`FLAG_ATTRS`) and updated via `0x200` attribute-update needles (`#203`). |
 | **`PUT`/`GET`/`DELETE`** | `/{bucket}?cors` & `OPTIONS` preflight | `PutBucketCors` / `GetBucketCors` / `DeleteBucketCors` / `CorsPreflight` | Persisted in `buckets.manifest`; `GET` returns `404 NoSuchCORSConfiguration` when unset. Evaluates `OPTIONS` preflight (`Origin` + `Access-Control-Request-Method`) unauthenticated (`403 AccessDenied` on no matching rule, `400 InvalidRequest` if headers missing) and attaches `Access-Control-*` headers on `GET`/`PUT`/`POST`/`DELETE`/`HEAD`. |
-| **`PUT`/`GET`/`DELETE`** | `/{bucket}?lifecycle` | `PutBucketLifecycleConfiguration` / `GetBucketLifecycleConfiguration` / `DeleteBucketLifecycle` | Parses `<LifecycleConfiguration>` XML (`<= 1000` rules), stores rules **in memory** (`state.lifecycle`), and returns `200 OK` / `404 NoSuchLifecycleConfiguration` / `204 No Content`. See [Not yet](#not-yet) for automated TTL sweep & persistence (`#118`). |
+| **`PUT`/`GET`/`DELETE`** | `/{bucket}?lifecycle` | `PutBucketLifecycleConfiguration` / `GetBucketLifecycleConfiguration` / `DeleteBucketLifecycle` | Parses `<LifecycleConfiguration>` XML (`<= 1000` rules), persists rules in `buckets.manifest` (`ConfigKind::Lifecycle`), runs periodic expiration and incomplete-MPU abort sweeps on the background `Scheduler` (respecting `#800` forward wall-clock jump freeze), and returns `200 OK` / `404 NoSuchLifecycleConfiguration` / `204 No Content`. |
+| **`PUT`/`GET`/`DELETE`** | `/{bucket}?policy`, `?publicAccessBlock`, `?acl`, `?ownershipControls`, `?encryption`, `?object-lock`, `?logging`, `?website`, `?durability` | Bucket security, compliance, logging, website, and durability APIs | Persisted in `buckets.manifest` (`FORMAT.md`, all 14 `ConfigKind` variants) and enforced live across single-node and `--pool-dirs` deployments (`#118`, `#120`, `#121`, `#122`, `#359`, `#801`, `#802`). |
 
 ### E. Operator Health & Metrics Endpoints ([`health`](features.toml#L1060), [`metrics`](features.toml#L1069))
 
@@ -97,17 +98,17 @@ When credentials (`AWANFS_ACCESS_KEY`/`AWANFS_SECRET_KEY` or `--config`) are con
 
 ### 3.1 Derived Signing Key Cache
 
-`SigV4KeyCache` (`server/src/sigv4.rs:20-75`) is a process-wide `RwLock<HashMap<(String, String, String, String), [u8; 32]>>` keyed by `(secret_key, date_yyyymmdd, region, service)` that caches the 4-step `HMAC-SHA256` derived `kSigning` key across requests.
+`SigV4KeyCache` (`server/src/sigv4.rs`) is a bounded cache keyed by a per-instance salted HMAC tag of `(secret_key, date_yyyymmdd, region, service)` (never retaining plaintext secrets in the map) that caches the 4-step `HMAC-SHA256` derived `kSigning` key across requests and clears on `ReloadingIam::reload()` (`#858`).
 
 ### 3.2 Payload Integrity Modes (`x-amz-content-sha256`)
 
 1. **Single-Chunk Pre-Hashed Payload (`x-amz-content-sha256: <64-hex-sha256>`):**
-   - Server hashes the decoded payload with SHA-256 and returns `400 Bad Request` (`XAmzContentSHA256Mismatch`) if it differs (`server/src/ops/object.rs:1495-1507`, `server/tests/auth_test.rs::a_body_must_match_its_declared_sha256`).
+   - Server hashes the decoded payload with SHA-256 and returns `400 Bad Request` (`XAmzContentSHA256Mismatch`) if it differs (`server/src/ops/object.rs`, `server/tests/auth_test.rs::a_body_must_match_its_declared_sha256`).
 2. **Unsigned Payload (`x-amz-content-sha256: UNSIGNED-PAYLOAD`, or omitted on presigned URLs):**
    - Header signature is verified using `"UNSIGNED-PAYLOAD"` in the Canonical Request while MD5 ETag and Castagnoli CRC32C are still computed over the payload.
 3. **Chunked Streaming Payload (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` / `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, or `Content-Encoding: aws-chunked` + `x-amz-decoded-content-length`):**
-   - `ChunkedDecoder` ([`server/src/aws_chunked.rs`](server/src/aws_chunked.rs)) strips `<hex-size>[;chunk-signature=<sig>]\r\n<payload>\r\n` framing incrementally and verifies each chunk's chained `HMAC-SHA256` signature via `ChunkVerifier` (including the final `0`-byte chunk; trailing headers after the final chunk are ignored).
-   - Bad chunk signatures return `403 Forbidden` (`SignatureDoesNotMatch`); invalid framing returns `400 Bad Request` (`MalformedChunkHeader` / `IncompleteBody`).
+   - `ChunkedDecoder` ([`server/src/aws_chunked.rs`](server/src/aws_chunked.rs)) strips `<hex-size>[;chunk-signature=<sig>]\r\n<payload>\r\n` framing incrementally, verifies each chunk's chained `HMAC-SHA256` signature via `ChunkVerifier` (including the final `0`-byte chunk), and verifies declared trailing `x-amz-checksum-*` headers (`#851`).
+   - Bad chunk signatures return `403 Forbidden` (`SignatureDoesNotMatch`); invalid framing returns `400 Bad Request` (`MalformedChunkHeader` / `IncompleteBody`); bad trailing checksums return `400 BadDigest`.
 
 ---
 
@@ -146,15 +147,8 @@ A `503 SlowDown` means nothing was written to object storage and no upload or ve
 
 ---
 
-## Not yet
+## Not yet / Out of scope
 
-- **Multipart conformance remainder ([`multipart`](features.toml#L536), `#111`):** Remaining `ceph/s3-tests` multipart cases (`features.toml` lists 24/30 passing in `FEATURES.md`).
-- **Conditional `PUT If-Match` / `DELETE` ([`conditional`](features.toml#L470), `#112`):** Full RFC 7232 `If-Match`/`If-Modified-Since`/`If-Unmodified-Since` on `PutObject` and conditional headers on `DeleteObject`/`DeleteObjects`.
-- **Lifecycle persistence & periodic TTL sweep ([`lifecycle`](features.toml#L150), `#118`):** Currently `PUT`/`GET`/`DELETE ?lifecycle` are in-memory only (`buckets.manifest` does not persist lifecycle rules) and `run_lifecycle_sweep` is not registered on the background `Scheduler` (only a 7-day `multipart_cleanup` task runs automatically).
-- **POST Object browser form uploads ([`post-object`](features.toml#L180), `#119`):** `form_upload.rs` parser exists, not wired into S3 request routing (`501`/`405`).
-- **Object Lock (`?object-lock`, `?retention`, `?legal-hold`) ([`object-lock`](features.toml#L162), `#120`):** Returns `501 NotImplemented`.
-- **Server-Side Encryption (SSE-S3, SSE-C, SSE-KMS) ([`encryption`](features.toml#L133), `#121`):** Returns `501 NotImplemented` for `?encryption` (per `ARCHITECTURE.md` Decisions 38 & 49).
-- **Bucket Policies, ACLs, Ownership Controls, Public Access Block, & Anonymous Bucket Access ([`policy`](features.toml#L327), [`acl-ownership`](features.toml#L379), [`anonymous-and-presigned`](features.toml#L631), [`anonymous-bucket-gone`](features.toml#L70), [`anonymous-cors`](features.toml#L79), `#122`):** Return `501 NotImplemented`; identity policies in `--config` ([`iam`](features.toml#L1029), `#53`) are enforced on authenticated users today.
-- **Bucket Server Access Logging (`?logging`) ([`bucket-logging`](features.toml#L88), `#153`):** Returns `501 NotImplemented` (operator access logs use `--access-log`, [`access-log`](features.toml#L1086)).
-- **Background payload scrubbing on large objects (`#155`)** and **Multi-node replication / erasure coding ([`erasure-coding`](features.toml#L1161), `#52`, `#27`)**.
-- **Out of scope (`501 NotImplemented` / unsupported):** AWS SigV2 ([`sigv2`](features.toml#L7)), Storage Classes / tiering ([`storage-classes`](features.toml#L103), `#162`), RGW-specific extensions ([`rgw-only`](features.toml#L48), `#163`), and IAM/STS/SNS/Select/Control APIs (`#164`).
+- **Partial conformance edge cases (`#123`):** Four remaining `partial` areas in [`docs/s3-compatibility.md`](docs/s3-compatibility.md) (`headers`, `post-object`, `policy`, `anonymous-and-presigned`); see [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md) for the exact per-test status (`688` Ceph `s3-tests` passing).
+- **Multi-node cross-host clustering (`#799`):** Raft control plane, log shipping, and failover routing live behind `--features cluster` pending end-to-end `main.rs` + `VolumeManager` integration (single-node multi-drive JBOD + hybrid Reed-Solomon EC via `--pool-dirs`, `#27`, is live today).
+- **Out of scope (`501 NotImplemented` / unsupported):** AWS SigV2 (`sigv2`), Storage Classes / Glacier tiering (`storage-classes`, `#162`), RGW-specific extensions (`rgw-only`, `#163`), Bucket Event Notifications (`bucket-notification`), Bucket Replication (`bucket-replication`), S3 Select (`s3-select`), and IAM/STS/SNS/Control APIs (`#164`).

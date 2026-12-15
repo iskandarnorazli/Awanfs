@@ -1,6 +1,6 @@
 # Awan Storage Erasure Coding Specification ($8+4$ Cauchy Reed-Solomon)
 
-> **Input, not the design.** Written 2026-11-10 for awan-lang (`failover.awan` below is awan-lang code). The decisions now: large objects are erasure-coded when written, above a measured size (decision 64, [`CLUSTERING.md`](CLUSTERING.md) section 4.6), with CPU vector code first and no GPU path (decision 66). The 8+4 layout here is not decided; #27 decides it.
+> **Mathematical reference; live single-node multi-drive EC implemented in `#27`.** Written 2026-11-10 as the Cauchy Reed-Solomon / SIMD GF(2^8) background reference (`failover.awan` below is historical pseudocode). The live implementation (`--pool-dirs` / repeated `--data-dir`, `#27`, `server/src/pool.rs`, `server/src/erasure.rs`) stores small objects as whole `FORMAT_VERSION = 3` needles across least-loaded JBOD drives and stripes large objects (`>= 5 MiB`) into `AWEC` Reed-Solomon (`K+M`) sidecar shards (`FORMAT.md`) with CPU SIMD reconstruction and background scrub (`#862`, `#864`).
 
 > **Mathematical Formulation, Matrix Layouts, and SIMD Vectorized Reconstruction**
 

@@ -76,7 +76,7 @@
     <!-- Card 3 -->
     <rect x="0" y="130" width="244" height="114" rx="16" fill="#202129" stroke="#2e303b" stroke-width="1.2"/>
     <text x="18" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8e92a4">S3 CONFORMANCE</text>
-    <text x="18" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="32" font-weight="800" fill="#f4f4f6">683 tests</text>
+    <text x="18" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="32" font-weight="800" fill="#f4f4f6">688 tests</text>
     <text x="18" y="226" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#a1a1aa">Ceph s3-tests gated on every PR</text>
 
     <!-- Card 4 -->
