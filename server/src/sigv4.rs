@@ -40,35 +40,53 @@ pub fn set_fault_tamper_sigv4(tamper: bool) {
     FAULT_TAMPER_SIGV4.store(tamper, Ordering::SeqCst);
 }
 
-/// (secret key, date, region, service). `Debug` never prints the secret (#501).
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct CacheKey(String, String, String, String);
+/// Default maximum number of derived signing keys cached in memory (#858).
+pub const DEFAULT_MAX_ENTRIES: usize = 1024;
 
-/// The secret key is wiped when an entry leaves the cache or the cache is dropped (#642).
+/// Salted-hash key: `(HMAC-SHA256(salt, secret_key), date, region, service)`.
+/// Never stores the plaintext secret key in memory (#858) and `Debug` never prints it (#501).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey([u8; 32], String, String, String);
+
+/// Wipe the salted secret tag when an entry leaves the cache or the cache is dropped (#642, #858).
 impl Drop for CacheKey {
     fn drop(&mut self) {
-        crate::sse::zeroize_string(&mut self.0);
+        crate::sse::zeroize(&mut self.0);
     }
 }
 
 impl std::fmt::Debug for CacheKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("CacheKey").field(&"<redacted>").field(&self.1).field(&self.2).field(&self.3).finish()
+        f.debug_tuple("CacheKey")
+            .field(&"<redacted>")
+            .field(&self.1)
+            .field(&self.2)
+            .field(&self.3)
+            .finish()
+    }
+}
+
+/// Derived 32-byte SigV4 signing key wiped on eviction or drop (#858).
+struct CachedSigningKey([u8; 32]);
+
+impl Drop for CachedSigningKey {
+    fn drop(&mut self) {
+        crate::sse::zeroize(&mut self.0);
     }
 }
 
 trait CacheKeyRef {
-    fn parts(&self) -> (&str, &str, &str, &str);
+    fn parts(&self) -> (&[u8; 32], &str, &str, &str);
 }
 
 impl CacheKeyRef for CacheKey {
-    fn parts(&self) -> (&str, &str, &str, &str) {
+    fn parts(&self) -> (&[u8; 32], &str, &str, &str) {
         (&self.0, &self.1, &self.2, &self.3)
     }
 }
 
-impl CacheKeyRef for (&str, &str, &str, &str) {
-    fn parts(&self) -> (&str, &str, &str, &str) {
+impl CacheKeyRef for (&[u8; 32], &str, &str, &str) {
+    fn parts(&self) -> (&[u8; 32], &str, &str, &str) {
         *self
     }
 }
@@ -93,15 +111,91 @@ impl std::hash::Hash for dyn CacheKeyRef + '_ {
     }
 }
 
+#[cfg(not(miri))]
+fn generate_cache_salt() -> [u8; 32] {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut salt = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .expect("OS CSPRNG unavailable for SigV4KeyCache salt");
+    salt
+}
+
+#[cfg(miri)]
+fn generate_cache_salt() -> [u8; 32] {
+    // Miri-only deterministic salt avoiding OS entropy syscalls and pointer-to-integer casts.
+    *b"awanfs-miri-sigv4-cache-salt-v01"
+}
+
 pub struct SigV4KeyCache {
-    cache: RwLock<HashMap<CacheKey, [u8; 32]>>,
+    salt: [u8; 32],
+    max_entries: usize,
+    last_iam_gen: std::sync::atomic::AtomicU64,
+    clear_epoch: std::sync::atomic::AtomicU64,
+    cache: RwLock<HashMap<CacheKey, CachedSigningKey>>,
+}
+
+impl Drop for SigV4KeyCache {
+    fn drop(&mut self) {
+        self.cache.get_mut().clear();
+        crate::sse::zeroize(&mut self.salt);
+    }
 }
 
 impl SigV4KeyCache {
     pub fn new() -> Self {
+        Self::with_max_entries(DEFAULT_MAX_ENTRIES)
+    }
+
+    pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
+            salt: generate_cache_salt(),
+            max_entries: max_entries.max(1),
+            last_iam_gen: std::sync::atomic::AtomicU64::new(0),
+            clear_epoch: std::sync::atomic::AtomicU64::new(0),
             cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Maximum number of derived keys kept in memory at once.
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Current number of cached derived keys.
+    pub fn len(&self) -> usize {
+        self.cache.read().len()
+    }
+
+    /// Whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.cache.read().is_empty()
+    }
+
+    /// Clears and zeroizes every cached entry (called on IAM reload / credential rotation, #858).
+    /// Bumps `clear_epoch` under the write lock so any concurrent in-flight derivation started
+    /// before this clear will not re-insert a revoked key.
+    pub fn clear(&self) {
+        let mut guard = self.cache.write();
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        guard.clear();
+    }
+
+    /// Clears cached keys whenever `ReloadingIam::generation()` strictly advances (#858).
+    /// Uses `fetch_max` so a preempted thread carrying an older generation can never move
+    /// `last_iam_gen` backward.
+    pub fn sync_iam_generation(&self, generation: u64) {
+        let prev = self.last_iam_gen.fetch_max(generation, Ordering::AcqRel);
+        if prev != 0 && generation > prev {
+            self.clear();
+        }
+    }
+
+    fn secret_tag(&self, secret_key: &str) -> [u8; 32] {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.salt).expect("HMAC can take key of any size");
+        mac.update(secret_key.as_bytes());
+        mac.finalize().into_bytes().into()
     }
 
     pub fn get_or_derive(
@@ -111,9 +205,13 @@ impl SigV4KeyCache {
         region: &str,
         service: &str,
     ) -> [u8; 32] {
-        let lookup = (secret_key, date_yyyymmdd, region, service);
+        let epoch_before = self.clear_epoch.load(Ordering::Acquire);
+        let mut secret_tag = self.secret_tag(secret_key);
+        let lookup = (&secret_tag, date_yyyymmdd, region, service);
         if let Some(derived) = self.cache.read().get(&lookup as &dyn CacheKeyRef) {
-            return *derived;
+            let out = derived.0;
+            crate::sse::zeroize(&mut secret_tag);
+            return out;
         }
 
         // kDate = HMAC-SHA256("AWS4" + secret_key, date)
@@ -135,35 +233,44 @@ impl SigV4KeyCache {
         // The stack copy too; the allocator test cannot see it, so this one is untested (#642).
         crate::sse::zeroize(&mut stack_key);
         k_date.update(date_yyyymmdd.as_bytes());
-        let k_date_res = k_date.finalize().into_bytes();
+        let mut k_date_res: [u8; 32] = k_date.finalize().into_bytes().into();
 
         // kRegion = HMAC-SHA256(kDate, region)
         let mut k_region = HmacSha256::new_from_slice(&k_date_res)
             .expect("HMAC can take key of any size");
+        crate::sse::zeroize(&mut k_date_res);
         k_region.update(region.as_bytes());
-        let k_region_res = k_region.finalize().into_bytes();
+        let mut k_region_res: [u8; 32] = k_region.finalize().into_bytes().into();
 
         // kService = HMAC-SHA256(kRegion, service)
         let mut k_service = HmacSha256::new_from_slice(&k_region_res)
             .expect("HMAC can take key of any size");
+        crate::sse::zeroize(&mut k_region_res);
         k_service.update(service.as_bytes());
-        let k_service_res = k_service.finalize().into_bytes();
+        let mut k_service_res: [u8; 32] = k_service.finalize().into_bytes().into();
 
         // kSigning = HMAC-SHA256(kService, "aws4_request")
         let mut k_signing = HmacSha256::new_from_slice(&k_service_res)
             .expect("HMAC can take key of any size");
+        crate::sse::zeroize(&mut k_service_res);
         k_signing.update(b"aws4_request");
         let k_signing_res: [u8; 32] = k_signing.finalize().into_bytes().into();
 
-        self.cache.write().insert(
-            CacheKey(
-                secret_key.to_string(),
-                date_yyyymmdd.to_string(),
-                region.to_string(),
-                service.to_string(),
-            ),
-            k_signing_res,
+        let key = CacheKey(
+            secret_tag,
+            date_yyyymmdd.to_string(),
+            region.to_string(),
+            service.to_string(),
         );
+        crate::sse::zeroize(&mut secret_tag);
+        let mut guard = self.cache.write();
+        if self.clear_epoch.load(Ordering::Acquire) == epoch_before {
+            if guard.len() >= self.max_entries && !guard.contains_key(&key) {
+                // Bounded capacity: evict and zeroize prior entries before inserting (#858).
+                guard.clear();
+            }
+            guard.insert(key, CachedSigningKey(k_signing_res));
+        }
         k_signing_res
     }
 }
@@ -392,8 +499,10 @@ pub fn compute_sigv4_signature_hex(
     service: &str,
     string_to_sign: &str,
 ) -> [u8; 64] {
-    let signing_key = cache.get_or_derive(secret_key, date_yyyymmdd, region, service);
-    hmac_sha256_hex_parts(&signing_key, &[string_to_sign.as_bytes()])
+    let mut signing_key = cache.get_or_derive(secret_key, date_yyyymmdd, region, service);
+    let out = hmac_sha256_hex_parts(&signing_key, &[string_to_sign.as_bytes()]);
+    crate::sse::zeroize(&mut signing_key);
+    out
 }
 
 /// Cryptographically computes and verifies an AWS Signature Version 4 HMAC-SHA256 hex digest

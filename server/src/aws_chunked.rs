@@ -19,6 +19,7 @@ const MAX_TRAILER_HEADERS: usize = 64;
 
 /// Verification event emitted by [`ChunkedDecoder`]: either a completed chunk's digest + optional
 /// `chunk-signature`, or the parsed trailing headers block after the zero-size chunk.
+#[derive(Clone, Copy)]
 pub enum ChunkCheck<'a> {
     Chunk {
         sha256: &'a str,

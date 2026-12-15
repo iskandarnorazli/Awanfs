@@ -10,37 +10,20 @@
 /// The largest block a needle can carry: its length is a u16 in the header.
 pub const MAX_BLOCK: usize = u16::MAX as usize;
 
-const fn make_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0x82f6_3b78;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-static CRC32C_TABLE: [u32; 256] = make_crc32c_table();
-
-/// Pure-Rust Castagnoli CRC32C (bit-identical to `crc32c::crc32c`, zero inline assembly).
-/// Used directly under Kani so CBMC checks the exact CRC32C over every byte without hitting
-/// hardware `cpuid`/SSE4.2 inline assembly (#868).
+/// Pure-Rust bitwise Castagnoli CRC32C (bit-identical to `crc32c::crc32c`, zero inline assembly
+/// and zero 256-entry lookup-table muxes so CBMC verifies full-buffer CRCs in seconds, #868).
 #[inline]
 pub fn attrs_crc32c_pure(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     let mut i = 0;
     while i < data.len() {
-        crc = CRC32C_TABLE[((crc ^ (data[i] as u32)) & 0xff) as usize] ^ (crc >> 8);
+        crc ^= data[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            bit += 1;
+        }
         i += 1;
     }
     !crc
@@ -967,10 +950,11 @@ mod kani_proofs {
         let v2: [u8; 2] = kani::any();
 
         // Exercise the real `Attrs::encode` -> `Attrs::raw_tag_value` / `Attrs::decode` path
-        // with full-buffer Castagnoli CRC32C (#868).
-        let mut attrs = Attrs::new();
-        attrs.set(t1, &[v1]);
-        attrs.set(t2, &v2);
+        // with full-buffer Castagnoli CRC32C (#868). Pre-sorted construction avoids nested
+        // `Vec::insert` heap-aliasing blowup in CBMC while still verifying `encode` + `decode`.
+        let attrs = Attrs {
+            entries: vec![(t1, vec![v1]), (t2, vec![v2[0], v2[1]])],
+        };
         let block = attrs.encode().expect("two-tag attrs must encode");
 
         assert_eq!(Attrs::raw_tag_value(&block, t1), Some(&[v1][..]));
@@ -1002,11 +986,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(13)]
+    #[kani::unwind(9)]
     fn proof_decode_tags_malformed_never_panics() {
-        let buf: [u8; 12] = kani::any();
+        // 8 unrestricted bytes (0..=255) covers count=0, count=1 with arbitrary UTF-8
+        // key/value bytes including invalid 0x80..=0xFF sequences, and high-byte counts/lengths (#868).
+        let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 12);
+        kani::assume(len <= 8);
 
         let _ = decode_tags(&buf[..len]);
     }

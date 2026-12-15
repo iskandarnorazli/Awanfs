@@ -17,14 +17,42 @@
 
 use std::path::{Path, PathBuf};
 
+/// Fixed read-only system paths Landlock permits on Linux:
+/// - `/proc/meminfo` and `/sys/fs/cgroup`: memory budget sizing (#632)
+/// - `/proc/sys/kernel/random/boot_id`: same-boot ClockGuard warm-restart anchor (#800, #858)
+pub const SYSTEM_READ_ONLY_PATHS: &[&str] = &[
+    "/proc/meminfo",
+    "/sys/fs/cgroup",
+    "/proc/sys/kernel/random/boot_id",
+];
+
 /// What `--sandbox` lets the process touch, read from the same flags `serve()` reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     pub data_dir: PathBuf,
+    /// Additional read-write pool directories from `--pool-dirs`, `AWANFS_POOL_DIRS`,
+    /// or repeated `--data-dir` / `-d` flags (#858).
+    pub extra_data_dirs: Vec<PathBuf>,
     /// Files whose parent directory becomes read-only.
     pub read_files: Vec<PathBuf>,
     /// The access log, when it is a file: its directory may create and append.
     pub append_file: Option<PathBuf>,
+}
+
+impl Plan {
+    /// Every read-write storage directory covered by this sandbox plan (deduplicated, preserving order).
+    pub fn all_data_dirs(&self) -> Vec<&Path> {
+        let mut out: Vec<&Path> = Vec::new();
+        if !self.data_dir.as_os_str().is_empty() {
+            out.push(self.data_dir.as_path());
+        }
+        for d in &self.extra_data_dirs {
+            if !d.as_os_str().is_empty() && !out.contains(&d.as_path()) {
+                out.push(d.as_path());
+            }
+        }
+        out
+    }
 }
 
 /// Flags whose next argument is a file the server reads after start.
@@ -57,8 +85,64 @@ pub fn requested(args: &[String], env_sandbox: Option<&str>) -> bool {
 /// The plan for `args` and the environment (`env` looks a variable up), or why the server
 /// must not start sandboxed.
 pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Plan, String> {
-    let data_dir = flag_value(args, &["--data-dir", "-d"], env("S3_DATA_DIR").or_else(|| env("AWAN_S3_DATA_DIR")))
-        .ok_or("--sandbox needs --data-dir")?;
+    // Match `startup::parse` + `main.rs::serve_inner` exactly:
+    // 1. Env `S3_DATA_DIR`/`AWAN_S3_DATA_DIR` initializes `data_dir_opt`, and `AWANFS_POOL_DIRS`
+    //    initializes `pool_dirs`.
+    // 2. Repeated `--data-dir`/`-d` promotes `[prev, new]` into `pool_dirs` (including when `prev`
+    //    came from env, matching `startup.rs:253-264`).
+    // 3. `--pool-dirs` replaces `pool_dirs`.
+    // 4. `serve_inner` opens a pool ONLY when `pool_dirs.len() >= 2`; otherwise it opens
+    //    `data_dir_opt` alone (and never grants RW to an unused `data_dir` when a pool is active,
+    //    nor accepts a 1-dir `--pool-dirs` that `serve_inner` would ignore, #858).
+    let mut data_dir_opt: Option<PathBuf> = env("S3_DATA_DIR")
+        .or_else(|| env("AWAN_S3_DATA_DIR"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut pool_dirs: Vec<PathBuf> = env("AWANFS_POOL_DIRS")
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--data-dir" || a == "-d" {
+            if let Some(d) = it.next().filter(|s| !s.is_empty()) {
+                let p = PathBuf::from(d);
+                if let Some(prev) = data_dir_opt.as_ref() {
+                    if pool_dirs.is_empty() {
+                        pool_dirs.push(prev.clone());
+                    }
+                    pool_dirs.push(p);
+                } else {
+                    data_dir_opt = Some(p);
+                }
+            }
+        } else if a == "--pool-dirs" {
+            if let Some(list) = it.next() {
+                pool_dirs = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
+        }
+    }
+
+    let (data_dir, extra_data_dirs) = if pool_dirs.len() >= 2 {
+        let mut all = pool_dirs;
+        let first = all.remove(0);
+        (first, all)
+    } else if let Some(d) = data_dir_opt {
+        (d, Vec::new())
+    } else {
+        return Err("--sandbox needs --data-dir".to_string());
+    };
     if flag_value(args, &["--otlp-endpoint"], env("OTEL_EXPORTER_OTLP_ENDPOINT")).is_some() {
         return Err("--sandbox cannot be used with --otlp-endpoint yet (name resolution reads files under /etc)".to_string());
     }
@@ -68,7 +152,12 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
         .map(PathBuf::from)
         .collect();
     let append_file = flag_value(args, &["--access-log"], env("AWANFS_ACCESS_LOG")).filter(|t| t != "-").map(PathBuf::from);
-    Ok(Plan { data_dir: PathBuf::from(data_dir), read_files, append_file })
+    Ok(Plan {
+        data_dir,
+        extra_data_dirs,
+        read_files,
+        append_file,
+    })
 }
 
 /// How far the kernel enforced the Landlock rules.
@@ -105,7 +194,13 @@ fn rule_dir(file: &Path) -> PathBuf {
 /// Applies the plan to this thread and every thread it starts later. Call before any thread.
 #[cfg(target_os = "linux")]
 pub fn apply(plan: &Plan) -> Result<(), String> {
-    std::fs::create_dir_all(&plan.data_dir).map_err(|e| format!("{}: {}", plan.data_dir.display(), e))?;
+    let dirs = plan.all_data_dirs();
+    if dirs.is_empty() {
+        return Err("--sandbox needs --data-dir".to_string());
+    }
+    for dir in dirs {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
     decide(landlock_files(plan)?)?;
     seccomp_denylist()
 }
@@ -130,16 +225,17 @@ fn landlock_files(plan: &Plan) -> Result<Enforcement, String> {
         plan.read_files
             .iter()
             .map(|f| rule_dir(f))
-            .chain([PathBuf::from("/proc/meminfo"), PathBuf::from("/sys/fs/cgroup")])
+            .chain(SYSTEM_READ_ONLY_PATHS.iter().map(PathBuf::from))
             .collect(),
     );
     let appendable = existing(plan.append_file.iter().map(|f| rule_dir(f)).collect());
+    let rw_dirs = plan.all_data_dirs();
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
         .map_err(err)?
         .create()
         .map_err(err)?
-        .add_rules(path_beneath_rules([&plan.data_dir], AccessFs::from_all(abi)))
+        .add_rules(path_beneath_rules(rw_dirs, AccessFs::from_all(abi)))
         .map_err(err)?
         .add_rules(path_beneath_rules(&read_only, AccessFs::from_read(abi)))
         .map_err(err)?

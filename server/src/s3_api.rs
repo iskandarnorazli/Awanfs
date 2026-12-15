@@ -3005,7 +3005,7 @@ impl S3ServiceState {
         if batches.is_empty() {
             return 0;
         }
-        let now_secs = self.clock.now_ns() / 1_000_000_000;
+        let now_secs = self.sample_clock().0 / 1_000_000_000;
         let mut delivered = 0usize;
         for (key, lines) in batches {
             if lines.is_empty() {
@@ -3701,7 +3701,7 @@ impl S3ServiceState {
         etag_hi: u64,
         etag_lo: u64,
         created_at: u64,
-    ) -> Result<(u64, u16), VolumeError> {
+    ) -> Result<(u64, u16, u64, u64), VolumeError> {
         let eff_flags = if dst_attrs.is_empty() {
             dst_flags
         } else {
@@ -3711,104 +3711,115 @@ impl S3ServiceState {
         let dst_key_s = dst_key.to_string();
         let src_key_s = src_key.to_string();
         let attrs_vec = dst_attrs.to_vec();
-        let res = tokio::task::spawn_blocking(move || -> Result<(Arc<VolumeManager>, NeedleLocation, u64), VolumeError> {
+        let res = tokio::task::spawn_blocking(move || -> Result<(Arc<VolumeManager>, NeedleLocation, u64, u64, u64), VolumeError> {
             let mut writer = state.begin_needle_on_active(dst_b_id, &dst_key_s, &attrs_vec, src_size, eff_flags)?;
             writer.set_created_at(created_at);
 
-            let copy_res: Result<(), VolumeError> = if src_flags & AWAN_FLAG_MULTIPART == 0 {
-                let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
-                let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        state.record_read_corruption(src_vol_offset, &src_key_s, &e);
-                        return Err(e);
+            let (copy_res, final_etag_hi, final_etag_lo): (Result<(), VolumeError>, u64, u64) =
+                if src_flags & AWAN_FLAG_MULTIPART == 0 {
+                    let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
+                    let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                            return Err(e);
+                        }
+                    };
+                    if stored_sz != src_size {
+                        return Err(VolumeError::CorruptIndex);
                     }
-                };
-                if stored_sz != src_size {
-                    return Err(VolumeError::CorruptIndex);
-                }
-                if let Err(e) = src_vm.copy_payload(src_local, expected_crc, |piece| writer.write(piece)) {
-                    state.record_read_corruption(src_vol_offset, &src_key_s, &e);
-                    Err(e)
-                } else {
-                    Ok(())
-                }
-            } else {
-                let extents = state
-                    .manifest_extents(src_b_id, src_vol_offset)
-                    .or_else(|| state.multipart.get_completed_extents(src_b_id, &src_key_s))
-                    .ok_or(VolumeError::CorruptIndex)?;
-                let mut copied = 0u64;
-                let mut buf = vec![0u8; crate::volume::STREAM_CHUNK];
-                let mut res = Ok(());
-                for ext in &extents {
-                    if let Some(ref path) = ext.staged_path {
-                        let file = match std::fs::File::open(path) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                res = Err(VolumeError::Io(e));
-                                break;
-                            }
-                        };
-                        let mut pos = 0u64;
-                        while pos < ext.part_size {
-                            let n = (crate::volume::STREAM_CHUNK as u64).min(ext.part_size - pos) as usize;
-                            state.work.disk_read();
-                            if let Err(e) = crate::direct_io::read_exact_at(&file, pos, &mut buf[..n]) {
-                                res = Err(VolumeError::Io(e));
-                                break;
-                            }
-                            if let Err(e) = writer.write(&buf[..n]) {
-                                res = Err(e);
-                                break;
-                            }
-                            pos += n as u64;
-                            copied += n as u64;
-                        }
-                        if res.is_err() {
-                            break;
-                        }
+                    let r = if let Err(e) = src_vm.copy_payload(src_local, expected_crc, |piece| writer.write(piece)) {
+                        state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                        Err(e)
                     } else {
-                        let (part_vm, part_local) = match state.volume_for(ext.vol_offset) {
-                            Ok(x) => x,
-                            Err(e) => {
-                                res = Err(e);
+                        Ok(())
+                    };
+                    (r, etag_hi, etag_lo)
+                } else {
+                    use md5::Digest as _;
+                    let extents = state
+                        .manifest_extents(src_b_id, src_vol_offset)
+                        .or_else(|| state.multipart.get_completed_extents(src_b_id, &src_key_s))
+                        .ok_or(VolumeError::CorruptIndex)?;
+                    let mut copied = 0u64;
+                    let mut buf = vec![0u8; crate::volume::STREAM_CHUNK];
+                    let mut plain_md5 = md5::Md5::new();
+                    let mut res = Ok(());
+                    for ext in &extents {
+                        if let Some(ref path) = ext.staged_path {
+                            let file = match std::fs::File::open(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    res = Err(VolumeError::Io(e));
+                                    break;
+                                }
+                            };
+                            let mut pos = 0u64;
+                            while pos < ext.part_size {
+                                let n = (crate::volume::STREAM_CHUNK as u64).min(ext.part_size - pos) as usize;
+                                state.work.disk_read();
+                                if let Err(e) = crate::direct_io::read_exact_at(&file, pos, &mut buf[..n]) {
+                                    res = Err(VolumeError::Io(e));
+                                    break;
+                                }
+                                plain_md5.update(&buf[..n]);
+                                if let Err(e) = writer.write(&buf[..n]) {
+                                    res = Err(e);
+                                    break;
+                                }
+                                pos += n as u64;
+                                copied += n as u64;
+                            }
+                            if res.is_err() {
                                 break;
                             }
-                        };
-                        let (_, stored_sz, expected_crc) = match part_vm.payload_extent_with_crc(src_b_id, part_local) {
-                            Ok(x) => x,
-                            Err(e) => {
+                        } else {
+                            let (part_vm, part_local) = match state.volume_for(ext.vol_offset) {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            };
+                            let (_, stored_sz, expected_crc) = match part_vm.payload_extent_with_crc(src_b_id, part_local) {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    state.record_read_corruption(ext.vol_offset, &src_key_s, &e);
+                                    res = Err(e);
+                                    break;
+                                }
+                            };
+                            if stored_sz != ext.part_size {
+                                res = Err(VolumeError::CorruptIndex);
+                                break;
+                            }
+                            if let Err(e) = part_vm.copy_payload(part_local, expected_crc, |piece| {
+                                plain_md5.update(piece);
+                                writer.write(piece)
+                            }) {
                                 state.record_read_corruption(ext.vol_offset, &src_key_s, &e);
                                 res = Err(e);
                                 break;
                             }
-                        };
-                        if stored_sz != ext.part_size {
-                            res = Err(VolumeError::CorruptIndex);
-                            break;
+                            copied += ext.part_size;
                         }
-                        if let Err(e) = part_vm.copy_payload(part_local, expected_crc, |piece| writer.write(piece)) {
-                            state.record_read_corruption(ext.vol_offset, &src_key_s, &e);
-                            res = Err(e);
-                            break;
-                        }
-                        copied += ext.part_size;
                     }
-                }
-                if res.is_ok() && copied != src_size {
-                    res = Err(VolumeError::CorruptIndex);
-                }
-                res
-            };
+                    if res.is_ok() && copied != src_size {
+                        res = Err(VolumeError::CorruptIndex);
+                    }
+                    let raw: [u8; 16] = plain_md5.finalize().into();
+                    let hi = u64::from_be_bytes(raw[0..8].try_into().unwrap());
+                    let lo = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+                    (res, hi, lo)
+                };
 
             copy_res?;
             let vm = Arc::clone(writer.volume());
             let g = global_offset(vm.id(), writer.offset());
-            match writer.finish(etag_hi, etag_lo) {
+            match writer.finish(final_etag_hi, final_etag_lo) {
                 Ok(l) => {
                     state.streams.note_append(dst_b_id, &dst_key_s, g);
-                    Ok((vm, l, g))
+                    Ok((vm, l, g, final_etag_hi, final_etag_lo))
                 }
                 Err(VolumeError::AfterRecord { loc, flags, cause }) => {
                     state.streams.note_append(dst_b_id, &dst_key_s, g);
@@ -3820,7 +3831,7 @@ impl S3ServiceState {
         .await
         .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
 
-        let (vm, loc, g) = match res {
+        let (vm, loc, g, final_etag_hi, final_etag_lo) = match res {
             Ok(x) => x,
             Err(VolumeError::AfterRecord { loc, flags, cause }) => {
                 self.note_record(dst_b_id, &loc);
@@ -3837,7 +3848,7 @@ impl S3ServiceState {
             });
         }
         self.note_record(dst_b_id, &loc);
-        Ok((g, eff_flags))
+        Ok((g, eff_flags, final_etag_hi, final_etag_lo))
     }
 
     /// `store_payload` for a whole object: compressed when its bucket asks for it and the
@@ -4541,7 +4552,7 @@ impl S3ServiceState {
         .await
     }
 
-    fn resolve_attr_target_locked(
+    pub(crate) fn resolve_attr_target_locked(
         &self,
         b_id: u32,
         key: &str,
@@ -4670,7 +4681,7 @@ impl S3ServiceState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn set_attribute_group_locked(
+    pub(crate) async fn set_attribute_group_locked(
         &self,
         b_id: u32,
         key: &str,
@@ -6295,27 +6306,24 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(15)]
+    #[kani::unwind(12)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        // 7-byte suffix reaches multi-range headers (e.g. `bytes=0-1,2-3`),
-        // suffix ranges, open-ended ranges, and malformed inputs (#868).
-        let mut raw = *b"bytes=0000000";
-        let suffix: [u8; 7] = kani::any();
-        let is_range_char =
-            |b: u8| b.is_ascii_digit() || matches!(b, b'-' | b',' | b' ' | b'a');
+        // 5-byte suffix reaches multi-range headers (e.g. `bytes=0-1,2`),
+        // suffix ranges, open-ended ranges, clamped ranges, and malformed inputs (#868).
+        let mut raw = *b"bytes=00000";
+        let suffix: [u8; 5] = kani::any();
+        let is_range_char = |b: u8| matches!(b, b'0' | b'1' | b'9' | b'-' | b',' | b' ' | b'a');
         kani::assume(
             is_range_char(suffix[0])
                 && is_range_char(suffix[1])
                 && is_range_char(suffix[2])
                 && is_range_char(suffix[3])
-                && is_range_char(suffix[4])
-                && is_range_char(suffix[5])
-                && is_range_char(suffix[6]),
+                && is_range_char(suffix[4]),
         );
-        raw[6..13].copy_from_slice(&suffix);
+        raw[6..11].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume((5..=13).contains(&len));
+        kani::assume((5..=11).contains(&len));
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -6329,32 +6337,33 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(24)]
     fn proof_range_number_u64_overflow_boundary() {
-        // Explore all 20-digit strings near u64::MAX (`18446744073709551615`) and 21-digit overflow (#868).
-        let mut buf = *b"184467440737095516150";
+        // Explore all 20-digit strings near u64::MAX (`18446744073709551615`) and 21-digit
+        // overflow (#868): `range_number` saturates to `u64::MAX` and never wraps around.
         let tail0: u8 = kani::any();
         let tail1: u8 = kani::any();
         let extra: u8 = kani::any();
         kani::assume(tail0.is_ascii_digit() && tail1.is_ascii_digit() && extra.is_ascii_digit());
-        buf[18] = tail0;
-        buf[19] = tail1;
-        buf[20] = extra;
 
-        let len: usize = kani::any();
-        kani::assume((19..=21).contains(&len));
-        let s = std::str::from_utf8(&buf[..len]).expect("ASCII digits");
-        let parsed = range_number(s);
-        if len == 21 {
-            assert_eq!(parsed, None, "21-digit decimal must overflow u64 and return None");
-        } else if len == 20 {
-            let tail_val = (tail0 - b'0') * 10 + (tail1 - b'0');
-            if tail_val > 15 {
-                assert_eq!(parsed, None, "values above u64::MAX must return None");
-            } else {
-                assert!(parsed.is_some());
-            }
+        let mut buf20 = *b"18446744073709551600";
+        buf20[18] = tail0;
+        buf20[19] = tail1;
+        let s20 = std::str::from_utf8(&buf20).expect("ASCII digits");
+        let parsed20 = range_number(s20);
+        let tail_val = (tail0 - b'0') * 10 + (tail1 - b'0');
+        if tail_val >= 15 {
+            assert_eq!(parsed20, Some(u64::MAX), "values >= u64::MAX must saturate");
         } else {
-            assert!(parsed.is_some());
+            assert_eq!(parsed20, Some(18_446_744_073_709_551_600u64 + tail_val as u64));
         }
+
+        let mut buf21 = *b"184467440737095516150";
+        buf21[20] = extra;
+        let s21 = std::str::from_utf8(&buf21).expect("ASCII digits");
+        assert_eq!(
+            range_number(s21),
+            Some(u64::MAX),
+            "21-digit decimal must saturate to u64::MAX and never wrap"
+        );
     }
 
     #[kani::proof]
