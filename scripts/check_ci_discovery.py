@@ -9,10 +9,17 @@ Verifies bidirectional parity between on-disk verification assets and CI workflo
    `.github/workflows/kani.yml` `paths` (and vice versa, excluding `Cargo.toml` / `kani.yml`).
 3. Every `.tla` module under `verification/tla/` is referenced by `verification/run_tlc.sh`
    (and every module named in `run_tlc.sh` exists as `<module>.tla`).
+4. Every `.github/workflows/*.yml` file parses as valid YAML (via PyYAML when installed, plus
+   a stdlib block-scalar indentation guard so unindented `run: |` lines fail immediately, #875).
 """
 import os
 import re
 import sys
+
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover - CI installs pyyaml; stdlib guard still runs
+    yaml = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -97,8 +104,50 @@ def expand_tla_extends(modules, root=ROOT):
     return covered
 
 
+def check_workflow_yaml(root=ROOT):
+    """Validate every `.github/workflows/*.yml` file for YAML syntax and block-scalar indentation."""
+    problems = []
+    wf_dir = os.path.join(root, ".github", "workflows")
+    if not os.path.isdir(wf_dir):
+        return problems
+    for name in sorted(os.listdir(wf_dir)):
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        rel = f".github/workflows/{name}"
+        text = _read(os.path.join(wf_dir, name))
+        if yaml is not None:
+            try:
+                parsed = yaml.safe_load(text)
+                if not isinstance(parsed, dict):
+                    problems.append(f"{rel}: workflow YAML root must be a mapping")
+            except Exception as exc:
+                problems.append(f"{rel}: invalid YAML syntax: {exc}")
+                continue
+        # Stdlib block-scalar indentation check so syntax errors like unindented `run: |`
+        # lines are caught even when PyYAML is not installed locally (#875).
+        in_block = None
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if in_block is not None:
+                if not line.strip():
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                if indent <= in_block:
+                    stripped = line.lstrip(" ")
+                    if not (stripped.startswith("- ") or ":" in stripped or stripped.startswith("#")):
+                        problems.append(
+                            f"{rel}:{lineno}: unindented line inside YAML block scalar: {line!r}"
+                        )
+                        break
+                    in_block = None
+            stripped_r = line.rstrip()
+            if stripped_r.endswith((": |", ": |-", ": |+", ": >", ": >-", ": >+")):
+                in_block = len(line) - len(line.lstrip(" "))
+    return problems
+
+
 def check_all(root=ROOT):
     problems = []
+    problems.extend(check_workflow_yaml(root))
 
     # 1. Fuzz target bidirectional parity (fuzz.yml + fuzz-rc.yml)
     disk_fuzz = discover_fuzz_targets(root)
