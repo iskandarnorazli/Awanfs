@@ -74,17 +74,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
     let mut errors = Vec::new();
     let mut o = Options {
         help: false,
-        port: std::env::var("S3_PORT")
-            .ok()
-            .or_else(|| std::env::var("AWAN_S3_PORT").ok())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(9000),
+        port: 9000,
         data_dir: std::env::var("S3_DATA_DIR").ok().or_else(|| std::env::var("AWAN_S3_DATA_DIR").ok()).map(PathBuf::from),
-        pool_dirs: std::env::var("AWANFS_POOL_DIRS")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect())
-            .unwrap_or_default(),
+        pool_dirs: Vec::new(),
         listen: std::env::var("AWANFS_LISTEN").ok().unwrap_or_else(|| "127.0.0.1".to_string()),
         allow_anonymous: std::env::var("AWANFS_ALLOW_ANONYMOUS").ok().as_deref() == Some("1"),
         profile_name: std::env::var("AWANFS_PROFILE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "default".to_string()),
@@ -96,11 +88,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
         http_port: None,
         admin_listen: std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty()),
-        compaction_mb: std::env::var("AWANFS_COMPACTION_RATE_MB").ok().and_then(|v| v.parse().ok()),
-        scrub_mib_per_sec: std::env::var("AWANFS_SCRUB_MIB_PER_SEC")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(crate::scrub::DEFAULT_SCRUB_MIB_PER_SEC),
+        compaction_mb: None,
+        scrub_mib_per_sec: crate::scrub::DEFAULT_SCRUB_MIB_PER_SEC,
         otlp: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty()),
         auto_compaction: std::env::var("AWANFS_AUTO_COMPACTION").ok().as_deref() != Some("off"),
         reclaim_within: std::env::var("AWANFS_RECLAIM_WITHIN").ok().filter(|s| !s.is_empty()),
@@ -122,6 +111,48 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         worker_threads: None,
         parse_errors: Vec::new(),
     };
+    if let Some((var_name, raw)) = std::env::var("S3_PORT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|v| ("S3_PORT", v))
+        .or_else(|| std::env::var("AWAN_S3_PORT").ok().filter(|s| !s.is_empty()).map(|v| ("AWAN_S3_PORT", v)))
+    {
+        match raw.parse::<u16>() {
+            Ok(p) => o.port = p,
+            Err(_) => errors.push(problem("port", format!("{} must be a valid TCP port (0..=65535), not {:?}", var_name, raw))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_POOL_DIRS").ok().filter(|s| !s.is_empty()) {
+        let dirs: Vec<PathBuf> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if dirs.len() < 2 {
+            errors.push(problem("pool-dirs", "AWANFS_POOL_DIRS requires at least 2 comma-separated directories"));
+        } else {
+            o.pool_dirs = dirs;
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_COMPACTION_RATE_MB").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<u64>() {
+            Ok(n) => o.compaction_mb = Some(n),
+            Err(_) => errors.push(problem(
+                "compaction-rate",
+                format!("AWANFS_COMPACTION_RATE_MB must be a non-negative integer, not {:?}", raw),
+            )),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SCRUB_MIB_PER_SEC").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<u64>() {
+            Ok(n) => o.scrub_mib_per_sec = n,
+            Err(_) => errors.push(problem(
+                "scrub-rate",
+                format!("AWANFS_SCRUB_MIB_PER_SEC must be a non-negative integer, not {:?}", raw),
+            )),
+        }
+    }
     match std::env::var("AWANFS_MAX_CONNECTIONS").ok() {
         Some(v) if !v.is_empty() => match v.parse::<usize>() {
             Ok(n) => o.max_connections = n,
@@ -131,39 +162,81 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         _ => {}
     }
 
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    let take_val = |it: &mut std::iter::Peekable<_>| -> Option<String> {
+        if it.peek().is_some_and(|next: &String| next.starts_with("--")) {
+            None
+        } else {
+            it.next()
+        }
+    };
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             o.help = true;
-            break;
         } else if arg == "--port" || arg == "-p" {
-            if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
-                o.port = p;
+            match take_val(&mut args) {
+                None => errors.push(problem("port", "--port requires a valid TCP port (0..=65535)")),
+                Some(s) => match s.parse::<u16>() {
+                    Ok(p) => o.port = p,
+                    Err(_) => errors.push(problem("port", format!("--port must be a valid TCP port (0..=65535), not {:?}", s))),
+                },
             }
         } else if arg == "--listen" {
-            if let Some(a) = args.next() {
-                o.listen = a;
+            match take_val(&mut args) {
+                Some(a) => o.listen = a,
+                None => errors.push(problem("listen", "--listen requires an IP address")),
             }
         } else if arg == "--durability" {
-            if let Some(d) = args.next() {
-                o.durability = d;
+            match take_val(&mut args) {
+                Some(d) => o.durability = d,
+                None => errors.push(problem("durability", "--durability requires group, fast, or strict")),
             }
         } else if arg == "--cert" {
-            o.tls_cert = args.next().map(PathBuf::from);
+            match take_val(&mut args) {
+                Some(c) => o.tls_cert = Some(PathBuf::from(c)),
+                None => errors.push(problem("tls-cert", "--cert requires a PEM file path")),
+            }
         } else if arg == "--key" {
-            o.tls_key = args.next().map(PathBuf::from);
+            match take_val(&mut args) {
+                Some(k) => o.tls_key = Some(PathBuf::from(k)),
+                None => errors.push(problem("tls-key", "--key requires a PEM file path")),
+            }
         } else if arg == "--client-ca" {
-            o.client_ca = args.next().map(PathBuf::from);
+            match take_val(&mut args) {
+                Some(p) => o.client_ca = Some(PathBuf::from(p)),
+                None => errors.push(problem("client-ca", "--client-ca requires a PEM file path")),
+            }
         } else if arg == "--client-cert" {
-            o.client_cert_mode = args.next();
+            match take_val(&mut args) {
+                Some(m) => o.client_cert_mode = Some(m),
+                None => errors.push(problem("client-cert", "--client-cert requires require or optional")),
+            }
         } else if arg == "--http-port" {
-            o.http_port = args.next().and_then(|p| p.parse().ok());
+            match take_val(&mut args) {
+                None => errors.push(problem("http-port", "--http-port requires a valid TCP port (0..=65535)")),
+                Some(s) => match s.parse::<u16>() {
+                    Ok(p) => o.http_port = Some(p),
+                    Err(_) => errors.push(problem("http-port", format!("--http-port must be a valid TCP port (0..=65535), not {:?}", s))),
+                },
+            }
         } else if arg == "--admin-listen" {
-            o.admin_listen = Some(args.next().unwrap_or_default());
+            match take_val(&mut args) {
+                Some(v) => o.admin_listen = Some(v),
+                None => errors.push(problem("admin-listen", "--admin-listen requires a host:port address")),
+            }
         } else if arg == "--compaction-rate" {
-            o.compaction_mb = args.next().and_then(|v| v.parse::<u64>().ok());
+            match take_val(&mut args) {
+                None => errors.push(problem("compaction-rate", "--compaction-rate requires a non-negative integer")),
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => o.compaction_mb = Some(n),
+                    Err(_) => errors.push(problem(
+                        "compaction-rate",
+                        format!("--compaction-rate must be a non-negative integer, not {:?}", v),
+                    )),
+                },
+            }
         } else if arg == "--scrub-mib-per-sec" {
-            match args.next() {
+            match take_val(&mut args) {
                 None => errors.push(problem("scrub-rate", "--scrub-mib-per-sec requires a non-negative integer")),
                 Some(v) => match v.parse::<u64>() {
                     Ok(n) => o.scrub_mib_per_sec = n,
@@ -172,23 +245,53 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 },
             }
         } else if arg == "--otlp-endpoint" {
-            o.otlp = args.next();
+            match take_val(&mut args) {
+                Some(e) => o.otlp = Some(e),
+                None => errors.push(problem("otlp-endpoint", "--otlp-endpoint requires a URL")),
+            }
         } else if arg == "--auto-compaction" {
-            o.auto_compaction = args.next().as_deref() != Some("off");
+            match take_val(&mut args).as_deref() {
+                Some("on") => o.auto_compaction = true,
+                Some("off") => o.auto_compaction = false,
+                Some(other) => errors.push(problem(
+                    "auto-compaction",
+                    format!("--auto-compaction must be on or off, not {:?}", other),
+                )),
+                None => errors.push(problem("auto-compaction", "--auto-compaction requires on or off")),
+            }
         } else if arg == "--reclaim-within" {
-            o.reclaim_within = args.next();
+            match take_val(&mut args) {
+                Some(v) => o.reclaim_within = Some(v),
+                None => errors.push(problem("reclaim-within", "--reclaim-within requires a duration such as 1h")),
+            }
         } else if arg == "--access-log" {
-            o.access_log = args.next();
+            match take_val(&mut args) {
+                Some(v) => o.access_log = Some(v),
+                None => errors.push(problem("access-log", "--access-log requires a file path or -")),
+            }
         } else if arg == "--config" {
-            o.config_path = args.next().map(PathBuf::from);
+            match take_val(&mut args) {
+                Some(v) => o.config_path = Some(PathBuf::from(v)),
+                None => errors.push(problem("config", "--config requires a TOML file path")),
+            }
         } else if arg == "--memory-budget" {
-            o.memory_budget = args.next();
+            match take_val(&mut args) {
+                Some(v) => o.memory_budget = Some(v),
+                None => errors.push(problem("memory-budget", "--memory-budget requires a byte size such as 512M")),
+            }
         } else if arg == "--lifecycle-day-seconds" {
-            if let Some(v) = args.next().and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0) {
-                o.lifecycle_day_seconds = v;
+            match take_val(&mut args) {
+                None => errors.push(problem("lifecycle-day-seconds", "--lifecycle-day-seconds requires a positive integer")),
+                Some(s) => match s.parse::<u64>() {
+                    Ok(n) if n > 0 => o.lifecycle_day_seconds = n,
+                    _ => errors.push(problem(
+                        "lifecycle-day-seconds",
+                        format!("--lifecycle-day-seconds must be a positive integer, not {:?}", s),
+                    )),
+                },
             }
         } else if arg == "--body-idle-timeout" {
-            match args.next() {
+            match take_val(&mut args) {
                 None => errors.push(problem("body-idle-timeout", "--body-idle-timeout requires a value such as 20s")),
                 Some(v) => match crate::body_timeout::parse_timeout_duration(&v) {
                     Ok(d) => o.body_idle_timeout = d,
@@ -196,41 +299,49 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 },
             }
         } else if arg == "--region" {
-            if let Some(r) = args.next() {
-                o.region = r;
+            match take_val(&mut args) {
+                Some(r) => o.region = r,
+                None => errors.push(problem("region", "--region requires a region name")),
             }
         } else if arg == "--allow-anonymous" {
             o.allow_anonymous = true;
         } else if arg == "--sandbox" {
             // Applied in main() before the runtime (#632).
         } else if arg == "--profile" {
-            if let Some(p) = args.next() {
-                o.profile_name = p;
+            match take_val(&mut args) {
+                Some(p) => o.profile_name = p,
+                None => errors.push(problem("profile", "--profile requires default or production")),
             }
         } else if arg == "--allow-small-parts" {
             o.allow_small_parts = true;
         } else if arg == "--allow-ssec-over-http" {
             o.allow_ssec_over_http = true;
         } else if arg == "--sse-master-key-file" {
-            match args.next() {
+            match take_val(&mut args) {
                 None => errors.push(problem("sse-master-key-file", "--sse-master-key-file requires a file path")),
                 Some(p) => o.sse_master_key_file = Some(PathBuf::from(p)),
             }
         } else if arg == "--sse-kms-keys-file" {
-            match args.next() {
+            match take_val(&mut args) {
                 None => errors.push(problem("sse-kms-keys-file", "--sse-kms-keys-file requires a file path")),
                 Some(p) => o.sse_kms_keys_file = Some(PathBuf::from(p)),
             }
         } else if arg == "--per-bucket-metrics" {
             o.per_bucket_metrics = true;
         } else if arg == "--worker-threads" {
-            // The first one counts, as before #659 (`workers::worker_threads_flag`).
-            let v = args.next().unwrap_or_default();
-            if o.worker_threads.is_none() {
-                o.worker_threads = Some(v);
+            // Validate every occurrence; the first one sets the count (`workers::worker_threads_flag`).
+            match take_val(&mut args) {
+                None => errors.push(problem("worker-threads", "--worker-threads requires a positive integer")),
+                Some(v) => {
+                    if o.worker_threads.is_none() {
+                        o.worker_threads = Some(v);
+                    } else if let Err(e) = crate::workers::pick_worker_threads(Some(&v), None, None, 1) {
+                        errors.push(problem("worker-threads", e));
+                    }
+                }
             }
         } else if arg == "--max-connections" {
-            match args.next() {
+            match take_val(&mut args) {
                 None => errors.push(problem("max-connections", "--max-connections requires a non-negative integer")),
                 Some(v) => match v.parse::<usize>() {
                     Ok(n) => o.max_connections = n,
@@ -243,7 +354,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         } else if arg == "--verify-payloads-at-boot" {
             o.verify_payloads_at_boot = true;
         } else if arg == "--default-bucket-ownership" {
-            match args.next() {
+            match take_val(&mut args) {
                 None => errors.push(problem(
                     "default-bucket-ownership",
                     "--default-bucket-ownership requires BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter",
@@ -251,26 +362,39 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 Some(v) => o.default_ownership_raw = v,
             }
         } else if arg == "--data-dir" || arg == "-d" {
-            if let Some(d) = args.next() {
-                let p = PathBuf::from(d);
-                if let Some(prev) = o.data_dir.as_ref() {
-                    if o.pool_dirs.is_empty() {
-                        o.pool_dirs.push(prev.clone());
+            match take_val(&mut args) {
+                None => errors.push(problem("data-dir", "--data-dir requires a directory path")),
+                Some(d) => {
+                    let p = PathBuf::from(d);
+                    if let Some(prev) = o.data_dir.as_ref() {
+                        if o.pool_dirs.is_empty() {
+                            o.pool_dirs.push(prev.clone());
+                        }
+                        o.pool_dirs.push(p);
+                    } else {
+                        o.data_dir = Some(p);
                     }
-                    o.pool_dirs.push(p);
-                } else {
-                    o.data_dir = Some(p);
                 }
             }
         } else if arg == "--pool-dirs" {
-            if let Some(list) = args.next() {
-                o.pool_dirs = list
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .collect();
+            match take_val(&mut args) {
+                None => errors.push(problem("pool-dirs", "--pool-dirs requires at least 2 comma-separated directories")),
+                Some(list) => {
+                    let dirs: Vec<PathBuf> = list
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                    if dirs.len() < 2 {
+                        errors.push(problem("pool-dirs", "--pool-dirs requires at least 2 comma-separated directories"));
+                    } else {
+                        o.pool_dirs = dirs;
+                    }
+                }
             }
+        } else {
+            errors.push(problem("cli", format!("unknown argument {:?}; run `awanfs --help` for usage", arg)));
         }
     }
     o.parse_errors = errors;
@@ -507,6 +631,9 @@ pub fn check(o: &Options) -> Report {
         }
     };
     if profile == Some(Profile::Production) {
+        if let Some(ref r) = iam {
+            r.set_production_profile(true);
+        }
         let https = tls.is_some() || tls_failed;
         let root_secret = auth.credentials.as_ref().map(|(_, s)| s.as_str());
         let users = iam.as_ref().map(|r| r.current());
@@ -559,6 +686,11 @@ pub fn check(o: &Options) -> Report {
 /// start with these settings, 2 when it would not.
 pub fn check_config_main<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let o = parse(args);
+    if o.help && o.parse_errors.is_empty() {
+        println!("Usage: awanfs check-config [server flags...]");
+        println!("Validates server flags, environment variables, and --config without opening ports or data directories.");
+        return 0;
+    }
     let report = check(&o);
     for w in &report.warnings {
         println!("warning: {}: {}", w.setting, w.message);

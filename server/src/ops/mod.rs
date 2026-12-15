@@ -1712,6 +1712,11 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         hdr("x-amz-server-side-encryption-customer-algorithm")
     };
 
+    let secure_transport = c
+        .parts
+        .extensions
+        .get::<crate::reactor::ConnectionInfo>()
+        .is_some_and(|ci| ci.tls);
     let pctx = crate::policy::PolicyRequestContext {
         acl: pctx_acl,
         grant_read: &grant_read,
@@ -1730,7 +1735,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         prefix: qstr("prefix"),
         delimiter: qstr("delimiter"),
         max_keys: qstr("max-keys"),
-        secure_transport: state.is_https,
+        secure_transport,
         source_ip: src_ip_owned.as_deref(),
         referer: hdr("referer"),
         now_epoch_secs: state.clock.now_ns() / 1_000_000_000,
@@ -2042,6 +2047,7 @@ fn authorize_key_action(
     vid: Option<&str>,
     source_ip: Option<&str>,
     referer: Option<&str>,
+    secure_transport: bool,
     bypass: bool,
 ) -> bool {
     if state.auth.allow_anonymous
@@ -2054,7 +2060,7 @@ fn authorize_key_action(
     let meta = resolve_object_meta(state, b_id, key, vid);
     let pctx = crate::policy::PolicyRequestContext {
         existing_tags: &meta.tags,
-        secure_transport: state.is_https,
+        secure_transport,
         source_ip,
         referer,
         now_epoch_secs: state.clock.now_ns() / 1_000_000_000,
@@ -2138,8 +2144,9 @@ fn authorize_delete_key(
     vid: Option<&str>,
     source_ip: Option<&str>,
     referer: Option<&str>,
+    secure_transport: bool,
 ) -> bool {
-    authorize_key_action(state, principal, iam, b_id, bucket_cfg, bucket, key, vid, source_ip, referer, false)
+    authorize_key_action(state, principal, iam, b_id, bucket_cfg, bucket, key, vid, source_ip, referer, secure_transport, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2154,8 +2161,9 @@ fn authorize_bypass_key(
     vid: Option<&str>,
     source_ip: Option<&str>,
     referer: Option<&str>,
+    secure_transport: bool,
 ) -> bool {
-    authorize_key_action(state, principal, iam, b_id, bucket_cfg, bucket, key, vid, source_ip, referer, true)
+    authorize_key_action(state, principal, iam, b_id, bucket_cfg, bucket, key, vid, source_ip, referer, secure_transport, true)
 }
 
 fn has_ssec_header(headers: &HeaderMap, form: Option<&post_object::PostForm>) -> bool {
@@ -2332,6 +2340,11 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
                 .map(|s| s.to_string());
             let src_ip_byp = src_ip_del.clone();
             let referer_byp = referer_del.clone();
+            let secure_transport = c
+                .parts
+                .extensions
+                .get::<crate::reactor::ConnectionInfo>()
+                .is_some_and(|ci| ci.tls);
             bucket::delete_objects(
                 state,
                 bid,
@@ -2349,6 +2362,7 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
                         vid,
                         src_ip_del.as_deref(),
                         referer_del.as_deref(),
+                        secure_transport,
                     )
                 },
                 move |k, vid| {
@@ -2364,6 +2378,7 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
                             vid,
                             src_ip_byp.as_deref(),
                             referer_byp.as_deref(),
+                            secure_transport,
                         )
                 },
                 c.body,

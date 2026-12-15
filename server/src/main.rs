@@ -551,7 +551,11 @@ async fn serve_inner(
             s3_server::reactor::start_s3_reactor_with_config(
                 a,
                 Arc::clone(&state),
-                s3_server::reactor::ReactorConfig { role: s3_server::reactor::ListenerRole::AdminOnly, ..Default::default() },
+                s3_server::reactor::ReactorConfig {
+                    max_connections,
+                    role: s3_server::reactor::ListenerRole::AdminOnly,
+                    ..Default::default()
+                },
             )
             .await?,
         ),
