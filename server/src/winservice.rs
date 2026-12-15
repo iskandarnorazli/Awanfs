@@ -522,10 +522,11 @@ fn register_event_log_source() -> Result<(), String> {
 fn persist_forwarded_env_vars() -> Result<(), String> {
     let mut pairs = Vec::new();
     for var in FORWARDED_ENV_VARS {
-        if let Ok(val) = std::env::var(var) {
+        if let Ok(mut val) = std::env::var(var) {
             if !val.is_empty() {
                 pairs.push(format!("{}={}", var, val));
             }
+            s3_server::sse::zeroize_string(&mut val);
         }
     }
     if pairs.is_empty() {
@@ -537,9 +538,27 @@ fn persist_forwarded_env_vars() -> Result<(), String> {
         wide_multi.push(0);
     }
     wide_multi.push(0);
-    let bytes: Vec<u8> = wide_multi.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let mut bytes: Vec<u8> = wide_multi.iter().flat_map(|u| u.to_le_bytes()).collect();
     let key = format!(r"SYSTEM\CurrentControlSet\Services\{}", SERVICE_NAME);
-    reg_set_value(&key, "Environment", REG_MULTI_SZ, &bytes)
+    // Harden the service key DACL (SYSTEM + Administrators + NT SERVICE\awanfs only)
+    // BEFORE persisting Environment values so secrets are never readable by BUILTIN\Users (#858).
+    let res = s3_server::win_reg_acl::set_hardened_registry_value(
+        s3_server::win_reg_acl::RegRoot::LocalMachine,
+        &key,
+        "Environment",
+        REG_MULTI_SZ,
+        &bytes,
+        Some(SERVICE_ACCOUNT),
+    );
+    s3_server::sse::zeroize(&mut bytes);
+    for w in &mut wide_multi {
+        // SAFETY: volatile write wipes UTF-16 credential buffer before deallocation.
+        unsafe { std::ptr::write_volatile(w, 0) };
+    }
+    for p in &mut pairs {
+        s3_server::sse::zeroize_string(p);
+    }
+    res
 }
 
 fn cmd_install(args: &[String]) -> i32 {
