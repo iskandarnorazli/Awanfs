@@ -150,6 +150,11 @@ impl VolFile for DiskFile {
     }
 }
 
+/// Persists directory entry mutations (creates, renames, unlinks) in `dir` on the real filesystem.
+pub fn sync_dir_path(dir: &Path) -> io::Result<()> {
+    DiskFs.sync_dir(dir)
+}
+
 /// The real file system.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskFs;
