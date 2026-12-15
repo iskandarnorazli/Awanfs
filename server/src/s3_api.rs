@@ -4170,9 +4170,22 @@ impl S3ServiceState {
         if active.id() != full.id() {
             return Ok(());
         }
-        let next_id = self.volumes.read().keys().next_back().copied().unwrap_or(full.id()).max(full.id()) + 1;
+        let max_id = self
+            .volumes
+            .read()
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(full.id())
+            .max(full.id());
+        let next_id = max_id.checked_add(1).filter(|&id| id <= crate::volume::MAX_VOLUME_ID).ok_or_else(|| {
+            VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("next volume_id exceeds MAX_VOLUME_ID ({})", crate::volume::MAX_VOLUME_ID),
+            ))
+        })?;
         // New volumes grow as they are written (not 32 GiB sparse files).
-        let mut vm = VolumeManager::open_mode(full.dir(), next_id, false)?;
+        let mut vm = VolumeManager::open_mode_with_clock(full.dir(), next_id, false, Arc::clone(&self.clock))?;
         vm.attach_work_counters(full.work_counters());
         vm.set_max_span(full.max_span());
         vm.set_durability(full.durability());
@@ -4206,8 +4219,17 @@ impl S3ServiceState {
         if pool.active_volume_id(drive_idx) != Some(full.id()) {
             return Ok(());
         }
-        let next_id = full.id() + pool.drive_count() as u32;
-        let mut vm = VolumeManager::open_mode(full.dir(), next_id, false)?;
+        let next_id = full
+            .id()
+            .checked_add(pool.drive_count() as u32)
+            .filter(|&id| id <= crate::volume::MAX_VOLUME_ID)
+            .ok_or_else(|| {
+                VolumeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("next pool volume_id exceeds MAX_VOLUME_ID ({})", crate::volume::MAX_VOLUME_ID),
+                ))
+            })?;
+        let mut vm = VolumeManager::open_mode_with_clock(full.dir(), next_id, false, Arc::clone(&self.clock))?;
         vm.attach_work_counters(full.work_counters());
         vm.set_max_span(full.max_span());
         vm.set_durability(full.durability());

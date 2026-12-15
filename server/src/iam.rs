@@ -469,6 +469,7 @@ pub struct ReloadingIam {
     path: PathBuf,
     current: RwLock<Arc<Iam>>,
     stamp: RwLock<Option<SystemTime>>,
+    production_profile: std::sync::atomic::AtomicBool,
 }
 
 impl ReloadingIam {
@@ -478,7 +479,14 @@ impl ReloadingIam {
             path: path.to_path_buf(),
             current: RwLock::new(Arc::new(iam)),
             stamp: RwLock::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()),
+            production_profile: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Enables or disables `--profile production` secret validation on hot-reloads (#855).
+    pub fn set_production_profile(&self, enabled: bool) {
+        self.production_profile
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     pub fn current(&self) -> Arc<Iam> {
@@ -487,6 +495,11 @@ impl ReloadingIam {
 
     pub fn reload(&self) -> Result<(), String> {
         let iam = Iam::load(&self.path)?;
+        if self.production_profile.load(std::sync::atomic::Ordering::Acquire) {
+            crate::profile::validate_production_user_secrets(
+                iam.users().map(|u| (u.name.as_str(), u.secret.as_str())),
+            )?;
+        }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(iam);
         *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         Ok(())

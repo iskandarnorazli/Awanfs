@@ -74,13 +74,29 @@ pub struct StartupFacts<'a> {
     pub durability_fast: bool,
 }
 
-fn secret_problem(who: &str, secret: &str) -> Option<String> {
+pub(crate) fn secret_problem(who: &str, secret: &str) -> Option<String> {
     if KNOWN_DEFAULT_SECRETS.contains(&secret) {
         Some(format!("{}'s secret key is a published default: generate a new one", who))
     } else if secret.len() < MIN_SECRET_LEN {
         Some(format!("{}'s secret key is {} bytes; production needs at least {}", who, secret.len(), MIN_SECRET_LEN))
     } else {
         None
+    }
+}
+
+/// Validates every `(user_name, secret)` pair against `--profile production` secret rules (#855).
+pub fn validate_production_user_secrets<'a, I>(users: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let problems: Vec<String> = users
+        .into_iter()
+        .filter_map(|(name, s)| secret_problem(&format!("user {}", name), s))
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("--profile production: {}", problems.join("; ")))
     }
 }
 
