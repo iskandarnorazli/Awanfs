@@ -37,13 +37,18 @@ jobs:
             ~/.kani
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
-          key: kani-${{ runner.os }}-${{ runner.arch }}-v1
+          key: kani-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Install and setup Kani
-        if: steps.kani-cache.outputs.cache-hit != 'true'
         run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+          fi
+          kani_cargo=$(readlink -f ~/.kani/kani-*/toolchain/bin/cargo 2>/dev/null | head -n 1 || true)
+          if [ -z "$kani_cargo" ] || [ ! -x "$kani_cargo" ]; then
+            cargo kani setup
+          fi
 
       - name: Run Kani proof harnesses on pure security and binary kernels
         run: |

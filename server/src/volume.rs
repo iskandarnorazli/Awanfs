@@ -43,6 +43,9 @@ pub const MAX_VOLUME_SPAN: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB WORM Needle 
 /// local ones. 2^40 bytes per slot is far more than `MAX_VOLUME_SPAN` (#37).
 pub const VOLUME_SHIFT: u32 = 40;
 
+/// Maximum volume id representable in a 64-bit global offset (`(volume_id - 1) << VOLUME_SHIFT`).
+pub const MAX_VOLUME_ID: u32 = 1u32 << (64 - VOLUME_SHIFT);
+
 pub fn global_offset(volume_id: u32, offset: u64) -> u64 {
     ((volume_id.saturating_sub(1) as u64) << VOLUME_SHIFT) | offset
 }
@@ -534,9 +537,17 @@ impl NeedleHeader {
         64 + self.key_len as usize + self.attrs_len as usize
     }
 
+    /// The needle's length on disk, padded to a sector, or `None` on overflow.
+    pub fn checked_total_len(&self) -> Option<u64> {
+        let raw = (self.payload_start() as u64).checked_add(self.payload_size)?;
+        let sector = SECTOR_SIZE as u64;
+        let sectors = raw.checked_add(sector - 1)? / sector;
+        sectors.checked_mul(sector)
+    }
+
     /// The needle's length on disk, padded to a sector.
     pub fn total_len(&self) -> u64 {
-        ((self.payload_start() + self.payload_size as usize).div_ceil(SECTOR_SIZE) * SECTOR_SIZE) as u64
+        self.checked_total_len().expect("needle total_len overflow")
     }
 
     pub fn encode(&self, buf: &mut [u8; 64]) {
@@ -776,8 +787,10 @@ fn verify_needle_integrity<F: VolFile>(
     let Some(p_end) = (p_start as u64).checked_add(hdr.payload_size) else {
         return Ok(false);
     };
-    let total_len = p_end.div_ceil(SECTOR_SIZE as u64).saturating_mul(SECTOR_SIZE as u64);
-    if total_len != hdr.total_len() || p_end > total_len {
+    let Some(total_len) = hdr.checked_total_len() else {
+        return Ok(false);
+    };
+    if p_end > total_len {
         return Ok(false);
     }
     let meta_sectors = p_start.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
@@ -1108,6 +1121,12 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Opens a volume whose files live in `fs`: the disk in production, the simulation's
     /// files in tests (#213, decision 67).
     pub fn open_with(fs: &Fs, dir: &Path, volume_id: u32, mut sparse: bool, clock: Arc<dyn Clock>) -> Result<Self, VolumeError> {
+        if volume_id == 0 || volume_id > MAX_VOLUME_ID {
+            return Err(VolumeError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("volume_id {} exceeds valid range 1..={}", volume_id, MAX_VOLUME_ID),
+            )));
+        }
         let dat_path = dir.join(format!("volume_{:04}.dat", volume_id));
         let idx_path = dir.join(format!("volume_{:04}.idx", volume_id));
 
@@ -1162,18 +1181,35 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         let mut scan_offset = SECTOR_SIZE as u64;
         let mut format = FORMAT_VERSION;
 
-        if file_len < SECTOR_SIZE as u64 {
-            // Corrupt superblock or empty file, rewrite superblock
-            let mut super_buf = AlignedBuffer::new(SECTOR_SIZE);
-            super_buf[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
-            super_buf[4..8].copy_from_slice(&volume_id.to_le_bytes());
-            super_buf[20..24].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-            aligned_file.write_aligned_at(0, &super_buf)?;
+        let mut need_superblock_rewrite = file_len < SECTOR_SIZE as u64;
+        let mut super_buf = AlignedBuffer::new(SECTOR_SIZE);
+        if !need_superblock_rewrite {
+            aligned_file.read_aligned_at(0, &mut super_buf)?;
+            // A brand-new volume that crashed before its first write synced can leave an
+            // empty 4096-byte zero-filled inode with no needles and an empty journal.
+            if file_len == SECTOR_SIZE as u64
+                && journal_len == 0
+                && super_buf.iter().all(|&b| b == 0)
+            {
+                need_superblock_rewrite = true;
+            }
+        }
+
+        if need_superblock_rewrite {
+            // Corrupt/empty superblock on an empty volume: rewrite complete superblock.
+            let mut sb = AlignedBuffer::new(SECTOR_SIZE);
+            sb[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
+            sb[4..8].copy_from_slice(&volume_id.to_le_bytes());
+            let now = clock.now_ns();
+            sb[8..16].copy_from_slice(&now.to_le_bytes());
+            let crc = crc32c::crc32c(&sb[0..16]);
+            sb[16..20].copy_from_slice(&crc.to_le_bytes());
+            sb[20..24].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+            aligned_file.write_aligned_at(0, &sb)?;
+            fs.sync_dir(dir)?;
             scan_offset = SECTOR_SIZE as u64;
         } else {
             // Verify Superblock
-            let mut super_buf = AlignedBuffer::new(SECTOR_SIZE);
-            aligned_file.read_aligned_at(0, &mut super_buf)?;
             let magic = u32::from_le_bytes(super_buf[0..4].try_into().unwrap());
             if magic != SUPERBLOCK_MAGIC {
                 return Err(VolumeError::InvalidSuperblock);
@@ -1181,6 +1217,15 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             let found = superblock_format(&super_buf);
             if found > FORMAT_VERSION {
                 return Err(VolumeError::UnsupportedFormat { found, supported: FORMAT_VERSION });
+            }
+            let stored_vol_id = u32::from_le_bytes(super_buf[4..8].try_into().unwrap());
+            if stored_vol_id != volume_id {
+                return Err(VolumeError::InvalidSuperblock);
+            }
+            let stored_crc = u32::from_le_bytes(super_buf[16..20].try_into().unwrap());
+            let computed_crc = crc32c::crc32c(&super_buf[0..16]);
+            if stored_crc != computed_crc {
+                return Err(VolumeError::InvalidSuperblock);
             }
             format = found;
 
@@ -1207,7 +1252,12 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                     .then(|| NeedleHeader::decode(&header_bytes).ok())
                     .flatten()
                 {
-                    Some(hdr) if scan_offset.checked_add(hdr.total_len()).is_some_and(|end| end <= file_len) => {
+                    Some(hdr)
+                        if hdr
+                            .checked_total_len()
+                            .and_then(|tl| scan_offset.checked_add(tl))
+                            .is_some_and(|end| end <= file_len) =>
+                    {
                         let payload = VERIFY_PAYLOADS_AT_BOOT.load(Ordering::SeqCst) || !journaled.has(scan_offset);
                         if verify_needle_integrity(&mut window, scan_offset, &hdr, payload, &mut payload_verified_at_open)? {
                             Some(hdr)
@@ -1405,12 +1455,15 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// Syncs the volume, then the journal (two counted syncs), and marks every write that had
     /// finished before the sync started as durable.
     fn sync_files(&self) -> Result<(), VolumeError> {
-        let poisoned = self.sync_state.lock().state.poisoned;
-        match self.sync_files_once(!poisoned) {
+        let poisoned_before = self.sync_state.lock().state.poisoned;
+        match self.sync_files_once(!poisoned_before) {
             // The bytes are synced, but none of them is reported durable any more (#542).
-            Ok(_) if poisoned => Err(Self::poisoned_error()),
+            Ok(_) if poisoned_before => Err(Self::poisoned_error()),
             Ok(target) => {
                 self.sync_event(SyncEvent::Synced { target });
+                if self.sync_state.lock().state.poisoned {
+                    return Err(Self::poisoned_error());
+                }
                 Ok(())
             }
             Err(SyncFailure { error, fsync }) => {
@@ -1582,7 +1635,12 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                 }
                 drop(inner);
                 let _guard = SyncerGuard(self);
-                self.sync_files()
+                let synced = self.sync_files();
+                match (self.sync_event(SyncEvent::Check { seq }), synced) {
+                    (SyncAction::Durable, _) => Ok(()),
+                    (_, Err(e)) => Err(e),
+                    (_, Ok(())) => Err(Self::poisoned_error()),
+                }
             }
         }
     }
@@ -1626,9 +1684,14 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                 GroupWaitResult::StartSync => {
                     let guard = OwnedSyncerGuard(Arc::clone(self));
                     tokio::task::spawn_blocking(move || {
-                        let r = guard.0.sync_files();
+                        let synced = guard.0.sync_files();
+                        let res = match (guard.0.sync_event(SyncEvent::Check { seq }), synced) {
+                            (SyncAction::Durable, _) => Ok(()),
+                            (_, Err(e)) => Err(e),
+                            (_, Ok(())) => Err(Self::poisoned_error()),
+                        };
                         drop(guard);
-                        r
+                        res
                     })
                     .await
                     .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
@@ -2507,7 +2570,18 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                 },
             };
 
-            let total_len = hdr.total_len();
+            let Some(total_len) = hdr.checked_total_len() else {
+                match self.jump_gap_after(scan_offset) {
+                    Some(next) => {
+                        if next.saturating_sub(scan_offset) > SCAN_BATCH_BYTES as u64 {
+                            window.cap_next_refill(SKIP_REFILL_BYTES);
+                        }
+                        scan_offset = next;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
 
             if scan_offset.checked_add(total_len).is_none_or(|end| end > file_len) {
                 match self.jump_gap_after(scan_offset) {
@@ -2735,7 +2809,21 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                 }
             };
 
-            let total_len = hdr.total_len();
+            let Some(total_len) = hdr.checked_total_len() else {
+                visitor(ScrubNeedleResult::Bad {
+                    offset: scan_offset,
+                    key: format!("<overflow@{}>", scan_offset),
+                    payload_size: hdr.payload_size,
+                    error: "needle total_len overflow".to_string(),
+                });
+                match self.jump_gap_after(scan_offset) {
+                    Some(next) => {
+                        scan_offset = next;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
             if scan_offset.checked_add(total_len).is_none_or(|end| end > file_len) {
                 visitor(ScrubNeedleResult::Bad {
                     offset: scan_offset,
@@ -3072,6 +3160,25 @@ pub fn inspect_data_dir_read_only(dir: &Path) -> Result<DataDirInspection, Strin
                 }
             ));
         }
+        let stored_vol_id = u32::from_le_bytes(super_buf[4..8].try_into().unwrap());
+        if stored_vol_id != volume_id {
+            return Err(format!(
+                "{}: superblock volume_id mismatch (found {}, expected {})",
+                dat_path.display(),
+                stored_vol_id,
+                volume_id
+            ));
+        }
+        let stored_crc = u32::from_le_bytes(super_buf[16..20].try_into().unwrap());
+        let computed_crc = crc32c::crc32c(&super_buf[0..16]);
+        if stored_crc != computed_crc {
+            return Err(format!(
+                "{}: superblock CRC32C mismatch (stored {:#010x}, computed {:#010x})",
+                dat_path.display(),
+                stored_crc,
+                computed_crc
+            ));
+        }
 
         let (journal_file, journal_exists, journal_size_bytes, journal_records, journal_torn_bytes, valid_journal_len) =
             match open_journal_read_only(&idx_path) {
@@ -3113,7 +3220,12 @@ pub fn inspect_data_dir_read_only(dir: &Path) -> Result<DataDirInspection, Strin
                 .then(|| NeedleHeader::decode(&header_bytes).ok())
                 .flatten()
             {
-                Some(hdr) if scan_offset.checked_add(hdr.total_len()).is_some_and(|end| end <= size_bytes) => {
+                Some(hdr)
+                    if hdr
+                        .checked_total_len()
+                        .and_then(|tl| scan_offset.checked_add(tl))
+                        .is_some_and(|end| end <= size_bytes) =>
+                {
                     let check_payload = !journaled.has(scan_offset);
                     if verify_needle_integrity(&mut window, scan_offset, &hdr, check_payload, &mut verified_ignored)
                         .map_err(|e| format!("cannot verify needle in {}: {}", dat_path.display(), e))?

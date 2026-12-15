@@ -606,6 +606,11 @@ fn sigv4_key_cache_is_bounded_salted_monotonic_and_cleared_on_iam_reload_or_swap
         ),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let iam = ReloadingIam::open(&cfg_path).unwrap();
     let cache_hook = Arc::clone(&cache);
     iam.on_reload(move || cache_hook.clear());

@@ -217,7 +217,10 @@ impl MultipartManager {
             let id = format!("upload-{:016x}", *id_gen);
             *id_gen += 1;
             match std::fs::create_dir(self.staging_dir.join(&id)) {
-                Ok(()) => break id,
+                Ok(()) => {
+                    crate::vfile::sync_dir_path(&self.staging_dir)?;
+                    break id;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -869,6 +872,9 @@ impl PartWriter {
         self.file.sync_data()?;
         self.work.disk_sync();
         std::fs::rename(&self.tmp, &self.path)?;
+        if let Some(parent) = self.path.parent() {
+            crate::vfile::sync_dir_path(parent)?;
+        }
         self.done = true;
         Ok(self.path.clone())
     }

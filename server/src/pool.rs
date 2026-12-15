@@ -505,7 +505,12 @@ impl VolumePool {
             if let Some((tmp_path, final_path, file)) = entry {
                 let sync_ok = file.sync_data().is_ok();
                 drop(file);
-                if sync_ok && fs::rename(&tmp_path, &final_path).is_ok() {
+                if sync_ok
+                    && fs::rename(&tmp_path, &final_path).is_ok()
+                    && final_path
+                        .parent()
+                        .is_none_or(|p| crate::vfile::sync_dir_path(p).is_ok())
+                {
                     committed_shards += 1;
                     let shard_bytes = total_size.div_ceil(k as u64);
                     self.drives[shard_idx]
@@ -567,7 +572,7 @@ impl VolumePool {
             if let Ok(mut f) = File::create(&tmp) {
                 if f.write_all(&json).is_ok() && f.sync_data().is_ok() {
                     drop(f);
-                    if fs::rename(&tmp, &dst).is_ok() {
+                    if fs::rename(&tmp, &dst).is_ok() && crate::vfile::sync_dir_path(&dir).is_ok() {
                         written += 1;
                     } else {
                         let _ = fs::remove_file(&tmp);
@@ -770,7 +775,9 @@ impl VolumePool {
             if let Ok(mut f) = File::create(&tmp) {
                 if f.write_all(&bytes).is_ok() && f.sync_data().is_ok() {
                     drop(f);
-                    let _ = fs::rename(&tmp, &dst);
+                    if fs::rename(&tmp, &dst).is_ok() {
+                        let _ = crate::vfile::sync_dir_path(&slot.dir);
+                    }
                 } else {
                     drop(f);
                     let _ = fs::remove_file(&tmp);

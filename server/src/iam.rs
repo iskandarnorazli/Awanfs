@@ -478,6 +478,7 @@ pub struct ReloadingIam {
     stamp: RwLock<Option<SystemTime>>,
     generation: std::sync::atomic::AtomicU64,
     on_reload_hooks: RwLock<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    production_profile: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ReloadingIam {
@@ -485,6 +486,10 @@ impl std::fmt::Debug for ReloadingIam {
         f.debug_struct("ReloadingIam")
             .field("path", &self.path)
             .field("generation", &self.generation())
+            .field(
+                "production_profile",
+                &self.production_profile.load(std::sync::atomic::Ordering::Acquire),
+            )
             .finish()
     }
 }
@@ -498,6 +503,7 @@ impl ReloadingIam {
             stamp: RwLock::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()),
             generation: std::sync::atomic::AtomicU64::new(next_iam_generation()),
             on_reload_hooks: RwLock::new(Vec::new()),
+            production_profile: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -514,12 +520,23 @@ impl ReloadingIam {
             .push(Arc::new(f));
     }
 
+    /// Enables or disables `--profile production` secret validation on hot-reloads (#855).
+    pub fn set_production_profile(&self, enabled: bool) {
+        self.production_profile
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn current(&self) -> Arc<Iam> {
         Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn reload(&self) -> Result<(), String> {
         let iam = Iam::load(&self.path)?;
+        if self.production_profile.load(std::sync::atomic::Ordering::Acquire) {
+            crate::profile::validate_production_user_secrets(
+                iam.users().map(|u| (u.name.as_str(), u.secret.as_str())),
+            )?;
+        }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(iam);
         *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         self.generation

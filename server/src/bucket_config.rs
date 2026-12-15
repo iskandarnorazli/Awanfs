@@ -1205,9 +1205,15 @@ impl BucketConfigStore {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            let existed = path.exists();
             let mut f = OpenOptions::new().create(true).append(true).open(path)?;
             f.write_all(line.as_bytes())?;
             f.sync_all()?;
+            if !existed {
+                if let Some(parent) = path.parent() {
+                    crate::vfile::sync_dir_path(parent)?;
+                }
+            }
             self.manifest_bytes += line.len() as u64;
         }
         Ok(())
@@ -1273,6 +1279,9 @@ fn compact_manifest_file(path: &Path, map: &BucketConfigMap) -> std::io::Result<
         f.sync_all()?;
     }
     std::fs::rename(&tmp_path, path)?;
+    if let Some(parent) = path.parent() {
+        crate::vfile::sync_dir_path(parent)?;
+    }
     Ok(bytes_len)
 }
 
