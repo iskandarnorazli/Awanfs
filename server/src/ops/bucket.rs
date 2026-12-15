@@ -302,43 +302,72 @@ pub async fn create_bucket(
     match engine.create_bucket(bucket) {
         Ok(id) => {
             let created_ns = state.clock.now_ns();
+            let mut created_in_manifest = false;
+            let persist_res: Result<(), String> = (|| {
+                {
+                    let mut cfgs = state.bucket_configs.lock();
+                    cfgs.apply_bucket_create(id, bucket, created_ns, caller_owner, "")
+                        .map_err(|e| format!("apply_bucket_create: {}", e))?;
+                    created_in_manifest = true;
+                    if let Some(dur) = explicit_durability {
+                        cfgs.put_config(
+                            id,
+                            crate::bucket_config::ConfigKind::Durability,
+                            dur.as_str().as_bytes(),
+                        )
+                        .map_err(|e| format!("put_config durability: {}", e))?;
+                    }
+                    if let Some(own) = explicit_ownership {
+                        let own_xml = crate::acl::render_ownership_xml(own);
+                        cfgs.put_config(
+                            id,
+                            crate::bucket_config::ConfigKind::Ownership,
+                            own_xml.as_bytes(),
+                        )
+                        .map_err(|e| format!("put_config ownership: {}", e))?;
+                    }
+                    if let Some(acp) = req_acl {
+                        let acl_xml = crate::acl::render_acl_xml(&acp);
+                        cfgs.put_config(
+                            id,
+                            crate::bucket_config::ConfigKind::Acl,
+                            acl_xml.as_bytes(),
+                        )
+                        .map_err(|e| format!("put_config acl: {}", e))?;
+                    }
+                }
+                if lock_requested {
+                    state
+                        .set_versioning(id, crate::versions::Versioning::Enabled)
+                        .map_err(|e| format!("set_versioning: {:?}", e))?;
+                    let default_lock_xml = crate::object_lock::lock_configuration_xml(&crate::object_lock::LockConfiguration {
+                        enabled: true,
+                        default_retention: None,
+                    });
+                    state
+                        .bucket_configs
+                        .lock()
+                        .put_config(
+                            id,
+                            crate::bucket_config::ConfigKind::ObjectLock,
+                            default_lock_xml.as_bytes(),
+                        )
+                        .map_err(|e| format!("put_config object_lock: {}", e))?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = persist_res {
+                let _ = engine.delete_bucket(id);
+                state.versioning.write().remove(&id);
+                if created_in_manifest {
+                    let _ = state.bucket_configs.lock().apply_bucket_delete(id, bucket, true);
+                }
+                return Ok(internal_error_response(
+                    bucket,
+                    &format!("Failed to persist bucket configuration: {}", err),
+                ));
+            }
             state.bucket_created_ns.write().insert(id, created_ns);
-            let _ = state.bucket_configs.lock().apply_bucket_create(id, bucket, created_ns, caller_owner, "");
-            if let Some(dur) = explicit_durability {
-                let _ = state.bucket_configs.lock().put_config(
-                    id,
-                    crate::bucket_config::ConfigKind::Durability,
-                    dur.as_str().as_bytes(),
-                );
-            }
-            if let Some(own) = explicit_ownership {
-                let own_xml = crate::acl::render_ownership_xml(own);
-                let _ = state.bucket_configs.lock().put_config(
-                    id,
-                    crate::bucket_config::ConfigKind::Ownership,
-                    own_xml.as_bytes(),
-                );
-            }
-            if let Some(acp) = req_acl {
-                let acl_xml = crate::acl::render_acl_xml(&acp);
-                let _ = state.bucket_configs.lock().put_config(
-                    id,
-                    crate::bucket_config::ConfigKind::Acl,
-                    acl_xml.as_bytes(),
-                );
-            }
-            if lock_requested {
-                let _ = state.set_versioning(id, crate::versions::Versioning::Enabled);
-                let default_lock_xml = crate::object_lock::lock_configuration_xml(&crate::object_lock::LockConfiguration {
-                    enabled: true,
-                    default_retention: None,
-                });
-                let _ = state.bucket_configs.lock().put_config(
-                    id,
-                    crate::bucket_config::ConfigKind::ObjectLock,
-                    default_lock_xml.as_bytes(),
-                );
-            }
             if let (Some(ref pool), Some(ref dir)) = (&state.pool, &state.data_dir) {
                 pool.replicate_buckets_manifest(&dir.join("buckets.manifest"));
             }
@@ -407,7 +436,9 @@ pub async fn put_bucket_durability(
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let raw_bytes: Bytes = if let Some(h) = headers.get("x-awanfs-durability") {
-        let _ = read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await?;
+        if let Err(resp) = read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+            return Ok(resp);
+        }
         Bytes::copy_from_slice(h.as_bytes())
     } else {
         match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
@@ -628,12 +659,36 @@ pub async fn delete_bucket(
             .body(full_body(Bytes::from(xml)))
             .or_500());
     }
+    match engine.buckets.get(&b_id) {
+        None => {
+            let xml = s3_error_xml("NoSuchBucket", "The specified bucket does not exist.", bucket, "req-del-b");
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500());
+        }
+        Some(b) if !b.key_index.is_empty() || b.current_objects > 0 => {
+            let xml = s3_error_xml("BucketNotEmpty", "The bucket you tried to delete is not empty", bucket, "req-del-b");
+            return Ok(Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500());
+        }
+        Some(_) => {}
+    }
+    if let Err(e) = state.bucket_configs.lock().apply_bucket_delete(b_id, bucket, true) {
+        return Ok(internal_error_response(
+            bucket,
+            &format!("Failed to persist bucket deletion: {}", e),
+        ));
+    }
     match engine.delete_bucket(b_id) {
         Ok(()) => {
             state.versions.write().remove_bucket(b_id);
             state.versioning.write().remove(&b_id);
             state.bucket_created_ns.write().remove(&b_id);
-            let _ = state.bucket_configs.lock().apply_bucket_delete(b_id, bucket, true);
             if let (Some(ref pool), Some(ref dir)) = (&state.pool, &state.data_dir) {
                 pool.replicate_buckets_manifest(&dir.join("buckets.manifest"));
             }

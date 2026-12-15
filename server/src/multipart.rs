@@ -91,8 +91,37 @@ pub struct MultipartManager {
     pub staged_mmaps: RwLock<HashMap<PathBuf, Arc<Mmap>>>,
     staged_mmaps_order: RwLock<VecDeque<PathBuf>>,
     finished_uploads_order: RwLock<VecDeque<String>>,
+    /// Uploads currently writing their durable `AWNMPU1` manifest needle; mutually exclusive with
+    /// `abort_upload` and duplicate `CompleteMultipartUpload` (#851).
+    completing_uploads: parking_lot::Mutex<std::collections::HashSet<String>>,
     pub work: Arc<crate::work::WorkCounters>,
     pub clock: Arc<dyn Clock>,
+}
+
+/// RAII claim preventing concurrent `AbortMultipartUpload` or duplicate `CompleteMultipartUpload`
+/// while the `AWNMPU1` manifest needle is being written to disk (#851).
+pub struct CompleteClaim<'a> {
+    manager: &'a MultipartManager,
+    upload_id: String,
+    committed: bool,
+}
+
+impl<'a> CompleteClaim<'a> {
+    /// Transitions the upload to `Completed`, registers its extents, and releases the claim.
+    pub fn commit(mut self, extents: Vec<PartExtent>) -> Result<(), &'static str> {
+        let res = self.manager.commit_complete(&self.upload_id, extents);
+        self.manager.completing_uploads.lock().remove(&self.upload_id);
+        self.committed = true;
+        res
+    }
+}
+
+impl Drop for CompleteClaim<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.manager.completing_uploads.lock().remove(&self.upload_id);
+        }
+    }
 }
 
 impl MultipartManager {
@@ -124,6 +153,7 @@ impl MultipartManager {
             staged_mmaps: RwLock::new(HashMap::new()),
             staged_mmaps_order: RwLock::new(VecDeque::new()),
             finished_uploads_order: RwLock::new(VecDeque::new()),
+            completing_uploads: parking_lot::Mutex::new(std::collections::HashSet::new()),
             work: Arc::new(crate::work::WorkCounters::default()),
             clock: Arc::new(SystemClock),
         }
@@ -541,6 +571,10 @@ impl MultipartManager {
     pub fn abort_upload(&self, upload_id: &str) -> Result<(), &'static str> {
         {
             let mut states = self.upload_states.write();
+            let completing = self.completing_uploads.lock();
+            if completing.contains(upload_id) {
+                return Err("NoSuchUpload");
+            }
             let st = states.get(upload_id).copied().ok_or("NoSuchUpload")?;
             let next = crate::fsm::upload_step(st, crate::fsm::UploadEvent::Abort).map_err(|r| r.code)?;
             states.insert(upload_id.to_string(), next);
@@ -552,6 +586,23 @@ impl MultipartManager {
         let _ = std::fs::remove_dir_all(&upload_dir);
         self.record_finished_upload(upload_id);
         Ok(())
+    }
+
+    /// Exclusively claims an open upload before writing its durable `AWNMPU1` manifest needle,
+    /// preventing concurrent `abort_upload` or duplicate completion from creating an orphan needle (#851).
+    pub fn try_claim_complete(&self, upload_id: &str) -> Result<CompleteClaim<'_>, &'static str> {
+        let states = self.upload_states.read();
+        let mut completing = self.completing_uploads.lock();
+        let st = states.get(upload_id).copied().ok_or("NoSuchUpload")?;
+        if !matches!(st, crate::fsm::UploadState::Open(_)) || completing.contains(upload_id) {
+            return Err("NoSuchUpload");
+        }
+        completing.insert(upload_id.to_string());
+        Ok(CompleteClaim {
+            manager: self,
+            upload_id: upload_id.to_string(),
+            committed: false,
+        })
     }
 
     /// Validates and completes in one step (prepare, then commit).

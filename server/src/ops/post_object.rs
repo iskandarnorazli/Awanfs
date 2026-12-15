@@ -472,7 +472,8 @@ pub async fn execute(
         }
     }
     let host = req_headers.get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let location = format!("http://{}/{}/{}", host, bucket, po::query_encode(key));
+    let scheme = if state.is_https { "https" } else { "http" };
+    let location = format!("{}://{}/{}/{}", scheme, host, bucket, po::query_encode(key));
     Ok(match po::success(&form.fields, bucket, key, &etag) {
         po::Success::Redirect(url) => {
             // The object is stored; a redirect URL that cannot be a header still gets a 204.
