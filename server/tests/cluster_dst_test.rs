@@ -477,28 +477,8 @@ impl DstCluster {
                 continue;
             }
 
-            // If a rejoining follower missed a failover epoch fence and has a sequence gap,
-            // fence it at the current epoch first so `apply_frame` rejects the gap and
-            // anti-entropy repair fills the missing prefix in order.
-            if !self.repl_faults.disable_epoch_fencing {
-                let fst = self.nodes[&fid].store.partition_state(partition);
-                if fst.max_seen_epoch < frame.epoch && frame.seq > fst.applied_seq.saturating_add(1) {
-                    let fenced = self.nodes[&fid]
-                        .store
-                        .fence_epoch(partition, frame.epoch)
-                        .map_err(|e| format!("pre-stream fence on node {fid} failed: {e}"))?;
-                    let obs = self
-                        .nodes
-                        .get_mut(&fid)
-                        .unwrap()
-                        .observed_epoch
-                        .entry(partition)
-                        .or_insert(0);
-                    *obs = (*obs).max(fenced);
-                }
-            }
-
-            // If follower is behind by > 0 frames, let apply_frame return OutOfOrderSeq so repair handles it later.
+            // If follower is behind by > 0 frames, `replica_log_step` enforces seq continuity
+            // even across epoch transitions (#873) and returns OutOfOrderSeq for repair to heal.
             match self.nodes[&fid].store.apply_frame(frame.clone(), disk_dur) {
                 Ok(ReplicateResponse::Ack { .. }) => {
                     acked_followers.push(fid);

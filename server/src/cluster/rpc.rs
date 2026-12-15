@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -40,6 +40,47 @@ use crate::cluster::router::{
 use crate::cluster::types::{ControlCommand, ControlResponse, NodeId};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum size in bytes accepted for any single internal cluster RPC request or response body (#873).
+pub const MAX_CLUSTER_RPC_BODY: usize = 64 * 1024 * 1024;
+
+/// HTTP header carrying the shared cluster peer authentication secret (#873).
+pub const CLUSTER_TOKEN_HEADER: &str = "x-awanfs-cluster-token";
+
+/// Peer authentication policy for internal cluster RPC endpoints (#873).
+#[derive(Clone, Debug, Default)]
+pub enum ClusterRpcAuth {
+    /// Localhost in-process test clusters without a shared token.
+    #[default]
+    Disabled,
+    /// Require matching `x-awanfs-cluster-token` verified in constant time.
+    SharedSecret(String),
+}
+
+impl ClusterRpcAuth {
+    pub fn shared_secret(token: impl Into<String>) -> Self {
+        Self::SharedSecret(token.into())
+    }
+
+    pub fn verify(&self, headers: &hyper::HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::SharedSecret(expected) => {
+                let Some(raw) = headers.get(CLUSTER_TOKEN_HEADER) else {
+                    return Err((StatusCode::UNAUTHORIZED, "missing cluster authentication token"));
+                };
+                let Ok(provided) = raw.to_str() else {
+                    return Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"));
+                };
+                if crate::sse::ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                    Ok(())
+                } else {
+                    Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"))
+                }
+            }
+        }
+    }
+}
 
 /// Factory creating HTTP/JSON [`HttpNetwork`] clients to peer control-plane nodes.
 #[derive(Debug, Default, Clone)]
@@ -100,11 +141,14 @@ where
         .map_err(|e| format!("send request {addr}{path}: {e}"))?;
 
     let status = resp.status();
-    let resp_bytes = tokio::time::timeout(RPC_TIMEOUT, resp.into_body().collect())
-        .await
-        .map_err(|_| format!("read body timeout from {addr}{path}"))?
-        .map_err(|e| format!("read body {addr}{path}: {e}"))?
-        .to_bytes();
+    let resp_bytes = tokio::time::timeout(
+        RPC_TIMEOUT,
+        Limited::new(resp.into_body(), MAX_CLUSTER_RPC_BODY).collect(),
+    )
+    .await
+    .map_err(|_| format!("read body timeout from {addr}{path}"))?
+    .map_err(|e| format!("read body {addr}{path}: {e}"))?
+    .to_bytes();
 
     if !status.is_success() {
         let text = String::from_utf8_lossy(&resp_bytes);
@@ -234,6 +278,7 @@ async fn handle_rpc(
     raft: ControlRaft,
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
+    auth: Arc<ClusterRpcAuth>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -244,8 +289,35 @@ async fn handle_rpc(
     if method != Method::POST {
         return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "POST required"));
     }
+    if let Err((status, msg)) = auth.verify(req.headers()) {
+        return Ok(text_response(status, msg));
+    }
+    if let Some(cl) = req
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        if cl > MAX_CLUSTER_RPC_BODY {
+            return Ok(text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "cluster RPC body exceeds MAX_CLUSTER_RPC_BODY",
+            ));
+        }
+    }
 
-    let body = req.into_body().collect().await?.to_bytes();
+    let body = match Limited::new(req.into_body(), MAX_CLUSTER_RPC_BODY)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return Ok(text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "cluster RPC body exceeds MAX_CLUSTER_RPC_BODY",
+            ));
+        }
+    };
 
     match path.as_str() {
         "/cluster/raft/vote" => {
@@ -347,14 +419,35 @@ async fn handle_rpc(
     }
 }
 
-/// Serve internal cluster RPCs until `shutdown_rx` becomes `true`.
+/// Serve internal cluster RPCs until `shutdown_rx` becomes `true` (unauthenticated localhost test helper).
 pub async fn serve_rpc(
     listener: TcpListener,
     raft: ControlRaft,
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_rpc_with_auth(
+        listener,
+        raft,
+        replica_store,
+        router,
+        ClusterRpcAuth::Disabled,
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// Serve internal cluster RPCs with shared-secret peer authentication and bounded body caps (#873).
+pub async fn serve_rpc_with_auth(
+    listener: TcpListener,
+    raft: ControlRaft,
+    replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
+    auth: ClusterRpcAuth,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let auth = Arc::new(auth);
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -370,6 +463,7 @@ pub async fn serve_rpc(
                 let raft_clone = raft.clone();
                 let store_clone = replica_store.clone();
                 let router_clone = router.clone();
+                let auth_clone = Arc::clone(&auth);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
@@ -378,6 +472,56 @@ pub async fn serve_rpc(
                             raft_clone.clone(),
                             store_clone.clone(),
                             router_clone.clone(),
+                            Arc::clone(&auth_clone),
+                        )
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    }
+}
+
+/// Serve internal cluster RPCs over TLS/mTLS (`tokio_rustls::TlsAcceptor`) with optional token auth and body caps (#873).
+pub async fn serve_rpc_tls(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    raft: ControlRaft,
+    replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
+    auth: ClusterRpcAuth,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let auth = Arc::new(auth);
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let acceptor_clone = acceptor.clone();
+                let raft_clone = raft.clone();
+                let store_clone = replica_store.clone();
+                let router_clone = router.clone();
+                let auth_clone = Arc::clone(&auth);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor_clone.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let svc = service_fn(move |req| {
+                        handle_rpc(
+                            req,
+                            raft_clone.clone(),
+                            store_clone.clone(),
+                            router_clone.clone(),
+                            Arc::clone(&auth_clone),
                         )
                     });
                     let _ = server_http1::Builder::new().serve_connection(io, svc).await;

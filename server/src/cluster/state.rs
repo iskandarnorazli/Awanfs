@@ -151,13 +151,19 @@ impl ClusterState {
                     // Preserve monotonic epoch and active leader lease if partition already existed
                     // and its current leader remains in the replica set.
                     if let Some(prev) = self.partitions.get(&a.partition) {
-                        a.epoch = prev.epoch;
-                        if let Some(leader) = prev.leader {
-                            if a.replicas.contains(&leader) {
-                                a.leader = Some(leader);
-                                a.lease_expires_ms = prev.lease_expires_ms;
-                            }
-                        }
+                        let cur = PartitionLeaseState {
+                            leader: prev.leader,
+                            epoch: prev.epoch,
+                            lease_expires_ms: prev.lease_expires_ms,
+                        };
+                        let next_lease = if prev.leader.is_some_and(|l| !a.replicas.contains(&l)) {
+                            partition_lease_step(cur, PartitionLeaseEvent::DropLeader).unwrap_or(cur)
+                        } else {
+                            cur
+                        };
+                        a.epoch = next_lease.epoch;
+                        a.leader = next_lease.leader;
+                        a.lease_expires_ms = next_lease.lease_expires_ms;
                     }
                     next_map.insert(a.partition, a);
                 }
@@ -304,10 +310,16 @@ impl ClusterState {
                     });
                 };
                 entry.replicas = replicas;
-                if let Some(leader) = entry.leader {
-                    if !entry.replicas.contains(&leader) {
-                        entry.leader = None;
-                        entry.lease_expires_ms = 0;
+                if entry.leader.is_some_and(|l| !entry.replicas.contains(&l)) {
+                    let cur = PartitionLeaseState {
+                        leader: entry.leader,
+                        epoch: entry.epoch,
+                        lease_expires_ms: entry.lease_expires_ms,
+                    };
+                    if let Ok(next) = partition_lease_step(cur, PartitionLeaseEvent::DropLeader) {
+                        entry.leader = next.leader;
+                        entry.epoch = next.epoch;
+                        entry.lease_expires_ms = next.lease_expires_ms;
                     }
                 }
                 ControlResponse::PartitionUpdated(entry.clone())
