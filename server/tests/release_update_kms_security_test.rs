@@ -199,13 +199,13 @@ fn update_sha256_file_requires_matching_asset_filename() {
 #[test]
 fn update_require_sig_env_fails_closed_in_cli_and_parser() {
     // Unit checks for case-insensitive / whitespace / invalid values (including PowerShell `$true` -> `"True"`).
-    assert_eq!(s3_server::update::parse_require_sig_env(None).unwrap(), false);
-    assert_eq!(s3_server::update::parse_require_sig_env(Some("")).unwrap(), false);
-    assert_eq!(s3_server::update::parse_require_sig_env(Some("0")).unwrap(), false);
-    assert_eq!(s3_server::update::parse_require_sig_env(Some("False")).unwrap(), false);
-    assert_eq!(s3_server::update::parse_require_sig_env(Some(" 1 ")).unwrap(), true);
-    assert_eq!(s3_server::update::parse_require_sig_env(Some("True")).unwrap(), true);
-    assert_eq!(s3_server::update::parse_require_sig_env(Some("YES")).unwrap(), true);
+    assert!(!s3_server::update::parse_require_sig_env(None).unwrap());
+    assert!(!s3_server::update::parse_require_sig_env(Some("")).unwrap());
+    assert!(!s3_server::update::parse_require_sig_env(Some("0")).unwrap());
+    assert!(!s3_server::update::parse_require_sig_env(Some("False")).unwrap());
+    assert!(s3_server::update::parse_require_sig_env(Some(" 1 ")).unwrap());
+    assert!(s3_server::update::parse_require_sig_env(Some("True")).unwrap());
+    assert!(s3_server::update::parse_require_sig_env(Some("YES")).unwrap());
     let bad = s3_server::update::parse_require_sig_env(Some("maybe"))
         .expect_err("unrecognized AWANFS_UPDATE_REQUIRE_SIG must fail closed");
     assert!(bad.contains("invalid AWANFS_UPDATE_REQUIRE_SIG"), "got: {}", bad);
