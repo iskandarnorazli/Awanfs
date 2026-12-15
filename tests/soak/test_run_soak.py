@@ -149,6 +149,16 @@ class TestRunSoak(unittest.TestCase):
             loaded = run_soak.load_oracle(p)
             self.assertEqual(loaded, data)
 
+    def test_soak_workflow_uploads_hidden_staging_directory(self) -> None:
+        """actions/upload-artifact v4 skips dotfiles like .staging/ unless include-hidden-files: true."""
+        wf = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "soak-24h.yml"
+        text = wf.read_text(encoding="utf-8")
+        self.assertIn(
+            "include-hidden-files: true",
+            text,
+            "soak-24h.yml must set include-hidden-files: true so .staging/ multipart payloads survive stage handoff",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

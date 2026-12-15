@@ -163,6 +163,7 @@ jobs:
           name: soak-stage-${{ inputs.stage }}
           path: ${{ runner.temp }}/soak-state
           retention-days: 7
+          include-hidden-files: true
           if-no-files-found: ignore
 
       - name: Dispatch next soak stage
