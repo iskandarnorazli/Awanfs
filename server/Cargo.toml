@@ -22,6 +22,11 @@ path = "src/lib.rs"
 name = "awanfs"
 path = "src/main.rs"
 
+[features]
+default = []
+# Enables negative-control fault-injection toggles in release builds (always on in debug/test, #860).
+fault-injection = []
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }

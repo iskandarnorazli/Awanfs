@@ -5,11 +5,15 @@
 use bytes::Bytes;
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 static FAULT_CORRUPT_IN_FLIGHT_READER: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 pub fn set_fault_corrupt_in_flight_reader(corrupt: bool) {
     FAULT_CORRUPT_IN_FLIGHT_READER.store(corrupt, Ordering::SeqCst);
 }
@@ -69,6 +73,7 @@ impl MvccStore {
         let lock = self.active_versions.read();
         let extent = lock.get(&(bucket_id, key.to_string())).and_then(|v| v.last().cloned())?;
 
+        #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
         if FAULT_CORRUPT_IN_FLIGHT_READER.load(Ordering::Relaxed) {
             // Fault injection: simulate overwriting/corrupting payload under reader
             let corrupted = Arc::new(PinnedExtent {

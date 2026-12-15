@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use sha2::Sha256;
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -34,8 +35,10 @@ pub(crate) fn constant_time_eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 static FAULT_TAMPER_SIGV4: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 pub fn set_fault_tamper_sigv4(tamper: bool) {
     FAULT_TAMPER_SIGV4.store(tamper, Ordering::SeqCst);
 }
@@ -325,6 +328,7 @@ pub fn validate_sigv4_auth(
     query_params: &HashMap<String, String>,
     now_epoch_sec: u64,
 ) -> Result<(), &'static str> {
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     if FAULT_TAMPER_SIGV4.load(Ordering::Relaxed) {
         return Err("SignatureDoesNotMatch");
     }
@@ -419,6 +423,7 @@ pub fn verify_sigv4_signature(
     string_to_sign: &str,
     provided_signature_hex: &str,
 ) -> Result<(), &'static str> {
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     if FAULT_TAMPER_SIGV4.load(Ordering::Relaxed) {
         return Err("SignatureDoesNotMatch");
     }

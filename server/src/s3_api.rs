@@ -399,9 +399,11 @@ pub(crate) fn empty_body() -> ResponseBody {
     Empty::new().map_err(never_fails).boxed()
 }
 
-// Global fault injection for negative control: Issue #462 Gate
+// Global fault injection for negative control: Issue #462 Gate (#860: excluded from release builds)
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 static FAULT_DISABLE_RANGE_CLAMPING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 pub fn set_fault_disable_range_clamping(disable: bool) {
     FAULT_DISABLE_RANGE_CLAMPING.store(disable, Ordering::SeqCst);
 }
@@ -434,7 +436,10 @@ pub fn parse_range_header(header: &str, object_size: u64) -> Result<Option<ByteR
         return Err(());
     }
 
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     let disable_clamping = FAULT_DISABLE_RANGE_CLAMPING.load(Ordering::Relaxed);
+    #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+    let disable_clamping = false;
 
     if let Some(suffix_str) = spec.strip_prefix('-') {
         let suffix_len: u64 = range_number(suffix_str).ok_or(())?;

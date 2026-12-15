@@ -16,12 +16,15 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::hmac::{self, HMAC_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
+use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(debug_assertions)]
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use crate::bucket_config::{base64_decode, base64_encode};
 use crate::stream_read::ChunkTransform;
@@ -299,7 +302,7 @@ impl SseMasterKey {
         let mut first_err: Option<String> = None;
         for raw in raw_keys.iter() {
             if out.iter().any(|existing: &SingleMasterKey| ct_eq(&existing.raw, raw)) {
-                first_err = Some("duplicate SSE-S3 master key".to_string());
+                first_err = Some("duplicate SSE master key".to_string());
                 break;
             }
             out.push(SingleMasterKey::from_raw(*raw));
@@ -351,7 +354,7 @@ impl SseMasterKey {
                         for k in raw_keys.iter_mut() {
                             zeroize(k);
                         }
-                        return Err("duplicate SSE-S3 master key".to_string());
+                        return Err("duplicate SSE master key".to_string());
                     }
                     raw_keys.push(raw);
                 }
@@ -422,13 +425,22 @@ impl SseMasterKey {
         self.keys[0].wrap_dek_with_aad(dek, wrap_nonce, aad)
     }
 
+    /// Attempts to unwrap a DEK using any key in this rotation ring in order (primary first,
+    /// then older rotated keys, #860).
     pub(crate) fn unwrap_dek_with_aad(
         &self,
         wrap_nonce: [u8; 12],
         wrapped: &[u8; SSE_S3_WRAPPED_LEN],
         aad: &[u8],
     ) -> Result<SseDek, SseError> {
-        self.keys[0].unwrap_dek_with_aad(wrap_nonce, wrapped, aad)
+        let mut last_err = SseError::CryptoFailed("DEK unwrap failed");
+        for k in &self.keys {
+            match k.unwrap_dek_with_aad(wrap_nonce, wrapped, aad) {
+                Ok(dek) => return Ok(dek),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     pub fn wrap_dek_v2_with_nonce(
@@ -537,15 +549,58 @@ fn sse_kms_wrap_aad(key_id: &str, context_json: &str) -> Vec<u8> {
 }
 
 /// Named KMS 256-bit key store loaded from `--sse-kms-keys-file`. Redacted from `Debug`.
-#[derive(Clone)]
+/// Metadata fingerprint used to detect key file updates even across same-second atomic renames (#860).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+/// SSE-KMS key store supporting multi-key rotation rings per key ID and live atomic hot-reload
+/// from `--sse-kms-keys-file` (polling + Unix `SIGHUP`, #860).
 pub struct SseKmsStore {
-    keys: HashMap<String, SseMasterKey>,
+    keys: RwLock<HashMap<String, SseMasterKey>>,
+    source_path: Option<PathBuf>,
+    stamp: RwLock<Option<FileStamp>>,
+}
+
+impl Clone for SseKmsStore {
+    fn clone(&self) -> Self {
+        Self {
+            keys: RwLock::new(self.keys.read().clone()),
+            source_path: self.source_path.clone(),
+            stamp: RwLock::new(*self.stamp.read()),
+        }
+    }
 }
 
 impl fmt::Debug for SseKmsStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SseKmsStore")
-            .field("key_count", &self.keys.len())
+            .field("key_count", &self.keys.read().len())
             .finish_non_exhaustive()
     }
 }
@@ -553,15 +608,22 @@ impl fmt::Debug for SseKmsStore {
 impl SseKmsStore {
     pub fn from_map(keys: BTreeMap<String, SseMasterKey>) -> Self {
         Self {
-            keys: keys.into_iter().collect(),
+            keys: RwLock::new(keys.into_iter().collect()),
+            source_path: None,
+            stamp: RwLock::new(None),
         }
     }
 
-    /// Parses TOML `[keys]` mapping `key_id = "<64-hex or 44-base64 or 32-byte>"`.
-    pub fn parse_toml(bytes: &[u8]) -> Result<Self, String> {
+    fn parse_toml_map(bytes: &[u8]) -> Result<HashMap<String, SseMasterKey>, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum KmsKeyEntry {
+            Single(String),
+            Ring(Vec<String>),
+        }
         #[derive(serde::Deserialize)]
         struct KmsKeysFile {
-            keys: BTreeMap<String, String>,
+            keys: BTreeMap<String, KmsKeyEntry>,
         }
         let text = std::str::from_utf8(bytes)
             .map_err(|_| "SSE-KMS keys file must be valid UTF-8 TOML".to_string())?;
@@ -570,43 +632,90 @@ impl SseKmsStore {
         if parsed.keys.is_empty() {
             return Err("SSE-KMS keys file [keys] table must define at least one key".to_string());
         }
-        let mut entries = std::mem::take(&mut parsed.keys);
+        let entries = std::mem::take(&mut parsed.keys);
         let mut out = HashMap::with_capacity(entries.len());
         let mut first_err: Option<String> = None;
-        for (kid, mut val) in std::mem::take(&mut entries) {
+        for (kid, entry) in entries {
+            let mut raw_strings = match entry {
+                KmsKeyEntry::Single(s) => vec![s],
+                KmsKeyEntry::Ring(v) => v,
+            };
             if first_err.is_none() {
                 if kid.is_empty()
                     || kid.len() > SSE_KMS_MAX_KEY_ID_LEN
                     || hyper::header::HeaderValue::from_str(&kid).is_err()
                 {
                     first_err = Some(format!("invalid KMS key id: {:?}", kid));
+                } else if raw_strings.is_empty() {
+                    first_err = Some(format!(
+                        "invalid key for KMS key {:?}: key ring must contain at least one key",
+                        kid
+                    ));
                 } else {
-                    match SseMasterKey::parse_single(val.as_bytes()) {
-                        Ok(key) => {
-                            out.insert(kid, key);
+                    let mut raw_keys: Vec<[u8; 32]> = Vec::with_capacity(raw_strings.len());
+                    for s in &raw_strings {
+                        let parsed_raw = if s.len() == 32 {
+                            let mut raw = [0u8; 32];
+                            raw.copy_from_slice(s.as_bytes());
+                            Ok(raw)
+                        } else {
+                            parse_single_key_text(s.trim())
+                        };
+                        match parsed_raw {
+                            Ok(raw) => raw_keys.push(raw),
+                            Err(e) => {
+                                for k in raw_keys.iter_mut() {
+                                    zeroize(k);
+                                }
+                                first_err = Some(format!("invalid key for KMS key {:?}: {}", kid, e));
+                                break;
+                            }
                         }
-                        Err(e) => {
-                            first_err = Some(format!("invalid key for KMS key {:?}: {}", kid, e));
+                    }
+                    if first_err.is_none() {
+                        match SseMasterKey::from_keys(raw_keys) {
+                            Ok(key) => {
+                                out.insert(kid, key);
+                            }
+                            Err(e) => {
+                                first_err = Some(format!("invalid key for KMS key {:?}: {}", kid, e));
+                            }
                         }
                     }
                 }
             }
-            unsafe { zeroize(val.as_bytes_mut()) };
+            for s in &mut raw_strings {
+                zeroize_string(s);
+            }
         }
         if let Some(err) = first_err {
             return Err(err);
         }
-        Ok(Self { keys: out })
+        Ok(out)
     }
 
-    pub fn from_file(path: &Path) -> Result<Self, String> {
+    /// Parses TOML `[keys]` mapping `key_id = "<key>"` or `key_id = ["<new-key>", "<old-key>"]`.
+    pub fn parse_toml(bytes: &[u8]) -> Result<Self, String> {
+        let out = Self::parse_toml_map(bytes)?;
+        Ok(Self {
+            keys: RwLock::new(out),
+            source_path: None,
+            stamp: RwLock::new(None),
+        })
+    }
+
+    fn read_file_map(path: &Path) -> Result<(HashMap<String, SseMasterKey>, Option<FileStamp>), String> {
+        use std::io::Read;
+        // Open once and fstat the file descriptor to avoid stat-then-read TOCTOU (#860).
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read SSE-KMS keys file {}: {}", path.display(), e))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("cannot read SSE-KMS keys file {}: {}", path.display(), e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .map_err(|e| format!("cannot read SSE-KMS keys file {}: {}", path.display(), e))?
-                .permissions()
-                .mode();
+            let mode = meta.permissions().mode();
             if mode & 0o077 != 0 {
                 return Err(format!(
                     "{} holds KMS keys and is readable by others (mode {:o}); chmod 600 it",
@@ -615,23 +724,110 @@ impl SseKmsStore {
                 ));
             }
         }
-        let mut bytes = std::fs::read(path)
+        let stamp = Some(FileStamp::from_metadata(&meta));
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read SSE-KMS keys file {}: {}", path.display(), e))?;
-        let res = Self::parse_toml(&bytes);
+        let res = Self::parse_toml_map(&bytes);
         zeroize(&mut bytes);
-        res.map_err(|e| format!("invalid SSE-KMS keys file {}: {}", path.display(), e))
+        res.map(|m| (m, stamp))
+            .map_err(|e| format!("invalid SSE-KMS keys file {}: {}", path.display(), e))
     }
 
-    pub fn get(&self, key_id: &str) -> Option<&SseMasterKey> {
-        self.keys.get(key_id)
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let (keys, stamp) = Self::read_file_map(path)?;
+        Ok(Self {
+            keys: RwLock::new(keys),
+            source_path: Some(path.to_path_buf()),
+            stamp: RwLock::new(stamp),
+        })
+    }
+
+    /// Atomically reloads keys from the backing file. Fails closed on I/O, permission, or parse
+    /// errors while preserving the previously loaded keys (#860).
+    pub fn reload(&self) -> Result<(), String> {
+        let Some(ref path) = self.source_path else {
+            return Err("SSE-KMS store has no backing file to reload".to_string());
+        };
+        let (keys, stamp) = Self::read_file_map(path)?;
+        *self.keys.write() = keys;
+        *self.stamp.write() = stamp;
+        Ok(())
+    }
+
+    fn reload_if_changed(&self) -> Result<bool, String> {
+        let Some(ref path) = self.source_path else {
+            return Ok(false);
+        };
+        let now = std::fs::metadata(path)
+            .ok()
+            .map(|m| FileStamp::from_metadata(&m));
+        if now.is_some() && now == *self.stamp.read() {
+            return Ok(false);
+        }
+        self.reload().map(|()| true)
+    }
+
+    /// Checks the backing keys file every `every`; on Unix also reloads on `SIGHUP` (#860).
+    pub fn watch(self: &Arc<Self>, every: Duration) {
+        if self.source_path.is_none() {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+            loop {
+                #[cfg(unix)]
+                let force = match hup.as_mut() {
+                    Some(s) => tokio::select! {
+                        _ = tokio::time::sleep(every) => false,
+                        _ = s.recv() => true,
+                    },
+                    None => {
+                        tokio::time::sleep(every).await;
+                        false
+                    }
+                };
+                #[cfg(not(unix))]
+                let force = {
+                    tokio::time::sleep(every).await;
+                    false
+                };
+                let res = if force {
+                    me.reload().map(|()| true)
+                } else {
+                    me.reload_if_changed()
+                };
+                match res {
+                    Ok(true) => {
+                        if let Some(ref p) = me.source_path {
+                            eprintln!("sse-kms: reloaded {} ({} keys)", p.display(), me.len());
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("sse-kms: reload failed, keeping previous keys: {}", e);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn contains_key(&self, key_id: &str) -> bool {
+        self.keys.read().contains_key(key_id)
+    }
+
+    pub fn get(&self, key_id: &str) -> Option<SseMasterKey> {
+        self.keys.read().get(key_id).cloned()
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.keys.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.keys.read().is_empty()
     }
 
     pub fn wrap_dek_with_nonce(
@@ -641,7 +837,8 @@ impl SseKmsStore {
         dek: &SseDek,
         wrap_nonce: [u8; 12],
     ) -> Result<[u8; SSE_S3_WRAPPED_LEN], SseKmsError> {
-        let key = self.keys.get(key_id).ok_or(SseKmsError::NotFound)?;
+        let guard = self.keys.read();
+        let key = guard.get(key_id).ok_or(SseKmsError::NotFound)?;
         let aad = sse_kms_wrap_aad(key_id, context_json);
         key.wrap_dek_with_aad(dek, wrap_nonce, &aad)
             .map_err(|_| SseKmsError::WrapFailed)
@@ -653,7 +850,7 @@ impl SseKmsStore {
         context_json: &str,
         dek: &SseDek,
     ) -> Result<([u8; 12], [u8; SSE_S3_WRAPPED_LEN]), SseKmsError> {
-        if !self.keys.contains_key(key_id) {
+        if !self.contains_key(key_id) {
             return Err(SseKmsError::NotFound);
         }
         let wrap_nonce = random_bytes::<12>().map_err(|_| SseKmsError::WrapFailed)?;
@@ -668,7 +865,8 @@ impl SseKmsStore {
         wrapped: &[u8; SSE_S3_WRAPPED_LEN],
         context_json: &str,
     ) -> Result<SseDek, SseKmsError> {
-        let key = self.keys.get(key_id).ok_or(SseKmsError::NotFound)?;
+        let guard = self.keys.read();
+        let key = guard.get(key_id).ok_or(SseKmsError::NotFound)?;
         let aad = sse_kms_wrap_aad(key_id, context_json);
         key.unwrap_dek_with_aad(wrap_nonce, wrapped, &aad)
             .map_err(|_| SseKmsError::UnwrapFailed)
@@ -1398,9 +1596,11 @@ pub fn encrypt_full(
     let mut seen_nonces: HashSet<[u8; 12]> = HashSet::new();
 
     if plaintext.is_empty() {
-        let nonce_bytes = make_nonce(nonce_prefix, part_number, 0);
         #[cfg(debug_assertions)]
-        assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        {
+            let nonce_bytes = make_nonce(nonce_prefix, part_number, 0);
+            assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        }
         let mut buf = Vec::with_capacity(AWE1_TAG_LEN);
         encrypt_chunk_in_place(&aead, nonce_prefix, part_number, 0, true, &mut buf)?;
         out.extend_from_slice(&buf);
@@ -1408,9 +1608,11 @@ pub fn encrypt_full(
         let mut scratch = Vec::with_capacity(AWE1_CHUNK_STORED);
         for (i, chunk) in plaintext.chunks(AWE1_CHUNK_PLAIN).enumerate() {
             let chunk_idx = i as u32;
-            let nonce_bytes = make_nonce(nonce_prefix, part_number, chunk_idx);
             #[cfg(debug_assertions)]
-            assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+            {
+                let nonce_bytes = make_nonce(nonce_prefix, part_number, chunk_idx);
+                assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+            }
             let is_last = chunk_idx + 1 == total_chunks;
             scratch.clear();
             scratch.extend_from_slice(chunk);
@@ -1443,6 +1645,7 @@ pub struct Awe1EncryptWriter {
 impl Drop for Awe1EncryptWriter {
     fn drop(&mut self) {
         zeroize(&mut self.buf);
+        zeroize(&mut self.scratch);
     }
 }
 
@@ -1494,9 +1697,11 @@ impl Awe1EncryptWriter {
         F: FnMut(&[u8]) -> Result<(), E>,
     {
         let idx = self.next_chunk_idx;
-        let nonce_bytes = make_nonce(self.nonce_prefix, self.part_number, idx);
         #[cfg(debug_assertions)]
-        assert!(self.seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        {
+            let nonce_bytes = make_nonce(self.nonce_prefix, self.part_number, idx);
+            assert!(self.seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        }
         self.next_chunk_idx = idx.checked_add(1).ok_or(Ok(SseError::TooLarge))?;
         self.scratch.clear();
         self.scratch.extend_from_slice(&self.buf);
@@ -1985,7 +2190,7 @@ pub fn check_bucket_default_servable(
             };
             match kms_master_key_id.as_deref().filter(|k| !k.is_empty()) {
                 None => Err("aws:kms bucket encryption needs a KMSMasterKeyID."),
-                Some(id) if store.get(id).is_none() => Err("The KMSMasterKeyID is not in the server's KMS keys file."),
+                Some(id) if !store.contains_key(id) => Err("The KMSMasterKeyID is not in the server's KMS keys file."),
                 Some(_) => Ok(()),
             }
         }

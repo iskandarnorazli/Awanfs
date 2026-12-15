@@ -418,6 +418,9 @@ pub fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     let authority = uri
         .authority()
         .ok_or_else(|| format!("URL missing host: {}", url))?;
+    if authority.as_str().contains('@') {
+        return Err(format!("refusing URL with userinfo: {}", url));
+    }
     let host_raw = authority.host();
     let host = host_raw
         .strip_prefix('[')
@@ -437,15 +440,72 @@ pub fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     })
 }
 
+/// Official GitHub release download CDN hosts trusted when redirecting from `github.com` (#860).
+const GITHUB_RELEASE_CDN_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+/// Returns `true` when redirecting from `(origin_host, origin_port)` to `(target_host, target_port)`
+/// stays within the pinned trust boundary: either the exact same `(host, port)`, or an official
+/// GitHub release CDN host on HTTPS port 443 when `origin` is itself on GitHub's allowlist (#860).
+pub fn is_allowed_redirect_target(
+    origin_host: &str,
+    origin_port: u16,
+    target_host: &str,
+    target_port: u16,
+) -> bool {
+    let origin = origin_host.trim().to_ascii_lowercase();
+    let target = target_host.trim().to_ascii_lowercase();
+    if origin.is_empty() || target.is_empty() {
+        return false;
+    }
+    if origin == target && origin_port == target_port {
+        return true;
+    }
+    origin_port == 443
+        && target_port == 443
+        && GITHUB_RELEASE_CDN_HOSTS.contains(&origin.as_str())
+        && GITHUB_RELEASE_CDN_HOSTS.contains(&target.as_str())
+}
+
 pub fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let parsed_current = parse_https_url(current_url)?;
+    resolve_redirect_url_for_origin(&parsed_current.host, parsed_current.port, current_url, location)
+}
+
+pub fn resolve_redirect_url_for_origin(
+    origin_host: &str,
+    origin_port: u16,
+    current_url: &str,
+    location: &str,
+) -> Result<String, String> {
     let loc = location.trim();
+    if loc.starts_with("//") {
+        return Err(format!("refusing scheme-relative redirect target: {}", loc));
+    }
     if loc.starts_with("https://") {
+        let parsed_target = parse_https_url(loc)?;
+        if !is_allowed_redirect_target(origin_host, origin_port, &parsed_target.host, parsed_target.port) {
+            return Err(format!(
+                "refusing redirect to untrusted target '{}:{}' from origin '{}:{}'",
+                parsed_target.host, parsed_target.port, origin_host, origin_port
+            ));
+        }
         return Ok(loc.to_string());
     }
     if loc.starts_with("http://") || loc.contains("://") {
         return Err(format!("refusing insecure or unsupported redirect target: {}", loc));
     }
     let parsed = parse_https_url(current_url)?;
+    if !is_allowed_redirect_target(origin_host, origin_port, &parsed.host, parsed.port) {
+        return Err(format!(
+            "refusing relative redirect on untrusted target '{}:{}' from origin '{}:{}'",
+            parsed.host, parsed.port, origin_host, origin_port
+        ));
+    }
     if loc.starts_with('/') {
         Ok(format!("https://{}{}", parsed.authority, loc))
     } else {
@@ -532,8 +592,9 @@ impl HttpsClient {
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| format!("redirect from {} missing Location header", latest_url))?;
-            return extract_tag_from_location(loc)
-                .ok_or_else(|| format!("no release tag found at {} (redirected to {})", latest_url, loc));
+            let validated = resolve_redirect_url(&latest_url, loc)?;
+            return extract_tag_from_location(&validated)
+                .ok_or_else(|| format!("no release tag found at {} (redirected to {})", latest_url, validated));
         }
         Err(format!(
             "unexpected HTTP {} from {} (expected redirect to release tag)",
@@ -542,6 +603,7 @@ impl HttpsClient {
     }
 
     async fn get_bytes(&self, url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+        let origin = parse_https_url(url)?;
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
             let (status, headers, mut body) = self.send_get(&current, timeout).await?;
@@ -557,7 +619,7 @@ impl HttpsClient {
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| format!("redirect from {} missing Location header", current))?;
-                current = resolve_redirect_url(&current, loc)?;
+                current = resolve_redirect_url_for_origin(&origin.host, origin.port, &current, loc)?;
                 continue;
             }
             if !status.is_success() {
@@ -593,6 +655,7 @@ impl HttpsClient {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<[u8; 32], String> {
+        let origin = parse_https_url(url)?;
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
             let (status, headers, mut body) = self.send_get(&current, timeout).await?;
@@ -608,7 +671,7 @@ impl HttpsClient {
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| format!("redirect from {} missing Location header", current))?;
-                current = resolve_redirect_url(&current, loc)?;
+                current = resolve_redirect_url_for_origin(&origin.host, origin.port, &current, loc)?;
                 continue;
             }
             if !status.is_success() {
@@ -677,6 +740,82 @@ pub fn parse_sha256_file(raw: &[u8]) -> Result<String, String> {
         return Err(format!("invalid SHA-256 digest in .sha256 file: {:?}", token));
     }
     Ok(token.to_ascii_lowercase())
+}
+
+/// Parses a `.sha256` checksum file and requires a matching filename column for `expected_asset` (#860).
+/// - Standard `sha256sum`/`shasum` lines (`<64-hex>  <name>` or `<64-hex> *<name>`) must match
+///   `expected_asset` after stripping an optional leading `*` or `./`; path separators and bare
+///   filename-less digests are refused so a checksum from another asset cannot be substituted.
+/// - Multi-line checksum files must contain exactly one matching entry for `expected_asset`.
+pub fn parse_sha256_file_for_asset(raw: &[u8], expected_asset: &str) -> Result<String, String> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "invalid UTF-8 in .sha256 checksum file".to_string())?;
+    let non_empty: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Err("empty .sha256 checksum file".to_string());
+    }
+    if non_empty.len() == 1 {
+        let mut parts = non_empty[0].split_whitespace();
+        let digest = parts
+            .next()
+            .ok_or_else(|| "empty .sha256 checksum file".to_string())?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid SHA-256 digest in .sha256 file: {:?}", digest));
+        }
+        let Some(fname) = parts.next() else {
+            return Err(format!(
+                ".sha256 file missing filename column (expected {:?})",
+                expected_asset
+            ));
+        };
+        if parts.next().is_some() {
+            return Err(format!("unexpected extra tokens in .sha256 file: {:?}", non_empty[0]));
+        }
+        let normalized = fname.strip_prefix('*').unwrap_or(fname);
+        let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
+        if normalized.contains('/') || normalized.contains('\\') || normalized != expected_asset {
+            return Err(format!(
+                ".sha256 filename mismatch: file names {:?}, expected {:?}",
+                fname, expected_asset
+            ));
+        }
+        return Ok(digest.to_ascii_lowercase());
+    }
+
+    let mut matched: Option<String> = None;
+    for line in non_empty {
+        let mut parts = line.split_whitespace();
+        let digest = match parts.next() {
+            Some(d) if d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()) => d,
+            other => {
+                return Err(format!("invalid SHA-256 digest in .sha256 file: {:?}", other));
+            }
+        };
+        let Some(fname) = parts.next() else {
+            return Err("multi-line .sha256 file missing filename column".to_string());
+        };
+        if parts.next().is_some() {
+            return Err(format!("unexpected extra tokens in .sha256 file: {:?}", line));
+        }
+        let normalized = fname.strip_prefix('*').unwrap_or(fname);
+        let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
+        if !normalized.contains('/') && !normalized.contains('\\') && normalized == expected_asset {
+            if matched.is_some() {
+                return Err(format!("duplicate .sha256 entries for {:?}", expected_asset));
+            }
+            matched = Some(digest.to_ascii_lowercase());
+        }
+    }
+    matched.ok_or_else(|| {
+        format!(
+            ".sha256 file does not contain a checksum entry for {:?}",
+            expected_asset
+        )
+    })
 }
 
 pub fn to_lower_hex(bytes: &[u8]) -> String {
@@ -999,6 +1138,23 @@ fn replace_executable_windows_swap(staging_path: &Path, target_exe: &Path) -> Re
     Ok(())
 }
 
+/// Parses `AWANFS_UPDATE_REQUIRE_SIG` fail-closed: accepts case-insensitive trimmed booleans
+/// (`""`, `"0"`, `"false"`, `"no"` -> `false`; `"1"`, `"true"`, `"yes"` -> `true`) and rejects
+/// unrecognized values so typos never silently disable signature enforcement (#860).
+pub fn parse_require_sig_env(raw: Option<&str>) -> Result<bool, String> {
+    let Some(v) = raw else {
+        return Ok(false);
+    };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" => Ok(false),
+        "1" | "true" | "yes" => Ok(true),
+        other => Err(format!(
+            "invalid AWANFS_UPDATE_REQUIRE_SIG value {:?}: expected 1/true/yes or 0/false/no",
+            other
+        )),
+    }
+}
+
 async fn execute_update(opts: UpdateArgs) -> Result<(), String> {
     let current_ver = SemVer::parse(crate::build_info::VERSION)?;
     let current_tag = current_ver.tag();
@@ -1026,11 +1182,23 @@ async fn execute_update(opts: UpdateArgs) -> Result<(), String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    let pubkey = match std::env::var("AWANFS_UPDATE_PUBKEY")
+    let pubkey_spec = std::env::var("AWANFS_UPDATE_PUBKEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
-    {
+        .or_else(|| {
+            option_env!("AWANFS_RELEASE_ED25519_PUBKEY")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let require_sig = parse_require_sig_env(std::env::var("AWANFS_UPDATE_REQUIRE_SIG").ok().as_deref())?;
+    let pubkey = match pubkey_spec {
         Some(spec) => Some(parse_ed25519_pubkey(&spec)?),
+        None if require_sig => {
+            return Err(
+                "AWANFS_UPDATE_REQUIRE_SIG=1 requires AWANFS_UPDATE_PUBKEY (or a release binary built with AWANFS_RELEASE_ED25519_PUBKEY)".to_string(),
+            );
+        }
         None => None,
     };
 
@@ -1079,7 +1247,7 @@ async fn execute_update(opts: UpdateArgs) -> Result<(), String> {
     let sha_bytes = client
         .get_bytes(&sha256_url, MAX_METADATA_BYTES, METADATA_TIMEOUT)
         .await?;
-    let expected_sha256 = parse_sha256_file(&sha_bytes)?;
+    let expected_sha256 = parse_sha256_file_for_asset(&sha_bytes, &asset_name)?;
 
     let sig_opt = match pubkey {
         Some(_) => {
