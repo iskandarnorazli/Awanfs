@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-s3_server = { package = "awanfs", path = "..", features = ["sim"] }
+s3_server = { package = "awanfs", path = "..", features = ["sim", "cluster"] }
 serde_json = "1"
 hyper = "1"
 http-body-util = "0.1"

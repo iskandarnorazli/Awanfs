@@ -9,6 +9,7 @@ pub mod bucket_logging;
 pub mod cache;
 pub mod clock;
 pub mod checksum;
+#[cfg(feature = "cluster")]
 pub mod cluster;
 pub mod coalesce;
 pub mod build_info;
@@ -84,6 +85,7 @@ pub mod xml;
 pub use aws_chunked::*;
 pub use body_timeout::*;
 pub use cache::*;
+#[cfg(feature = "cluster")]
 pub use cluster::*;
 pub use coalesce::*;
 pub use compaction::*;
