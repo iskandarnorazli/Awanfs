@@ -1,5 +1,5 @@
 //! awan-storage/server/src/error.rs
-//! Standard S3 XML Error Codes & HTTP Status Mappings (22 Codes)
+//! Standard S3 XML Error Codes & HTTP Status Mappings (24 Codes)
 //! Reference: awan-storage/EDGE_CASES_AND_CONTRACTS.md Section 3
 
 use hyper::StatusCode;

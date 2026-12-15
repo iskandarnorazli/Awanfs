@@ -242,7 +242,7 @@ pub async fn put_bucket_ownership_controls(
     {
         return Ok(config_err_response(e, bucket));
     }
-    state.emit_bucket_config_event(b_id, bucket, "policy", crate::events::CommitKind::BucketConfig, body_bytes.len() as u64);
+    state.emit_bucket_config_event(b_id, bucket, "ownership_controls", crate::events::CommitKind::BucketConfig, body_bytes.len() as u64);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
@@ -258,7 +258,7 @@ pub async fn delete_bucket_ownership_controls(
     if let Err(e) = state.bucket_configs.lock().delete_config(b_id, ConfigKind::Ownership) {
         return Ok(config_err_response(e, bucket));
     }
-    state.emit_bucket_config_event(b_id, bucket, "policy", crate::events::CommitKind::BucketConfig, 0);
+    state.emit_bucket_config_event(b_id, bucket, "ownership_controls", crate::events::CommitKind::BucketConfig, 0);
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(CONTENT_LENGTH, "0")
@@ -332,7 +332,7 @@ pub async fn put_public_access_block(
     {
         return Ok(config_err_response(e, bucket));
     }
-    state.emit_bucket_config_event(b_id, bucket, "policy", crate::events::CommitKind::BucketConfig, body_bytes.len() as u64);
+    state.emit_bucket_config_event(b_id, bucket, "public_access_block", crate::events::CommitKind::BucketConfig, body_bytes.len() as u64);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, "0")
@@ -348,7 +348,7 @@ pub async fn delete_public_access_block(
     if let Err(e) = state.bucket_configs.lock().delete_config(b_id, ConfigKind::PublicAccessBlock) {
         return Ok(config_err_response(e, bucket));
     }
-    state.emit_bucket_config_event(b_id, bucket, "policy", crate::events::CommitKind::BucketConfig, 0);
+    state.emit_bucket_config_event(b_id, bucket, "public_access_block", crate::events::CommitKind::BucketConfig, 0);
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(CONTENT_LENGTH, "0")

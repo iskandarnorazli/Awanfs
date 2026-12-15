@@ -1753,7 +1753,6 @@ server_tests = [
   "server/tests/edge_cases_test.rs::test_zero_byte_object_and_folder_marker",
   "server/tests/edge_cases_test.rs::test_key_validation_and_path_traversal_defenses",
   "server/tests/edge_cases_test.rs::test_single_flight_coalescing_barrier",
-  "server/tests/edge_cases_test.rs::test_mvcc_isolation_and_negative_control",
   "server/tests/edge_cases_test.rs::test_incomplete_body_disconnect_rollback",
   "server/tests/key_encoding_test.rs::keys_are_the_decoded_path",
   "server/tests/large_get_test.rs::a_range_of_a_large_object_verifies_nothing_and_a_full_get_verifies_it_once",

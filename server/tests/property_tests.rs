@@ -3,7 +3,7 @@
 
 use proptest::prelude::*;
 use std::collections::BTreeMap;
-use s3_server::ffi_bridge::AwanStorageEngine;
+use s3_server::meta_index::AwanStorageEngine;
 use s3_server::s3_api::{compute_md5, md5_to_etag_hex};
 
 thread_local! {

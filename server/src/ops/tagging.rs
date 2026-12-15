@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::attrs::{encode_tags, Attrs, TAG_TAGGING};
 use crate::bucket_config::ConfigKind;
-use crate::ffi_bridge::unpack_flags;
+use crate::meta_index::unpack_flags;
 use crate::ops::object::{find_version, no_such_version};
 use crate::s3_api::{
     bad_request, empty_body, full_body, internal_error_response,

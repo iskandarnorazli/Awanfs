@@ -3,11 +3,10 @@
 
 use s3_server::{
     decode_aws_chunked, set_fault_tamper_chunk_signature,
-    set_fault_tamper_sigv4, start_s3_reactor, validate_sigv4_auth, S3ServiceState,
+    set_fault_tamper_sigv4, start_s3_reactor, S3ServiceState,
 };
 use reqwest::header::{CONTENT_TYPE, ETAG, RANGE};
 use reqwest::StatusCode;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -252,43 +251,61 @@ fn test_aws_chunked_decoder_and_signature_tamper_control() {
 
 #[test]
 fn test_sigv4_presigned_url_and_skew_checks() {
-    use s3_server::parse_iso8601_epoch;
+    use s3_server::{compute_sigv4_signature, parse_iso8601_epoch, verify_sigv4_signature, SigV4KeyCache};
     let date_str = "20251110T120000Z";
     let now = parse_iso8601_epoch(date_str).expect("parse date");
-
-    let mut q = HashMap::new();
-    q.insert("X-Amz-Algorithm".to_string(), "AWS4-HMAC-SHA256".to_string());
-    q.insert("X-Amz-Date".to_string(), date_str.to_string());
-    q.insert("X-Amz-Expires".to_string(), "900".to_string());
-    q.insert("X-Amz-Signature".to_string(), "abcdef1234567890".to_string());
-
-    // Valid
-    set_fault_tamper_sigv4(false);
-    assert!(validate_sigv4_auth(None, &q, now).is_ok());
-
-    // RequestTimeTooSkewed (> 900s into the future)
-    assert_eq!(validate_sigv4_auth(None, &q, now - 1000).unwrap_err(), "RequestTimeTooSkewed");
-
-    // RequestExpired (> expires in the past)
-    assert_eq!(validate_sigv4_auth(None, &q, now + 1000).unwrap_err(), "RequestExpired");
-
-    // Negative Control: Tampered signature
-    set_fault_tamper_sigv4(true);
-    assert_eq!(validate_sigv4_auth(None, &q, now).unwrap_err(), "SignatureDoesNotMatch");
-    set_fault_tamper_sigv4(false);
+    assert!(now > 1_700_000_000);
 
     // Cryptographic HMAC-SHA256 verification & key derivation cache test
-    use s3_server::{compute_sigv4_signature, verify_sigv4_signature, SigV4KeyCache};
     let cache = SigV4KeyCache::new();
     let string_to_sign = "AWS4-HMAC-SHA256\n20251110T120000Z\n20251110/us-east-1/s3/aws4_request\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let valid_sig = compute_sigv4_signature(&cache, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20251110", "us-east-1", "s3", string_to_sign);
     assert_eq!(valid_sig.len(), 64);
+    set_fault_tamper_sigv4(false);
     assert!(verify_sigv4_signature(&cache, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20251110", "us-east-1", "s3", string_to_sign, &valid_sig).is_ok());
+
+    // Negative Control: fault injection fails verification
+    set_fault_tamper_sigv4(true);
+    assert_eq!(
+        verify_sigv4_signature(&cache, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20251110", "us-east-1", "s3", string_to_sign, &valid_sig).unwrap_err(),
+        "SignatureDoesNotMatch"
+    );
+    set_fault_tamper_sigv4(false);
+
     // Negative Control: 1-char tampered signature hex fails cryptographic verification
     let mut tampered_sig = valid_sig.clone();
     tampered_sig.replace_range(0..1, if &valid_sig[0..1] == "a" { "b" } else { "a" });
     assert_eq!(
         verify_sigv4_signature(&cache, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20251110", "us-east-1", "s3", string_to_sign, &tampered_sig).unwrap_err(),
         "SignatureDoesNotMatch"
+    );
+
+    // Verify real auth::authenticate rejects forged presigned URLs, future skew, and expired URLs.
+    let auth = s3_server::AuthConfig {
+        credentials: Some((
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+        )),
+        allow_anonymous: false,
+    };
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert("host", "localhost:9000".parse().unwrap());
+    let raw_query = format!(
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20251110%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date={}&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature={}",
+        date_str,
+        "0".repeat(64)
+    );
+
+    assert_eq!(
+        s3_server::auth::authenticate(&auth, &cache, "GET", "/bkt/key", &raw_query, &headers, now).unwrap_err(),
+        "SignatureDoesNotMatch"
+    );
+    assert_eq!(
+        s3_server::auth::authenticate(&auth, &cache, "GET", "/bkt/key", &raw_query, &headers, now - 1000).unwrap_err(),
+        "RequestTimeTooSkewed"
+    );
+    assert_eq!(
+        s3_server::auth::authenticate(&auth, &cache, "GET", "/bkt/key", &raw_query, &headers, now + 1000).unwrap_err(),
+        "AccessDenied"
     );
 }

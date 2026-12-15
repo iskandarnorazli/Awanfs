@@ -63,6 +63,8 @@ pub struct Options {
     pub default_ownership_raw: String,
     pub max_connections: usize,
     pub worker_threads: Option<String>,
+    pub sandbox: bool,
+    pub raw_args: Vec<String>,
     /// Problems found while reading a flag's value (a malformed number, a missing value).
     pub parse_errors: Vec<Problem>,
 }
@@ -71,7 +73,10 @@ pub struct Options {
 /// has. A value that cannot be read is recorded in `parse_errors` and reading goes on, so every
 /// problem is reported at once.
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
+    let raw_args: Vec<String> = args.into_iter().collect();
     let mut errors = Vec::new();
+    let sandbox_env = std::env::var("AWANFS_SANDBOX").ok();
+    let sandbox = crate::sandbox::requested(&raw_args, sandbox_env.as_deref());
     let mut o = Options {
         help: false,
         port: 9000,
@@ -109,6 +114,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             .unwrap_or_else(|| "BucketOwnerEnforced".to_string()),
         max_connections: 0,
         worker_threads: None,
+        sandbox,
+        raw_args: raw_args.clone(),
         parse_errors: Vec::new(),
     };
     if let Some((var_name, raw)) = std::env::var("S3_PORT")
@@ -162,7 +169,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         _ => {}
     }
 
-    let mut args = args.into_iter().peekable();
+    let mut args = raw_args.into_iter().peekable();
     let take_val = |it: &mut std::iter::Peekable<_>| -> Option<String> {
         if it.peek().is_some_and(|next: &String| next.starts_with("--")) {
             None
@@ -306,7 +313,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         } else if arg == "--allow-anonymous" {
             o.allow_anonymous = true;
         } else if arg == "--sandbox" {
-            // Applied in main() before the runtime (#632).
+            o.sandbox = true;
         } else if arg == "--profile" {
             match take_val(&mut args) {
                 Some(p) => o.profile_name = p,
@@ -650,6 +657,14 @@ pub fn check(o: &Options) -> Report {
         };
         for p in crate::profile::production_problems(&facts) {
             errors.push(problem("profile", format!("--profile production: {}", p)));
+        }
+    }
+
+    if o.sandbox {
+        if !cfg!(target_os = "linux") {
+            errors.push(problem("sandbox", crate::sandbox::OFF_LINUX));
+        } else if let Err(e) = crate::sandbox::plan(&o.raw_args, |k| std::env::var(k).ok()) {
+            errors.push(problem("sandbox", e));
         }
     }
 
