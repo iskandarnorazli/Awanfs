@@ -3,10 +3,13 @@
 //! Reference: awan-storage/API_SPECIFICATION.md Section 3.2
 
 use bytes::Bytes;
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 static FAULT_TAMPER_CHUNK_SIGNATURE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 pub fn set_fault_tamper_chunk_signature(tamper: bool) {
     FAULT_TAMPER_CHUNK_SIGNATURE.store(tamper, Ordering::SeqCst);
 }
@@ -312,6 +315,7 @@ pub fn decode_aws_chunked_with_check(
     framed_data: &[u8],
     check: impl FnMut(ChunkCheck<'_>) -> Result<(), &'static str>,
 ) -> Result<Bytes, &'static str> {
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     if FAULT_TAMPER_CHUNK_SIGNATURE.load(Ordering::Relaxed) {
         return Err("SignatureDoesNotMatch");
     }

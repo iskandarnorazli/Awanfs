@@ -5,7 +5,9 @@
 
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::attrs::Attrs;
@@ -21,8 +23,10 @@ use crate::s3_api::S3ServiceState;
 use crate::versions::Versioning;
 use crate::xml::xml_escape_exact;
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 static FAULT_DISABLE_PREFIX_CHECK: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 pub fn set_fault_disable_prefix_check(disable: bool) {
     FAULT_DISABLE_PREFIX_CHECK.store(disable, Ordering::SeqCst);
 }
@@ -628,7 +632,10 @@ pub async fn run_lifecycle_sweep_async(
     if state.check_clock_jump() {
         return false;
     }
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     let disable_prefix = FAULT_DISABLE_PREFIX_CHECK.load(Ordering::Relaxed);
+    #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+    let disable_prefix = false;
     let now_sec = now_epoch_ms / 1000;
     let day_seconds = state.lifecycle_day_seconds.load(Ordering::Relaxed).max(1);
     let budget = budget.max(1);

@@ -407,7 +407,21 @@ fn check_precondition(
 #[derive(Debug, Default)]
 struct ReplicaStoreInner {
     partitions: BTreeMap<PartitionId, PartitionReplicaState>,
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     faults: ReplicationFaults,
+}
+
+impl ReplicaStoreInner {
+    fn faults(&self) -> ReplicationFaults {
+        #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+        {
+            self.faults
+        }
+        #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+        {
+            ReplicationFaults::default()
+        }
+    }
 }
 
 /// Durable local replica log and materialized partition store under `<data-dir>/cluster/replication/`.
@@ -451,20 +465,30 @@ impl ReplicaStore {
             repl_dir,
             inner: Mutex::new(ReplicaStoreInner {
                 partitions,
+                #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
                 faults: ReplicationFaults::default(),
             }),
         })
     }
 
-    /// Configure fault-injection flags for negative-control testing.
+    /// Configure fault-injection flags for negative-control testing (#860: excluded from release builds).
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     pub fn set_faults(&self, faults: ReplicationFaults) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.faults = faults;
     }
 
     pub fn faults(&self) -> ReplicationFaults {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.faults
+        #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.faults
+        }
+        #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+        {
+            let _ = &self.inner;
+            ReplicationFaults::default()
+        }
     }
 
     /// Return a cloned snapshot of a partition's local replica state.
@@ -512,7 +536,7 @@ impl ReplicaStore {
         durability: Durability,
     ) -> Result<InstallReplicaSnapshotResponse, ReplicationError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let faults = guard.faults;
+        let faults = guard.faults();
         let state = guard.partitions.entry(partition).or_default();
 
         if !faults.disable_epoch_fencing
@@ -580,7 +604,7 @@ impl ReplicaStore {
     /// Advance `max_seen_epoch` for `partition` and persist durably.
     pub fn fence_epoch(&self, partition: PartitionId, epoch: Epoch) -> Result<Epoch, ReplicationError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let faults = guard.faults;
+        let faults = guard.faults();
         let state = guard.partitions.entry(partition).or_default();
 
         if faults.disable_epoch_fencing {
@@ -621,7 +645,7 @@ impl ReplicaStore {
         durability: Durability,
     ) -> Result<ReplicateResponse, ReplicationError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let faults = guard.faults;
+        let faults = guard.faults();
         let partition = frame.partition;
         let state = guard.partitions.entry(partition).or_default();
         let sync = durability != Durability::Fast;
@@ -715,8 +739,13 @@ impl ReplicaStore {
         durability: Durability,
         skip_precondition: bool,
     ) -> Result<ReplicationFrame, ReplicationError> {
+        #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+        let skip_precondition = {
+            let _ = skip_precondition;
+            false
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let faults = guard.faults;
+        let faults = guard.faults();
         let state = guard.partitions.entry(partition).or_default();
 
         if !faults.disable_epoch_fencing && (epoch == 0 || epoch < state.max_seen_epoch) {
@@ -817,6 +846,11 @@ pub async fn replicate_with_assignment_opts(
     skip_lease_check: bool,
     skip_precondition: bool,
 ) -> Result<ReplicationReceipt, ReplicationError> {
+    #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+    let (skip_lease_check, skip_precondition) = {
+        let _ = (skip_lease_check, skip_precondition);
+        (false, false)
+    };
     if assignment.leader != Some(local_node_id) {
         return Err(ReplicationError::NotLeader {
             partition: assignment.partition,

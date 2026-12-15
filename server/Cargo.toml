@@ -23,6 +23,8 @@ sim = []
 # Excluded from default single-node release binaries until wired into `main.rs`;
 # enabled automatically for integration tests (dev-dependency) and fuzzers.
 cluster = ["dep:openraft"]
+# Enables negative-control fault-injection toggles in release builds (always on in debug/test, #860).
+fault-injection = []
 
 [lib]
 name = "s3_server"

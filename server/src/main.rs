@@ -544,6 +544,7 @@ async fn serve_inner(
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
     }
     if let Some(ref ks) = state.sse_kms_store {
+        ks.watch(std::time::Duration::from_secs(60));
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());
     }
     let handle = s3_server::reactor::start_s3_reactor_with_config(

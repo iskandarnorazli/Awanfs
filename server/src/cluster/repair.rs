@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+use std::sync::Mutex as StdMutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -389,6 +391,7 @@ pub struct RepairCoordinator {
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
     metrics: Arc<RepairMetrics>,
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     faults: StdMutex<RepairFaults>,
 }
 
@@ -405,6 +408,7 @@ impl RepairCoordinator {
             replica_store,
             router,
             metrics: Arc::new(RepairMetrics::default()),
+            #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
             faults: StdMutex::new(RepairFaults::default()),
         }
     }
@@ -417,13 +421,21 @@ impl RepairCoordinator {
         self.metrics.snapshot()
     }
 
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     pub fn set_faults(&self, faults: RepairFaults) {
         let mut guard = self.faults.lock().unwrap_or_else(|e| e.into_inner());
         *guard = faults;
     }
 
     pub fn faults(&self) -> RepairFaults {
-        *self.faults.lock().unwrap_or_else(|e| e.into_inner())
+        #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+        {
+            *self.faults.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+        {
+            RepairFaults::default()
+        }
     }
 
     /// Run an anti-entropy catch-up pass for all followers of `partition` led by this node.

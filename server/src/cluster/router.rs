@@ -340,6 +340,7 @@ pub struct ClusterRouter {
     sm: FileStateMachine,
     replica_store: Arc<ReplicaStore>,
     partition_locks: StdMutex<BTreeMap<PartitionId, Arc<AsyncMutex<()>>>>,
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     faults: StdMutex<RouterFaults>,
     clock_guard: Option<(Arc<dyn crate::clock::Clock>, Arc<crate::clock::ClockGuard>)>,
 }
@@ -357,6 +358,7 @@ impl ClusterRouter {
             sm,
             replica_store,
             partition_locks: StdMutex::new(BTreeMap::new()),
+            #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
             faults: StdMutex::new(RouterFaults::default()),
             clock_guard: None,
         }
@@ -395,13 +397,21 @@ impl ClusterRouter {
         self.node_id
     }
 
+    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     pub fn set_faults(&self, faults: RouterFaults) {
         let mut guard = self.faults.lock().unwrap_or_else(|e| e.into_inner());
         *guard = faults;
     }
 
     pub fn faults(&self) -> RouterFaults {
-        *self.faults.lock().unwrap_or_else(|e| e.into_inner())
+        #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
+        {
+            *self.faults.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+        {
+            RouterFaults::default()
+        }
     }
 
     fn partition_write_lock(&self, partition: PartitionId) -> Arc<AsyncMutex<()>> {

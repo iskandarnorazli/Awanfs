@@ -4,6 +4,7 @@
 //! arena-backed key indexing, and O(1) hash table lookup.
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -110,9 +111,11 @@ pub fn unpack_key_slice(key_slice: u64) -> (usize, usize) {
     (offset, len)
 }
 
-// Global negative-control fault injection flag for Gate testing
+// Global negative-control fault injection flag for Gate testing (#860: excluded from release builds)
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 static FAULT_DISABLE_KEY_VERIFICATION: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 pub fn set_fault_disable_key_verification(disable: bool) {
     FAULT_DISABLE_KEY_VERIFICATION.store(disable, Ordering::SeqCst);
 }
@@ -756,7 +759,10 @@ impl StorageEngine {
     pub fn get_object_with_hash(&self, bucket_id: u32, key: &[u8], key_hash: u64) -> Result<ObjectMeta, i32> {
         let _ = self.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
 
+        #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
         let disable_verify = FAULT_DISABLE_KEY_VERIFICATION.load(Ordering::Relaxed);
+        #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
+        let disable_verify = false;
 
         if let Some(slots) = self.hash_slots.get(&(bucket_id, key_hash)) {
             for &row_idx in slots.iter().rev() {
