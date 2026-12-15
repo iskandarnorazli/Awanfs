@@ -489,6 +489,26 @@ async fn run_bin_async(
     .unwrap()
 }
 
+/// Returns a semver release tag strictly newer than `CARGO_PKG_VERSION` so
+/// self-update tests stay valid across future minor/major release bumps.
+fn next_minor_tag() -> String {
+    let base = env!("CARGO_PKG_VERSION").split('-').next().unwrap();
+    let mut parts = base.split('.');
+    let major: u64 = parts.next().unwrap().parse().unwrap();
+    let minor: u64 = parts.next().unwrap().parse().unwrap();
+    format!("v{}.{}.0", major, minor + 1)
+}
+
+/// Returns a second strictly newer semver tag above `next_minor_tag()` for
+/// explicit `--version` selection tests.
+fn next_explicit_tag() -> String {
+    let base = env!("CARGO_PKG_VERSION").split('-').next().unwrap();
+    let mut parts = base.split('.');
+    let major: u64 = parts.next().unwrap().parse().unwrap();
+    let minor: u64 = parts.next().unwrap().parse().unwrap();
+    format!("v{}.{}.1", major, minor + 2)
+}
+
 #[test]
 fn update_help_prints_usage_and_flags() {
     let dir = TempDir::new("help");
@@ -507,11 +527,12 @@ async fn update_check_reports_available_and_does_not_modify_binary() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.2.0");
+    let next_tag = next_minor_tag();
+    let new_bytes = make_valid_release_bytes(next_tag.as_bytes());
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes,
@@ -521,7 +542,7 @@ async fn update_check_reports_available_and_does_not_modify_binary() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -539,7 +560,7 @@ async fn update_check_reports_available_and_does_not_modify_binary() {
     )
     .await;
     assert_eq!(code, Some(0), "stdout: {}\nstderr: {}", stdout, stderr);
-    assert!(stdout.contains("v0.2.0"), "expected v0.2.0 in stdout: {}", stdout);
+    assert!(stdout.contains(&next_tag), "expected {} in stdout: {}", next_tag, stdout);
     assert_eq!(srv.state.download_hits.load(Ordering::Relaxed), 0, "--check must not download binary");
     assert_file_bytes_eq(&bin, &orig_bytes, "--check must leave binary unchanged");
 }
@@ -626,11 +647,12 @@ async fn valid_update_latest_with_redirect_and_windows_old_swap() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.2.0-redirect");
+    let next_tag = next_minor_tag();
+    let new_bytes = make_valid_release_bytes(format!("{}-redirect", next_tag).as_bytes());
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes.clone(),
@@ -640,7 +662,7 @@ async fn valid_update_latest_with_redirect_and_windows_old_swap() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -682,7 +704,7 @@ async fn valid_update_latest_with_redirect_and_windows_old_swap() {
         }
         let (code2, stdout2, stderr2) = run_bin_async(
             &bin,
-            &["update", "--version", "v0.2.0", "--force"],
+            &["update", "--version", &next_tag, "--force"],
             &[
                 ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
                 ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -699,11 +721,13 @@ async fn valid_update_explicit_version_flag() {
     let dir = TempDir::new("explicit_ver");
     let bin = copy_awanfs_to(dir.path());
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.3.1");
+    let next_tag = next_minor_tag();
+    let explicit_tag = next_explicit_tag();
+    let new_bytes = make_valid_release_bytes(explicit_tag.as_bytes());
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.3.1".to_string(), asset_name.clone()),
+        (explicit_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes.clone(),
@@ -713,7 +737,7 @@ async fn valid_update_explicit_version_flag() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -723,7 +747,7 @@ async fn valid_update_explicit_version_flag() {
     let ca_file = write_ca_pem(ca_dir.path(), "ca.pem", &srv.ca_pem);
     let (code, stdout, stderr) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.3.1"],
+        &["update", "--version", &explicit_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -740,14 +764,15 @@ async fn tampered_binary_or_mismatched_sha256_is_refused_and_original_intact() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let legitimate_bytes = make_valid_release_bytes(b"v0.2.0-legit");
+    let next_tag = next_minor_tag();
+    let legitimate_bytes = make_valid_release_bytes(format!("{}-legit", next_tag).as_bytes());
     let mut tampered_bytes = legitimate_bytes.clone();
     let last = tampered_bytes.len() - 1;
     tampered_bytes[last] ^= 0xff;
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             // .sha256 has the legitimate digest, while served binary is tampered.
             sha256_body: format!("{}  {}\n", sha256_hex(&legitimate_bytes), asset_name),
@@ -758,7 +783,7 @@ async fn tampered_binary_or_mismatched_sha256_is_refused_and_original_intact() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -768,7 +793,7 @@ async fn tampered_binary_or_mismatched_sha256_is_refused_and_original_intact() {
     let ca_file = write_ca_pem(ca_dir.path(), "ca.pem", &srv.ca_pem);
     let (code, stdout, stderr) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -797,11 +822,12 @@ async fn untrusted_tls_certificate_is_refused() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.2.0");
+    let next_tag = next_minor_tag();
+    let new_bytes = make_valid_release_bytes(next_tag.as_bytes());
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes,
@@ -811,7 +837,7 @@ async fn untrusted_tls_certificate_is_refused() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -844,7 +870,8 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.2.0-signed");
+    let next_tag = next_minor_tag();
+    let new_bytes = make_valid_release_bytes(format!("{}-signed", next_tag).as_bytes());
 
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -857,7 +884,7 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
     // 1. Invalid signature must be refused even when SHA-256 matches.
     let mut bad_assets = HashMap::new();
     bad_assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes.clone(),
@@ -866,7 +893,7 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
         },
     );
     let srv_bad = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets: bad_assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -875,7 +902,7 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
 
     let (code, stdout, stderr) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv_bad.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file_bad.to_str().unwrap()),
@@ -894,7 +921,7 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
     // 2. Valid signature succeeds.
     let mut good_assets = HashMap::new();
     good_assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes.clone(),
@@ -903,7 +930,7 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
         },
     );
     let srv_good = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets: good_assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -912,7 +939,7 @@ async fn ed25519_signature_verification_when_pubkey_configured() {
 
     let (code2, stdout2, stderr2) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv_good.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file_good.to_str().unwrap()),
@@ -930,11 +957,12 @@ async fn failed_smoke_check_binary_is_refused_and_original_intact() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
+    let next_tag = next_minor_tag();
     let broken_bytes = b"not a valid runnable binary for any OS\n".to_vec();
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&broken_bytes), asset_name),
             bytes: broken_bytes,
@@ -944,7 +972,7 @@ async fn failed_smoke_check_binary_is_refused_and_original_intact() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -954,7 +982,7 @@ async fn failed_smoke_check_binary_is_refused_and_original_intact() {
     let ca_file = write_ca_pem(ca_dir.path(), "ca.pem", &srv.ca_pem);
     let (code, stdout, stderr) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -977,11 +1005,12 @@ async fn container_guard_refuses_without_force_and_succeeds_with_force() {
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.2.0-force");
+    let next_tag = next_minor_tag();
+    let new_bytes = make_valid_release_bytes(format!("{}-force", next_tag).as_bytes());
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes.clone(),
@@ -991,7 +1020,7 @@ async fn container_guard_refuses_without_force_and_succeeds_with_force() {
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -1002,7 +1031,7 @@ async fn container_guard_refuses_without_force_and_succeeds_with_force() {
     // Without --force inside a container (`container=docker`), refuse and print `docker pull`.
     let (code, stdout, stderr) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -1019,7 +1048,7 @@ async fn container_guard_refuses_without_force_and_succeeds_with_force() {
     // With --force, proceed with verified update.
     let (code2, stdout2, stderr2) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0", "--force"],
+        &["update", "--version", &next_tag, "--force"],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -1040,11 +1069,12 @@ async fn linux_package_manager_guard_refuses_without_force_and_succeeds_with_for
     let bin = copy_awanfs_to(dir.path());
     let orig_bytes = std::fs::read(&bin).unwrap();
     let asset_name = expected_asset_name();
-    let new_bytes = make_valid_release_bytes(b"v0.2.0-pkg-force");
+    let next_tag = next_minor_tag();
+    let new_bytes = make_valid_release_bytes(format!("{}-pkg-force", next_tag).as_bytes());
 
     let mut assets = HashMap::new();
     assets.insert(
-        ("v0.2.0".to_string(), asset_name.clone()),
+        (next_tag.clone(), asset_name.clone()),
         ReleaseAsset {
             sha256_body: format!("{}  {}\n", sha256_hex(&new_bytes), asset_name),
             bytes: new_bytes.clone(),
@@ -1054,7 +1084,7 @@ async fn linux_package_manager_guard_refuses_without_force_and_succeeds_with_for
     );
 
     let srv = MockReleaseServer::start(MockReleaseState {
-        latest_tag: Some("v0.2.0".to_string()),
+        latest_tag: Some(next_tag.clone()),
         assets,
         download_hits: AtomicUsize::new(0),
     })
@@ -1072,7 +1102,7 @@ async fn linux_package_manager_guard_refuses_without_force_and_succeeds_with_for
 
     let (code, stdout, stderr) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -1097,7 +1127,7 @@ async fn linux_package_manager_guard_refuses_without_force_and_succeeds_with_for
 
     let (code_rpm, stdout_rpm, stderr_rpm) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0"],
+        &["update", "--version", &next_tag],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),
@@ -1113,7 +1143,7 @@ async fn linux_package_manager_guard_refuses_without_force_and_succeeds_with_for
     // 3. With --force, bypasses package guard and updates.
     let (code_force, stdout_force, stderr_force) = run_bin_async(
         &bin,
-        &["update", "--version", "v0.2.0", "--force"],
+        &["update", "--version", &next_tag, "--force"],
         &[
             ("AWANFS_UPDATE_BASE_URL", &srv.base_url),
             ("AWANFS_UPDATE_CA_FILE", ca_file.to_str().unwrap()),

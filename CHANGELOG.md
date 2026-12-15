@@ -12,6 +12,8 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Added
 - Add `.ec` erasure-coded shard background scrubbing to `ScrubManager` / `/_awanfs/scrub`, multi-drive `--pool-dirs` / positional multi-dir read-only support to `awanfs inspect-volume`, `AWANFS_POOL_DIRS` forwarding and multi-drive ACL grants to `awanfs service install`, staged path segment validation in `decode_manifest_v1`, black-box CLI tests for `--pool-dirs` and 6 flags, and expanded DST coverage for `VolumePool`, multipart `.staging/` reclaim, and `ClockGuard` forward jumps (#864).
 - Add chained 5-stage 24h GitHub Actions soak workflow (`.github/workflows/soak-24h.yml`), stdlib single-node and 4-drive JBOD/Reed-Solomon EC + multi-node cluster soak driver with RSS/FD/p99/integrity ceiling guards and real Linux `tmpfs` `ENOSPC` exhaustion & compaction recovery verification (`tests/soak/run_soak.py`, `tests/soak/test_run_soak.py`), and `ENOSPC` recovery runbook (`docs/how-to/enospc-recovery.md`) (#769).
