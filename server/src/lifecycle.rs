@@ -450,6 +450,7 @@ async fn sweep_versioned_key_locked(
             .map(|(k, val)| (k.as_str(), val.as_str()))
             .collect();
         let acts = collect_rule_actions(lc_cfg, key_str, v.size, &tag_refs, disable_prefix);
+        let (_, clock_frozen) = state.sample_clock();
         let facts = ExpiryFacts {
             target: LifecycleTarget::NoncurrentVersion {
                 noncurrent_since_sec,
@@ -459,6 +460,7 @@ async fn sweep_versioned_key_locked(
             lock,
             now_sec,
             day_seconds,
+            clock_frozen,
         };
         match expiry_step(facts, &acts) {
             ExpiryAction::RemoveVersion => {
@@ -497,6 +499,7 @@ async fn sweep_versioned_key_locked(
     if let Some(&cur) = list.first() {
         if cur.marker {
             let acts = collect_rule_actions(lc_cfg, key_str, 0, &[], disable_prefix);
+            let (_, clock_frozen) = state.sample_clock();
             let facts = ExpiryFacts {
                 target: LifecycleTarget::CurrentDeleteMarker {
                     created_sec: cur.ts / 1_000_000_000,
@@ -505,6 +508,7 @@ async fn sweep_versioned_key_locked(
                 lock: Lock::default(),
                 now_sec,
                 day_seconds,
+                clock_frozen,
             };
             if expiry_step(facts, &acts) == ExpiryAction::RemoveMarker
                 && state
@@ -523,6 +527,7 @@ async fn sweep_versioned_key_locked(
                 .map(|(k, val)| (k.as_str(), val.as_str()))
                 .collect();
             let acts = collect_rule_actions(lc_cfg, key_str, cur.size, &tag_refs, disable_prefix);
+            let (_, clock_frozen) = state.sample_clock();
             let facts = ExpiryFacts {
                 target: LifecycleTarget::CurrentVersion {
                     created_sec: cur.modified / 1_000_000_000,
@@ -530,6 +535,7 @@ async fn sweep_versioned_key_locked(
                 lock,
                 now_sec,
                 day_seconds,
+                clock_frozen,
             };
             if expiry_step(facts, &acts) == ExpiryAction::AddDeleteMarker
                 && state.write_delete_marker_locked(b_id, key_str).await.is_ok()
@@ -580,11 +586,13 @@ async fn sweep_unversioned_or_null_key_locked(
             created_sec: m.created_at / 1000,
         }
     };
+    let (_, clock_frozen) = state.sample_clock();
     let facts = ExpiryFacts {
         target,
         lock,
         now_sec,
         day_seconds,
+        clock_frozen,
     };
     match expiry_step(facts, &acts) {
         ExpiryAction::Expire => {
@@ -774,7 +782,8 @@ pub async fn run_lifecycle_sweep_async(
             let aborted = {
                 // Serialize against CompleteMultipartUpload on the same key (#858).
                 let _key_guard = state.lock_key(b_id, &key_str).await;
-                if state.check_clock_jump() {
+                let (_, clock_frozen) = state.sample_clock();
+                if clock_frozen {
                     return false;
                 }
                 let Some(lc_cfg) = current_bucket_lifecycle(state, b_id, &bucket_name) else {
@@ -786,6 +795,7 @@ pub async fn run_lifecycle_sweep_async(
                     lock: Lock::default(),
                     now_sec,
                     day_seconds,
+                    clock_frozen,
                 };
                 if expiry_step(facts, &acts) == ExpiryAction::AbortUpload {
                     if state.multipart.abort_upload(&uid).is_ok() {

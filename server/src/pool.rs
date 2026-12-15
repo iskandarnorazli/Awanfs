@@ -150,7 +150,17 @@ pub struct DriveSlot {
 
 impl DriveSlot {
     pub fn is_available(&self) -> bool {
-        self.online.load(Ordering::Relaxed) && self.dir.exists()
+        let cur = if self.online.load(Ordering::Relaxed) {
+            crate::fsm::DriveHealth::Online
+        } else {
+            crate::fsm::DriveHealth::Offline
+        };
+        let ev = if self.dir.exists() {
+            crate::fsm::DriveHealthEvent::ProbeDirPresent
+        } else {
+            crate::fsm::DriveHealthEvent::ProbeDirMissing
+        };
+        crate::fsm::drive_health_step(cur, ev) == crate::fsm::DriveHealth::Online
     }
 }
 
@@ -270,7 +280,19 @@ impl VolumePool {
 
     pub fn set_drive_offline(&self, drive_idx: usize, offline: bool) {
         if let Some(slot) = self.drives.get(drive_idx) {
-            slot.online.store(!offline, Ordering::Release);
+            let cur = if slot.online.load(Ordering::Acquire) {
+                crate::fsm::DriveHealth::Online
+            } else {
+                crate::fsm::DriveHealth::Offline
+            };
+            let ev = if offline {
+                crate::fsm::DriveHealthEvent::MarkOffline
+            } else {
+                crate::fsm::DriveHealthEvent::MarkOnline
+            };
+            let next = crate::fsm::drive_health_step(cur, ev);
+            slot.online
+                .store(next == crate::fsm::DriveHealth::Online, Ordering::Release);
         }
     }
 

@@ -2,6 +2,7 @@
 //! STREAMING-AWS4-HMAC-SHA256-PAYLOAD (aws-chunked) Framing Decoder
 //! Reference: awan-storage/API_SPECIFICATION.md Section 3.2
 
+use crate::fsm::{chunked_step, ChunkedEvent, ChunkedPhase};
 use bytes::Bytes;
 #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,24 +31,6 @@ pub enum ChunkCheck<'a> {
     Trailers(&'a [(String, String)]),
 }
 
-enum State {
-    /// Collecting a chunk header line up to its CRLF.
-    Header,
-    /// Inside a chunk's data; bytes left.
-    Data(usize),
-    /// After a chunk's data: its CRLF, of which `usize` bytes were seen.
-    DataEnd(usize),
-    /// Collecting trailer header lines after the zero-size chunk until the terminating CRLF.
-    Trailers,
-    /// After the blank CRLF following a minio-go bare-LF trailer line: expects either a
-    /// final `\r\n` (unsigned) or `x-amz-trailer-signature:<sig>\r\n` (signed).
-    TrailerPostBlank,
-    /// Final `\r\n` after `x-amz-trailer-signature:<sig>\r\n` in minio-go framing.
-    TrailerEnd(usize),
-    /// The zero-size chunk and trailer terminator were read.
-    Done,
-}
-
 fn valid_trailer_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b > 0x20 && b < 0x7f && b != b':')
 }
@@ -59,7 +42,7 @@ fn valid_trailer_value(val: &str) -> bool {
 /// An incremental `aws-chunked` decoder (#36, #550): bytes go in as they arrive, decoded bytes come
 /// out through a callback, and nothing is held but the current header line and parsed trailers.
 pub struct ChunkedDecoder<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> {
-    state: State,
+    state: ChunkedPhase,
     line: Vec<u8>,
     sig_buf: String,
     has_sig: bool,
@@ -74,7 +57,7 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
     pub fn with_check(check: C) -> Self {
         use sha2::Digest;
         ChunkedDecoder {
-            state: State::Header,
+            state: ChunkedPhase::Header,
             line: Vec::new(),
             sig_buf: String::new(),
             has_sig: false,
@@ -129,8 +112,14 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
         use sha2::Digest;
         while !input.is_empty() {
             match self.state {
-                State::Done => return Err(PushError::Decode("InvalidRequest")),
-                State::Header => {
+                ChunkedPhase::Done => {
+                    return Err(PushError::Decode(
+                        chunked_step(self.state, ChunkedEvent::UnexpectedByte)
+                            .expect_err("done refuses trailing bytes")
+                            .code,
+                    ));
+                }
+                ChunkedPhase::Header => {
                     let take = match input.iter().position(|&b| b == b'\n') {
                         Some(i) => i + 1,
                         None => input.len(),
@@ -161,33 +150,36 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                         self.has_sig = false;
                     }
                     self.line.clear();
-                    if n == 0 {
+                    let ev = if n == 0 {
                         self.end_chunk().map_err(PushError::Decode)?;
-                        self.state = State::Trailers;
+                        ChunkedEvent::ZeroHeader
                     } else {
-                        self.state = State::Data(n);
-                    }
+                        ChunkedEvent::NonZeroHeader { size: n }
+                    };
+                    self.state = chunked_step(self.state, ev).map_err(|r| PushError::Decode(r.code))?;
                 }
-                State::Data(left) => {
+                ChunkedPhase::Data { left } => {
                     let n = left.min(input.len());
                     self.hasher.update(&input[..n]);
                     out(&input[..n]).map_err(PushError::Sink)?;
                     self.decoded += n as u64;
                     input = &input[n..];
-                    self.state = if n == left { State::DataEnd(0) } else { State::Data(left - n) };
+                    self.state = chunked_step(self.state, ChunkedEvent::DataBytes { count: n })
+                        .map_err(|r| PushError::Decode(r.code))?;
                     if n == left {
                         self.end_chunk().map_err(PushError::Decode)?;
                     }
                 }
-                State::DataEnd(seen) => {
-                    let want = if seen == 0 { b'\r' } else { b'\n' };
-                    if input[0] != want {
-                        return Err(PushError::Decode("MalformedChunkHeader"));
-                    }
+                ChunkedPhase::DataEnd { .. } => {
+                    let ev = match input[0] {
+                        b'\r' => ChunkedEvent::Cr,
+                        b'\n' => ChunkedEvent::Lf,
+                        _ => ChunkedEvent::UnexpectedByte,
+                    };
+                    self.state = chunked_step(self.state, ev).map_err(|r| PushError::Decode(r.code))?;
                     input = &input[1..];
-                    self.state = if seen == 0 { State::DataEnd(1) } else { State::Header };
                 }
-                State::Trailers => {
+                ChunkedPhase::Trailers => {
                     let take = match input.iter().position(|&b| b == b'\n') {
                         Some(i) => i + 1,
                         None => input.len(),
@@ -207,20 +199,27 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                             return Err(PushError::Decode("InvalidRequest"));
                         }
                         self.line.clear();
-                        if self.trailer_last_bare_lf {
-                            self.state = State::TrailerPostBlank;
-                        } else {
+                        let next = chunked_step(
+                            self.state,
+                            ChunkedEvent::BlankTrailerLine {
+                                last_bare_lf: self.trailer_last_bare_lf,
+                            },
+                        )
+                        .map_err(|r| PushError::Decode(r.code))?;
+                        if next == ChunkedPhase::Done {
                             (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
-                            self.state = State::Done;
                         }
+                        self.state = next;
                         continue;
                     }
                     let res = Self::push_trailer_line_into(&mut self.trailers, &self.line[..content_end], None);
                     self.line.clear();
                     res.map_err(PushError::Decode)?;
                     self.trailer_last_bare_lf = !had_cr;
+                    self.state = chunked_step(self.state, ChunkedEvent::TrailerHeaderLine)
+                        .map_err(|r| PushError::Decode(r.code))?;
                 }
-                State::TrailerPostBlank => {
+                ChunkedPhase::TrailerPostBlank => {
                     let take = match input.iter().position(|&b| b == b'\n') {
                         Some(i) => i + 1,
                         None => input.len(),
@@ -239,7 +238,11 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                     if self.line.len() == 2 {
                         self.line.clear();
                         (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
-                        self.state = State::Done;
+                        self.state = chunked_step(
+                            self.state,
+                            ChunkedEvent::BlankTrailerLine { last_bare_lf: false },
+                        )
+                        .map_err(|r| PushError::Decode(r.code))?;
                         continue;
                     }
                     let content_end = self.line.len() - 2;
@@ -250,20 +253,21 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
                     );
                     self.line.clear();
                     res.map_err(PushError::Decode)?;
-                    self.state = State::TrailerEnd(0);
+                    self.state = chunked_step(self.state, ChunkedEvent::TrailerSignatureLine)
+                        .map_err(|r| PushError::Decode(r.code))?;
                 }
-                State::TrailerEnd(seen) => {
-                    let want = if seen == 0 { b'\r' } else { b'\n' };
-                    if input[0] != want {
-                        return Err(PushError::Decode("InvalidRequest"));
-                    }
+                ChunkedPhase::TrailerEnd { .. } => {
+                    let ev = match input[0] {
+                        b'\r' => ChunkedEvent::Cr,
+                        b'\n' => ChunkedEvent::Lf,
+                        _ => ChunkedEvent::UnexpectedByte,
+                    };
+                    let next = chunked_step(self.state, ev).map_err(|r| PushError::Decode(r.code))?;
                     input = &input[1..];
-                    if seen == 0 {
-                        self.state = State::TrailerEnd(1);
-                    } else {
+                    if next == ChunkedPhase::Done {
                         (self.check)(ChunkCheck::Trailers(&self.trailers)).map_err(PushError::Decode)?;
-                        self.state = State::Done;
                     }
+                    self.state = next;
                 }
             }
         }
@@ -272,10 +276,9 @@ impl<C: FnMut(ChunkCheck<'_>) -> Result<(), &'static str>> ChunkedDecoder<C> {
 
     /// The body ended: it must have reached the end of the trailing block.
     pub fn finish(&self) -> Result<(), &'static str> {
-        match self.state {
-            State::Done => Ok(()),
-            _ => Err("IncompleteBody"),
-        }
+        chunked_step(self.state, ChunkedEvent::Finish)
+            .map(|_| ())
+            .map_err(|r| r.code)
     }
 }
 

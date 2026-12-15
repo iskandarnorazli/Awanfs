@@ -6,6 +6,23 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::cluster::types::NodeStatus;
+use crate::fsm::{gossip_health_step, GossipEvent, GossipNodeStatus};
+
+fn to_fsm_status(s: NodeStatus) -> GossipNodeStatus {
+    match s {
+        NodeStatus::Healthy => GossipNodeStatus::Healthy,
+        NodeStatus::Degraded => GossipNodeStatus::Degraded,
+        NodeStatus::Dead => GossipNodeStatus::Dead,
+    }
+}
+
+fn from_fsm_status(s: GossipNodeStatus) -> NodeStatus {
+    match s {
+        GossipNodeStatus::Healthy => NodeStatus::Healthy,
+        GossipNodeStatus::Degraded => NodeStatus::Degraded,
+        GossipNodeStatus::Dead => NodeStatus::Dead,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GossipNodeInfo {
@@ -95,13 +112,10 @@ impl ClusterMembership {
             node.missed_heartbeats = missed;
 
             let prev_status = node.status;
-            let new_status = if missed >= 6 {
-                NodeStatus::Dead
-            } else if missed >= 3 {
-                NodeStatus::Degraded
-            } else {
-                NodeStatus::Healthy
-            };
+            let new_status = from_fsm_status(gossip_health_step(
+                to_fsm_status(prev_status),
+                GossipEvent::MissedIntervals(missed),
+            ));
 
             if new_status != prev_status {
                 node.status = new_status;

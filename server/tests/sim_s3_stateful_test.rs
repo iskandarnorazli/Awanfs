@@ -906,6 +906,7 @@ impl CombinedS3Harness {
                     lock: Lock::default(),
                     now_sec,
                     day_seconds: DAY_SECONDS,
+                    clock_frozen: false,
                 };
                 (expiry_step(facts, &rules) == ExpiryAction::AbortUpload).then_some(up.upload_id)
             })
@@ -959,6 +960,7 @@ impl CombinedS3Harness {
                     lock: effective_lock,
                     now_sec,
                     day_seconds: DAY_SECONDS,
+                    clock_frozen: false,
                 };
                 match expiry_step(facts, &rules) {
                     ExpiryAction::Keep => {}

@@ -10,22 +10,44 @@
 /// The largest block a needle can carry: its length is a u16 in the header.
 pub const MAX_BLOCK: usize = u16::MAX as usize;
 
+/// Pure-Rust bitwise Castagnoli CRC32C (bit-identical to `crc32c::crc32c`, zero inline assembly, #868).
+#[inline]
+pub fn attrs_crc32c_pure(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    let mut i = 0;
+    while i < data.len() {
+        crc ^= data[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            bit += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
 #[cfg(not(kani))]
 #[inline]
 fn attrs_crc32c(data: &[u8]) -> u32 {
     crc32c::crc32c(data)
 }
 
+/// Full-buffer rotate-add checksum used only under Kani for symbolic TLV round-trip and decode
+/// proofs: depends on every byte and the length (avoiding the old 3-byte blind spot) while
+/// avoiding GF(2) XOR-chain SAT blowup in CBMC. The exact Castagnoli CRC32C polynomial is
+/// verified separately by `proof_attrs_crc32c_pure_castagnoli_check_value` and `attrs::tests` (#868).
 #[cfg(kani)]
 #[inline]
 fn attrs_crc32c(data: &[u8]) -> u32 {
-    // Loop-free deterministic checksum under Kani so CBMC does not reach
-    // `crc32c`'s x86 `cpuid` inline assembly or require large global unwind
-    // bounds that multiply heap-allocating TLV decode loops.
-    let len = data.len() as u32;
-    let first = data.first().copied().unwrap_or(0) as u32;
-    let last = data.last().copied().unwrap_or(0) as u32;
-    0x811c_9dc5 ^ len ^ (first << 8) ^ (last << 16)
+    let mut h = data.len() as u32;
+    let mut i = 0;
+    while i < data.len() {
+        h = h.rotate_left(5).wrapping_add(data[i] as u32).wrapping_add(0x9e37_79b9);
+        i += 1;
+    }
+    h
 }
 
 /// `Content-Type` as sent with the object (#150). Write-time.
@@ -901,6 +923,25 @@ mod tests {
         bad.set(TAG_LEGAL_HOLD, &[2]);
         assert!(matches!(bad.legal_hold(), Err(AttrsError::Corrupt(_))));
     }
+
+    #[test]
+    fn attrs_crc32c_pure_matches_hw_and_two_tags_fit_in_16_bytes() {
+        for sample in [
+            &b""[..],
+            &b"a"[..],
+            &b"123456789"[..],
+            &b"awanfs-castagnoli-pure-vs-hw-parity-check"[..],
+        ] {
+            assert_eq!(attrs_crc32c_pure(sample), crc32c::crc32c(sample));
+        }
+        let mut a = Attrs::new();
+        a.set(TAG_CONTENT_TYPE, b"x");
+        a.set(TAG_TAGGING, b"y");
+        let block = a.encode().expect("2-tag block encodes");
+        assert!(block.len() <= 16, "block len {} must fit 16B Kani buffer", block.len());
+        let decoded = Attrs::decode(&block).expect("2-tag block decodes");
+        assert_eq!(decoded.tags().count(), 2);
+    }
 }
 
 #[cfg(kani)]
@@ -908,7 +949,15 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(12)]
+    fn proof_attrs_crc32c_pure_castagnoli_check_value() {
+        // RFC 3720 / iSCSI Castagnoli CRC32C check value (#868).
+        assert_eq!(attrs_crc32c_pure(b""), 0);
+        assert_eq!(attrs_crc32c_pure(b"123456789"), 0xe306_9283);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
     fn proof_attrs_tlv_roundtrip_two_tags() {
         let t1: u16 = kani::any();
         let t2: u16 = kani::any();
@@ -917,33 +966,30 @@ mod kani_proofs {
         let v1: u8 = kani::any();
         let v2: [u8; 2] = kani::any();
 
-        // Construct the canonical 2-tag TLV wire block on the stack so CBMC
-        // verifies both `raw_tag_value` and `Attrs::decode` across all
-        // (t1 < t2, v1, v2) without nested `Vec::insert` heap-aliasing blowup.
-        let mut block = [0u8; 4 + 4 + 1 + 4 + 2];
-        block[4..6].copy_from_slice(&t1.to_le_bytes());
-        block[6..8].copy_from_slice(&1u16.to_le_bytes());
-        block[8] = v1;
-        block[9..11].copy_from_slice(&t2.to_le_bytes());
-        block[11..13].copy_from_slice(&2u16.to_le_bytes());
-        block[13..15].copy_from_slice(&v2);
-        let crc = attrs_crc32c(&block[4..]);
-        block[0..4].copy_from_slice(&crc.to_le_bytes());
+        // Exercise the real `Attrs::encode` -> `Attrs::raw_tag_value` / `Attrs::decode` path
+        // with full-buffer Castagnoli CRC32C (#868). Pre-sorted construction avoids nested
+        // `Vec::insert` heap-aliasing blowup in CBMC while still verifying `encode` + `decode`.
+        let attrs = Attrs {
+            entries: vec![(t1, vec![v1]), (t2, vec![v2[0], v2[1]])],
+        };
+        let block = attrs.encode().expect("two-tag attrs must encode");
 
         assert_eq!(Attrs::raw_tag_value(&block, t1), Some(&[v1][..]));
         assert_eq!(Attrs::raw_tag_value(&block, t2), Some(&v2[..]));
 
-        let decoded = Attrs::decode(&block).expect("canonical two-tag block must decode");
+        let decoded = Attrs::decode(&block).expect("encoded two-tag block must decode");
         assert_eq!(decoded.get(t1), Some(&[v1][..]));
         assert_eq!(decoded.get(t2), Some(&v2[..]));
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(17)]
     fn proof_attrs_decode_malformed_never_panics() {
-        let buf: [u8; 8] = kani::any();
+        // 16 bytes fits 4B CRC + two 1-byte TLV entries (14B), making the
+        // ascending-tag loop assertion reachable rather than vacuous (#868).
+        let buf: [u8; 16] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 8);
+        kani::assume(len <= 16);
 
         if let Ok(decoded) = Attrs::decode(&buf[..len]) {
             let mut prev: Option<u16> = None;
@@ -959,17 +1005,12 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn proof_decode_tags_malformed_never_panics() {
-        let buf: [u8; 6] = kani::any();
+        // 8 unrestricted bytes (0..=255) covers count=0, count=1 with arbitrary UTF-8
+        // key/value bytes including invalid 0x80..=0xFF sequences, and high-byte counts/lengths (#868).
+        // For len <= 8, rest <= 6 so count <= 1; unwind(4) covers every loop iteration cleanly.
+        let buf: [u8; 8] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 6);
-        kani::assume(
-            buf[0] <= 8
-                && buf[1] <= 8
-                && buf[2] <= 8
-                && buf[3] <= 8
-                && buf[4] <= 8
-                && buf[5] <= 8,
-        );
+        kani::assume(len <= 8);
 
         let _ = decode_tags(&buf[..len]);
     }
