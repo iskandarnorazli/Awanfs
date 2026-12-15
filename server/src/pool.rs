@@ -79,6 +79,22 @@ impl PoolConfig {
     }
 }
 
+/// Outcome of scrubbing one `.ec` sidecar shard on a pool drive (#864).
+#[derive(Debug, Clone)]
+pub enum EcShardScrubResult {
+    Good {
+        drive_idx: usize,
+        ec_id: String,
+        key: String,
+    },
+    Bad {
+        drive_idx: usize,
+        ec_id: String,
+        key: String,
+        error: String,
+    },
+}
+
 #[derive(Debug)]
 pub enum PoolError {
     Io(io::Error),
@@ -830,6 +846,102 @@ impl VolumePool {
             }
         }
         live
+    }
+
+    /// Scrubs every `.ec` sidecar shard of every live erasure-coded object across all online
+    /// pool drives at up to `rate_bytes_per_sec` (0 = unlimited), verifying both the `AWEC`
+    /// header and per-stripe CRC32C checksums (#864).
+    pub fn scrub_ec_shards<F>(&self, rate_bytes_per_sec: u64, stop: &AtomicBool, mut visitor: F)
+    where
+        F: FnMut(EcShardScrubResult),
+    {
+        let records: Vec<EcObjectRecord> = self.ec_objects.read().values().cloned().collect();
+        let started = std::time::Instant::now();
+        let mut spent: u64 = 0;
+
+        for rec in records {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let total_shards = rec.data_shards + rec.parity_shards;
+            let stripe_size = rec.stripe_data_size as u64;
+            for shard_idx in 0..total_shards {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(slot) = self.drives.get(shard_idx) else {
+                    continue;
+                };
+                if !slot.is_available() {
+                    continue;
+                }
+                let path = slot.dir.join("ec").join(format!("{}.ec", rec.ec_id));
+                let mut err_msg: Option<String> = None;
+                match open_and_verify_ec_shard(&path, shard_idx as u16, &rec) {
+                    Ok(mut file) => {
+                        for stripe_idx in 0..rec.stripe_count {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let stripe_start = (stripe_idx as u64) * stripe_size;
+                            let stripe_orig_len =
+                                (rec.size.saturating_sub(stripe_start)).min(stripe_size) as usize;
+                            let expected_shard_len = stripe_orig_len.div_ceil(rec.data_shards);
+                            match read_stripe_record(&mut file, expected_shard_len) {
+                                Ok(shard) => {
+                                    spent = spent.saturating_add(shard.data.len() as u64);
+                                    if crc32c::crc32c(&shard.data) != shard.crc32c {
+                                        err_msg = Some(format!(
+                                            "stripe {} CRC32C mismatch in {}",
+                                            stripe_idx,
+                                            path.display()
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    err_msg = Some(format!(
+                                        "stripe {} read/format error in {}: {}",
+                                        stripe_idx,
+                                        path.display(),
+                                        e
+                                    ));
+                                    break;
+                                }
+                            }
+                            if rate_bytes_per_sec > 0 {
+                                let want_secs = spent as f64 / rate_bytes_per_sec as f64;
+                                let elapsed = started.elapsed().as_secs_f64();
+                                if want_secs > elapsed {
+                                    std::thread::sleep(std::time::Duration::from_secs_f64(
+                                        (want_secs - elapsed).min(0.25),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        err_msg = Some(format!("header/open error in {}: {}", path.display(), e));
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match err_msg {
+                    None => visitor(EcShardScrubResult::Good {
+                        drive_idx: shard_idx,
+                        ec_id: rec.ec_id.clone(),
+                        key: rec.key.clone(),
+                    }),
+                    Some(error) => visitor(EcShardScrubResult::Bad {
+                        drive_idx: shard_idx,
+                        ec_id: rec.ec_id.clone(),
+                        key: rec.key.clone(),
+                        error,
+                    }),
+                }
+            }
+        }
     }
 }
 

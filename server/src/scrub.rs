@@ -145,6 +145,18 @@ impl ScrubManager {
         rate_mib_per_sec: u64,
         stop: &AtomicBool,
     ) -> ScrubReport {
+        self.run_pass_with_pool(volumes, None, rate_mib_per_sec, stop)
+    }
+
+    /// Runs one complete pass across `volumes` and (when configured) every `.ec` sidecar shard
+    /// in `pool` at `rate_mib_per_sec` (0 = unlimited for tests) (#864).
+    pub fn run_pass_with_pool(
+        &self,
+        volumes: &[Arc<VolumeManager>],
+        pool: Option<&crate::pool::VolumePool>,
+        rate_mib_per_sec: u64,
+        stop: &AtomicBool,
+    ) -> ScrubReport {
         let started = Instant::now();
         let pass = {
             let mut inner = self.inner.lock();
@@ -239,6 +251,75 @@ impl ScrubManager {
             }) {
                 tracing::error!(volume_id = vol_id, error = ?e, "background scrub failed on volume");
             }
+        }
+
+        if let Some(pool) = pool {
+            pool.scrub_ec_shards(rate_bytes_per_sec, stop, |res| {
+                let (drive_idx, ec_id, obj_key, err_opt) = match res {
+                    crate::pool::EcShardScrubResult::Good { drive_idx, ec_id, key } => {
+                        (drive_idx, ec_id, key, None)
+                    }
+                    crate::pool::EcShardScrubResult::Bad {
+                        drive_idx,
+                        ec_id,
+                        key,
+                        error,
+                    } => (drive_idx, ec_id, key, Some(error)),
+                };
+                // Synthetic `(volume_id, offset)` key distinct from volume IDs (`<= MAX_VOLUME_ID = 0x00FF_FFFF`).
+                let synth_vol = u32::MAX.saturating_sub(drive_idx as u32);
+                let synth_off = xxhash_rust::xxh3::xxh3_64(ec_id.as_bytes());
+                let pre_bad = self.inner.lock().bad_in_pass.contains_key(&(synth_vol, synth_off));
+                let cur_state = if pre_bad {
+                    ScrubState::Bad
+                } else {
+                    ScrubState::Unchecked
+                };
+                let ev = if err_opt.is_some() {
+                    ScrubEvent::Corrupted
+                } else {
+                    ScrubEvent::VerifiedOk
+                };
+                checked += 1;
+                match scrub_step(cur_state, ev) {
+                    Ok(ScrubState::Good) => {
+                        good += 1;
+                    }
+                    Ok(ScrubState::Bad) => {
+                        bad += 1;
+                        let err = err_opt.unwrap_or_else(|| "corrupt EC shard".to_string());
+                        let label = format!("ec:drive{}:{}:{}", drive_idx, obj_key, ec_id);
+                        if !pre_bad {
+                            self.corrupt_needles_total.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(
+                                drive_idx = drive_idx,
+                                ec_id = %ec_id,
+                                key = %obj_key,
+                                error = %err,
+                                "background scrub detected corrupt erasure-coded shard"
+                            );
+                        }
+                        pass_bad.insert(
+                            (synth_vol, synth_off),
+                            BadNeedle {
+                                key: label,
+                                volume_id: synth_vol,
+                                offset: synth_off,
+                                error: err,
+                            },
+                        );
+                    }
+                    Ok(ScrubState::Unchecked) => {}
+                    Err(_) => {
+                        bad += 1;
+                        if let Some(existing) =
+                            self.inner.lock().bad_in_pass.get(&(synth_vol, synth_off)).cloned()
+                        {
+                            pass_bad.insert((synth_vol, synth_off), existing);
+                        }
+                    }
+                }
+            });
         }
 
         let duration_seconds = started.elapsed().as_secs_f64();
