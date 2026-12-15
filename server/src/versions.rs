@@ -190,40 +190,63 @@ impl VersionStore {
             .unwrap_or((0, 0));
         let (gone, new_objs, new_bytes) = {
             let list = self.keys.entry(map_key).or_default();
-            let gone = match ev {
+            let (presence, fsm_ev, match_idx) = match ev {
                 Event::Remove(id) => match list.iter().position(|x| x.id() == id) {
-                    Some(i) => vec![list.remove(i)],
-                    None => Vec::new(),
+                    Some(i) => (
+                        crate::fsm::VersionListPresence::HasNonNullOnly,
+                        crate::fsm::VersionListEvent::RemovePresent,
+                        Some(i),
+                    ),
+                    None => (
+                        crate::fsm::VersionListPresence::Empty,
+                        crate::fsm::VersionListEvent::RemoveAbsent,
+                        None,
+                    ),
                 },
                 Event::Put(v) => {
-                    // The same version twice: a compaction copy next to its original after a crash.
-                    if let Some(i) = list.iter().position(|x| x.ts == v.ts && x.null == v.null) {
-                        list[i] = v;
-                        Vec::new()
+                    let fsm_ev = if v.null {
+                        crate::fsm::VersionListEvent::PutNull
                     } else {
-                        let mut gone = Vec::new();
-                        if v.null {
-                            if let Some(i) = list.iter().position(|x| x.null) {
-                                if list[i].ts > v.ts {
-                                    vec![v]
-                                } else {
-                                    gone.push(list.remove(i));
-                                    let at = list.iter().position(|x| x.ts < v.ts).unwrap_or(list.len());
-                                    list.insert(at, v);
-                                    gone
-                                }
-                            } else {
-                                let at = list.iter().position(|x| x.ts < v.ts).unwrap_or(list.len());
-                                list.insert(at, v);
-                                gone
-                            }
+                        crate::fsm::VersionListEvent::PutVersioned
+                    };
+                    if let Some(i) = list.iter().position(|x| x.ts == v.ts && x.null == v.null) {
+                        (crate::fsm::VersionListPresence::HasSameTsNull, fsm_ev, Some(i))
+                    } else if let Some(i) = list.iter().position(|x| x.null) {
+                        if list[i].ts > v.ts {
+                            (crate::fsm::VersionListPresence::HasNewerNull, fsm_ev, Some(i))
                         } else {
-                            let at = list.iter().position(|x| x.ts < v.ts).unwrap_or(list.len());
-                            list.insert(at, v);
-                            gone
+                            (crate::fsm::VersionListPresence::HasOlderOrEqualNull, fsm_ev, Some(i))
                         }
+                    } else if list.is_empty() {
+                        (crate::fsm::VersionListPresence::Empty, fsm_ev, None)
+                    } else {
+                        (crate::fsm::VersionListPresence::HasNonNullOnly, fsm_ev, None)
                     }
                 }
+            };
+            let action = crate::fsm::version_list_step(presence, fsm_ev);
+            let gone = match (action, ev, match_idx) {
+                (crate::fsm::VersionListAction::RemoveAtMatch, Event::Remove(_), Some(i)) => {
+                    vec![list.remove(i)]
+                }
+                (crate::fsm::VersionListAction::NoOp, _, _) => Vec::new(),
+                (crate::fsm::VersionListAction::OverwriteAtMatch, Event::Put(v), Some(i)) => {
+                    list[i] = v;
+                    Vec::new()
+                }
+                (crate::fsm::VersionListAction::DiscardIncoming, Event::Put(v), _) => vec![v],
+                (crate::fsm::VersionListAction::ReplaceNullAndInsert, Event::Put(v), Some(i)) => {
+                    let removed = list.remove(i);
+                    let at = list.iter().position(|x| x.ts < v.ts).unwrap_or(list.len());
+                    list.insert(at, v);
+                    vec![removed]
+                }
+                (crate::fsm::VersionListAction::InsertByTimestamp, Event::Put(v), _) => {
+                    let at = list.iter().position(|x| x.ts < v.ts).unwrap_or(list.len());
+                    list.insert(at, v);
+                    Vec::new()
+                }
+                _ => Vec::new(),
             };
             let (no, nb) = Self::list_noncurrent_usage(list);
             (gone, no, nb)

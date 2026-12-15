@@ -2210,7 +2210,11 @@ pub fn key_step(state: KeyState, record: KeyRecord) -> Result<KeyState, Refusal>
                     KeyState::Absent | KeyState::Unversioned(_) => Ok(KeyState::Absent),
                     KeyState::Versioned { mut versions } => {
                         versions.retain(|e| e.version_id() != 0);
-                        Ok(KeyState::Versioned { versions })
+                        if versions.is_empty() {
+                            Ok(KeyState::Absent)
+                        } else {
+                            Ok(KeyState::Versioned { versions })
+                        }
                     }
                 }
             } else {
@@ -2242,6 +2246,8 @@ pub fn key_step(state: KeyState, record: KeyRecord) -> Result<KeyState, Refusal>
                 versions.retain(|e| e.version_id() != target_version_id);
                 if versions.len() == before {
                     Err(NO_SUCH_VERSION)
+                } else if versions.is_empty() {
+                    Ok(KeyState::Absent)
                 } else {
                     Ok(KeyState::Versioned { versions })
                 }
@@ -2729,13 +2735,15 @@ pub enum ExpiryRuleAction {
     AbortMultipart(u32),
 }
 
-/// Inputs to [`expiry_step`]: target facts, version lock state, current clock, and day length.
+/// Inputs to [`expiry_step`]: target facts, version lock state, current clock, day length, and
+/// whether the forward wall-clock jump guard (`#800`) has frozen time-sensitive expirations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpiryFacts {
     pub target: LifecycleTarget,
     pub lock: Lock,
     pub now_sec: u64,
     pub day_seconds: u64,
+    pub clock_frozen: bool,
 }
 
 /// Decision returned by [`expiry_step`]: the sweeper only executes this decision.
@@ -2749,8 +2757,11 @@ pub enum ExpiryAction {
     AbortUpload,
 }
 
-/// Pure lifecycle state transition for one object, version, delete marker, or upload (#118).
+/// Pure lifecycle state transition for one object, version, delete marker, or upload (#118, #868).
 pub fn expiry_step(facts: ExpiryFacts, actions: &[ExpiryRuleAction]) -> ExpiryAction {
+    if facts.clock_frozen {
+        return ExpiryAction::Keep;
+    }
     let day = facts.day_seconds.max(1);
     let age_reached = |since: u64, days: u32| -> bool {
         facts.now_sec >= since.saturating_add(u64::from(days).saturating_mul(day))
@@ -2758,7 +2769,11 @@ pub fn expiry_step(facts: ExpiryFacts, actions: &[ExpiryRuleAction]) -> ExpiryAc
 
     match facts.target {
         LifecycleTarget::UnversionedObject { created_sec } => {
-            if facts.lock.may_delete(facts.now_sec, false).is_err() {
+            if facts
+                .lock
+                .may_delete_with_clock(facts.now_sec, false, facts.clock_frozen)
+                .is_err()
+            {
                 return ExpiryAction::Keep;
             }
             for &act in actions {
@@ -2816,7 +2831,12 @@ pub fn expiry_step(facts: ExpiryFacts, actions: &[ExpiryRuleAction]) -> ExpiryAc
             newer_noncurrent_count,
             is_marker,
         } => {
-            if !is_marker && facts.lock.may_delete(facts.now_sec, false).is_err() {
+            if !is_marker
+                && facts
+                    .lock
+                    .may_delete_with_clock(facts.now_sec, false, facts.clock_frozen)
+                    .is_err()
+            {
                 return ExpiryAction::Keep;
             }
             for &act in actions {
@@ -2937,68 +2957,86 @@ mod expiry_tests {
         ];
 
         let mut decided = 0;
-        for &now_sec in &[150u64, 1_000u64] {
-            for &lock in &locks {
-                for &target in &targets {
-                    for &rule in &rules {
-                        let facts = ExpiryFacts {
-                            target,
-                            lock,
-                            now_sec,
-                            day_seconds: 100,
-                        };
-                        let got = expiry_step(facts, &[rule]);
-                        let age_ok = now_sec >= 200;
-                        let want = match (target, rule) {
-                            (_, Disabled) => Keep,
-                            (UnversionedObject { .. }, ExpireDays(_)) if age_ok => {
-                                if lock.may_delete(now_sec, false).is_err() { Keep } else { Expire }
-                            }
-                            (UnversionedObject { .. }, ExpireDate(dt)) if now_sec >= dt => {
-                                if lock.may_delete(now_sec, false).is_err() { Keep } else { Expire }
-                            }
-                            (CurrentVersion { .. }, ExpireDays(_)) if age_ok => AddDeleteMarker,
-                            (CurrentVersion { .. }, ExpireDate(dt)) if now_sec >= dt => AddDeleteMarker,
-                            (CurrentDeleteMarker { sole_version: true, .. }, ExpiredObjectDeleteMarker(true)) => {
-                                RemoveMarker
-                            }
-                            (CurrentDeleteMarker { sole_version: true, .. }, ExpireDays(_)) if age_ok => {
-                                RemoveMarker
-                            }
-                            (CurrentDeleteMarker { sole_version: true, .. }, ExpireDate(dt)) if now_sec >= dt => {
-                                RemoveMarker
-                            }
-                            (
-                                NoncurrentVersion {
-                                    newer_noncurrent_count,
-                                    is_marker,
-                                    ..
-                                },
-                                NoncurrentExpiration {
-                                    newer_noncurrent_versions,
-                                    ..
-                                },
-                            ) if age_ok => {
-                                if (!is_marker && lock.may_delete(now_sec, false).is_err())
-                                    || newer_noncurrent_versions.is_some_and(|n| newer_noncurrent_count < n)
-                                {
-                                    Keep
-                                } else if is_marker {
-                                    RemoveMarker
-                                } else {
-                                    RemoveVersion
+        for &clock_frozen in &[false, true] {
+            for &now_sec in &[150u64, 1_000u64] {
+                for &lock in &locks {
+                    for &target in &targets {
+                        for &rule in &rules {
+                            let facts = ExpiryFacts {
+                                target,
+                                lock,
+                                now_sec,
+                                day_seconds: 100,
+                                clock_frozen,
+                            };
+                            let got = expiry_step(facts, &[rule]);
+                            let age_ok = now_sec >= 200;
+                            let want = if clock_frozen {
+                                Keep
+                            } else {
+                                match (target, rule) {
+                                    (_, Disabled) => Keep,
+                                    (UnversionedObject { .. }, ExpireDays(_)) if age_ok => {
+                                        if lock.may_delete_with_clock(now_sec, false, false).is_err() {
+                                            Keep
+                                        } else {
+                                            Expire
+                                        }
+                                    }
+                                    (UnversionedObject { .. }, ExpireDate(dt)) if now_sec >= dt => {
+                                        if lock.may_delete_with_clock(now_sec, false, false).is_err() {
+                                            Keep
+                                        } else {
+                                            Expire
+                                        }
+                                    }
+                                    (CurrentVersion { .. }, ExpireDays(_)) if age_ok => AddDeleteMarker,
+                                    (CurrentVersion { .. }, ExpireDate(dt)) if now_sec >= dt => AddDeleteMarker,
+                                    (CurrentDeleteMarker { sole_version: true, .. }, ExpiredObjectDeleteMarker(true)) => {
+                                        RemoveMarker
+                                    }
+                                    (CurrentDeleteMarker { sole_version: true, .. }, ExpireDays(_)) if age_ok => {
+                                        RemoveMarker
+                                    }
+                                    (CurrentDeleteMarker { sole_version: true, .. }, ExpireDate(dt)) if now_sec >= dt => {
+                                        RemoveMarker
+                                    }
+                                    (
+                                        NoncurrentVersion {
+                                            newer_noncurrent_count,
+                                            is_marker,
+                                            ..
+                                        },
+                                        NoncurrentExpiration {
+                                            newer_noncurrent_versions,
+                                            ..
+                                        },
+                                    ) if age_ok => {
+                                        if (!is_marker && lock.may_delete_with_clock(now_sec, false, false).is_err())
+                                            || newer_noncurrent_versions.is_some_and(|n| newer_noncurrent_count < n)
+                                        {
+                                            Keep
+                                        } else if is_marker {
+                                            RemoveMarker
+                                        } else {
+                                            RemoveVersion
+                                        }
+                                    }
+                                    (MultipartUpload { .. }, AbortMultipart(_)) if age_ok => AbortUpload,
+                                    _ => Keep,
                                 }
-                            }
-                            (MultipartUpload { .. }, AbortMultipart(_)) if age_ok => AbortUpload,
-                            _ => Keep,
-                        };
-                        assert_eq!(got, want, "now={now_sec} {target:?} + {rule:?} (lock={lock:?})");
-                        decided += 1;
+                            };
+                            assert_eq!(
+                                got, want,
+                                "frozen={clock_frozen} now={now_sec} {target:?} + {rule:?} (lock={lock:?})"
+                            );
+                            decided += 1;
+                        }
                     }
                 }
             }
         }
-        assert_eq!(decided, 2 * locks.len() * targets.len() * rules.len());
+        assert_eq!(decided, 2 * 2 * locks.len() * targets.len() * rules.len());
     }
 
     #[test]
@@ -3032,6 +3070,7 @@ mod expiry_tests {
                         lock,
                         now_sec: 1_000,
                         day_seconds: 10,
+                        clock_frozen: false,
                     },
                     &rules,
                 ),
@@ -3048,6 +3087,7 @@ mod expiry_tests {
                         lock,
                         now_sec: 1_000,
                         day_seconds: 10,
+                        clock_frozen: false,
                     },
                     &rules,
                 ),
@@ -3061,6 +3101,7 @@ mod expiry_tests {
                         lock,
                         now_sec: 1_000,
                         day_seconds: 10,
+                        clock_frozen: false,
                     },
                     &rules,
                 ),
@@ -3085,6 +3126,7 @@ mod expiry_tests {
                     lock: Lock::default(),
                     now_sec: 1_000,
                     day_seconds: 10,
+                    clock_frozen: false,
                 },
                 &dm_rule,
             ),
@@ -3101,6 +3143,7 @@ mod expiry_tests {
                     lock: Lock::default(),
                     now_sec: 110,
                     day_seconds: 10,
+                    clock_frozen: false,
                 },
                 &[ExpiryRuleAction::ExpireDays(5)],
             ),
@@ -3117,6 +3160,7 @@ mod expiry_tests {
                     lock: Lock::default(),
                     now_sec: 150,
                     day_seconds: 10,
+                    clock_frozen: false,
                 },
                 &[ExpiryRuleAction::ExpireDays(5)],
             ),
@@ -3751,6 +3795,390 @@ mod durability_tests {
         let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced: 5, poisoned: false });
         assert_eq!(plan.wake, vec![3, 5]);
         assert_eq!(plan.waiters, WaiterSet { waiting: vec![(9, 4)], elected: Some(5) });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AWS chunked framing decoder (#868, aws_chunked.rs)
+
+pub const CHUNKED_MALFORMED: Refusal =
+    refuse_because("MalformedChunkHeader", 400, "unexpected framing byte or chunk header");
+pub const CHUNKED_INVALID_REQUEST: Refusal =
+    refuse_because("InvalidRequest", 400, "invalid aws-chunked trailer or trailing data");
+pub const CHUNKED_INCOMPLETE_BODY: Refusal =
+    refuse_because("IncompleteBody", 400, "aws-chunked body ended before terminal trailer");
+
+/// Framing state of `aws_chunked::ChunkedDecoder` (#868).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkedPhase {
+    Header,
+    Data { left: usize },
+    DataEnd { seen: u8 },
+    Trailers,
+    TrailerPostBlank,
+    TrailerEnd { seen: u8 },
+    Done,
+}
+
+/// Framing events delivered to [`chunked_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkedEvent {
+    NonZeroHeader { size: usize },
+    ZeroHeader,
+    DataBytes { count: usize },
+    Cr,
+    Lf,
+    TrailerHeaderLine,
+    BlankTrailerLine { last_bare_lf: bool },
+    TrailerSignatureLine,
+    UnexpectedByte,
+    Finish,
+}
+
+/// Pure transition function for `aws-chunked` framing (`aws_chunked.rs`, #868).
+pub fn chunked_step(state: ChunkedPhase, event: ChunkedEvent) -> Result<ChunkedPhase, Refusal> {
+    use ChunkedEvent::*;
+    use ChunkedPhase::*;
+    match (state, event) {
+        (Done, Finish) => Ok(Done),
+        (Done, _) => Err(CHUNKED_INVALID_REQUEST),
+        (_, Finish) => Err(CHUNKED_INCOMPLETE_BODY),
+        (Header, NonZeroHeader { size }) if size > 0 => Ok(Data { left: size }),
+        (Header, ZeroHeader) => Ok(Trailers),
+        (Header, _) => Err(CHUNKED_MALFORMED),
+        (Data { left }, DataBytes { count }) if count > 0 && count <= left => {
+            if count == left {
+                Ok(DataEnd { seen: 0 })
+            } else {
+                Ok(Data { left: left - count })
+            }
+        }
+        (Data { .. }, _) => Err(CHUNKED_MALFORMED),
+        (DataEnd { seen: 0 }, Cr) => Ok(DataEnd { seen: 1 }),
+        (DataEnd { seen: 1 }, Lf) => Ok(Header),
+        (DataEnd { .. }, _) => Err(CHUNKED_MALFORMED),
+        (Trailers, TrailerHeaderLine) => Ok(Trailers),
+        (Trailers, BlankTrailerLine { last_bare_lf: true }) => Ok(TrailerPostBlank),
+        (Trailers, BlankTrailerLine { last_bare_lf: false }) => Ok(Done),
+        (Trailers, _) => Err(CHUNKED_INVALID_REQUEST),
+        (TrailerPostBlank, BlankTrailerLine { .. }) => Ok(Done),
+        (TrailerPostBlank, TrailerSignatureLine) => Ok(TrailerEnd { seen: 0 }),
+        (TrailerPostBlank, _) => Err(CHUNKED_INVALID_REQUEST),
+        (TrailerEnd { seen: 0 }, Cr) => Ok(TrailerEnd { seen: 1 }),
+        (TrailerEnd { seen: 1 }, Lf) => Ok(Done),
+        (TrailerEnd { .. }, _) => Err(CHUNKED_INVALID_REQUEST),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Intra-cluster gossip peer liveness (#868, cluster/gossip.rs)
+
+/// Peer liveness status tracked by `cluster::gossip::ClusterMembership` (#868).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipNodeStatus {
+    Healthy,
+    Degraded,
+    Dead,
+}
+
+/// Peer heartbeat and missed-interval events for [`gossip_health_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipEvent {
+    HeartbeatReceived,
+    MissedIntervals(u32),
+}
+
+/// Pure liveness transition for a gossip peer (`cluster/gossip.rs`, #868):
+/// `>= 6` missed intervals -> `Dead`, `>= 3` -> `Degraded`, `< 3` or heartbeat -> `Healthy`.
+pub fn gossip_health_step(_state: GossipNodeStatus, event: GossipEvent) -> GossipNodeStatus {
+    match event {
+        GossipEvent::HeartbeatReceived => GossipNodeStatus::Healthy,
+        GossipEvent::MissedIntervals(missed) if missed >= 6 => GossipNodeStatus::Dead,
+        GossipEvent::MissedIntervals(missed) if missed >= 3 => GossipNodeStatus::Degraded,
+        GossipEvent::MissedIntervals(_) => GossipNodeStatus::Healthy,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// VersionStore per-key version list transition (#868, versions.rs)
+
+/// Classification of a key's current version list relative to an incoming `versions::Event`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionListPresence {
+    Empty,
+    HasSameTsNull,
+    HasNewerNull,
+    HasOlderOrEqualNull,
+    HasNonNullOnly,
+}
+
+/// Event applied to one key's version list in `versions::VersionStore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionListEvent {
+    PutNull,
+    PutVersioned,
+    RemovePresent,
+    RemoveAbsent,
+}
+
+/// Mutation action decided by [`version_list_step`] for `versions::VersionStore::apply`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionListAction {
+    OverwriteAtMatch,
+    DiscardIncoming,
+    ReplaceNullAndInsert,
+    InsertByTimestamp,
+    RemoveAtMatch,
+    NoOp,
+}
+
+/// Pure version-list transition for `versions::VersionStore::apply` (#868).
+pub fn version_list_step(
+    presence: VersionListPresence,
+    event: VersionListEvent,
+) -> VersionListAction {
+    use VersionListAction::*;
+    use VersionListEvent::*;
+    use VersionListPresence::*;
+    match (presence, event) {
+        (_, RemovePresent) => RemoveAtMatch,
+        (_, RemoveAbsent) => NoOp,
+        (HasSameTsNull, PutNull | PutVersioned) => OverwriteAtMatch,
+        (HasNewerNull, PutNull) => DiscardIncoming,
+        (HasOlderOrEqualNull, PutNull) => ReplaceNullAndInsert,
+        (Empty | HasNonNullOnly, PutNull) => InsertByTimestamp,
+        (Empty | HasNewerNull | HasOlderOrEqualNull | HasNonNullOnly, PutVersioned) => {
+            InsertByTimestamp
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pool drive health (#868, pool.rs)
+
+/// Operational availability state of one JBOD/EC drive slot (`pool.rs`, #868).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveHealth {
+    Online,
+    Offline,
+}
+
+/// Administrative and filesystem probe events for [`drive_health_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveHealthEvent {
+    MarkOffline,
+    MarkOnline,
+    ProbeDirPresent,
+    ProbeDirMissing,
+}
+
+/// Pure drive-slot health transition (`pool.rs`, #868).
+pub fn drive_health_step(state: DriveHealth, event: DriveHealthEvent) -> DriveHealth {
+    match (state, event) {
+        (_, DriveHealthEvent::MarkOffline) => DriveHealth::Offline,
+        (_, DriveHealthEvent::MarkOnline) => DriveHealth::Online,
+        (DriveHealth::Online, DriveHealthEvent::ProbeDirPresent) => DriveHealth::Online,
+        (DriveHealth::Online, DriveHealthEvent::ProbeDirMissing) => DriveHealth::Offline,
+        (DriveHealth::Offline, DriveHealthEvent::ProbeDirPresent | DriveHealthEvent::ProbeDirMissing) => {
+            DriveHealth::Offline
+        }
+    }
+}
+
+#[cfg(test)]
+mod extra_fsm_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_every_pair_is_decided() {
+        let states = [
+            ChunkedPhase::Header,
+            ChunkedPhase::Data { left: 1 },
+            ChunkedPhase::Data { left: 4 },
+            ChunkedPhase::DataEnd { seen: 0 },
+            ChunkedPhase::DataEnd { seen: 1 },
+            ChunkedPhase::Trailers,
+            ChunkedPhase::TrailerPostBlank,
+            ChunkedPhase::TrailerEnd { seen: 0 },
+            ChunkedPhase::TrailerEnd { seen: 1 },
+            ChunkedPhase::Done,
+        ];
+        let events = [
+            ChunkedEvent::NonZeroHeader { size: 0 },
+            ChunkedEvent::NonZeroHeader { size: 5 },
+            ChunkedEvent::ZeroHeader,
+            ChunkedEvent::DataBytes { count: 0 },
+            ChunkedEvent::DataBytes { count: 1 },
+            ChunkedEvent::DataBytes { count: 2 },
+            ChunkedEvent::Cr,
+            ChunkedEvent::Lf,
+            ChunkedEvent::TrailerHeaderLine,
+            ChunkedEvent::BlankTrailerLine { last_bare_lf: false },
+            ChunkedEvent::BlankTrailerLine { last_bare_lf: true },
+            ChunkedEvent::TrailerSignatureLine,
+            ChunkedEvent::UnexpectedByte,
+            ChunkedEvent::Finish,
+        ];
+        let mut count = 0;
+        for &s in &states {
+            for &e in &events {
+                let res = chunked_step(s, e);
+                match (s, e) {
+                    (ChunkedPhase::Done, ChunkedEvent::Finish) => assert_eq!(res, Ok(ChunkedPhase::Done)),
+                    (ChunkedPhase::Done, _) => assert_eq!(res, Err(CHUNKED_INVALID_REQUEST)),
+                    (_, ChunkedEvent::Finish) => assert_eq!(res, Err(CHUNKED_INCOMPLETE_BODY)),
+                    (ChunkedPhase::Header, ChunkedEvent::NonZeroHeader { size }) if size > 0 => {
+                        assert_eq!(res, Ok(ChunkedPhase::Data { left: size }))
+                    }
+                    (ChunkedPhase::Header, ChunkedEvent::ZeroHeader) => {
+                        assert_eq!(res, Ok(ChunkedPhase::Trailers))
+                    }
+                    (ChunkedPhase::Header, _) => assert_eq!(res, Err(CHUNKED_MALFORMED)),
+                    (ChunkedPhase::Data { left }, ChunkedEvent::DataBytes { count })
+                        if count > 0 && count <= left =>
+                    {
+                        let want = if count == left {
+                            ChunkedPhase::DataEnd { seen: 0 }
+                        } else {
+                            ChunkedPhase::Data { left: left - count }
+                        };
+                        assert_eq!(res, Ok(want));
+                    }
+                    (ChunkedPhase::Data { .. }, _) => assert_eq!(res, Err(CHUNKED_MALFORMED)),
+                    (ChunkedPhase::DataEnd { seen: 0 }, ChunkedEvent::Cr) => {
+                        assert_eq!(res, Ok(ChunkedPhase::DataEnd { seen: 1 }))
+                    }
+                    (ChunkedPhase::DataEnd { seen: 1 }, ChunkedEvent::Lf) => {
+                        assert_eq!(res, Ok(ChunkedPhase::Header))
+                    }
+                    (ChunkedPhase::DataEnd { .. }, _) => assert_eq!(res, Err(CHUNKED_MALFORMED)),
+                    (ChunkedPhase::Trailers, ChunkedEvent::TrailerHeaderLine) => {
+                        assert_eq!(res, Ok(ChunkedPhase::Trailers))
+                    }
+                    (ChunkedPhase::Trailers, ChunkedEvent::BlankTrailerLine { last_bare_lf: true }) => {
+                        assert_eq!(res, Ok(ChunkedPhase::TrailerPostBlank))
+                    }
+                    (ChunkedPhase::Trailers, ChunkedEvent::BlankTrailerLine { last_bare_lf: false }) => {
+                        assert_eq!(res, Ok(ChunkedPhase::Done))
+                    }
+                    (ChunkedPhase::Trailers, _) => assert_eq!(res, Err(CHUNKED_INVALID_REQUEST)),
+                    (ChunkedPhase::TrailerPostBlank, ChunkedEvent::BlankTrailerLine { .. }) => {
+                        assert_eq!(res, Ok(ChunkedPhase::Done))
+                    }
+                    (ChunkedPhase::TrailerPostBlank, ChunkedEvent::TrailerSignatureLine) => {
+                        assert_eq!(res, Ok(ChunkedPhase::TrailerEnd { seen: 0 }))
+                    }
+                    (ChunkedPhase::TrailerPostBlank, _) => assert_eq!(res, Err(CHUNKED_INVALID_REQUEST)),
+                    (ChunkedPhase::TrailerEnd { seen: 0 }, ChunkedEvent::Cr) => {
+                        assert_eq!(res, Ok(ChunkedPhase::TrailerEnd { seen: 1 }))
+                    }
+                    (ChunkedPhase::TrailerEnd { seen: 1 }, ChunkedEvent::Lf) => {
+                        assert_eq!(res, Ok(ChunkedPhase::Done))
+                    }
+                    (ChunkedPhase::TrailerEnd { .. }, _) => assert_eq!(res, Err(CHUNKED_INVALID_REQUEST)),
+                }
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn gossip_health_every_pair_is_decided() {
+        let states = [
+            GossipNodeStatus::Healthy,
+            GossipNodeStatus::Degraded,
+            GossipNodeStatus::Dead,
+        ];
+        let events = [
+            GossipEvent::HeartbeatReceived,
+            GossipEvent::MissedIntervals(0),
+            GossipEvent::MissedIntervals(2),
+            GossipEvent::MissedIntervals(3),
+            GossipEvent::MissedIntervals(5),
+            GossipEvent::MissedIntervals(6),
+            GossipEvent::MissedIntervals(20),
+        ];
+        let mut count = 0;
+        for &s in &states {
+            for &e in &events {
+                let got = gossip_health_step(s, e);
+                let want = match e {
+                    GossipEvent::HeartbeatReceived => GossipNodeStatus::Healthy,
+                    GossipEvent::MissedIntervals(m) if m >= 6 => GossipNodeStatus::Dead,
+                    GossipEvent::MissedIntervals(m) if m >= 3 => GossipNodeStatus::Degraded,
+                    GossipEvent::MissedIntervals(_) => GossipNodeStatus::Healthy,
+                };
+                assert_eq!(got, want);
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn version_list_every_pair_is_decided() {
+        let states = [
+            VersionListPresence::Empty,
+            VersionListPresence::HasSameTsNull,
+            VersionListPresence::HasNewerNull,
+            VersionListPresence::HasOlderOrEqualNull,
+            VersionListPresence::HasNonNullOnly,
+        ];
+        let events = [
+            VersionListEvent::PutNull,
+            VersionListEvent::PutVersioned,
+            VersionListEvent::RemovePresent,
+            VersionListEvent::RemoveAbsent,
+        ];
+        let mut count = 0;
+        for &s in &states {
+            for &e in &events {
+                let got = version_list_step(s, e);
+                match (s, e) {
+                    (_, VersionListEvent::RemovePresent) => assert_eq!(got, VersionListAction::RemoveAtMatch),
+                    (_, VersionListEvent::RemoveAbsent) => assert_eq!(got, VersionListAction::NoOp),
+                    (VersionListPresence::HasSameTsNull, _) => {
+                        assert_eq!(got, VersionListAction::OverwriteAtMatch)
+                    }
+                    (VersionListPresence::HasNewerNull, VersionListEvent::PutNull) => {
+                        assert_eq!(got, VersionListAction::DiscardIncoming)
+                    }
+                    (VersionListPresence::HasOlderOrEqualNull, VersionListEvent::PutNull) => {
+                        assert_eq!(got, VersionListAction::ReplaceNullAndInsert)
+                    }
+                    _ => assert_eq!(got, VersionListAction::InsertByTimestamp),
+                }
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn drive_health_every_pair_is_decided() {
+        let states = [DriveHealth::Online, DriveHealth::Offline];
+        let events = [
+            DriveHealthEvent::MarkOffline,
+            DriveHealthEvent::MarkOnline,
+            DriveHealthEvent::ProbeDirPresent,
+            DriveHealthEvent::ProbeDirMissing,
+        ];
+        let mut count = 0;
+        for &s in &states {
+            for &e in &events {
+                let got = drive_health_step(s, e);
+                let want = match (s, e) {
+                    (_, DriveHealthEvent::MarkOffline) => DriveHealth::Offline,
+                    (_, DriveHealthEvent::MarkOnline) => DriveHealth::Online,
+                    (DriveHealth::Online, DriveHealthEvent::ProbeDirPresent) => DriveHealth::Online,
+                    _ => DriveHealth::Offline,
+                };
+                assert_eq!(got, want);
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
     }
 }
 

@@ -1489,19 +1489,26 @@ impl S3ServiceState {
                         ignored_attr_updates += removed.len() as u64;
                     }
                     let _ = unver_base_ns.remove(&(b, kh));
-                    let next_state = match crate::fsm::key_step(
-                        crate::fsm::KeyState::Absent,
+                    let prev_state = match engine.get_object(b, key.as_bytes()).ok() {
+                        Some(m) => crate::fsm::KeyState::Unversioned(crate::fsm::KeyObject {
+                            version_id: 0,
+                            created_at_ns: m.created_at.saturating_mul(1_000_000),
+                            vol_offset: m.vol_offset,
+                            flags: unpack_flags(m.bucket_flags),
+                            updates: Vec::new(),
+                        }),
+                        None => crate::fsm::KeyState::Absent,
+                    };
+                    let next_state = crate::fsm::key_step(
+                        prev_state,
                         crate::fsm::KeyRecord::Tombstone {
                             versioned: false,
                             is_null: false,
                             created_at_ns: n.created_at_ns,
                             vol_offset: offset,
                         },
-                    ) {
-                        Ok(s) => s,
-                        Err(_) => crate::fsm::KeyState::Absent,
-                    };
-                    if matches!(next_state, crate::fsm::KeyState::Absent) {
+                    );
+                    if matches!(next_state, Ok(crate::fsm::KeyState::Absent)) {
                         let _ = engine.delete_object(b, key.as_bytes());
                     }
                 } else if flags & AWAN_FLAG_MULTIPART != 0 {
@@ -1519,25 +1526,46 @@ impl S3ServiceState {
                         Err(_) => None,
                     };
                     if let Some((total, extents)) = manifest {
-                        let _ = engine.put_object_at(
-                            b,
-                            key.as_bytes(),
-                            offset,
-                            total,
-                            etag_hi,
-                            etag_lo,
-                            extents.len() as u16,
-                            flags,
-                            created_at_ms,
-                        );
-                        multipart.restore_completed(b, &key, extents);
-                        if updated_keys.contains_key(&(b, kh)) {
-                            unver_base_ns.insert((b, kh), n.created_at_ns);
-                        }
-                        if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
-                            let before_len = list.len();
-                            list.retain(|u| u.created_at_ns > n.created_at_ns);
-                            ignored_attr_updates += (before_len - list.len()) as u64;
+                        let prev_state = match engine.get_object(b, key.as_bytes()).ok() {
+                            Some(m) => crate::fsm::KeyState::Unversioned(crate::fsm::KeyObject {
+                                version_id: 0,
+                                created_at_ns: m.created_at.saturating_mul(1_000_000),
+                                vol_offset: m.vol_offset,
+                                flags: unpack_flags(m.bucket_flags),
+                                updates: Vec::new(),
+                            }),
+                            None => crate::fsm::KeyState::Absent,
+                        };
+                        if let Ok(crate::fsm::KeyState::Unversioned(obj)) = crate::fsm::key_step(
+                            prev_state,
+                            crate::fsm::KeyRecord::Object {
+                                versioned: false,
+                                is_null: false,
+                                created_at_ns: n.created_at_ns,
+                                vol_offset: offset,
+                                flags,
+                            },
+                        ) {
+                            let _ = engine.put_object_at(
+                                b,
+                                key.as_bytes(),
+                                obj.vol_offset,
+                                total,
+                                etag_hi,
+                                etag_lo,
+                                extents.len() as u16,
+                                obj.flags,
+                                created_at_ms,
+                            );
+                            multipart.restore_completed(b, &key, extents);
+                            if updated_keys.contains_key(&(b, kh)) {
+                                unver_base_ns.insert((b, kh), n.created_at_ns);
+                            }
+                            if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
+                                let before_len = list.len();
+                                list.retain(|u| u.created_at_ns > n.created_at_ns);
+                                ignored_attr_updates += (before_len - list.len()) as u64;
+                            }
                         }
                     }
                 } else {
@@ -1552,24 +1580,45 @@ impl S3ServiceState {
                     } else {
                         size
                     };
-                    let _ = engine.put_object_at(
-                        b,
-                        key.as_bytes(),
-                        offset,
-                        size,
-                        etag_hi,
-                        etag_lo,
-                        0,
-                        flags,
-                        created_at_ms,
-                    );
-                    if updated_keys.contains_key(&(b, kh)) {
-                        unver_base_ns.insert((b, kh), n.created_at_ns);
-                    }
-                    if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
-                        let before_len = list.len();
-                        list.retain(|u| u.created_at_ns > n.created_at_ns);
-                        ignored_attr_updates += (before_len - list.len()) as u64;
+                    let prev_state = match engine.get_object(b, key.as_bytes()).ok() {
+                        Some(m) => crate::fsm::KeyState::Unversioned(crate::fsm::KeyObject {
+                            version_id: 0,
+                            created_at_ns: m.created_at.saturating_mul(1_000_000),
+                            vol_offset: m.vol_offset,
+                            flags: unpack_flags(m.bucket_flags),
+                            updates: Vec::new(),
+                        }),
+                        None => crate::fsm::KeyState::Absent,
+                    };
+                    if let Ok(crate::fsm::KeyState::Unversioned(obj)) = crate::fsm::key_step(
+                        prev_state,
+                        crate::fsm::KeyRecord::Object {
+                            versioned: false,
+                            is_null: false,
+                            created_at_ns: n.created_at_ns,
+                            vol_offset: offset,
+                            flags,
+                        },
+                    ) {
+                        let _ = engine.put_object_at(
+                            b,
+                            key.as_bytes(),
+                            obj.vol_offset,
+                            size,
+                            etag_hi,
+                            etag_lo,
+                            0,
+                            obj.flags,
+                            created_at_ms,
+                        );
+                        if updated_keys.contains_key(&(b, kh)) {
+                            unver_base_ns.insert((b, kh), n.created_at_ns);
+                        }
+                        if let Some(list) = pending_updates.get_mut(&(b, kh, 0)) {
+                            let before_len = list.len();
+                            list.retain(|u| u.created_at_ns > n.created_at_ns);
+                            ignored_attr_updates += (before_len - list.len()) as u64;
+                        }
                     }
                 }
                 Ok(())
@@ -2019,8 +2068,8 @@ impl S3ServiceState {
                     vol_offset: tomb_g,
                 },
             ) {
-                Ok(crate::fsm::KeyState::Absent) | Err(_) => engine.delete_object(b_id, key.as_bytes()).is_ok(),
-                Ok(_) => engine.delete_object(b_id, key.as_bytes()).is_ok(),
+                Ok(crate::fsm::KeyState::Absent) => engine.delete_object(b_id, key.as_bytes()).is_ok(),
+                Ok(_) | Err(_) => false,
             };
             if deleted && late.is_none() && self.events.has_subscribers() {
                 let bname = engine.buckets.get(&b_id).map(|b| b.name.as_str()).unwrap_or("");
@@ -6246,19 +6295,27 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(15)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        let mut raw = *b"bytes=000";
-        let suffix: [u8; 3] = kani::any();
+        // 7-byte suffix reaches multi-range headers (e.g. `bytes=0-1,2-3`),
+        // suffix ranges, open-ended ranges, and malformed inputs (#868).
+        let mut raw = *b"bytes=0000000";
+        let suffix: [u8; 7] = kani::any();
         let is_range_char =
             |b: u8| b.is_ascii_digit() || matches!(b, b'-' | b',' | b' ' | b'a');
         kani::assume(
-            is_range_char(suffix[0]) && is_range_char(suffix[1]) && is_range_char(suffix[2]),
+            is_range_char(suffix[0])
+                && is_range_char(suffix[1])
+                && is_range_char(suffix[2])
+                && is_range_char(suffix[3])
+                && is_range_char(suffix[4])
+                && is_range_char(suffix[5])
+                && is_range_char(suffix[6]),
         );
-        raw[6..9].copy_from_slice(&suffix);
+        raw[6..13].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume((5..=9).contains(&len));
+        kani::assume((5..=13).contains(&len));
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -6266,6 +6323,37 @@ mod kani_proofs {
                 assert!(range.start <= range.end);
                 assert!(range.end < object_size);
             }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn proof_range_number_u64_overflow_boundary() {
+        // Explore all 20-digit strings near u64::MAX (`18446744073709551615`) and 21-digit overflow (#868).
+        let mut buf = *b"184467440737095516150";
+        let tail0: u8 = kani::any();
+        let tail1: u8 = kani::any();
+        let extra: u8 = kani::any();
+        kani::assume(tail0.is_ascii_digit() && tail1.is_ascii_digit() && extra.is_ascii_digit());
+        buf[18] = tail0;
+        buf[19] = tail1;
+        buf[20] = extra;
+
+        let len: usize = kani::any();
+        kani::assume((19..=21).contains(&len));
+        let s = std::str::from_utf8(&buf[..len]).expect("ASCII digits");
+        let parsed = range_number(s);
+        if len == 21 {
+            assert_eq!(parsed, None, "21-digit decimal must overflow u64 and return None");
+        } else if len == 20 {
+            let tail_val = (tail0 - b'0') * 10 + (tail1 - b'0');
+            if tail_val > 15 {
+                assert_eq!(parsed, None, "values above u64::MAX must return None");
+            } else {
+                assert!(parsed.is_some());
+            }
+        } else {
+            assert!(parsed.is_some());
         }
     }
 
