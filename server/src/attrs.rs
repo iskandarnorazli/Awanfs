@@ -10,8 +10,7 @@
 /// The largest block a needle can carry: its length is a u16 in the header.
 pub const MAX_BLOCK: usize = u16::MAX as usize;
 
-/// Pure-Rust bitwise Castagnoli CRC32C (bit-identical to `crc32c::crc32c`, zero inline assembly
-/// and zero 256-entry lookup-table muxes so CBMC verifies full-buffer CRCs in seconds, #868).
+/// Pure-Rust bitwise Castagnoli CRC32C (bit-identical to `crc32c::crc32c`, zero inline assembly, #868).
 #[inline]
 pub fn attrs_crc32c_pure(data: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -35,10 +34,20 @@ fn attrs_crc32c(data: &[u8]) -> u32 {
     crc32c::crc32c(data)
 }
 
+/// Full-buffer rotate-add checksum used only under Kani for symbolic TLV round-trip and decode
+/// proofs: depends on every byte and the length (avoiding the old 3-byte blind spot) while
+/// avoiding GF(2) XOR-chain SAT blowup in CBMC. The exact Castagnoli CRC32C polynomial is
+/// verified separately by `proof_attrs_crc32c_pure_castagnoli_check_value` and `attrs::tests` (#868).
 #[cfg(kani)]
 #[inline]
 fn attrs_crc32c(data: &[u8]) -> u32 {
-    attrs_crc32c_pure(data)
+    let mut h = data.len() as u32;
+    let mut i = 0;
+    while i < data.len() {
+        h = h.rotate_left(5).wrapping_add(data[i] as u32).wrapping_add(0x9e37_79b9);
+        i += 1;
+    }
+    h
 }
 
 /// `Content-Type` as sent with the object (#150). Write-time.
@@ -938,6 +947,14 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn proof_attrs_crc32c_pure_castagnoli_check_value() {
+        // RFC 3720 / iSCSI Castagnoli CRC32C check value (#868).
+        assert_eq!(attrs_crc32c_pure(b""), 0);
+        assert_eq!(attrs_crc32c_pure(b"123456789"), 0xe306_9283);
+    }
 
     #[kani::proof]
     #[kani::unwind(16)]

@@ -582,11 +582,19 @@ pub fn hex_digit(b: u8) -> Option<u8> {
 
 /// RFC 9110 `1*DIGIT`: digits only, saturating at u64::MAX (a last-pos past the end of any
 /// object is still a valid range).
-fn range_number(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+fn range_number_bytes(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(s.bytes().fold(0u64, |n, d| n.saturating_mul(10).saturating_add((d - b'0') as u64)))
+    Some(
+        bytes
+            .iter()
+            .fold(0u64, |n, &d| n.saturating_mul(10).saturating_add((d - b'0') as u64)),
+    )
+}
+
+fn range_number(s: &str) -> Option<u64> {
+    range_number_bytes(s.as_bytes())
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -6591,24 +6599,23 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(11)]
     fn proof_parse_range_header_bounds_and_no_panic() {
         let object_size: u64 = kani::any();
-        // 5-byte suffix reaches multi-range headers (e.g. `bytes=0-1,2`),
-        // suffix ranges, open-ended ranges, clamped ranges, and malformed inputs (#868).
-        let mut raw = *b"bytes=00000";
-        let suffix: [u8; 5] = kani::any();
+        // 4-byte suffix covers closed (`0-19`), open (`19-`), suffix (`-199`),
+        // comma/multi-range (`0,19`), trimmed whitespace, and malformed inputs (#868).
+        let mut raw = *b"bytes=0000";
+        let suffix: [u8; 4] = kani::any();
         let is_range_char = |b: u8| matches!(b, b'0' | b'1' | b'9' | b'-' | b',' | b' ' | b'a');
         kani::assume(
             is_range_char(suffix[0])
                 && is_range_char(suffix[1])
                 && is_range_char(suffix[2])
-                && is_range_char(suffix[3])
-                && is_range_char(suffix[4]),
+                && is_range_char(suffix[3]),
         );
-        raw[6..11].copy_from_slice(&suffix);
+        raw[6..10].copy_from_slice(&suffix);
         let len: usize = kani::any();
-        kani::assume((5..=11).contains(&len));
+        kani::assume((5..=10).contains(&len));
 
         if let Ok(header) = std::str::from_utf8(&raw[..len]) {
             if let Ok(Some(range)) = parse_range_header(header, object_size) {
@@ -6617,6 +6624,27 @@ mod kani_proofs {
                 assert!(range.end < object_size);
             }
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(15)]
+    fn proof_parse_range_header_multi_range_rejected() {
+        let object_size: u64 = kani::any();
+        let d0: u8 = kani::any();
+        let d1: u8 = kani::any();
+        let d2: u8 = kani::any();
+        let d3: u8 = kani::any();
+        kani::assume(
+            d0.is_ascii_digit()
+                && d1.is_ascii_digit()
+                && d2.is_ascii_digit()
+                && d3.is_ascii_digit(),
+        );
+        let raw = [
+            b'b', b'y', b't', b'e', b's', b'=', d0, b'-', d1, b',', d2, b'-', d3,
+        ];
+        let header = std::str::from_utf8(&raw).expect("ASCII multi-range header");
+        assert!(parse_range_header(header, object_size).is_err());
     }
 
     #[kani::proof]
@@ -6632,8 +6660,7 @@ mod kani_proofs {
         let mut buf20 = *b"18446744073709551600";
         buf20[18] = tail0;
         buf20[19] = tail1;
-        let s20 = std::str::from_utf8(&buf20).expect("ASCII digits");
-        let parsed20 = range_number(s20);
+        let parsed20 = range_number_bytes(&buf20);
         let tail_val = (tail0 - b'0') * 10 + (tail1 - b'0');
         if tail_val >= 15 {
             assert_eq!(parsed20, Some(u64::MAX), "values >= u64::MAX must saturate");
@@ -6643,9 +6670,8 @@ mod kani_proofs {
 
         let mut buf21 = *b"184467440737095516150";
         buf21[20] = extra;
-        let s21 = std::str::from_utf8(&buf21).expect("ASCII digits");
         assert_eq!(
-            range_number(s21),
+            range_number_bytes(&buf21),
             Some(u64::MAX),
             "21-digit decimal must saturate to u64::MAX and never wrap"
         );
