@@ -905,6 +905,8 @@ pub fn parse_manifest(content: &str) -> Result<Vec<ManifestRecord>, String> {
     Ok(records)
 }
 
+type PersistCallback = Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub struct BucketConfigStore {
     manifest_path: Option<PathBuf>,
     validators: ValidatorRegistry,
@@ -914,6 +916,7 @@ pub struct BucketConfigStore {
     total_records: u64,
     live_records: u64,
     manifest_bytes: u64,
+    on_persist: Option<PersistCallback>,
 }
 
 impl BucketConfigStore {
@@ -927,7 +930,14 @@ impl BucketConfigStore {
             total_records: 0,
             live_records: 0,
             manifest_bytes: 0,
+            on_persist: None,
         }
+    }
+
+    /// Registers a callback invoked with the manifest path after every durable manifest write
+    /// (used in JBOD pool mode to replicate `buckets.manifest` to all online drives, #862).
+    pub fn set_on_persist<F: Fn(&Path) + Send + Sync + 'static>(&mut self, cb: F) {
+        self.on_persist = Some(Arc::new(cb));
     }
 
     pub fn open(manifest_path: Option<PathBuf>, validators: ValidatorRegistry) -> Result<Self, String> {
@@ -1215,6 +1225,9 @@ impl BucketConfigStore {
                 }
             }
             self.manifest_bytes += line.len() as u64;
+            if let Some(ref cb) = self.on_persist {
+                cb(path);
+            }
         }
         Ok(())
     }

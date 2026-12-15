@@ -790,6 +790,9 @@ pub struct S3ServiceState {
     /// Optional multi-drive JBOD volume pool & Reed-Solomon erasure coding (#27).
     /// `None` in single-drive and in-memory modes (zero overhead).
     pub pool: Option<Arc<crate::pool::VolumePool>>,
+    /// Monotonic nanosecond watermark for unversioned writes/tombstones in JBOD pool mode so
+    /// two writes to the same key within one clock tick never tie on cross-drive replay (#862).
+    pool_write_ts: Arc<AtomicU64>,
 }
 
 #[inline]
@@ -1139,6 +1142,7 @@ impl S3ServiceState {
             sse_kms_store: None,
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool: None,
+            pool_write_ts: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1279,12 +1283,14 @@ impl S3ServiceState {
         } else {
             dir.join("buckets.manifest")
         };
-        let bucket_store = crate::bucket_config::BucketConfigStore::open(
+        let mut bucket_store = crate::bucket_config::BucketConfigStore::open(
             Some(manifest_path.clone()),
             crate::bucket_config::ValidatorRegistry::with_default_validators(),
         )?;
         if let Some(ref p) = pool {
             p.replicate_buckets_manifest(&manifest_path);
+            let pool_cb = Arc::clone(p);
+            bucket_store.set_on_persist(move |path| pool_cb.replicate_buckets_manifest(path));
         }
         let bucket_config_reader = bucket_store.reader();
         let bucket_config_metrics = bucket_store.metrics();
@@ -1683,26 +1689,78 @@ impl S3ServiceState {
             }
         }
 
-        // 3. In multi-drive pool mode, restore live erasure-coded object manifests (#27).
+        // 3. In multi-drive pool mode, restore live erasure-coded object manifests (#27, #862).
         if let Some(ref p) = pool {
             for rec in p.load_ec_manifests_at_boot() {
-                let _ = engine.put_object_at(
-                    rec.bucket_id,
-                    rec.key.as_bytes(),
-                    rec.vol_offset,
-                    rec.size,
-                    rec.etag_hi,
-                    rec.etag_lo,
-                    rec.part_count,
-                    rec.flags,
-                    rec.created_at_ns / 1_000_000,
-                );
+                if let Some(ref vid) = rec.version_id {
+                    let Some(id) = crate::versions::parse_id(vid) else {
+                        continue;
+                    };
+                    if version_store.find(rec.bucket_id, &rec.key, id).is_none() {
+                        let v = crate::versions::Version {
+                            ts: if id == 0 { rec.created_at_ns } else { id },
+                            modified: rec.created_at_ns,
+                            null: id == 0,
+                            marker: false,
+                            vol_offset: rec.vol_offset,
+                            size: rec.size,
+                            etag_hi: rec.etag_hi,
+                            etag_lo: rec.etag_lo,
+                            part_count: rec.part_count,
+                            flags: rec.flags,
+                        };
+                        version_store.apply(rec.bucket_id, &rec.key, crate::versions::Event::Put(v));
+                        match version_store.current(rec.bucket_id, &rec.key) {
+                            Some(cur) if !cur.marker => {
+                                let _ = engine.put_object_at(
+                                    rec.bucket_id,
+                                    rec.key.as_bytes(),
+                                    cur.vol_offset,
+                                    cur.size,
+                                    cur.etag_hi,
+                                    cur.etag_lo,
+                                    cur.part_count,
+                                    cur.flags,
+                                    cur.modified / 1_000_000,
+                                );
+                            }
+                            _ => {
+                                let _ = engine.delete_object(rec.bucket_id, rec.key.as_bytes());
+                            }
+                        }
+                    }
+                } else {
+                    let kh = key_hash_of(&rec.key);
+                    let superseded = match pool_key_latest_ns.get(&(rec.bucket_id, kh)) {
+                        Some(&ts) if ts > rec.created_at_ns => true,
+                        Some(&ts) if ts == rec.created_at_ns => {
+                            engine.get_object(rec.bucket_id, rec.key.as_bytes()).is_err()
+                        }
+                        _ => false,
+                    };
+                    if superseded {
+                        p.remove_ec_in_memory(rec.bucket_id, &rec.key, None);
+                        continue;
+                    }
+                    let _ = engine.put_object_at(
+                        rec.bucket_id,
+                        rec.key.as_bytes(),
+                        rec.vol_offset,
+                        rec.size,
+                        rec.etag_hi,
+                        rec.etag_lo,
+                        rec.part_count,
+                        rec.flags,
+                        rec.created_at_ns / 1_000_000,
+                    );
+                }
             }
         }
 
         let payload_cache = Arc::new(PayloadCache::new(crate::memory::split_cache(crate::memory::effective().cache).1.min(usize::MAX as u64) as usize));
         payload_cache.set_reserved_bytes(attr_updates.estimated_bytes());
 
+        let pool_max_replayed_ts = pool_key_latest_ns.values().copied().max().unwrap_or(0);
         let initial_bytes = volumes.values().map(|vm| vm.offset()).sum();
         let active_id = vol_mgr.as_ref().map(|vm| vm.id()).unwrap_or(1);
         let clock_guard = Arc::new(crate::clock::ClockGuard::open(&*clock, Some(dir))?);
@@ -1774,6 +1832,7 @@ impl S3ServiceState {
             sse_kms_store: None,
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool,
+            pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
         })
     }
 
@@ -2051,9 +2110,41 @@ impl S3ServiceState {
                 }
             }
         }
+        if let Some(ref pool) = self.pool {
+            pool.delete_ec_object_version(b_id, key, None, tomb_ts);
+        }
         match late {
             Some(e) => Err(DeleteError::Internal(e)),
             None => Ok(expired_size),
+        }
+    }
+
+    /// Writes a rollback tombstone if EC striping fails after a volume needle was already written (#862).
+    pub(crate) async fn rollback_orphan_ec_needle(
+        &self,
+        b_id: u32,
+        key: &str,
+        stamp: Option<(u16, u64)>,
+        had_prior_unversioned: bool,
+        created_ns: u64,
+    ) {
+        if let Some((extra, ts)) = stamp {
+            let id = if extra & crate::meta_index::FLAG_NULL_ID != 0 { 0 } else { ts };
+            let flags = AWAN_FLAG_TOMBSTONE | crate::meta_index::FLAG_VERSION_DELETE;
+            if let Ok((vm, loc, _)) = self.write_to_active(b_id, key, &id.to_le_bytes(), flags, 0, 0) {
+                self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                self.add_dead_bytes(loc.total_len);
+                let _ = self.make_durable(&vm, b_id, loc.seq).await;
+            }
+        } else if !had_prior_unversioned {
+            let ts = created_ns.saturating_add(1).max(self.unversioned_write_ts(b_id, key));
+            if let Ok((vm, loc, _)) =
+                self.write_to_active_with(b_id, key, &[], &[], AWAN_FLAG_TOMBSTONE, 0, 0, Some(ts))
+            {
+                self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                self.add_dead_bytes(loc.total_len);
+                let _ = self.make_durable(&vm, b_id, loc.seq).await;
+            }
         }
     }
 
@@ -2101,6 +2192,9 @@ impl S3ServiceState {
         };
         self.record_version_commit(b_id, key, crate::versions::Event::Remove(id), None, Some(ev_spec))
             .map_err(|c| DeleteError::Internal(format!("index error {} after deleting a version", c)))?;
+        if let Some(ref pool) = self.pool {
+            pool.delete_ec_object_version(b_id, key, Some(&target.id_string()), self.clock.now_ns());
+        }
         match late {
             Some(e) => Err(DeleteError::Internal(e)),
             None => Ok(()),
@@ -2400,6 +2494,17 @@ impl S3ServiceState {
 
     /// The bytes of one version (#31). Large multipart/single objects read without mapping (#155).
     pub fn read_version_bytes(&self, b_id: u32, key: &str, v: &crate::versions::Version) -> Result<Bytes, VolumeError> {
+        if let Some(ref pool) = self.pool {
+            let vid = v.id_string();
+            if let Some(rec) = pool.get_ec_record_version(b_id, key, Some(&vid)) {
+                if rec.vol_offset == v.vol_offset || self.volume_for(v.vol_offset).is_err() {
+                    return pool
+                        .read_ec_object_version(b_id, key, Some(&vid), &self.metrics)
+                        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
+                        .ok_or(VolumeError::CorruptIndex);
+                }
+            }
+        }
         if v.flags & AWAN_FLAG_MULTIPART == 0 {
             return self.read_object_bytes(b_id, key, v.vol_offset, v.size, v.flags);
         }
@@ -2705,20 +2810,36 @@ impl S3ServiceState {
     }
 
     pub async fn perform_online_compaction(&self) -> Result<CompactionReport, VolumeError> {
+        self.perform_online_compaction_for(None).await
+    }
+
+    async fn perform_online_compaction_for(
+        &self,
+        target_oldest: Option<u32>,
+    ) -> Result<CompactionReport, VolumeError> {
         if self.data_dir.is_none() {
             return Ok(CompactionReport::default());
         }
         if let Some(ref pool) = self.pool {
-            let has_sealed = self
-                .volumes
-                .read()
-                .keys()
-                .any(|&id| !pool.is_active_volume_id(id));
-            if !has_sealed {
-                let oldest = self.volumes.read().values().next().cloned();
-                if let Some(vm) = oldest {
-                    if let Some(drive_idx) = pool.drive_index_for_active_volume(vm.id()) {
+            if let Some(target_id) = target_oldest {
+                if let Some(drive_idx) = pool.drive_index_for_active_volume(target_id) {
+                    let target_vm = self.volumes.read().get(&target_id).cloned();
+                    if let Some(vm) = target_vm {
                         self.roll_pool_volume(pool, drive_idx, &vm)?;
+                    }
+                }
+            } else {
+                let has_sealed = self
+                    .volumes
+                    .read()
+                    .keys()
+                    .any(|&id| !pool.is_active_volume_id(id));
+                if !has_sealed {
+                    let oldest = self.volumes.read().values().next().cloned();
+                    if let Some(vm) = oldest {
+                        if let Some(drive_idx) = pool.drive_index_for_active_volume(vm.id()) {
+                            self.roll_pool_volume(pool, drive_idx, &vm)?;
+                        }
                     }
                 }
             }
@@ -2795,7 +2916,7 @@ impl S3ServiceState {
         if used == 0 || (dead as f64) < threshold * used as f64 {
             return Ok(None);
         }
-        Ok(Some(self.perform_online_compaction().await?))
+        Ok(Some(self.perform_online_compaction_for(Some(oldest)).await?))
     }
 
     /// Counts `bytes` as dead (a deleted or overwritten needle, a tombstone) and, with
@@ -2885,7 +3006,7 @@ impl S3ServiceState {
             if oldest > last {
                 break;
             }
-            let r = match self.perform_online_compaction().await {
+            let r = match self.perform_online_compaction_for(Some(oldest)).await {
                 Ok(r) => r,
                 Err(e) => {
                     keep_due();
@@ -3297,11 +3418,68 @@ impl S3ServiceState {
                     throttle.spend(copied).await;
                     continue;
                 }
-                // An unversioned tombstone only matters until the needles it covers are gone, and
-                // those are older, so already compacted. A delete marker is a version (#31): whether
-                // a history holds it is decided under the key lock below, like any needle, because
-                // its DELETE writes it first and records it later, under that lock (#182 review).
+                // An unversioned tombstone only matters until the needles it covers are gone.
+                // On a single volume, older needles are in older volumes (already compacted).
+                // In multi-drive JBOD pool mode (#862), a higher-ID drive volume may still hold an
+                // older PUT needle (`created_at_ns <= created_at`); preserve the tombstone forward
+                // until no other non-empty volume could hold an older needle.
                 if flags & AWAN_FLAG_TOMBSTONE != 0 && flags & crate::meta_index::FLAG_VERSIONED == 0 {
+                    if self.pool.is_some() {
+                        let has_older_peer_vol = self.volumes.read().values().any(|v| {
+                            v.id() != old_id
+                                && v.offset() > crate::direct_io::SECTOR_SIZE as u64
+                                && v.created_at_ns() <= created_at
+                        });
+                        if has_older_peer_vol {
+                            if flags & crate::meta_index::FLAG_VERSION_DELETE != 0 {
+                                if let Ok(raw) = old.read_needle_bytes(old_id, local, crc) {
+                                    let (vm, loc, _) = self.write_to_active_with(
+                                        b_id,
+                                        &key,
+                                        &[],
+                                        &raw,
+                                        flags,
+                                        0,
+                                        0,
+                                        Some(created_at),
+                                    )?;
+                                    self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                                    written.insert(vm.id(), Arc::clone(&vm));
+                                    report.live_needles_copied += 1;
+                                    continue;
+                                }
+                            } else {
+                                let _guard = self.lock_key(b_id, &key).await;
+                                let still_absent = match self.engine.read().get_object(b_id, key.as_bytes()) {
+                                    Ok(_) => false,
+                                    Err(crate::meta_index::ERR_SPILL) => {
+                                        return Err(VolumeError::Io(std::io::Error::other(format!(
+                                            "metadata spill corruption/IO error while checking tombstone for {}",
+                                            key
+                                        ))));
+                                    }
+                                    Err(_) => true,
+                                };
+                                if still_absent {
+                                    let (vm, loc, _) = self.write_to_active_with(
+                                        b_id,
+                                        &key,
+                                        &[],
+                                        &[],
+                                        flags,
+                                        0,
+                                        0,
+                                        Some(created_at),
+                                    )?;
+                                    self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
+                                    written.insert(vm.id(), Arc::clone(&vm));
+                                    report.live_needles_copied += 1;
+                                    drop(_guard);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     report.dead_needles_reclaimed += 1;
                     continue;
                 }
@@ -3335,6 +3513,9 @@ impl S3ServiceState {
                 self.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
                 written.insert(vm.id(), Arc::clone(&vm));
                 self.versions.write().move_offset(b_id, &key, g_old, g_new);
+                if let Some(ref pool) = self.pool {
+                    pool.update_ec_vol_offset(b_id, &key, g_old, g_new);
+                }
                 if current {
                     if let Err(code) = self.engine.write().update_object_offset(b_id, key.as_bytes(), g_new) {
                         return Err(VolumeError::Io(std::io::Error::other(format!("index error {} while moving {}", code, key))));
@@ -3430,11 +3611,13 @@ impl S3ServiceState {
     /// The bytes of an object, single or multipart, verified.
     pub fn read_object_bytes(&self, b_id: u32, key: &str, vol_offset: u64, size: u64, flags: u16) -> Result<Bytes, VolumeError> {
         if let Some(ref pool) = self.pool {
-            if pool.is_ec_object(b_id, key) {
-                return pool
-                    .read_ec_object(b_id, key, &self.metrics)
-                    .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
-                    .ok_or(VolumeError::CorruptIndex);
+            if let Some(rec) = pool.get_ec_record_version(b_id, key, None) {
+                if rec.vol_offset == vol_offset || self.volume_for(vol_offset).is_err() {
+                    return pool
+                        .read_ec_object_version(b_id, key, None, &self.metrics)
+                        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
+                        .ok_or(VolumeError::CorruptIndex);
+                }
             }
         }
         if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
@@ -3493,11 +3676,13 @@ impl S3ServiceState {
             return Err(VolumeError::CorruptIndex);
         }
         if let Some(ref pool) = self.pool {
-            if pool.is_ec_object(b_id, key) {
-                return pool
-                    .read_ec_range(b_id, key, start, len, &self.metrics)
-                    .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
-                    .ok_or(VolumeError::CorruptIndex);
+            if let Some(rec) = pool.get_ec_record_version(b_id, key, None) {
+                if rec.vol_offset == vol_offset || self.volume_for(vol_offset).is_err() {
+                    return pool
+                        .read_ec_range_version(b_id, key, None, start, len, &self.metrics)
+                        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?
+                        .ok_or(VolumeError::CorruptIndex);
+                }
             }
         }
         if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
@@ -3653,6 +3838,43 @@ impl S3ServiceState {
         etag_lo: u64,
         created_at: u64,
     ) -> Result<(u64, u16, u64, u64), VolumeError> {
+        self.stream_copy_object_version(
+            dst_b_id,
+            dst_key,
+            dst_attrs,
+            dst_flags,
+            src_b_id,
+            src_key,
+            None,
+            src_vol_offset,
+            src_size,
+            src_flags,
+            etag_hi,
+            etag_lo,
+            created_at,
+        )
+        .await
+    }
+
+    /// Version-aware `stream_copy_object` that streams directly from `VolumePool` Reed-Solomon
+    /// shards when the source object is erasure-coded (surviving up to `M` offline drives, #862).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_copy_object_version(
+        self: &Arc<Self>,
+        dst_b_id: u32,
+        dst_key: &str,
+        dst_attrs: &[u8],
+        dst_flags: u16,
+        src_b_id: u32,
+        src_key: &str,
+        src_version_id: Option<String>,
+        src_vol_offset: u64,
+        src_size: u64,
+        src_flags: u16,
+        etag_hi: u64,
+        etag_lo: u64,
+        created_at: u64,
+    ) -> Result<(u64, u16, u64, u64), VolumeError> {
         let eff_flags = if dst_attrs.is_empty() {
             dst_flags
         } else {
@@ -3666,8 +3888,35 @@ impl S3ServiceState {
             let mut writer = state.begin_needle_on_active(dst_b_id, &dst_key_s, &attrs_vec, src_size, eff_flags)?;
             writer.set_created_at(created_at);
 
+            let use_ec_src = state.pool.as_ref().is_some_and(|p| {
+                p.get_ec_record_version(src_b_id, &src_key_s, src_version_id.as_deref())
+                    .is_some_and(|rec| {
+                        rec.vol_offset == src_vol_offset || state.volume_for(src_vol_offset).is_err()
+                    })
+            });
+
             let (copy_res, final_etag_hi, final_etag_lo): (Result<(), VolumeError>, u64, u64) =
-                if src_flags & AWAN_FLAG_MULTIPART == 0 {
+                if use_ec_src {
+                    let pool = state.pool.as_ref().unwrap();
+                    let streamed = pool
+                        .stream_ec_object_version(
+                            src_b_id,
+                            &src_key_s,
+                            src_version_id.as_deref(),
+                            &state.metrics,
+                            |chunk| {
+                                writer
+                                    .write(chunk)
+                                    .map_err(|e| crate::pool::PoolError::Io(std::io::Error::other(e.to_string())))
+                            },
+                        )
+                        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
+                    let r = match streamed {
+                        Some(n) if n == src_size => Ok(()),
+                        _ => Err(VolumeError::CorruptIndex),
+                    };
+                    (r, etag_hi, etag_lo)
+                } else if src_flags & AWAN_FLAG_MULTIPART == 0 {
                     let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
                     let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
                         Ok(x) => x,
@@ -4164,7 +4413,14 @@ impl S3ServiceState {
 
     /// Opens the volume after `full` and makes it the active one, unless another writer
     /// already did. The full volume stays open for reads.
+    /// In JBOD pool mode, routes through `roll_pool_volume` so every drive shares one monotonic
+    /// volume-ID allocator under `self.roll_lock` (#862).
     fn roll_volume(&self, full: &Arc<VolumeManager>) -> Result<(), VolumeError> {
+        if let Some(ref pool) = self.pool {
+            if let Some(drive_idx) = pool.drive_index_for_active_volume(full.id()) {
+                return self.roll_pool_volume(pool, drive_idx, full);
+            }
+        }
         let _g = self.roll_lock.lock();
         let active = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
         if active.id() != full.id() {
@@ -4207,8 +4463,9 @@ impl S3ServiceState {
         Ok(())
     }
 
-    /// Rolls the active volume on one drive of a JBOD volume pool, advancing its volume id by
-    /// `pool.drive_count()` so volume ids stay disjoint across drives (#27).
+    /// Rolls the active volume on one drive of a JBOD volume pool, allocating a strictly monotonic
+    /// volume ID across all drives under `self.roll_lock` so streamed PUTs, compaction, and small
+    /// PUTs can never collide on volume IDs (#27, #862).
     fn roll_pool_volume(
         &self,
         pool: &crate::pool::VolumePool,
@@ -4219,9 +4476,16 @@ impl S3ServiceState {
         if pool.active_volume_id(drive_idx) != Some(full.id()) {
             return Ok(());
         }
-        let next_id = full
-            .id()
-            .checked_add(pool.drive_count() as u32)
+        let max_id = self
+            .volumes
+            .read()
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(full.id())
+            .max(full.id());
+        let next_id = max_id
+            .checked_add(1)
             .filter(|&id| id <= crate::volume::MAX_VOLUME_ID)
             .ok_or_else(|| {
                 VolumeError::Io(std::io::Error::new(
@@ -4240,6 +4504,11 @@ impl S3ServiceState {
         let _ = full.flush_if_dirty();
         self.volumes.write().insert(next_id, Arc::clone(&vm));
         pool.set_active_volume_id(drive_idx, next_id);
+        // Keep the primary active volume pointer synchronized when the rolled drive held it (#862).
+        if self.volume_manager.read().as_ref().is_some_and(|cur| cur.id() == full.id()) {
+            *self.volume_manager.write() = Some(Arc::clone(&vm));
+            self.active_volume_id.store(next_id, Ordering::SeqCst);
+        }
         if full.volume_event(crate::fsm::VolumeEvent::Roll).is_err() {
             full.retire_write_buffers();
         }
@@ -4311,7 +4580,23 @@ impl S3ServiceState {
     pub fn unversioned_write_ts(&self, b_id: u32, key: &str) -> u64 {
         let now = self.clock.now_ns();
         let max_u = self.attr_updates.max_ts(b_id, key, 0).unwrap_or(0);
-        now.max(max_u.saturating_add(1))
+        let floor = now.max(max_u.saturating_add(1));
+        if self.pool.is_some() {
+            let mut cur = self.pool_write_ts.load(Ordering::Acquire);
+            loop {
+                let next = floor.max(cur.saturating_add(1));
+                match self.pool_write_ts.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        floor
     }
 
     /// Returns exact sector-rounded needle length, reading the needle header only when `FLAG_ATTRS`
@@ -4792,7 +5077,7 @@ impl S3ServiceState {
     }
 
     /// The volume holding a global offset, and the offset inside it.
-    fn volume_for(&self, global: u64) -> Result<(Arc<VolumeManager>, u64), VolumeError> {
+    pub(crate) fn volume_for(&self, global: u64) -> Result<(Arc<VolumeManager>, u64), VolumeError> {
         let (id, local) = split_offset(global);
         if let Some(vm) = self.volume_manager.read().clone() {
             if vm.id() == id {
