@@ -54,11 +54,7 @@ pub struct SpillIndex {
     mem_limit: usize,
     policy: Policy,
     work: Arc<WorkCounters>,
-}
-
-fn now_ns() -> u64 {
-    use crate::clock::Clock;
-    crate::clock::SystemClock.now_ns()
+    clock: Arc<dyn crate::clock::Clock>,
 }
 
 /// The smallest sort key after every key that starts with `bucket || prefix`, or `None` when
@@ -87,6 +83,15 @@ impl SpillIndex {
     }
 
     pub fn open_with(dir: &Path, cache_bytes: usize, policy: Policy) -> Result<Self, SpillError> {
+        Self::open_with_clock(dir, cache_bytes, policy, Arc::new(crate::clock::SystemClock))
+    }
+
+    pub fn open_with_clock(
+        dir: &Path,
+        cache_bytes: usize,
+        policy: Policy,
+        clock: Arc<dyn crate::clock::Clock>,
+    ) -> Result<Self, SpillError> {
         let _heap_guard = crate::memory::BootHeapGuard::enter(crate::memory::BootHeapPart::SpillIndex);
         std::fs::create_dir_all(dir.join("meta"))?;
         let work = Arc::new(WorkCounters::default());
@@ -101,6 +106,7 @@ impl SpillIndex {
             mem_limit: (cache_bytes / 4).clamp(64 << 10, 32 << 20),
             policy,
             work,
+            clock,
         })
     }
 
@@ -151,7 +157,7 @@ impl SpillIndex {
             return Ok((0, 0));
         }
         let t_flush = std::time::Instant::now();
-        let now = now_ns();
+        let now = self.clock.now_ns();
         let State { mem, mem_bytes, store } = st;
         let store = store.as_mut().expect("open");
         // Streamed: one key copied at a time, not the memtable a second time.

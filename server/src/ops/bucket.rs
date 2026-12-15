@@ -34,14 +34,14 @@ struct ListPage {
 /// Lists up to `max` keys and common prefixes after `start`. With a delimiter, keys sharing
 /// the part of the key up to the first delimiter after `prefix` collapse into one common prefix,
 /// and the scan jumps past them (prefix + 0xFF, a byte no UTF-8 key contains).
-fn list_page(state: &S3ServiceState, b_id: u32, prefix: &[u8], delimiter: &[u8], start: &[u8], max: usize) -> ListPage {
+fn list_page(state: &S3ServiceState, b_id: u32, prefix: &[u8], delimiter: &[u8], start: &[u8], max: usize) -> Result<ListPage, i32> {
     let mut page = ListPage { objects: Vec::new(), prefixes: Vec::new(), truncated: false, next: None, last_name: None };
     if max == 0 {
-        return page;
+        return Ok(page);
     }
     let mut cursor = start.to_vec();
     'outer: loop {
-        let batch = state.engine.read().list_keys(b_id, prefix, &cursor, 1000);
+        let batch = state.engine.read().try_list_keys(b_id, prefix, &cursor, 1000)?;
         if batch.is_empty() {
             break;
         }
@@ -80,7 +80,7 @@ fn list_page(state: &S3ServiceState, b_id: u32, prefix: &[u8], delimiter: &[u8],
             }
         }
     }
-    page
+    Ok(page)
 }
 
 pub fn encode_hex_token(b: &[u8]) -> String {
@@ -347,6 +347,19 @@ pub async fn create_bucket(
                 .status(StatusCode::OK)
                 .header(CONTENT_LENGTH, "0")
                 .body(empty_body())
+                .or_500())
+        }
+        Err(crate::meta_index::ERR_CAPACITY) => {
+            let xml = s3_error_xml(
+                "TooManyBuckets",
+                "You have attempted to create more buckets than allowed.",
+                bucket,
+                "req-b-err",
+            );
+            Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
                 .or_500())
         }
         Err(AWAN_ERR_INVALID_ARG) => {
@@ -851,7 +864,15 @@ pub async fn list_objects(
         parsed.start,
     );
     let q = |k: &str| query_map.get(k).map(|s| s.as_str()).unwrap_or("");
-    let page = list_page(&state, b_id, prefix.as_bytes(), delimiter.as_bytes(), &start, max_keys);
+    let page = match list_page(&state, b_id, prefix.as_bytes(), delimiter.as_bytes(), &start, max_keys) {
+        Ok(p) => p,
+        Err(_) => {
+            return Ok(internal_error_response(
+                bucket,
+                "Metadata index read failed while listing objects.",
+            ));
+        }
+    };
     let cfg = state.bucket_config_reader.load_bucket(b_id);
     let b_owner_acct = cfg.as_deref().map_or(crate::iam::ROOT_ACCOUNT, |c| c.effective_owner());
     let ownership = cfg
@@ -1012,15 +1033,32 @@ pub async fn list_object_versions(
 
     let mut keys: BTreeMap<String, Option<crate::meta_index::ObjectMeta>> = BTreeMap::new();
     if !version_id_marker.is_empty() {
-        if let Ok(m) = state.engine.read().get_object(b_id, key_marker.as_bytes()) {
-            if key_marker.starts_with(prefix) {
-                keys.insert(key_marker.to_string(), Some(m));
+        match state.engine.read().get_object(b_id, key_marker.as_bytes()) {
+            Ok(m) => {
+                if key_marker.starts_with(prefix) {
+                    keys.insert(key_marker.to_string(), Some(m));
+                }
             }
+            Err(crate::meta_index::ERR_SPILL) => {
+                return Ok(internal_error_response(
+                    bucket,
+                    "Metadata index read failed while listing object versions.",
+                ));
+            }
+            Err(_) => {}
         }
     }
     let mut cursor = key_marker.as_bytes().to_vec();
     loop {
-        let batch = state.engine.read().list_keys(b_id, prefix.as_bytes(), &cursor, 1000);
+        let batch = match state.engine.read().try_list_keys(b_id, prefix.as_bytes(), &cursor, 1000) {
+            Ok(b) => b,
+            Err(_) => {
+                return Ok(internal_error_response(
+                    bucket,
+                    "Metadata index read failed while listing object versions.",
+                ));
+            }
+        };
         if batch.is_empty() {
             break;
         }
