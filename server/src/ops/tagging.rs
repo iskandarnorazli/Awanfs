@@ -87,13 +87,17 @@ fn resolve_target(
         });
     }
 
-    let meta = state.engine.read().get_object(b_id, key.as_bytes()).map_err(|_| {
-        xml_error(
-            StatusCode::NOT_FOUND,
-            "NoSuchKey",
-            "The specified key does not exist.",
-            key,
-        )
+    let meta = state.engine.read().get_object(b_id, key.as_bytes()).map_err(|code| {
+        if code == crate::meta_index::ERR_SPILL {
+            internal_error_response(key, "Metadata index read failed while locating object tags.")
+        } else {
+            xml_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchKey",
+                "The specified key does not exist.",
+                key,
+            )
+        }
     })?;
     Ok(TargetNeedle {
         vol_offset: meta.vol_offset,

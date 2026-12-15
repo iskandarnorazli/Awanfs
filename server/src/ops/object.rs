@@ -1401,6 +1401,12 @@ pub async fn copy_object(
         } else {
             match engine.get_object(src_b_id, src_key.as_bytes()) {
                 Ok(m) => Some(m),
+                Err(crate::meta_index::ERR_SPILL) => {
+                    return Ok(internal_error_response(
+                        src_key,
+                        "Metadata index read failed while locating copy source.",
+                    ));
+                }
                 Err(_) => {
                     let xml = s3_error_xml("NoSuchKey", "Source object does not exist", src_key, "req-cp");
                     return Ok(Response::builder()
@@ -2773,6 +2779,19 @@ pub async fn get_or_head_object(
         let engine = state.engine.read();
         let m = match engine.get_object(b_id, key.as_bytes()) {
             Ok(m) => m,
+            Err(crate::meta_index::ERR_SPILL) => {
+                if is_head {
+                    return Ok(Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .header(CONTENT_LENGTH, "0")
+                        .body(empty_body())
+                        .or_500());
+                }
+                return Ok(internal_error_response(
+                    key,
+                    "Metadata index read failed while locating object.",
+                ));
+            }
             Err(_) => {
                 if precondition(headers, None, false) == PreconditionOutcome::PreconditionFailed {
                     return Ok(precondition_failure_response(PreconditionOutcome::PreconditionFailed, None, key, is_head));
@@ -3514,6 +3533,12 @@ pub async fn get_object_attributes(
             let engine = state.engine.read();
             match engine.get_object(b_id, key.as_bytes()) {
                 Ok(m) => m,
+                Err(crate::meta_index::ERR_SPILL) => {
+                    return Ok(internal_error_response(
+                        key,
+                        "Metadata index read failed while locating object.",
+                    ));
+                }
                 Err(_) => {
                     let xml = s3_error_xml("NoSuchKey", "The specified key does not exist.", key, "req-get-attrs");
                     return Ok(Response::builder()
