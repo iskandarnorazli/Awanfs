@@ -665,14 +665,26 @@ impl SwappedSnapshot {
         let _guard = self.write_lock.lock();
         let old_slot = self.active.load(Ordering::Relaxed);
         let new_slot = 1 - old_slot;
+        let mut spins = 0u32;
         while self.readers[new_slot].load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins & 63 == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
         let new_ptr = Arc::into_raw(Arc::new(next)) as *mut BucketConfigMap;
         self.slots[new_slot].store(new_ptr, Ordering::Release);
         self.active.store(new_slot, Ordering::SeqCst);
+        let mut old_spins = 0u32;
         while self.readers[old_slot].load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
+            old_spins = old_spins.wrapping_add(1);
+            if old_spins & 63 == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
         let old_ptr = self.slots[old_slot].swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !old_ptr.is_null() {
@@ -905,6 +917,8 @@ pub fn parse_manifest(content: &str) -> Result<Vec<ManifestRecord>, String> {
     Ok(records)
 }
 
+type PersistCallback = Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub struct BucketConfigStore {
     manifest_path: Option<PathBuf>,
     validators: ValidatorRegistry,
@@ -914,6 +928,7 @@ pub struct BucketConfigStore {
     total_records: u64,
     live_records: u64,
     manifest_bytes: u64,
+    on_persist: Option<PersistCallback>,
 }
 
 impl BucketConfigStore {
@@ -927,7 +942,14 @@ impl BucketConfigStore {
             total_records: 0,
             live_records: 0,
             manifest_bytes: 0,
+            on_persist: None,
         }
+    }
+
+    /// Registers a callback invoked with the manifest path after every durable manifest write
+    /// (used in JBOD pool mode to replicate `buckets.manifest` to all online drives, #862).
+    pub fn set_on_persist<F: Fn(&Path) + Send + Sync + 'static>(&mut self, cb: F) {
+        self.on_persist = Some(Arc::new(cb));
     }
 
     pub fn open(manifest_path: Option<PathBuf>, validators: ValidatorRegistry) -> Result<Self, String> {
@@ -1215,6 +1237,9 @@ impl BucketConfigStore {
                 }
             }
             self.manifest_bytes += line.len() as u64;
+            if let Some(ref cb) = self.on_persist {
+                cb(path);
+            }
         }
         Ok(())
     }

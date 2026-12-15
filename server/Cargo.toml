@@ -16,6 +16,9 @@ include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "features.toml"]
 
 [features]
 default = []
+# Deterministic simulation harness (`sim*.rs`): excluded from release binaries by default,
+# enabled automatically for integration tests (dev-dependency) and fuzzers (#871).
+sim = []
 # Multi-node Raft/replication cluster subsystem (`server/src/cluster/`, #799, #873).
 # Excluded from default single-node release binaries until wired into `main.rs`;
 # enabled automatically for integration tests (dev-dependency) and fuzzers.
@@ -83,7 +86,7 @@ seccompiler = "0.5"
 md-5 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
-awanfs = { path = ".", features = ["cluster"] }
+awanfs = { path = ".", features = ["sim", "cluster"] }
 aws-credential-types = { version = "=1.3.1", features = ["hardcoded-credentials"] }
 aws-sigv4 = "=1.6.6"
 aws-smithy-runtime-api = { version = "=1.22.0", features = ["client"] }

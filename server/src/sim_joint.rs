@@ -2,7 +2,7 @@
 //! harness and fuzz decoder (#408, #588).
 
 use crate::clock::{Clock, ManualClock};
-use crate::ffi_bridge::{AWAN_FLAG_ACTIVE, AWAN_FLAG_TOMBSTONE};
+use crate::meta_index::{AWAN_FLAG_ACTIVE, AWAN_FLAG_TOMBSTONE};
 use crate::manifest::{read_manifest, segment_path, slot_path, Manifest, MetaStore, ReplayFrom};
 use crate::meta_compaction::Policy;
 use crate::meta_index::ObjectMeta;
@@ -416,9 +416,9 @@ impl JointHarness {
     fn exec_put(&mut self, key: u8, len: u32, fill: u64) {
         let payload = payload_bytes(len, fill);
         let flags = if len == 0 {
-            crate::ffi_bridge::AWAN_FLAG_ACTIVE | crate::ffi_bridge::AWAN_FLAG_ZERO_BYTE
+            crate::meta_index::AWAN_FLAG_ACTIVE | crate::meta_index::AWAN_FLAG_ZERO_BYTE
         } else {
-            crate::ffi_bridge::AWAN_FLAG_ACTIVE
+            crate::meta_index::AWAN_FLAG_ACTIVE
         };
         let now = self.clock.now_ns();
         let res = self.write_to_active(key, &payload, flags, fill, len as u64);
@@ -450,7 +450,7 @@ impl JointHarness {
     }
 
     fn exec_delete(&mut self, key: u8) {
-        let res = self.write_to_active(key, &[], crate::ffi_bridge::AWAN_FLAG_TOMBSTONE, 0, 0);
+        let res = self.write_to_active(key, &[], crate::meta_index::AWAN_FLAG_TOMBSTONE, 0, 0);
         let op = crate::sim_gen::SimOperation::Delete { key };
         match res {
             Ok((_loc, g)) => {
@@ -615,7 +615,7 @@ impl JointHarness {
         let mut copied = 0usize;
         let now = self.clock.now_ns();
         for n in needles {
-            if n.flags & crate::ffi_bridge::AWAN_FLAG_TOMBSTONE != 0 {
+            if n.flags & crate::meta_index::AWAN_FLAG_TOMBSTONE != 0 {
                 continue;
             }
             let Some(k) = parse_key(&n.key) else {

@@ -6,7 +6,7 @@
 
 use crate::clock::{Clock, ManualClock};
 use crate::compute_md5;
-use crate::ffi_bridge::{AWAN_FLAG_ACTIVE, AWAN_FLAG_MULTIPART, AWAN_FLAG_TOMBSTONE, AWAN_FLAG_ZERO_BYTE};
+use crate::meta_index::{AWAN_FLAG_ACTIVE, AWAN_FLAG_MULTIPART, AWAN_FLAG_TOMBSTONE, AWAN_FLAG_ZERO_BYTE};
 use crate::multipart::{decode_extents_manifest, encode_extents_manifest, PartExtent};
 use crate::s3_api::{StreamTicket, StreamsInFlight};
 use crate::sim::{CrashMode, FaultPoint, FaultTracker, SimFault, SimFs, SimOp, SimRng};

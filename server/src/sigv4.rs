@@ -30,10 +30,15 @@ pub(crate) fn constant_time_eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (&x, &y)| acc | (x.to_ascii_lowercase() ^ y.to_ascii_lowercase()))
-        == 0
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        // SAFETY: `x` and `y` are valid stack locals; `read_volatile` prevents
+        // the compiler from turning this constant-time fold into a short-circuit branch.
+        let lx = unsafe { std::ptr::read_volatile(&x) }.to_ascii_lowercase();
+        let ly = unsafe { std::ptr::read_volatile(&y) }.to_ascii_lowercase();
+        diff |= lx ^ ly;
+    }
+    unsafe { std::ptr::read_volatile(&diff) == 0 }
 }
 
 #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
@@ -429,60 +434,6 @@ pub fn parse_iso8601_epoch(dt: &str) -> Option<u64> {
     let total_days = days_from_civil(year as i64, month, day);
     let total_secs = total_days * 86400 + (hour as u64) * 3600 + (min as u64) * 60 + (sec as u64);
     Some(total_secs)
-}
-
-pub fn validate_sigv4_auth(
-    auth_header: Option<&str>,
-    query_params: &HashMap<String, String>,
-    now_epoch_sec: u64,
-) -> Result<(), &'static str> {
-    #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
-    if FAULT_TAMPER_SIGV4.load(Ordering::Relaxed) {
-        return Err("SignatureDoesNotMatch");
-    }
-
-    // 1. Pre-Signed URL check
-    if let Some(algo) = query_params.get("X-Amz-Algorithm") {
-        if algo != "AWS4-HMAC-SHA256" {
-            return Err("InvalidAlgorithm");
-        }
-        let date_str = query_params.get("X-Amz-Date").ok_or("MissingDate")?;
-        let req_epoch = parse_iso8601_epoch(date_str).ok_or("InvalidDate")?;
-
-        // Clock skew check: max 900s
-        if req_epoch > now_epoch_sec && req_epoch - now_epoch_sec > 900 {
-            return Err("RequestTimeTooSkewed");
-        }
-        if now_epoch_sec > req_epoch && now_epoch_sec - req_epoch > 900 {
-            let expires: u64 = query_params
-                .get("X-Amz-Expires")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(900);
-            if now_epoch_sec - req_epoch > expires {
-                return Err("RequestExpired");
-            }
-        }
-
-        if !query_params.contains_key("X-Amz-Signature") {
-            return Err("MissingSignature");
-        }
-        return Ok(());
-    }
-
-    // 2. Authorization Header check
-    if let Some(auth) = auth_header {
-        let auth = auth.trim();
-        if !auth.starts_with("AWS4-HMAC-SHA256") {
-            return Err("InvalidAlgorithm");
-        }
-        if !auth.contains("Credential=") || !auth.contains("Signature=") {
-            return Err("IncompleteSignature");
-        }
-        return Ok(());
-    }
-
-    // Unauthenticated (or anonymous): allowed if server permits public access
-    Ok(())
 }
 
 /// Stack-allocated lowercase hex HMAC-SHA256 over multi-slice inputs (zero heap allocations).
