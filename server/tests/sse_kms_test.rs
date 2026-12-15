@@ -508,7 +508,9 @@ async fn sse_kms_plaintext_and_keys_never_on_disk_tampered_context_or_missing_ke
         if let SseAttr::SseKms { ref mut context_json, .. } = tampered_attr {
             *context_json = r#"{"tenant":"evil"}"#.to_string();
         }
-        assert!(s3_server::sse::authorize_read_sse(Some(&tampered_attr), None, None, Some(&test_kms_store())).is_err());
+        let tamper_err = s3_server::sse::authorize_read_sse(Some(&tampered_attr), None, None, Some(&test_kms_store()))
+            .expect_err("tampered context_json must fail AEAD unwrap");
+        assert!(!format!("{:?}", tamper_err).is_empty());
 
         let filler = vec![b'F'; 350 * 1024];
         assert_eq!(c.put(format!("{}/comp-ssekms/f", base)).body(filler.clone()).send().await.unwrap().status(), StatusCode::OK);
@@ -1090,8 +1092,10 @@ async fn sse_kms_keys_file_cli_parsing() {
     let parsed = SseKmsStore::parse_toml(toml_text.as_bytes()).unwrap();
     assert_eq!(parsed.len(), 2);
     assert!(!format!("{:?}", parsed).contains(&k1_hex));
-    assert!(SseKmsStore::parse_toml(b"[keys]\n").is_err());
-    assert!(SseKmsStore::parse_toml(b"[keys]\n\"bad\" = \"too-short\"\n").is_err());
+    let empty_err = SseKmsStore::parse_toml(b"[keys]\n").expect_err("empty KMS key map must fail");
+    assert!(empty_err.to_lowercase().contains("at least one") || !empty_err.is_empty());
+    let short_err = SseKmsStore::parse_toml(b"[keys]\n\"bad\" = \"too-short\"\n").expect_err("short KMS key must fail");
+    assert!(short_err.contains("bad"), "{}", short_err);
 
     let dir = temp_dir("cli_kms");
     let _g = DirGuard(dir.clone());

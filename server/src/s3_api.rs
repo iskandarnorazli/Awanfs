@@ -3160,12 +3160,12 @@ impl S3ServiceState {
         });
     }
 
-    /// Runs one complete background scrub pass across all open volumes (#155).
+    /// Runs one complete background scrub pass across all open volumes and pool `.ec` shards (#155, #864).
     pub fn scrub_pass(&self) -> crate::scrub::ScrubReport {
         let vols: Vec<Arc<VolumeManager>> = self.volumes.read().values().cloned().collect();
         let rate = self.scrub.rate_mib_per_sec();
         let stop = self.scheduler.shutdown_flag();
-        self.scrub.run_pass(&vols, rate, &stop)
+        self.scrub.run_pass_with_pool(&vols, self.pool.as_deref(), rate, &stop)
     }
 
     /// Registers the periodic background needle scrub on the scheduler (#155).

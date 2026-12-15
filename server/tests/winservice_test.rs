@@ -401,7 +401,13 @@ mod windows {
             String::from_utf8_lossy(&uninstall.stderr)
         );
         let query_after = sc_output(&["query", "awanfs"]);
-        assert!(!query_after.status.success(), "service should be removed");
+        assert_eq!(
+            query_after.status.code(),
+            Some(1060),
+            "service should be removed (ERROR_SERVICE_DOES_NOT_EXIST=1060): stdout={} stderr={}",
+            String::from_utf8_lossy(&query_after.stdout),
+            String::from_utf8_lossy(&query_after.stderr)
+        );
         assert!(data_dir.is_dir(), "data directory must remain after uninstall");
         assert!(
             has_volume_files(&data_dir),

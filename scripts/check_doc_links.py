@@ -65,7 +65,12 @@ def problems(md_path, root=ROOT):
                     continue
                 if span in ALLOWED:
                     continue
-                if not os.path.exists(os.path.join(root, span)):
+                # Strip Rust symbol (`::fn_name`) or line-range (`:10` / `:10-20`) suffixes (#866).
+                clean = span.split("::", 1)[0]
+                clean = re.sub(r":\d+(?:-\d+)?$", "", clean)
+                if clean in ALLOWED:
+                    continue
+                if not os.path.exists(os.path.join(root, clean)):
                     found.append((n, span))
     return found
 

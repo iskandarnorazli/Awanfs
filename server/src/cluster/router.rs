@@ -342,6 +342,7 @@ pub struct ClusterRouter {
     partition_locks: StdMutex<BTreeMap<PartitionId, Arc<AsyncMutex<()>>>>,
     #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     faults: StdMutex<RouterFaults>,
+    clock_guard: Option<(Arc<dyn crate::clock::Clock>, Arc<crate::clock::ClockGuard>)>,
 }
 
 impl ClusterRouter {
@@ -359,7 +360,37 @@ impl ClusterRouter {
             partition_locks: StdMutex::new(BTreeMap::new()),
             #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
             faults: StdMutex::new(RouterFaults::default()),
+            clock_guard: None,
         }
+    }
+
+    /// Attach a local [`Clock`] and [`ClockGuard`] so lease checks never trust
+    /// spoofed caller-supplied timestamps and fail closed on >15m forward clock jumps (#873).
+    pub fn with_clock_guard(
+        mut self,
+        clock: Arc<dyn crate::clock::Clock>,
+        guard: Arc<crate::clock::ClockGuard>,
+    ) -> Self {
+        self.clock_guard = Some((clock, guard));
+        self
+    }
+
+    fn effective_now_ms(
+        &self,
+        caller_now_ms: u64,
+        partition: PartitionId,
+        epoch: Epoch,
+    ) -> Result<u64, RouterError> {
+        let Some((clock, guard)) = self.clock_guard.as_ref() else {
+            return Ok(caller_now_ms);
+        };
+        let (local_ns, frozen) = guard.sample(clock.as_ref());
+        if frozen {
+            return Err(RouterError::LeaseExpired { partition, epoch });
+        }
+        let local_ms = local_ns / 1_000_000;
+        // Take the max so a caller can never rewind time to spoof an expired lease.
+        Ok(local_ms.max(caller_now_ms))
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -553,6 +584,7 @@ impl ClusterRouter {
             });
         }
 
+        let effective_now_ms = self.effective_now_ms(fwd.now_ms, partition, assignment.epoch)?;
         if fwd.request.is_write() {
             let peer_addrs: BTreeMap<NodeId, String> = snap
                 .nodes
@@ -563,11 +595,11 @@ impl ClusterRouter {
                 assignment,
                 &peer_addrs,
                 fwd.request,
-                fwd.now_ms,
+                effective_now_ms,
             )
             .await
         } else {
-            self.execute_local_read(assignment, &fwd.request, fwd.now_ms, false)
+            self.execute_local_read(assignment, &fwd.request, effective_now_ms, false)
         }
     }
 
@@ -590,11 +622,15 @@ impl ClusterRouter {
             });
         }
         let faults = self.faults();
-        if !faults.disable_lease_check && req.now_ms >= assignment.lease_expires_ms {
-            return Err(RouterError::LeaseExpired {
-                partition: req.partition,
-                epoch: assignment.epoch,
-            });
+        if !faults.disable_lease_check {
+            let effective_now_ms =
+                self.effective_now_ms(req.now_ms, req.partition, assignment.epoch)?;
+            if effective_now_ms >= assignment.lease_expires_ms {
+                return Err(RouterError::LeaseExpired {
+                    partition: req.partition,
+                    epoch: assignment.epoch,
+                });
+            }
         }
         let state = self.replica_store.partition_state(req.partition);
         Ok(ReadIndexResponse {

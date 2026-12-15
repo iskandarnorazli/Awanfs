@@ -204,5 +204,6 @@ fn the_config_accepts_zstd_and_none_and_refuses_anything_else() {
     assert!(!iam.compresses("c"));
     let err = Iam::parse("[[buckets]]\nname = \"a\"\ncompression = \"lz4\"\n").unwrap_err();
     assert!(err.contains("lz4"), "{}", err);
-    assert!(Iam::parse("[[buckets]]\nname = \"a\"\nlevel = 3\n").is_err(), "unknown keys are refused");
+    let unknown_err = Iam::parse("[[buckets]]\nname = \"a\"\nlevel = 3\n").expect_err("unknown keys are refused");
+    assert!(unknown_err.contains("level") || unknown_err.contains("unknown"), "{}", unknown_err);
 }

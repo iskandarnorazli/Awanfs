@@ -116,7 +116,13 @@ fn lru_pop_and_payload_cache_eviction_are_panic_safe() {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let _ = map.pop(&probe);
     }));
-    assert!(res.is_err());
+    let panic_payload = res.expect_err("dropping PanicDropKey(2, true) must panic");
+    let panic_msg = panic_payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(!panic_msg.is_empty(), "expected panic message from PanicDropKey");
     assert_eq!(map.get(&PanicDropKey(1, false)), Some(&10));
     assert_eq!(map.len(), 1);
     map.clear();
@@ -147,27 +153,35 @@ fn xml_entities_and_general_refs_round_trip_across_all_parsers() {
     let del_xml = "<Delete><Object><Key>foo &amp; &lt;tag&gt; &quot;q&quot; &apos;s&apos; &#10; &#x26; bar</Key></Object></Delete>";
     let del = s3_server::request_xml::parse_delete_objects(del_xml).expect("valid XML entities");
     assert_eq!(del.objects[0].key, "foo & <tag> \"q\" 's' \n & bar");
-    assert!(s3_server::request_xml::parse_delete_objects("<Delete><Object><Key>a &bogus; b</Key></Object></Delete>").is_err());
+    let del_err = s3_server::request_xml::parse_delete_objects("<Delete><Object><Key>a &bogus; b</Key></Object></Delete>")
+        .expect_err("unknown XML entity must be rejected");
+    assert_eq!(del_err.code, "MalformedXML", "unexpected refusal: {:?}", del_err);
 
     // 2. acl::parse_acl_xml_structural (entities + spaces + invalid entity rejected)
     let acl_xml = r#"<AccessControlPolicy><Owner><ID>owner-1</ID><DisplayName>Alice &amp; Bob &#x21;</DisplayName></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>user-1</ID></Grantee><Permission>READ</Permission></Grant></AccessControlList></AccessControlPolicy>"#;
     let acl = s3_server::acl::parse_acl_xml_structural(acl_xml).expect("valid ACL entities");
     assert_eq!(acl.owner.display_name, "Alice & Bob !");
     assert_eq!(acl.grants.len(), 1);
-    assert!(s3_server::acl::parse_acl_xml_structural("<AccessControlPolicy><Owner><ID>x</ID><DisplayName>a &unknown; b</DisplayName></Owner></AccessControlPolicy>").is_err());
+    let acl_err = s3_server::acl::parse_acl_xml_structural("<AccessControlPolicy><Owner><ID>x</ID><DisplayName>a &unknown; b</DisplayName></Owner></AccessControlPolicy>")
+        .expect_err("unknown ACL XML entity must be rejected");
+    assert!(!format!("{:?}", acl_err).is_empty());
 
     // 3. cors::parse_cors_xml (entities + spaces + invalid entity rejected)
     let cors_xml = "<CORSConfiguration><CORSRule><ID>rule &amp; 1 &#x32;</ID><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
     let rules = s3_server::cors::parse_cors_xml(cors_xml).expect("valid CORS entities");
     assert_eq!(rules[0].id.as_deref(), Some("rule & 1 2"));
-    assert!(s3_server::cors::parse_cors_xml("<CORSConfiguration><CORSRule><ID>&bad;</ID><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>").is_err());
+    let cors_err = s3_server::cors::parse_cors_xml("<CORSConfiguration><CORSRule><ID>&bad;</ID><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>")
+        .expect_err("unknown CORS XML entity must be rejected");
+    assert!(!format!("{:?}", cors_err).is_empty());
 
     // 4. tagging::parse_tagging_xml (entities + spaces + invalid entity rejected)
     let tag_xml = "<Tagging><TagSet><Tag><Key>a &amp; b</Key><Value>1 &lt; 2 &amp; 3 &gt; 0 &#x26;</Value></Tag></TagSet></Tagging>";
     let tags = s3_server::tagging::parse_tagging_xml(tag_xml, s3_server::tagging::Scope::Object).expect("valid tag entities");
     assert_eq!(tags.tags[0].key, "a & b");
     assert_eq!(tags.tags[0].value, "1 < 2 & 3 > 0 &");
-    assert!(s3_server::tagging::parse_tagging_xml("<Tagging><TagSet><Tag><Key>k</Key><Value>&nope;</Value></Tag></TagSet></Tagging>", s3_server::tagging::Scope::Object).is_err());
+    let tag_err = s3_server::tagging::parse_tagging_xml("<Tagging><TagSet><Tag><Key>k</Key><Value>&nope;</Value></Tag></TagSet></Tagging>", s3_server::tagging::Scope::Object)
+        .expect_err("unknown tagging XML entity must be rejected");
+    assert!(!format!("{:?}", tag_err).is_empty());
 
     // 5. lifecycle & lifecycle_config
     let lc_xml = "<LifecycleConfiguration><Rule><ID>id &amp; 1</ID><Filter><Prefix>logs &amp; tmp &#x2f;</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>";
@@ -176,18 +190,24 @@ fn xml_entities_and_general_refs_round_trip_across_all_parsers() {
     assert_eq!(lc[0].prefix, "logs & tmp /");
     let lcc = s3_server::lifecycle_config::parse_lifecycle_config_xml(lc_xml).expect("valid lifecycle_config entities");
     assert_eq!(lcc.rules[0].id, "id & 1");
-    assert!(s3_server::lifecycle_config::parse_lifecycle_config_xml("<LifecycleConfiguration><Rule><ID>&nope;</ID><Filter><Prefix>p</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>").is_err());
+    let lcc_err = s3_server::lifecycle_config::parse_lifecycle_config_xml("<LifecycleConfiguration><Rule><ID>&nope;</ID><Filter><Prefix>p</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>")
+        .expect_err("unknown lifecycle XML entity must be rejected");
+    assert!(!format!("{:?}", lcc_err).is_empty());
 
     // 6. object_lock
     let lh_xml = "<LegalHold><Status>&#x4F;&#78;</Status></LegalHold>";
     assert!(s3_server::object_lock::parse_legal_hold(lh_xml).expect("char refs ON"));
-    assert!(s3_server::object_lock::parse_legal_hold("<LegalHold><Status>&nope;</Status></LegalHold>").is_err());
+    let lh_err = s3_server::object_lock::parse_legal_hold("<LegalHold><Status>&nope;</Status></LegalHold>")
+        .expect_err("unknown legal hold XML entity must be rejected");
+    assert!(!format!("{:?}", lh_err).is_empty());
 
     // 7. sse
     let sse_xml = "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AE&#x53;256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
     let sse = s3_server::sse::parse_bucket_encryption_xml(sse_xml).expect("valid SSE entities");
     assert_eq!(sse.default_sse, s3_server::sse::BucketDefaultSse::Aes256);
-    assert!(s3_server::sse::parse_bucket_encryption_xml("<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>&nope;</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>").is_err());
+    let sse_err = s3_server::sse::parse_bucket_encryption_xml("<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>&nope;</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>")
+        .expect_err("unknown SSE XML entity must be rejected");
+    assert!(!format!("{:?}", sse_err).is_empty());
 }
 
 #[test]

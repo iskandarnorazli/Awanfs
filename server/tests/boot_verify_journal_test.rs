@@ -86,7 +86,13 @@ fn a_needle_after_a_gap_survives_a_restart_once_synced_and_not_before() {
             vm.write_needle(1, "n1", &pattern(5000, 1), AWAN_FLAG_ACTIVE, 0, 0).unwrap();
             vm.sync_now().unwrap();
             vm.fail_next_write();
-            assert!(vm.write_needle(1, "n2", &pattern(5000, 2), AWAN_FLAG_ACTIVE, 0, 0).is_err(), "n2 leaves a gap");
+            assert!(
+                matches!(
+                    vm.write_needle(1, "n2", &pattern(5000, 2), AWAN_FLAG_ACTIVE, 0, 0),
+                    Err(s3_server::volume::VolumeError::Io(_))
+                ),
+                "n2 leaves a gap"
+            );
             vm.write_needle(1, "n3", &p3, AWAN_FLAG_ACTIVE, 0, 0).unwrap();
             if synced {
                 vm.sync_now().unwrap();
