@@ -158,7 +158,8 @@ async fn admin_reader_and_scoped_users_get_what_their_policies_say() {
     let res = reader(Method::GET, "/team-a/keep/z", b"").send().await.unwrap();
     assert!(res.text().await.unwrap().contains("InvalidAccessKeyId"), "the reader is gone after the reload");
     write_config(&dir, "this is not toml [[[");
-    assert!(iam.reload().is_err());
+    let reload_err = iam.reload().expect_err("invalid TOML must fail reload");
+    assert!(!reload_err.is_empty(), "reload error must explain failure");
     assert_eq!(scoped(Method::GET, "/team-a/keep/z", b"").send().await.unwrap().status(), StatusCode::OK, "users kept after a failed reload");
 }
 
@@ -171,10 +172,12 @@ fn unsupported_policy_parts_are_refused_instead_of_ignored() {
         r#"not json"#,
     ] {
         let cfg = format!("[[users]]\nname = \"u\"\naccess_key = \"AK\"\nsecret_key = \"s\"\npolicy = '{}'\n", bad);
-        assert!(Iam::parse(&cfg).is_err(), "accepted: {}", bad);
+        let err = Iam::parse(&cfg).expect_err(&format!("accepted: {}", bad));
+        assert!(!err.is_empty());
     }
     let dup = "[[users]]\nname=\"a\"\naccess_key=\"AK\"\nsecret_key=\"s\"\npolicy='{\"Statement\":[]}'\n[[users]]\nname=\"b\"\naccess_key=\"AK\"\nsecret_key=\"t\"\npolicy='{\"Statement\":[]}'\n";
-    assert!(Iam::parse(dup).is_err(), "one access key twice");
+    let dup_err = Iam::parse(dup).expect_err("one access key twice");
+    assert!(dup_err.contains("used twice"), "{}", dup_err);
 }
 
 #[test]
@@ -345,14 +348,16 @@ access_key = "AK2"
 secret_key = "s2"
 policy = '{"Statement": []}'
 "#;
-    assert!(Iam::parse(dup_name).is_err());
+    let dup_name_err = Iam::parse(dup_name).expect_err("duplicate user names must be rejected");
+    assert!(dup_name_err.to_lowercase().contains("duplicate") || dup_name_err.contains("dup"), "{}", dup_name_err);
 
     // Empty name, id, or account is rejected.
     for bad_field in [r#"name = """#, r#"name = "x"
 id = """#, r#"name = "x"
 account = """#] {
         let bad = format!("[[users]]\n{}\naccess_key = \"AK\"\nsecret_key = \"s\"\npolicy = '{{\"Statement\":[]}}'\n", bad_field);
-        assert!(Iam::parse(&bad).is_err(), "accepted: {}", bad_field);
+        let empty_err = Iam::parse(&bad).expect_err(&format!("accepted: {}", bad_field));
+        assert!(!empty_err.is_empty());
     }
 
     // Colons and line breaks in name, account, or id are rejected (buckets.manifest safety).
@@ -365,7 +370,8 @@ account = """#] {
                 toml_fields.push_str(&format!("{} = {:?}\n", field, format!("a{}b", bad_char)));
             }
             let bad = format!("[[users]]\n{}access_key = \"AK\"\nsecret_key = \"s\"\npolicy = '{{\"Statement\":[]}}'\n", toml_fields);
-            assert!(Iam::parse(&bad).is_err(), "accepted forbidden {:?} in {}", bad_char, field);
+            let char_err = Iam::parse(&bad).expect_err(&format!("accepted forbidden {:?} in {}", bad_char, field));
+            assert!(!char_err.is_empty());
         }
     }
 }

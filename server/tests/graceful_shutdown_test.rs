@@ -188,7 +188,20 @@ async fn requests_in_flight_finish_and_survive_a_restart() {
     let stopping = tokio::spawn(handle.shutdown_gracefully(Duration::from_secs(20)));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!stopping.is_finished(), "the shutdown waits for the requests in flight");
-    assert!(tokio::net::TcpStream::connect(&host).await.is_err(), "no new connections once stopping");
+    let connect_err = tokio::net::TcpStream::connect(&host)
+        .await
+        .expect_err("no new connections once stopping");
+    assert!(
+        matches!(
+            connect_err.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::AddrNotAvailable
+        ),
+        "unexpected error after listener closed: {:?}",
+        connect_err
+    );
 
     for (s, b) in conns.iter_mut() {
         s.write_all(&b[b.len() / 2..]).await.unwrap();
@@ -303,5 +316,10 @@ async fn the_binary_with_an_admin_listener_stops_cleanly_on_sigterm() {
     assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "clean exit on SIGTERM");
-    assert!(c.get(format!("http://{}/_awanfs/health/live", admin)).send().await.is_err(), "admin listener closed after exit");
+    let admin_err = c
+        .get(format!("http://{}/_awanfs/health/live", admin))
+        .send()
+        .await
+        .expect_err("admin listener closed after exit");
+    assert!(admin_err.is_connect() || admin_err.is_request(), "unexpected admin error: {:?}", admin_err);
 }

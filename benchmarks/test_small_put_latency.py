@@ -309,7 +309,11 @@ class WorkflowWiringTests(unittest.TestCase):
         ci_path = os.path.join(repo_root, ".github", "workflows", "ci.yml")
         with open(ci_path, encoding="utf-8") as fh:
             wf = fh.read()
-        self.assertIn("benchmarks/test_small_put_latency.py", wf)
+        self.assertTrue(
+            "benchmarks/test_small_put_latency.py" in wf
+            or 'unittest discover -s benchmarks -p "test_*.py"' in wf,
+            "ci.yml must run benchmarks/test_small_put_latency.py (directly or via unittest discover)",
+        )
 
     def test_all_workflows_pin_mc_release_and_cache_key(self):
         import glob

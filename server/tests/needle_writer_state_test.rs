@@ -26,9 +26,9 @@ fn a_refused_write_ends_the_needle() {
     let vm = volume("refused");
     let mut w = vm.begin_needle(1, "k", 10, 0).unwrap();
     w.write(&[1; 4]).unwrap();
-    assert!(w.write(&[2; 10]).is_err(), "4 + 10 is more than the declared 10");
-    assert!(w.write(&[3; 6]).is_err(), "nothing is accepted after a refusal");
-    assert!(w.finish(0, 0).is_err(), "the client sent more than it declared: no commit");
+    assert!(matches!(w.write(&[2; 10]), Err(s3_server::VolumeError::Io(_))), "4 + 10 is more than the declared 10");
+    assert!(matches!(w.write(&[3; 6]), Err(s3_server::VolumeError::Io(_))), "nothing is accepted after a refusal");
+    assert!(matches!(w.finish(0, 0), Err(s3_server::VolumeError::Io(_))), "the client sent more than it declared: no commit");
     assert!(keys_found(&vm).is_empty(), "recovery finds nothing");
 }
 

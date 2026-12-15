@@ -855,7 +855,8 @@ async fn sse_master_key_file_cli_parsing() {
     let b64_str = base64_encode(&raw);
     let k_b64 = SseMasterKey::parse(format!("{}\n", b64_str).as_bytes()).unwrap();
     assert!(!format!("{:?}", k_raw).contains("90"));
-    assert!(SseMasterKey::parse(b"too-short").is_err());
+    let short_err = SseMasterKey::parse(b"too-short").expect_err("short master key must fail");
+    assert!(!short_err.is_empty());
 
     let dir = temp_dir("cli_mkey");
     let _g = DirGuard(dir.clone());
@@ -1146,5 +1147,11 @@ async fn sse_master_key_file_cli_multiline_comments_and_duplicate_refused() {
         .arg(&dup_path)
         .output()
         .expect("run awanfs with duplicate master keys");
-    assert!(!out.status.success(), "duplicate master keys must refuse startup");
+    assert_eq!(out.status.code(), Some(2), "duplicate master keys must refuse startup with exit 2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_lowercase().contains("duplicate"),
+        "expected duplicate key diagnostic on stderr, got: {}",
+        stderr
+    );
 }

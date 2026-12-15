@@ -137,6 +137,7 @@ class VerifyCloudMigrationCutoverTests(unittest.TestCase):
         )
         res_dup = run_script("--extract", "phase1", dup)
         self.assertNotEqual(res_dup.returncode, 0)
+        self.assertIn("duplicate", (res_dup.stderr + res_dup.stdout).lower())
 
         unclosed = self.write_doc(
             "unclosed.md",
@@ -146,9 +147,11 @@ class VerifyCloudMigrationCutoverTests(unittest.TestCase):
         )
         res_unclosed = run_script("--extract", "verify", unclosed)
         self.assertNotEqual(res_unclosed.returncode, 0)
+        self.assertIn("unclosed", (res_unclosed.stderr + res_unclosed.stdout).lower())
 
         bad_phase = run_script("--extract", "phase99", missing)
         self.assertNotEqual(bad_phase.returncode, 0)
+        self.assertTrue((bad_phase.stderr + bad_phase.stdout).strip())
 
     def test_check_executed_passes_when_all_commands_executed(self):
         doc = self.write_doc(

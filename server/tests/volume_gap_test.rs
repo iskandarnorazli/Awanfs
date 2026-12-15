@@ -29,7 +29,10 @@ fn needles_after_a_failed_write_survive_reopen() {
         let vm = VolumeManager::open(&dir, 1).unwrap();
         vm.write_needle(1, "n1", &pattern(5000, 1), 1, 0, 0).unwrap();
         vm.fail_next_write();
-        assert!(vm.write_needle(1, "n2", &pattern(5000, 2), 1, 0, 0).is_err());
+        assert!(matches!(
+            vm.write_needle(1, "n2", &pattern(5000, 2), 1, 0, 0),
+            Err(s3_server::volume::VolumeError::Io(_))
+        ));
         vm.write_needle(1, "n3", &pattern(5000, 3), 1, 0, 0).unwrap();
         // #412: journal records are written by a sync; the gap is stepped over through them.
         vm.sync_now().unwrap();

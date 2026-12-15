@@ -300,7 +300,11 @@ async fn compaction_moves_base_past_update_keeps_latest_and_drops_dead_updates()
     let meta2 = state2.engine.read().get_object(b_id, b"keep").unwrap();
     let view2 = state2.object_view_for(b_id, "keep", 0, meta2.vol_offset, unpack_flags(meta2.bucket_flags)).unwrap();
     assert_eq!(view2.attrs.storage_class(), Some("GLACIER"));
-    assert!(state2.engine.read().get_object(b_id, b"drop").is_err(), "deleted key never resurrected");
+    assert_eq!(
+        state2.engine.read().get_object(b_id, b"drop"),
+        Err(s3_server::meta_index::ERR_NOT_FOUND),
+        "deleted key never resurrected"
+    );
     // Dead updates for "drop" were ignored/counted or dropped without leaking into side map.
     assert_eq!(state2.attr_updates.entry_count(), 1);
 }

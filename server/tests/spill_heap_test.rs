@@ -62,8 +62,8 @@ fn a_hundred_thousand_spilled_keys_take_a_bounded_heap() {
         assert_eq!(engine.get_object(b, format!("obj-{:07}", i).as_bytes()).unwrap().size, i);
     }
     engine.delete_object(b, b"obj-0050000").unwrap();
-    assert!(engine.get_object(b, b"obj-0050000").is_err());
-    assert!(engine.delete_object(b, b"obj-0050000").is_err(), "deleting it again finds nothing");
+    assert_eq!(engine.get_object(b, b"obj-0050000"), Err(s3_server::meta_index::ERR_NOT_FOUND));
+    assert_eq!(engine.delete_object(b, b"obj-0050000"), Err(s3_server::meta_index::ERR_NOT_FOUND), "deleting it again finds nothing");
     println!("heap grew by {} bytes for 100,000 spilled keys", grown);
     // A set of 100,000 owned keys alone is about 7 MB; the memtable is 512 KiB of entries.
     assert!(grown < 3 << 20, "heap grew by {} bytes for 100,000 spilled keys", grown);

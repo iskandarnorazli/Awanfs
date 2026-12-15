@@ -50,7 +50,13 @@ async fn a_put_declaring_more_than_5_gib_is_refused_before_the_body_is_read() {
     let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
     s.write_all(format!("PUT /lim-bkt/ok HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n", addr, 5u64 << 30).as_bytes()).await.unwrap();
     let mut buf = [0u8; 64];
-    assert!(tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await.is_err(), "5 GiB exactly is allowed");
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await,
+            Err(_elapsed)
+        ),
+        "5 GiB exactly is allowed"
+    );
 }
 
 #[tokio::test]

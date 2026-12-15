@@ -48,6 +48,14 @@ class Check(unittest.TestCase):
     def test_an_empty_table_is_a_problem(self):
         self.assertEqual(c.problems("no table here", self.root), ["no table rows found"])
 
+    def test_unlisted_fsm_step_is_reported(self):
+        fsm_dir = os.path.join(self.root, "server", "src")
+        os.makedirs(fsm_dir, exist_ok=True)
+        with open(os.path.join(fsm_dir, "fsm.rs"), "w", encoding="utf-8") as fh:
+            fh.write("pub fn listed_step() {}\npub fn unlisted_step() {}\n#[test]\nfn t_ok() {}\n")
+        got = self.run_on("| M | a | explicit | `server/src/fsm.rs::listed_step` | `t_ok` | | |")
+        self.assertEqual(got, ["server/src/fsm.rs::unlisted_step is not listed in STATE_MACHINES.md"])
+
     def test_the_repository_file_passes(self):
         self.assertEqual(c.main([]), 0)
 
