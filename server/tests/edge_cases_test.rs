@@ -1,9 +1,7 @@
 //! awan-storage/server/tests/edge_cases_test.rs
 //! Production Edge Cases, Path Traversal Defenses, Single-Flight & MVCC Tests for Issue #469
 
-use s3_server::{
-    set_fault_corrupt_in_flight_reader, start_s3_reactor, S3ServiceState, SingleFlight,
-};
+use s3_server::{start_s3_reactor, S3ServiceState, SingleFlight};
 use reqwest::header::{CONTENT_LENGTH, ETAG, RANGE};
 use reqwest::StatusCode;
 use std::net::SocketAddr;
@@ -174,49 +172,6 @@ async fn test_if_none_match_atomic_mutex_contention() {
     // Exactly 1 succeeded, 49 were rejected with 412 PreconditionFailed
     assert_eq!(ok_count, 1);
     assert_eq!(precondition_failed_count, 49);
-}
-
-#[tokio::test]
-async fn test_mvcc_isolation_and_negative_control() {
-    let mvcc = s3_server::MvccStore::new();
-    let bucket_id = 1;
-    let key = "important-document.pdf";
-
-    // Version 1 committed
-    let _v1 = mvcc.commit_version(
-        bucket_id,
-        key,
-        1,
-        4096,
-        100,
-        bytes::Bytes::from("VERSION_1_ORIGINAL_BYTES"),
-    );
-
-    // Reader starts and pins Version 1
-    set_fault_corrupt_in_flight_reader(false);
-    let pinned_v1 = mvcc.pin_latest(bucket_id, key).unwrap();
-    assert_eq!(pinned_v1.payload.as_ref(), b"VERSION_1_ORIGINAL_BYTES");
-
-    // Concurrent writer commits Version 2
-    let _v2 = mvcc.commit_version(
-        bucket_id,
-        key,
-        1,
-        8192,
-        200,
-        bytes::Bytes::from("VERSION_2_UPDATED_BYTES"),
-    );
-
-    // Reader 1 holding pinned_v1 still reads 100% of Version 1 undisturbed!
-    assert_eq!(pinned_v1.payload.as_ref(), b"VERSION_1_ORIGINAL_BYTES");
-
-    // Negative control: when fault injection simulates slot corruption under reader
-    set_fault_corrupt_in_flight_reader(true);
-    let corrupt_pin = mvcc.pin_latest(bucket_id, key).unwrap();
-    assert_ne!(corrupt_pin.payload.as_ref(), b"VERSION_2_UPDATED_BYTES");
-    assert_eq!(corrupt_pin.payload.as_ref(), b"CORRUPTED_PAYLOAD"); // Detected!
-
-    set_fault_corrupt_in_flight_reader(false);
 }
 
 #[tokio::test]

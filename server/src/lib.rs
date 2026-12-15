@@ -21,7 +21,6 @@ pub mod direct_io;
 pub mod erasure;
 pub mod error;
 pub mod events;
-pub mod ffi_bridge;
 pub mod form_upload;
 pub mod post_object;
 pub mod fsm;
@@ -33,7 +32,6 @@ pub mod meta_compaction;
 pub mod meta_index;
 pub mod metrics;
 pub mod multipart;
-pub mod mvcc;
 pub mod ops;
 pub mod policy;
 pub mod pool;
@@ -59,10 +57,15 @@ pub mod sigv4;
 pub mod spill;
 pub mod auth;
 pub mod authz;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim_gen;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim_harness;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim_joint;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim_model;
 pub mod startup;
 pub mod sse;
@@ -90,7 +93,6 @@ pub use lifecycle::*;
 pub use memory::{current_boot_heap_part, BootHeapGuard, BootHeapPart, BOOT_HEAP_PARTS};
 pub use meta_index::*;
 pub use multipart::*;
-pub use mvcc::*;
 pub use pool::*;
 pub use reactor::*;
 pub use s3_api::*;

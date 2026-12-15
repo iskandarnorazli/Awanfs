@@ -3395,12 +3395,14 @@ pub fn inspect_data_dir_read_only(dir: &Path) -> Result<DataDirInspection, Strin
                 || version_store.has(b, &key)
             {
                 if !version_store.has(b, &key) {
-                    let before = unversioned_live.remove(&(b, key.clone())).map(|(prev_idx, prev_g, prev_flags, prev_sz)| {
+                    let before = unversioned_live.remove(&(b, key.clone())).map(|(prev_idx, prev_g, prev_flags, prev_created_ns)| {
                         needles[prev_idx].is_live = false;
                         needles[prev_idx].counts_toward_payload = false;
+                        versioned_needle_idx.insert(prev_g, prev_idx);
+                        let prev_sz = needles[prev_idx].logical_size;
                         crate::versions::Version {
                             ts: 0,
-                            modified: 0,
+                            modified: (prev_created_ns / 1_000_000).saturating_mul(1_000_000),
                             null: true,
                             marker: false,
                             vol_offset: prev_g,

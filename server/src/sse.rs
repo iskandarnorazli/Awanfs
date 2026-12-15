@@ -83,7 +83,7 @@ pub(crate) fn zeroize_string(s: &mut str) {
     zeroize(unsafe { s.as_bytes_mut() });
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1398,9 +1398,11 @@ pub fn encrypt_full(
     let mut seen_nonces: HashSet<[u8; 12]> = HashSet::new();
 
     if plaintext.is_empty() {
-        let nonce_bytes = make_nonce(nonce_prefix, part_number, 0);
         #[cfg(debug_assertions)]
-        assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        {
+            let nonce_bytes = make_nonce(nonce_prefix, part_number, 0);
+            assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        }
         let mut buf = Vec::with_capacity(AWE1_TAG_LEN);
         encrypt_chunk_in_place(&aead, nonce_prefix, part_number, 0, true, &mut buf)?;
         out.extend_from_slice(&buf);
@@ -1408,9 +1410,11 @@ pub fn encrypt_full(
         let mut scratch = Vec::with_capacity(AWE1_CHUNK_STORED);
         for (i, chunk) in plaintext.chunks(AWE1_CHUNK_PLAIN).enumerate() {
             let chunk_idx = i as u32;
-            let nonce_bytes = make_nonce(nonce_prefix, part_number, chunk_idx);
             #[cfg(debug_assertions)]
-            assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+            {
+                let nonce_bytes = make_nonce(nonce_prefix, part_number, chunk_idx);
+                assert!(seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+            }
             let is_last = chunk_idx + 1 == total_chunks;
             scratch.clear();
             scratch.extend_from_slice(chunk);
@@ -1443,6 +1447,7 @@ pub struct Awe1EncryptWriter {
 impl Drop for Awe1EncryptWriter {
     fn drop(&mut self) {
         zeroize(&mut self.buf);
+        zeroize(&mut self.scratch);
     }
 }
 
@@ -1494,9 +1499,11 @@ impl Awe1EncryptWriter {
         F: FnMut(&[u8]) -> Result<(), E>,
     {
         let idx = self.next_chunk_idx;
-        let nonce_bytes = make_nonce(self.nonce_prefix, self.part_number, idx);
         #[cfg(debug_assertions)]
-        assert!(self.seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        {
+            let nonce_bytes = make_nonce(self.nonce_prefix, self.part_number, idx);
+            assert!(self.seen_nonces.insert(nonce_bytes), "SSE nonce reuse detected");
+        }
         self.next_chunk_idx = idx.checked_add(1).ok_or(Ok(SseError::TooLarge))?;
         self.scratch.clear();
         self.scratch.extend_from_slice(&self.buf);

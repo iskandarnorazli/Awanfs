@@ -161,13 +161,52 @@ pub fn s3_access_log_line(
     sig_version: &str,
     auth_type: &str,
 ) -> String {
+    let now = crate::clock::Clock::now_ns(&crate::clock::SystemClock) / 1_000_000_000;
+    s3_access_log_line_at(
+        bucket,
+        remote_ip,
+        requester,
+        request_id,
+        operation,
+        key,
+        request_uri,
+        status,
+        error_code,
+        bytes_sent,
+        total_ms,
+        user_agent,
+        host,
+        sig_version,
+        auth_type,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn s3_access_log_line_at(
+    bucket: &str,
+    remote_ip: &str,
+    requester: &str,
+    request_id: &str,
+    operation: &str,
+    key: &str,
+    request_uri: &str,
+    status: u16,
+    error_code: Option<&str>,
+    bytes_sent: u64,
+    total_ms: u64,
+    user_agent: &str,
+    host: &str,
+    sig_version: &str,
+    auth_type: &str,
+    now_secs: u64,
+) -> String {
     let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.replace(' ', "%20") };
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "%22"));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     format!(
         "- {} [{}] {} {} {} {} {} {} {} {} {} - {} - - {} - - {} - {} {} -",
         dash(bucket),
-        clf_time(now),
+        clf_time(now_secs),
         dash(remote_ip),
         dash(requester),
         dash(request_id),
@@ -334,7 +373,11 @@ pub struct RequestRecord<'a> {
 
 impl RequestRecord<'_> {
     pub fn to_json(&self) -> String {
-        let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let ts_ms = (crate::clock::Clock::now_ns(&crate::clock::SystemClock) / 1_000_000) as u128;
+        self.to_json_at(ts_ms)
+    }
+
+    pub fn to_json_at(&self, ts_ms: u128) -> String {
         let cap = 224
             + self.request_id.len()
             + self.method.len()

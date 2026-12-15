@@ -665,14 +665,26 @@ impl SwappedSnapshot {
         let _guard = self.write_lock.lock();
         let old_slot = self.active.load(Ordering::Relaxed);
         let new_slot = 1 - old_slot;
+        let mut spins = 0u32;
         while self.readers[new_slot].load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins & 63 == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
         let new_ptr = Arc::into_raw(Arc::new(next)) as *mut BucketConfigMap;
         self.slots[new_slot].store(new_ptr, Ordering::Release);
         self.active.store(new_slot, Ordering::SeqCst);
+        let mut old_spins = 0u32;
         while self.readers[old_slot].load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
+            old_spins = old_spins.wrapping_add(1);
+            if old_spins & 63 == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
         let old_ptr = self.slots[old_slot].swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !old_ptr.is_null() {

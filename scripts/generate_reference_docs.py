@@ -569,6 +569,18 @@ def parse_runtime_error_codes(
         for m in re.finditer(r'\bbad_request\(\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', prod):
             record(m.group(1), 400, m.group(2), rel)
 
+        for m in re.finditer(r'\bnot_found_err\(\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', prod):
+            record(m.group(1), 404, m.group(2), rel)
+
+        for m in re.finditer(r'PushError::Decode\(\s*"([A-Za-z0-9_.]+)"\s*\)', prod):
+            record(m.group(1), 400, "", rel)
+
+        if rs_path.name == "auth.rs":
+            for m in re.finditer(r'(?:return\s+Err|\.ok_or|\.map_err\([^)]*\))\(\s*"([A-Za-z0-9_.]+)"\s*\)', prod):
+                auth_code = m.group(1)
+                auth_status = 400 if auth_code in ("AuthorizationHeaderMalformed", "AuthorizationQueryParametersError", "InvalidRequest") else 403
+                record(auth_code, auth_status, "", rel)
+
         for m in re.finditer(
             r'\bxml_error\(\s*StatusCode::([A-Z0-9_]+)\s*,\s*"([A-Za-z0-9_.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"',
             prod,

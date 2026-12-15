@@ -18,10 +18,9 @@ use crate::scheduler::Scheduler;
 use crate::cache::PayloadCache;
 use crate::coalesce::SingleFlight;
 use crate::compaction::CompactionReport;
-use crate::ffi_bridge::*;
+use crate::meta_index::*;
 use crate::lifecycle::*;
 use crate::multipart::*;
-use crate::mvcc::MvccStore;
 use crate::ops::object::null_version_of;
 use crate::sigv4::*;
 use crate::volume::{global_offset, split_offset, Durability, NeedleLocation, VolumeError, VolumeManager};
@@ -673,7 +672,6 @@ pub struct S3ServiceState {
     pub sigv4_cache: Arc<SigV4KeyCache>,
     pub lifecycle: Arc<LifecycleManager>,
     pub single_flight: Arc<SingleFlight>,
-    pub mvcc: Arc<MvccStore>,
     pub data_dir: Option<PathBuf>,
     pub total_volume_bytes: Arc<AtomicU64>,
     pub tombstone_bytes: Arc<AtomicU64>,
@@ -741,8 +739,6 @@ pub struct S3ServiceState {
     pub iam: Arc<RwLock<Option<Arc<crate::iam::ReloadingIam>>>>,
     /// Versioning status per bucket id (#31); absent = never set.
     pub versioning: Arc<RwLock<HashMap<u32, crate::versions::Versioning>>>,
-    /// Version histories of the keys of versioned buckets (#31). Lock order: never take the
-    /// engine lock while holding this one.
     /// Version histories of the keys of versioned buckets (#31). Lock order: never take the
     /// engine lock while holding this one.
     pub versions: Arc<RwLock<crate::versions::VersionStore>>,
@@ -1087,7 +1083,6 @@ impl S3ServiceState {
             sigv4_cache: Arc::new(SigV4KeyCache::new()),
             lifecycle: Arc::new(LifecycleManager::new()),
             single_flight: Arc::new(SingleFlight::new()),
-            mvcc: Arc::new(MvccStore::new()),
             volumes: Arc::new(RwLock::new(vol_mgr.iter().map(|vm| (vm.id(), Arc::clone(vm))).collect())),
             roll_lock: Arc::new(parking_lot::Mutex::new(())),
             volume_manager: Arc::new(RwLock::new(vol_mgr)),
@@ -1726,7 +1721,6 @@ impl S3ServiceState {
             sigv4_cache: Arc::new(SigV4KeyCache::new()),
             lifecycle: Arc::new(LifecycleManager::new()),
             single_flight: Arc::new(SingleFlight::new()),
-            mvcc: Arc::new(MvccStore::new()),
             volumes: Arc::new(RwLock::new(volumes)),
             roll_lock: Arc::new(parking_lot::Mutex::new(())),
             volume_manager: Arc::new(RwLock::new(vol_mgr)),
@@ -1940,7 +1934,6 @@ impl S3ServiceState {
             }
             Err(e) => return Err(DeleteError::Internal(format!("could not record the delete: {:?}", e))),
         };
-        self.mvcc.tombstone(b_id, key);
         let v = crate::versions::Version {
             ts,
             modified: ts,
@@ -1993,7 +1986,6 @@ impl S3ServiceState {
             }
             Err(e) => return Err(DeleteError::Internal(format!("could not record the delete: {:?}", e))),
         };
-        self.mvcc.tombstone(b_id, key);
         let old_info = {
             let mut engine = self.engine.write();
             let info = engine
@@ -3385,7 +3377,10 @@ impl S3ServiceState {
             self.multipart.reclaim_extents(&extents);
         }
         let _ = self.total_volume_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(reclaimed)));
-        self.tombstone_bytes.store(0, Ordering::Relaxed);
+        let dead_reclaimed = reclaimed.saturating_sub(report.bytes_copied);
+        let _ = self.tombstone_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            Some(t.saturating_sub(dead_reclaimed))
+        });
         Ok(report)
     }
 
@@ -6114,7 +6109,7 @@ pub async fn handle_s3_request(
             duration_us: elapsed.as_micros() as u64,
             authz_reason,
         };
-        sink(&rec.to_json());
+        sink(&rec.to_json_at((state.clock.now_ns() / 1_000_000) as u128));
     }
     if let Some((requester, remote, uri, referer, ua, host_hdr, signed, presigned)) = req_log_meta {
         let op_name = format!(
@@ -6134,7 +6129,8 @@ pub async fn handle_s3_request(
         let sig_ver = if signed { "SigV4" } else { "" };
         let auth_ty = if presigned { "QueryString" } else if signed { "AuthHeader" } else { "" };
         if let Some(sink) = audit_sink {
-            let line = crate::request_log::s3_access_log_line(
+            let now_secs = state.clock.now_ns() / 1_000_000_000;
+            let line = crate::request_log::s3_access_log_line_at(
                 &bucket,
                 &remote,
                 &requester,
@@ -6150,6 +6146,7 @@ pub async fn handle_s3_request(
                 &host_hdr,
                 sig_ver,
                 auth_ty,
+                now_secs,
             );
             sink(&line);
         }

@@ -84,8 +84,11 @@ pub async fn put_bucket_logging(
     let Some(cfg) = parsed else {
         // An empty status turns logging off; with none set there is nothing to remove.
         let is_set = state.bucket_config_reader.load_bucket(b_id).is_some_and(|c| c.get(ConfigKind::Logging).is_some());
-        if is_set && state.bucket_configs.lock().delete_config(b_id, ConfigKind::Logging).is_err() {
-            return Ok(xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "could not remove the logging setting", bucket));
+        if is_set {
+            if state.bucket_configs.lock().delete_config(b_id, ConfigKind::Logging).is_err() {
+                return Ok(xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "could not remove the logging setting", bucket));
+            }
+            state.emit_bucket_config_event(b_id, bucket, "logging", crate::events::CommitKind::BucketConfig, 0);
         }
         return Ok(Response::builder().status(StatusCode::OK).body(full_body(Bytes::new())).or_500());
     };

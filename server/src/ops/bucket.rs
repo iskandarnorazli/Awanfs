@@ -5,7 +5,7 @@ use hyper::{Response, StatusCode};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::ffi_bridge::{
+use crate::meta_index::{
     unpack_flags, unpack_part_count, AWAN_ERR_BUCKET_NOT_EMPTY, AWAN_ERR_INVALID_ARG, AWAN_FLAG_MULTIPART,
 };
 use crate::s3_api::{
@@ -442,6 +442,13 @@ pub async fn put_bucket_durability(
     );
     match res {
         Ok(()) => {
+            state.emit_bucket_config_event(
+                b_id,
+                bucket,
+                "durability",
+                crate::events::CommitKind::BucketConfig,
+                raw_bytes.len() as u64,
+            );
             let mode = state.bucket_durability(b_id);
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -473,6 +480,13 @@ pub async fn delete_bucket_durability(
         .delete_config(b_id, crate::bucket_config::ConfigKind::Durability);
     match res {
         Ok(()) => {
+            state.emit_bucket_config_event(
+                b_id,
+                bucket,
+                "durability",
+                crate::events::CommitKind::BucketConfig,
+                0,
+            );
             let mode = state.bucket_durability(b_id);
             Ok(Response::builder()
                 .status(StatusCode::NO_CONTENT)
@@ -896,7 +910,7 @@ pub async fn list_objects(
         .objects
         .iter()
         .map(|(k, m)| {
-            let flags = crate::ffi_bridge::unpack_flags(m.bucket_flags);
+            let flags = crate::meta_index::unpack_flags(m.bucket_flags);
             let target_vid = {
                 let key_s = String::from_utf8_lossy(k);
                 state.versions.read().current(b_id, &key_s).map_or(0, |v| v.id())

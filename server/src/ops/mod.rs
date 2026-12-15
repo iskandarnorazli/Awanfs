@@ -30,7 +30,7 @@ use crate::authz::{
     ObjectTarget, PolicyMatch, PublicAccessBlock,
 };
 use crate::bucket_config::BucketConfig;
-use crate::ffi_bridge::unpack_flags;
+use crate::meta_index::unpack_flags;
 use crate::fsm::Refusal;
 use crate::iam::{Iam, Principal, ROOT_ACCOUNT};
 use crate::meta_index::FLAG_ATTRS;
@@ -231,7 +231,7 @@ pub const OPS: &[OpSpec] = &[
     },
     OpSpec {
         op: Operation::GetBucketLocation,
-        name: "ListObjects",
+        name: "GetBucketLocation",
         iam_action: Some("s3:GetBucketLocation"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
@@ -271,7 +271,7 @@ pub const OPS: &[OpSpec] = &[
     },
     OpSpec {
         op: Operation::DeleteBucketLifecycle,
-        name: "DeleteBucket",
+        name: "DeleteBucketLifecycle",
         iam_action: Some("s3:PutLifecycleConfiguration"),
         acl_permission: None,
         target: TargetKind::Bucket,
@@ -335,7 +335,7 @@ pub const OPS: &[OpSpec] = &[
     },
     OpSpec {
         op: Operation::ListMultipartUploads,
-        name: "ListObjects",
+        name: "ListMultipartUploads",
         iam_action: Some("s3:ListBucketMultipartUploads"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Bucket,
@@ -448,7 +448,7 @@ pub const OPS: &[OpSpec] = &[
     },
     OpSpec {
         op: Operation::ListParts,
-        name: "GetObject",
+        name: "ListParts",
         iam_action: Some("s3:ListMultipartUploadParts"),
         acl_permission: Some(AclPermission::Read),
         target: TargetKind::Object,
@@ -1118,9 +1118,11 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
 }
 
 /// Folds the connection's verified client certificate into who signed the request (#360,
-/// owner decision rule 2 A). Without a certificate `signed` stands. With one, it must name a
-/// user (`client_cert_uri`); an unsigned request becomes that user, and a signed one stands only
-/// when the signature names the same user. Anything else is `403 AccessDenied`.
+/// owner decision rule 2 A). Without a certificate `signed` stands. With one, it must name an
+/// IAM user (`client_cert_uri`); an unsigned request becomes that user, and a signed one stands
+/// only when the signature names the same user. `Principal::Root` is intentionally refused when
+/// a client certificate is presented because root keys are not bound to a SPIFFE IAM user.
+/// Anything else is `403 AccessDenied`.
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn with_client_cert(
     ext: &hyper::http::Extensions,
@@ -1354,17 +1356,6 @@ pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolv
         } else {
             (None, None, Vec::new(), false)
         }
-    } else if s.target == TargetKind::Object
-        && matches!(
-            a.classified.op,
-            Operation::ListParts | Operation::AbortMultipartUpload | Operation::UploadPart | Operation::UploadPartCopy | Operation::CompleteMultipartUpload
-        ) {
-        let owner = a
-            .classified
-            .query_map
-            .get("uploadId")
-            .and_then(|uid| state.multipart.upload_owner_account(uid));
-        (owner, None, Vec::new(), false)
     } else {
         (None, None, Vec::new(), false)
     };
@@ -1609,7 +1600,8 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
     }
     let wants_bypass = matches!(c.op, Operation::PutObjectRetention | Operation::DeleteObject)
         && crate::object_lock::parse_bypass_governance_header(&c.parts.headers);
-    if state.auth.allow_anonymous
+    if c.op == Operation::ListBuckets
+        && state.auth.allow_anonymous
         && state.auth.credentials.is_none()
         && matches!(r.auth.principal, Principal::Anonymous)
         && r.auth.iam.as_deref().is_none_or(|i| i.is_empty())
@@ -1617,7 +1609,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         record_authz_reason("allow-anonymous");
         return Ok(Authorized {
             resolved: r,
-            bypass_governance: wants_bypass,
+            bypass_governance: false,
         });
     }
 
@@ -1968,12 +1960,28 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             &src_ctx,
         );
         if matches!(src_dec, Decision::Deny { .. }) {
-            record_authz_reason(src_dec.reason().as_str());
-            return Err(access_denied_response(c.parts.uri.path()));
+            let allow_src_anon_fallback = matches!(
+                src_dec,
+                Decision::Deny {
+                    reason: crate::authz::Reason::DefaultDeny,
+                    ..
+                }
+            ) && state.auth.allow_anonymous
+                && matches!(r.auth.principal, Principal::Anonymous)
+                && r.auth.iam.as_deref().is_none_or(|i| i.is_empty())
+                && !src_bucket.public_access_block.restrict_public_buckets;
+            if allow_src_anon_fallback {
+                record_authz_reason("allow-anonymous");
+            } else {
+                record_authz_reason(src_dec.reason().as_str());
+                return Err(access_denied_response(c.parts.uri.path()));
+            }
         }
     }
 
-    let bypass_governance = if wants_bypass && !bypassed_allow_anonymous {
+    let bypass_governance = if wants_bypass && bypassed_allow_anonymous && state.auth.credentials.is_none() {
+        true
+    } else if wants_bypass && !bypassed_allow_anonymous {
         let bypass_res_arn = match (c.bucket.as_deref(), c.key.as_deref()) {
             (Some(b), Some(k)) => format!("arn:aws:s3:::{}/{}", b, k),
             (Some(b), None) => format!("arn:aws:s3:::{}", b),

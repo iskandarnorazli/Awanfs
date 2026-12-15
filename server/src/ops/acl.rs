@@ -23,7 +23,7 @@ use crate::acl::{
 };
 use crate::attrs::Attrs;
 use crate::bucket_config::ConfigKind;
-use crate::ffi_bridge::unpack_flags;
+use crate::meta_index::unpack_flags;
 use crate::iam::{Iam, ROOT_ACCOUNT};
 use crate::s3_api::{
     bad_request, empty_body, full_body, internal_error_response, read_body_admitted, ResponseBody,

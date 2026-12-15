@@ -6,7 +6,7 @@ use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::ffi_bridge::{AWAN_FLAG_ACTIVE, AWAN_FLAG_MULTIPART};
+use crate::meta_index::{AWAN_FLAG_ACTIVE, AWAN_FLAG_MULTIPART};
 use crate::meta_index::{unpack_flags, unpack_part_count};
 use crate::multipart::{
     complete_multipart_upload_result_xml_with_checksum, copy_part_result_xml, encode_extents_manifest,

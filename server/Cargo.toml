@@ -14,6 +14,12 @@ keywords = ["s3", "object-storage", "storage", "server"]
 categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
 include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "features.toml"]
 
+[features]
+default = []
+# Deterministic simulation harness (`sim*.rs`): excluded from release binaries by default,
+# enabled automatically for integration tests (dev-dependency) and fuzzers (#871).
+sim = []
+
 [lib]
 name = "s3_server"
 path = "src/lib.rs"
@@ -74,6 +80,7 @@ seccompiler = "0.5"
 md-5 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
+awanfs = { path = ".", features = ["sim"] }
 aws-credential-types = { version = "=1.3.1", features = ["hardcoded-credentials"] }
 aws-sigv4 = "=1.6.6"
 aws-smithy-runtime-api = { version = "=1.22.0", features = ["client"] }

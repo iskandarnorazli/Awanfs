@@ -22,7 +22,7 @@ use s3_server::sim_joint::{
     read_needle_payload, run_joint_ops, run_joint_ops_with_summary, sort_key_for,
     volume_ids_in_fs, LiveObj, BUCKET_ID,
 };
-use s3_server::ffi_bridge::{AWAN_FLAG_ACTIVE, AWAN_FLAG_TOMBSTONE};
+use s3_server::meta_index::{AWAN_FLAG_ACTIVE, AWAN_FLAG_TOMBSTONE};
 use s3_server::volume::{global_offset, VolumeError, VolumeManager};
 use s3_server::work::WorkCounters;
 use std::collections::{BTreeMap, BTreeSet};

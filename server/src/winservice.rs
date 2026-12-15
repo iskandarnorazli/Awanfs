@@ -107,7 +107,7 @@ static SERVICE_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
 define_windows_service!(ffi_service_main, service_main);
 
-pub fn run(args: &[String]) -> i32 {
+pub(crate) fn run(args: &[String]) -> i32 {
     let Some(sub) = args.first().map(String::as_str) else {
         print_service_help_to_stderr();
         return 2;
