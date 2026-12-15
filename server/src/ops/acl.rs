@@ -175,8 +175,15 @@ pub async fn get_object_acl(
             }
             (v.id(), v.vol_offset, v.flags)
         } else {
-            let Ok(meta) = state.engine.read().get_object(b_id, key.as_bytes()) else {
-                return Ok(no_such_key(key));
+            let meta = match state.engine.read().get_object(b_id, key.as_bytes()) {
+                Ok(m) => m,
+                Err(crate::meta_index::ERR_SPILL) => {
+                    return Ok(internal_error_response(
+                        key,
+                        "Metadata index read failed while accessing object ACL.",
+                    ));
+                }
+                Err(_) => return Ok(no_such_key(key)),
             };
             (0, meta.vol_offset, unpack_flags(meta.bucket_flags))
         }
@@ -284,8 +291,15 @@ pub async fn put_object_acl(
             }
             (v.id(), v.vol_offset, v.flags)
         } else {
-            let Ok(meta) = state.engine.read().get_object(b_id, key.as_bytes()) else {
-                return Ok(no_such_key(key));
+            let meta = match state.engine.read().get_object(b_id, key.as_bytes()) {
+                Ok(m) => m,
+                Err(crate::meta_index::ERR_SPILL) => {
+                    return Ok(internal_error_response(
+                        key,
+                        "Metadata index read failed while accessing object ACL.",
+                    ));
+                }
+                Err(_) => return Ok(no_such_key(key)),
             };
             (0, meta.vol_offset, unpack_flags(meta.bucket_flags))
         }

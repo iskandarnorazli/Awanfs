@@ -1255,7 +1255,13 @@ impl S3ServiceState {
         // boot, so nothing in it is needed (decision 59). The segments under meta/ replace it.
         let _ = std::fs::remove_file(dir.join("metadata.db"));
         let spill_cache_bytes = limits.spill_cache_bytes.unwrap_or_else(|| crate::memory::split_cache(crate::memory::effective().cache).0.min(usize::MAX as u64) as usize);
-        let spill = crate::spill::SpillIndex::open_with_cache_size(dir, spill_cache_bytes).map_err(|e| format!("metadata segments: {}", e))?;
+        let spill = crate::spill::SpillIndex::open_with_clock(
+            dir,
+            spill_cache_bytes,
+            crate::meta_compaction::Policy::default(),
+            Arc::clone(&clock),
+        )
+        .map_err(|e| format!("metadata segments: {}", e))?;
         // Rebuilt from the volume replay below, as before (#13); booting from the manifest's
         // checkpoint comes next in #26.
         spill.clear().map_err(|e| format!("metadata segments: {}", e))?;
@@ -3300,7 +3306,16 @@ impl S3ServiceState {
                     continue;
                 }
                 let _guard = self.lock_key(b_id, &key).await;
-                let current = self.engine.read().get_object(b_id, key.as_bytes()).map(|m| m.vol_offset == g_old).unwrap_or(false);
+                let current = match self.engine.read().get_object(b_id, key.as_bytes()) {
+                    Ok(m) => m.vol_offset == g_old,
+                    Err(crate::meta_index::ERR_SPILL) => {
+                        return Err(VolumeError::Io(std::io::Error::other(format!(
+                            "metadata spill corruption/IO error while checking liveness of {}",
+                            key
+                        ))));
+                    }
+                    Err(_) => false,
+                };
                 let live = current || self.versions.read().holds_offset(b_id, &key, g_old);
                 if !live {
                     if flags & AWAN_FLAG_MULTIPART != 0 {
