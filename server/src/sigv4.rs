@@ -8,7 +8,8 @@ use sha2::Sha256;
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 type HmacSha256 = Hmac<Sha256>;
 
