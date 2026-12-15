@@ -442,6 +442,12 @@ async fn serve_inner(
     state.default_bucket_ownership = c.default_bucket_ownership;
     state.region = o.region.clone();
     if let Some(r) = c.iam {
+        let sigv4_cache = Arc::downgrade(&state.sigv4_cache);
+        r.on_reload(move || {
+            if let Some(cache) = sigv4_cache.upgrade() {
+                cache.clear();
+            }
+        });
         r.watch(std::time::Duration::from_secs(60));
         *state.iam.write() = Some(r);
     }

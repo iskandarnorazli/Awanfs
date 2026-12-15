@@ -71,6 +71,8 @@ pub mod startup;
 pub mod sse;
 pub mod vfile;
 pub mod volume;
+#[cfg(windows)]
+pub mod win_reg_acl;
 pub mod stream_read;
 pub mod tagging;
 pub mod attrs;

@@ -98,7 +98,7 @@ mod linux {
     /// Run in a child process (this test binary again, with CHILD_ENV set): apply the sandbox,
     /// try each refused thing and one allowed read, and print one line per result.
     fn sandboxed_child(data: &Path) {
-        let plan = s3_server::sandbox::Plan { data_dir: data.to_path_buf(), read_files: vec![], append_file: None };
+        let plan = s3_server::sandbox::Plan { data_dir: data.to_path_buf(), ..Default::default() };
         s3_server::sandbox::apply(&plan).unwrap();
         let errno = |r: std::io::Result<()>| match r {
             Ok(()) => "ok".to_string(),

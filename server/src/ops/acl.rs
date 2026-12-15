@@ -268,6 +268,9 @@ pub async fn put_object_acl(
         ));
     }
 
+    // Hold per-key lock across target lookup, owner resolution, and ACL delta write (eliminates TOCTOU).
+    let _key_guard = state.lock_key(b_id, key).await;
+
     // Lookup existing object/version to determine its true owner and existence.
     let (target_vid, vol_offset, flags) = if let Some(v_str) = req_vid {
         let Some(v_id) = crate::versions::parse_id(v_str) else {
@@ -351,7 +354,25 @@ pub async fn put_object_acl(
     let xml = render_acl_xml(&acp);
     let mut update = Attrs::new();
     update.set_acl_xml(&xml);
-    match state.set_attribute_group(b_id, key, req_vid, update).await {
+    let resolved = state.resolve_attr_target_locked(b_id, key, req_vid);
+    let outcome_res = match resolved {
+        Ok((key_state, resolved_vid, resp_vid, base_upper_ns, dm_info, _)) => {
+            state
+                .set_attribute_group_locked(
+                    b_id,
+                    key,
+                    key_state,
+                    resolved_vid,
+                    resp_vid,
+                    base_upper_ns,
+                    dm_info,
+                    update,
+                )
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    match outcome_res {
         Ok(outcome) => {
             let mut builder = Response::builder()
                 .status(StatusCode::OK)

@@ -132,7 +132,9 @@ async fn an_unsigned_trailer_body_is_decoded_not_stored_with_its_framing() {
     let url = format!("http://{}", handle.local_addr);
     let c = reqwest::Client::new();
     assert_eq!(c.put(format!("{}/tr-bkt", url)).send().await.unwrap().status(), StatusCode::OK);
-    let body = "5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n";
+    let mut crc = s3_server::checksum::Checksum::new(s3_server::checksum::ChecksumAlgorithm::Crc32);
+    crc.update(b"hello world");
+    let body = format!("5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:{}\r\n\r\n", crc.finish_base64());
     let res = c
         .put(format!("{}/tr-bkt/k", url))
         .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
@@ -324,13 +326,16 @@ async fn signed_trailer_put_accepts_valid_and_rejects_tampered_missing_malformed
 
     let chunks = vec![vec![b'a'; 8192], vec![b'b'; 123]];
     let want: Vec<u8> = chunks.concat();
+    let mut crc = s3_server::checksum::Checksum::new(s3_server::checksum::ChecksumAlgorithm::Crc32);
+    crc.update(&want);
+    let good_crc = crc.finish_base64();
     let res = chunked_trailer_put(
         &c,
         &host,
         "/trl-sig-bkt/good",
         &chunks,
         "x-amz-checksum-crc32",
-        "AAAAAA==",
+        &good_crc,
         TrailerMode::Valid,
     )
     .send()
@@ -364,7 +369,10 @@ async fn signed_trailer_put_accepts_valid_and_rejects_tampered_missing_malformed
     let big_chunks: Vec<Vec<u8>> = (0..3).map(|i| vec![(i + 1) as u8; ((STREAM_PUT_MIN as usize) / 2).min(2 << 20) + 100]).collect();
     let big_want: Vec<u8> = big_chunks.concat();
     assert!(big_want.len() as u64 > STREAM_PUT_MIN);
-    let res = chunked_trailer_put(&c, &host, "/trl-sig-bkt/big-good", &big_chunks, "x-amz-checksum-crc32", "AAAAAA==", TrailerMode::Valid)
+    let mut big_crc = s3_server::checksum::Checksum::new(s3_server::checksum::ChecksumAlgorithm::Crc32);
+    big_crc.update(&big_want);
+    let big_crc_b64 = big_crc.finish_base64();
+    let res = chunked_trailer_put(&c, &host, "/trl-sig-bkt/big-good", &big_chunks, "x-amz-checksum-crc32", &big_crc_b64, TrailerMode::Valid)
         .send()
         .await
         .unwrap();
@@ -487,9 +495,12 @@ async fn minio_go_lf_trailer_wire_format_signed_and_unsigned() {
 
     let chunks = vec![vec![b'x'; 4096], vec![b'y'; 55]];
     let want: Vec<u8> = chunks.concat();
+    let mut crc = s3_server::checksum::Checksum::new(s3_server::checksum::ChecksumAlgorithm::Crc32);
+    crc.update(&want);
+    let good_crc = crc.finish_base64();
 
     // Signed STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER with minio-go's LF+\r\n+sig+\r\n\r\n framing.
-    let res = chunked_trailer_put(&c, &host, "/mgo-bkt/signed-good", &chunks, "x-amz-checksum-crc32", "AAAAAA==", TrailerMode::MinioGoLfValid)
+    let res = chunked_trailer_put(&c, &host, "/mgo-bkt/signed-good", &chunks, "x-amz-checksum-crc32", &good_crc, TrailerMode::MinioGoLfValid)
         .send()
         .await
         .unwrap();
@@ -525,14 +536,17 @@ async fn minio_go_lf_trailer_wire_format_signed_and_unsigned() {
     assert_eq!(c.get(format!("http://{}/mgo-bkt/signed-smuggle", host)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
 
     // Unsigned STREAMING-UNSIGNED-PAYLOAD-TRAILER with minio-go's LF+\r\n\r\n framing -> 200 OK.
-    let unsigned_body = "5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\n\r\n\r\n";
+    let mut hw_crc = s3_server::checksum::Checksum::new(s3_server::checksum::ChecksumAlgorithm::Crc32);
+    hw_crc.update(b"hello world");
+    let hw_crc_b64 = hw_crc.finish_base64();
+    let unsigned_body = format!("5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:{}\n\r\n\r\n", hw_crc_b64);
     let res = c
         .put(format!("http://{}/mgo-bkt/unsigned-good", host))
         .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
         .header("content-encoding", "aws-chunked")
         .header("x-amz-decoded-content-length", "11")
         .header("x-amz-trailer", "x-amz-checksum-crc32")
-        .body(unsigned_body)
+        .body(unsigned_body.clone())
         .send()
         .await
         .unwrap();
@@ -543,7 +557,7 @@ async fn minio_go_lf_trailer_wire_format_signed_and_unsigned() {
     let mut out = Vec::new();
     let mut dec = ChunkedDecoder::with_check(|ev| match ev {
         ChunkCheck::Trailers(t) => {
-            assert_eq!(t, &[("x-amz-checksum-crc32".to_string(), "AAAAAA==".to_string())]);
+            assert_eq!(t, &[("x-amz-checksum-crc32".to_string(), hw_crc_b64.clone())]);
             Ok(())
         }
         ChunkCheck::Chunk { .. } => Ok(()),
