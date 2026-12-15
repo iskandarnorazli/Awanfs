@@ -323,7 +323,7 @@ pub(super) fn apply_lock_headers_and_default(
         return Ok(());
     };
 
-    let now_ns = state.clock.now_ns();
+    let (now_ns, _clock_frozen) = state.sample_clock();
     let now_sec = now_ns / 1_000_000_000;
     let final_retention = if let Some(ref ret) = requested.retention {
         Some(ret.clone())

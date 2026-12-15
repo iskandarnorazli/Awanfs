@@ -463,12 +463,30 @@ impl Iam {
     }
 }
 
+/// Process-wide strictly increasing IAM generation counter so swapping a different
+/// `ReloadingIam` into `S3ServiceState` also advances the generation and invalidates caches (#858).
+static NEXT_IAM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_iam_generation() -> u64 {
+    NEXT_IAM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// The users in force, reloaded from their file when it changes.
-#[derive(Debug)]
 pub struct ReloadingIam {
     path: PathBuf,
     current: RwLock<Arc<Iam>>,
     stamp: RwLock<Option<SystemTime>>,
+    generation: std::sync::atomic::AtomicU64,
+    on_reload_hooks: RwLock<Vec<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for ReloadingIam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingIam")
+            .field("path", &self.path)
+            .field("generation", &self.generation())
+            .finish()
+    }
 }
 
 impl ReloadingIam {
@@ -478,7 +496,22 @@ impl ReloadingIam {
             path: path.to_path_buf(),
             current: RwLock::new(Arc::new(iam)),
             stamp: RwLock::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()),
+            generation: std::sync::atomic::AtomicU64::new(next_iam_generation()),
+            on_reload_hooks: RwLock::new(Vec::new()),
         }))
+    }
+
+    /// Monotonically increasing reload generation (strictly increases on every `open()` and `reload()`).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Registers a callback invoked immediately after every successful `reload()` (e.g. to clear `SigV4KeyCache`, #858).
+    pub fn on_reload<F: Fn() + Send + Sync + 'static>(&self, f: F) {
+        self.on_reload_hooks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(f));
     }
 
     pub fn current(&self) -> Arc<Iam> {
@@ -489,6 +522,16 @@ impl ReloadingIam {
         let iam = Iam::load(&self.path)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(iam);
         *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        self.generation
+            .store(next_iam_generation(), std::sync::atomic::Ordering::Release);
+        let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = self
+            .on_reload_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in hooks {
+            hook();
+        }
         Ok(())
     }
 

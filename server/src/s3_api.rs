@@ -2956,7 +2956,7 @@ impl S3ServiceState {
         if batches.is_empty() {
             return 0;
         }
-        let now_secs = self.clock.now_ns() / 1_000_000_000;
+        let now_secs = self.sample_clock().0 / 1_000_000_000;
         let mut delivered = 0usize;
         for (key, lines) in batches {
             if lines.is_empty() {

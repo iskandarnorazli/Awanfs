@@ -1068,8 +1068,11 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
-    let now_sec = state.clock.now_ns() / 1_000_000_000;
-    let iam = state.iam.read().as_ref().map(|r| r.current());
+    let now_sec = state.sample_clock().0 / 1_000_000_000;
+    let iam = state.iam.read().as_ref().map(|r| {
+        state.sigv4_cache.sync_iam_generation(r.generation());
+        r.current()
+    });
     if c.op == Operation::CorsPreflight {
         return Ok(Authenticated { classified: c, principal: Principal::Anonymous, iam });
     }
@@ -1154,8 +1157,11 @@ fn with_client_cert(
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
     let path = c.parts.uri.path().to_string();
-    let iam = state.iam.read().as_ref().map(|r| r.current());
-    let now = state.clock.now_ns() / 1_000_000_000;
+    let iam = state.iam.read().as_ref().map(|r| {
+        state.sigv4_cache.sync_iam_generation(r.generation());
+        r.current()
+    });
+    let now = state.sample_clock().0 / 1_000_000_000;
     let Some(form) = c.form.as_mut() else {
         return Err(internal_error("PostObject reached authentication without its form"));
     };
@@ -1733,7 +1739,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         secure_transport: state.is_https,
         source_ip: src_ip_owned.as_deref(),
         referer: hdr("referer"),
-        now_epoch_secs: state.clock.now_ns() / 1_000_000_000,
+        now_epoch_secs: state.sample_clock().0 / 1_000_000_000,
         source_arn: None,
         source_account: None,
     };
@@ -2057,7 +2063,7 @@ fn authorize_key_action(
         secure_transport: state.is_https,
         source_ip,
         referer,
-        now_epoch_secs: state.clock.now_ns() / 1_000_000_000,
+        now_epoch_secs: state.sample_clock().0 / 1_000_000_000,
         ..Default::default()
     };
     let empty_acl = AclGrants::default();

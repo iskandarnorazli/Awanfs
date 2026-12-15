@@ -1047,7 +1047,7 @@ pub async fn complete_multipart_upload(
             }
             if matches!(attrs.retention(), Ok(None)) {
                 if let Some(dr) = state.bucket_object_lock(b_id).and_then(|c| c.default_retention) {
-                    let now_ns = state.clock.now_ns();
+                    let (now_ns, _clock_frozen) = state.sample_clock();
                     let now_sec = now_ns / 1_000_000_000;
                     let ret = crate::object_lock::compute_default_retention(dr, now_ns);
                     if let Err(r) = crate::fsm::lock_step(
