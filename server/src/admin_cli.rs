@@ -37,14 +37,16 @@ Exit codes:
 pub fn print_inspect_volume_help() {
     println!(
         "\
-Usage: awanfs inspect-volume <DATA_DIR> [OPTIONS]
+Usage: awanfs inspect-volume <DATA_DIR>... [OPTIONS]
+       awanfs inspect-volume --pool-dirs <DIR1,DIR2,...> [OPTIONS]
 
-Inspect a stopped server's data directory strictly read-only (never writes, creates, or truncates).
-Refuses to run while a server holds <DATA_DIR>/.awanfs.lock.
+Inspect one or more stopped server data directories strictly read-only (never writes, creates, or truncates).
+Refuses to run while a server holds <DATA_DIR>/.awanfs.lock on any inspected directory.
 
 Options:
-      --json        Print the inspection report as JSON
-  -h, --help        Print this help message and exit"
+      --pool-dirs <DIRS>  Comma-separated JBOD pool drive directories to inspect together
+      --json              Print the inspection report as JSON
+  -h, --help              Print this help message and exit"
     );
 }
 
@@ -529,50 +531,177 @@ fn print_inspect_human(report: &DataDirInspection) {
     );
 }
 
+#[derive(Debug, Serialize)]
+struct PoolDriveInspection {
+    drive_index: usize,
+    ec_shards: u64,
+    ec_manifests: u64,
+    #[serde(flatten)]
+    report: DataDirInspection,
+}
+
+#[derive(Debug, Serialize)]
+struct PoolInspection {
+    drives: Vec<PoolDriveInspection>,
+    ec_shards_total: u64,
+    ec_manifests_total: u64,
+    totals: s3_server::volume::InspectionTotals,
+}
+
+fn count_ext_read_only(dir: &Path, ext: &str) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some(ext))
+        .count() as u64
+}
+
+fn print_pool_inspect_human(pool_report: &PoolInspection) {
+    for d in &pool_report.drives {
+        println!(
+            "=== Drive {} (ec_shards={}, ec_manifests={}) ===",
+            d.drive_index, d.ec_shards, d.ec_manifests
+        );
+        print_inspect_human(&d.report);
+    }
+    println!(
+        "Pool summary: drives={} volumes={} size={} used={} needles={} (live={}, dead={}) live_bytes={} (payload={}) dead_bytes={} ec_shards={} ec_manifests={}",
+        pool_report.drives.len(),
+        pool_report.totals.volume_count,
+        format_bytes(pool_report.totals.size_bytes),
+        format_bytes(pool_report.totals.used_bytes),
+        pool_report.totals.needle_count,
+        pool_report.totals.live_needles,
+        pool_report.totals.dead_needles,
+        format_bytes(pool_report.totals.live_bytes),
+        format_bytes(pool_report.totals.live_payload_bytes),
+        format_bytes(pool_report.totals.dead_bytes),
+        pool_report.ec_shards_total,
+        pool_report.ec_manifests_total,
+    );
+}
+
 pub fn run_inspect_volume(args: &[String]) -> i32 {
-    let mut data_dir: Option<String> = None;
+    let mut dirs: Vec<String> = Vec::new();
+    let mut force_pool_format = false;
     let mut json = false;
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
         match arg.as_str() {
             "-h" | "--help" => {
                 print_inspect_volume_help();
                 return 0;
             }
-            "--json" => json = true,
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--pool-dirs" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--pool-dirs requires a comma-separated list of directories");
+                    return 2;
+                };
+                force_pool_format = true;
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    dirs.push(part.to_string());
+                }
+                i += 2;
+            }
+            other if other.starts_with("--pool-dirs=") => {
+                force_pool_format = true;
+                let val = &other["--pool-dirs=".len()..];
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    dirs.push(part.to_string());
+                }
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 eprintln!("unknown option for inspect-volume: {}", other);
                 return 2;
             }
             pos => {
-                if data_dir.is_some() {
-                    eprintln!("unexpected extra argument for inspect-volume: {}", pos);
-                    return 2;
-                }
-                data_dir = Some(pos.to_string());
+                dirs.push(pos.to_string());
+                i += 1;
             }
         }
     }
 
-    let Some(dir) = data_dir else {
-        eprintln!("inspect-volume requires <DATA_DIR>");
+    if dirs.is_empty() {
+        eprintln!("inspect-volume requires <DATA_DIR> (or --pool-dirs <DIR1,DIR2,...>)");
         return 2;
-    };
+    }
 
-    match inspect_data_dir_read_only(Path::new(&dir)) {
-        Ok(report) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
-                );
-            } else {
-                print_inspect_human(&report);
+    if dirs.len() == 1 && !force_pool_format {
+        match inspect_data_dir_read_only(Path::new(&dirs[0])) {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    print_inspect_human(&report);
+                }
+                return 0;
             }
-            0
-        }
-        Err(e) => {
-            eprintln!("inspect-volume failed: {}", e);
-            1
+            Err(e) => {
+                eprintln!("inspect-volume failed: {}", e);
+                return 1;
+            }
         }
     }
+
+    let mut drives = Vec::with_capacity(dirs.len());
+    let mut ec_shards_total = 0u64;
+    let mut ec_manifests_total = 0u64;
+    let mut totals = s3_server::volume::InspectionTotals::default();
+    for (idx, dir) in dirs.iter().enumerate() {
+        let p = Path::new(dir);
+        match inspect_data_dir_read_only(p) {
+            Ok(report) => {
+                let ec_shards = count_ext_read_only(&p.join("ec"), "ec");
+                let ec_manifests = count_ext_read_only(&p.join("ec").join("manifests"), "json");
+                ec_shards_total += ec_shards;
+                ec_manifests_total += ec_manifests;
+                totals.volume_count += report.totals.volume_count;
+                totals.size_bytes += report.totals.size_bytes;
+                totals.used_bytes += report.totals.used_bytes;
+                totals.needle_count += report.totals.needle_count;
+                totals.live_needles += report.totals.live_needles;
+                totals.dead_needles += report.totals.dead_needles;
+                totals.live_bytes += report.totals.live_bytes;
+                totals.live_payload_bytes += report.totals.live_payload_bytes;
+                totals.dead_bytes += report.totals.dead_bytes;
+                drives.push(PoolDriveInspection {
+                    drive_index: idx,
+                    ec_shards,
+                    ec_manifests,
+                    report,
+                });
+            }
+            Err(e) => {
+                eprintln!("inspect-volume failed on drive {} ({}): {}", idx, dir, e);
+                return 1;
+            }
+        }
+    }
+
+    let pool_report = PoolInspection {
+        drives,
+        ec_shards_total,
+        ec_manifests_total,
+        totals,
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pool_report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        print_pool_inspect_human(&pool_report);
+    }
+    0
 }

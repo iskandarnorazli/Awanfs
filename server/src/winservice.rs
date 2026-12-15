@@ -75,6 +75,7 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWAN_S3_PORT",
     "S3_DATA_DIR",
     "AWAN_S3_DATA_DIR",
+    "AWANFS_POOL_DIRS",
     "AWANFS_LISTEN",
     "AWANFS_DURABILITY",
     "AWANFS_TLS_CERT",
@@ -318,21 +319,43 @@ fn absolutize_path(raw: &str) -> Result<PathBuf, String> {
 
 struct InstallPlan {
     forwarded_args: Vec<String>,
-    data_dir: Option<PathBuf>,
+    data_dirs: Vec<PathBuf>,
     read_files: Vec<PathBuf>,
     access_log_file: Option<PathBuf>,
 }
 
 fn build_install_plan(args: &[String]) -> Result<InstallPlan, String> {
     let mut forwarded = Vec::with_capacity(args.len());
-    let mut data_dir: Option<PathBuf> = None;
+    let mut data_dirs: Vec<PathBuf> = Vec::new();
     let mut flag_files: Vec<(&str, PathBuf)> = Vec::new();
     let mut access_log_file: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if PATH_VALUE_FLAGS.contains(&arg.as_str()) {
+        if arg == "--pool-dirs" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("--pool-dirs requires a comma-separated list of directories".to_string());
+            };
+            let mut abs_parts = Vec::new();
+            for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let abs = absolutize_path(part)?;
+                abs_parts.push(abs.to_string_lossy().into_owned());
+                data_dirs.push(abs);
+            }
+            forwarded.push(arg.clone());
+            forwarded.push(abs_parts.join(","));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--pool-dirs=") {
+            let mut abs_parts = Vec::new();
+            for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let abs = absolutize_path(part)?;
+                abs_parts.push(abs.to_string_lossy().into_owned());
+                data_dirs.push(abs);
+            }
+            forwarded.push(format!("--pool-dirs={}", abs_parts.join(",")));
+            i += 1;
+        } else if PATH_VALUE_FLAGS.contains(&arg.as_str()) {
             let Some(val) = args.get(i + 1) else {
                 return Err(format!("{} requires a path value", arg));
             };
@@ -345,7 +368,7 @@ fn build_install_plan(args: &[String]) -> Result<InstallPlan, String> {
                 let abs_str = abs.to_string_lossy().into_owned();
                 forwarded.push(abs_str);
                 if arg == "--data-dir" || arg == "-d" {
-                    data_dir = Some(abs);
+                    data_dirs.push(abs);
                 } else if arg == "--access-log" {
                     access_log_file = Some(abs);
                 } else {
@@ -359,13 +382,20 @@ fn build_install_plan(args: &[String]) -> Result<InstallPlan, String> {
         }
     }
 
-    if data_dir.is_none() {
+    if data_dirs.is_empty() {
+        if let Ok(env_pool) = std::env::var("AWANFS_POOL_DIRS") {
+            for part in env_pool.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                data_dirs.push(absolutize_path(part)?);
+            }
+        }
+    }
+    if data_dirs.is_empty() {
         if let Some(env_dir) = std::env::var("S3_DATA_DIR")
             .or_else(|_| std::env::var("AWAN_S3_DATA_DIR"))
             .ok()
             .filter(|s| !s.is_empty())
         {
-            data_dir = Some(absolutize_path(&env_dir)?);
+            data_dirs.push(absolutize_path(&env_dir)?);
         }
     }
 
@@ -403,7 +433,7 @@ fn build_install_plan(args: &[String]) -> Result<InstallPlan, String> {
 
     Ok(InstallPlan {
         forwarded_args: forwarded,
-        data_dir,
+        data_dirs,
         read_files,
         access_log_file,
     })
@@ -573,7 +603,7 @@ fn cmd_install(args: &[String]) -> i32 {
         );
         return 2;
     }
-    if let Some(ref data_dir) = plan.data_dir {
+    for data_dir in &plan.data_dirs {
         if let Err(e) = std::fs::create_dir_all(data_dir) {
             eprintln!(
                 "awanfs service install: cannot create data directory {}: {}",
@@ -678,7 +708,7 @@ fn cmd_install(args: &[String]) -> i32 {
             .map_err(|e| format_service_error("enable non-crash failure actions", &e))?;
 
         run_icacls(&logs_dir, "(OI)(CI)M", true)?;
-        if let Some(ref data_dir) = plan.data_dir {
+        for data_dir in &plan.data_dirs {
             run_icacls(data_dir, "(OI)(CI)M", true)?;
         }
         for file in &plan.read_files {
@@ -707,7 +737,7 @@ fn cmd_install(args: &[String]) -> i32 {
     println!("  Start type: AutoStart (on boot)");
     println!("  Recovery:   Restart after 1s on failure");
     println!("  Logs:       {}", logs_dir.join(LOG_FILE_NAME).display());
-    if let Some(ref d) = plan.data_dir {
+    for d in &plan.data_dirs {
         println!("  Data dir:   {}", d.display());
     }
     0
@@ -1175,5 +1205,38 @@ fn run_service_server(
             logger.error(&format!("server exited with error: {}", e));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winservice_forwards_pool_dirs_and_plans_acls_for_all_pool_drives() {
+        assert!(
+            FORWARDED_ENV_VARS.contains(&"AWANFS_POOL_DIRS"),
+            "FORWARDED_ENV_VARS must include AWANFS_POOL_DIRS"
+        );
+
+        let args = vec![
+            "--pool-dirs".to_string(),
+            "rel_d0,rel_d1,rel_d2,rel_d3".to_string(),
+        ];
+        let plan = build_install_plan(&args).expect("pool-dirs plan must build");
+        assert_eq!(plan.data_dirs.len(), 4);
+        assert!(plan.data_dirs.iter().all(|p| p.is_absolute()));
+        assert_eq!(plan.forwarded_args[0], "--pool-dirs");
+        assert_eq!(plan.forwarded_args[1].split(',').count(), 4);
+
+        let repeated = vec![
+            "--data-dir".to_string(),
+            "rep_d0".to_string(),
+            "--data-dir".to_string(),
+            "rep_d1".to_string(),
+        ];
+        let plan_rep = build_install_plan(&repeated).expect("repeated --data-dir plan must build");
+        assert_eq!(plan_rep.data_dirs.len(), 2);
+        assert!(plan_rep.data_dirs.iter().all(|p| p.is_absolute()));
     }
 }

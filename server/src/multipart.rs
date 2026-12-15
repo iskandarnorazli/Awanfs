@@ -1169,6 +1169,9 @@ fn decode_manifest_v1(staging_dir: &Path, bytes: &[u8]) -> Option<(u64, Vec<Part
         } else {
             let mut p = staging_dir.to_path_buf();
             for c in f[4].split('/') {
+                if !upload_id_is_path_safe(c) {
+                    return None;
+                }
                 p.push(c);
             }
             Some(p)
