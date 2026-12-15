@@ -103,12 +103,14 @@ fn aws_chunked_round_trips_and_rejects_broken_framing() {
         // Cut it anywhere before the final chunk: an error, never a shorter object.
         if framed.len() > 25 {
             let cut = r.below(framed.len() as u64 - 25) as usize;
-            assert!(decode_aws_chunked(&framed[..cut]).is_err(), "a body cut at {} of {} decoded", cut, framed.len());
+            let err = decode_aws_chunked(&framed[..cut])
+                .expect_err(&format!("a body cut at {} of {} decoded", cut, framed.len()));
+            assert!(!err.is_empty());
         }
     }
-    assert!(decode_aws_chunked(b"5\r\nhello\r\nzz\r\nrest\r\n0\r\n\r\n").is_err(), "a bad header mid-body");
-    assert!(decode_aws_chunked(b"5\r\nhelloX0\r\n\r\n").is_err(), "data not followed by CRLF");
-    assert!(decode_aws_chunked(b"just raw bytes").is_err(), "no framing at all");
+    assert!(!decode_aws_chunked(b"5\r\nhello\r\nzz\r\nrest\r\n0\r\n\r\n").expect_err("a bad header mid-body").is_empty());
+    assert!(!decode_aws_chunked(b"5\r\nhelloX0\r\n\r\n").expect_err("data not followed by CRLF").is_empty());
+    assert!(!decode_aws_chunked(b"just raw bytes").expect_err("no framing at all").is_empty());
 }
 
 #[test]

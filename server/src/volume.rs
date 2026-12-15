@@ -958,6 +958,9 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     journal_len_at_open: u64,
     /// Format version in the superblock: what the needles of this volume may use (FORMAT.md).
     format: u32,
+    /// Superblock creation timestamp (ns since Unix epoch), used by pool compaction to decide
+    /// whether another volume may hold needles older than an unversioned tombstone (#862).
+    created_at_ns: u64,
     durability: std::sync::atomic::AtomicU8,
     flusher_started: AtomicBool,
     /// Sequence number of the last write whose needle and journal record are written.
@@ -967,6 +970,63 @@ pub struct VolumeManager<Fs: VolFs = DiskFs> {
     committed_end: AtomicU64,
     sync_state: Mutex<SyncInner>,
     sync_done: Condvar,
+}
+
+/// Streaming, CRC32C-verifying reader over a committed needle payload (#862).
+/// Reads sequentially via positioned disk I/O (`read_cached`) without mapping the volume or
+/// materializing the full object in heap RAM.
+pub struct NeedlePayloadReader<'a, Fs: VolFs = DiskFs> {
+    vm: &'a VolumeManager<Fs>,
+    payload_at: u64,
+    payload_size: u64,
+    pos: u64,
+    expected_crc: u32,
+    running_crc: u32,
+    verified: bool,
+}
+
+impl<Fs: VolFs> std::io::Read for NeedlePayloadReader<'_, Fs> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.payload_size {
+            if !self.verified {
+                self.verified = true;
+                if self.running_crc != self.expected_crc {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "needle payload CRC32C mismatch: expected {:08x}, actual {:08x}",
+                            self.expected_crc, self.running_crc
+                        ),
+                    ));
+                }
+            }
+            return Ok(0);
+        }
+        let remaining = (self.payload_size - self.pos) as usize;
+        let to_read = buf.len().min(remaining);
+        if to_read == 0 {
+            return Ok(0);
+        }
+        self.vm
+            .read_cached(self.payload_at + self.pos, &mut buf[..to_read])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.running_crc = crc32c::crc32c_append(self.running_crc, &buf[..to_read]);
+        self.vm.work.payload_verify(to_read as u64);
+        self.pos += to_read as u64;
+        if self.pos == self.payload_size && !self.verified {
+            self.verified = true;
+            if self.running_crc != self.expected_crc {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "needle payload CRC32C mismatch: expected {:08x}, actual {:08x}",
+                        self.expected_crc, self.running_crc
+                    ),
+                ));
+            }
+        }
+        Ok(to_read)
+    }
 }
 
 #[derive(Default)]
@@ -1180,6 +1240,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         // Run Crash Recovery Scan
         let mut scan_offset = SECTOR_SIZE as u64;
         let mut format = FORMAT_VERSION;
+        let created_at_ns;
 
         let mut need_superblock_rewrite = file_len < SECTOR_SIZE as u64;
         let mut super_buf = AlignedBuffer::new(SECTOR_SIZE);
@@ -1201,6 +1262,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             sb[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
             sb[4..8].copy_from_slice(&volume_id.to_le_bytes());
             let now = clock.now_ns();
+            created_at_ns = now;
             sb[8..16].copy_from_slice(&now.to_le_bytes());
             let crc = crc32c::crc32c(&sb[0..16]);
             sb[16..20].copy_from_slice(&crc.to_le_bytes());
@@ -1214,6 +1276,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             if magic != SUPERBLOCK_MAGIC {
                 return Err(VolumeError::InvalidSuperblock);
             }
+            created_at_ns = u64::from_le_bytes(super_buf[8..16].try_into().unwrap());
             let found = superblock_format(&super_buf);
             if found > FORMAT_VERSION {
                 return Err(VolumeError::UnsupportedFormat { found, supported: FORMAT_VERSION });
@@ -1345,6 +1408,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
             max_indexed_at_open: max_indexed,
             journal_len_at_open: journal_len,
             format,
+            created_at_ns,
             clock,
         })
     }
@@ -1357,6 +1421,11 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// The volume's format version (1 or 2). Compressed needles (#51) need 2.
     pub fn format(&self) -> u32 {
         self.format
+    }
+
+    /// Superblock creation timestamp (ns since Unix epoch).
+    pub fn created_at_ns(&self) -> u64 {
+        self.created_at_ns
     }
 
     /// The first `n` payload bytes of the needle at `local`, from its first sector.
@@ -2691,6 +2760,25 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         }
 
         Ok(Ok(()))
+    }
+
+    /// Opens a streaming, CRC32C-verifying reader over a committed needle payload using positioned
+    /// reads (never mapping the volume or loading the whole payload into heap RAM, #862).
+    pub fn open_needle_payload_reader(
+        &self,
+        bucket_id: u32,
+        offset: u64,
+    ) -> Result<NeedlePayloadReader<'_, Fs>, VolumeError> {
+        let (payload_at, payload_size, expected_crc) = self.payload_extent_with_crc(bucket_id, offset)?;
+        Ok(NeedlePayloadReader {
+            vm: self,
+            payload_at,
+            payload_size,
+            pos: 0,
+            expected_crc,
+            running_crc: 0,
+            verified: payload_size == 0,
+        })
     }
 
     /// Reads and CRC32C-verifies a needle payload using positioned reads (no volume mmap, #155).

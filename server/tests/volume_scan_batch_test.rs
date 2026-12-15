@@ -140,7 +140,10 @@ fn scan_batches_reads_across_1mib_boundaries_large_keys_and_gaps() {
     drop(abandoned);
 
     vm.fail_next_write();
-    assert!(vm.write_needle_at(1, "failed-gap", &pattern(5000, 999), AWAN_FLAG_ACTIVE, 0, 0, Some(ts + 500)).is_err());
+    assert!(matches!(
+        vm.write_needle_at(1, "failed-gap", &pattern(5000, 999), AWAN_FLAG_ACTIVE, 0, 0, Some(ts + 500)),
+        Err(s3_server::volume::VolumeError::Io(_))
+    ));
 
     // Payload-straddling needle near 2 MiB, followed by needles pushing total size past 2.9 MiB.
     ts += 1_000;
@@ -210,7 +213,10 @@ fn simfs_scan_and_reopen_clamps_near_eof_and_torn_tail() {
     record_write(&mut synced_expected, 1, "boundary".to_string(), boundary_payload.len() as u64, 7, 8, AWAN_FLAG_ACTIVE, ts, loc);
 
     vm.fail_next_write();
-    assert!(vm.write_needle_at(1, "sim-gap", &pattern(5000, 9), AWAN_FLAG_ACTIVE, 0, 0, Some(ts + 500)).is_err());
+    assert!(matches!(
+        vm.write_needle_at(1, "sim-gap", &pattern(5000, 9), AWAN_FLAG_ACTIVE, 0, 0, Some(ts + 500)),
+        Err(s3_server::volume::VolumeError::Io(_))
+    ));
 
     for i in 255..670u64 {
         ts += 1_000;

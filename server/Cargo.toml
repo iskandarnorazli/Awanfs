@@ -14,6 +14,13 @@ keywords = ["s3", "object-storage", "storage", "server"]
 categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
 include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "features.toml"]
 
+[features]
+default = []
+# Multi-node Raft/replication cluster subsystem (`server/src/cluster/`, #799, #873).
+# Excluded from default single-node release binaries until wired into `main.rs`;
+# enabled automatically for integration tests (dev-dependency) and fuzzers.
+cluster = ["dep:openraft"]
+
 [lib]
 name = "s3_server"
 path = "src/lib.rs"
@@ -54,7 +61,7 @@ memmap2 = "0.9"
 # #360: the SPIFFE URI SAN of a verified client certificate (owner decision, rule 3 A).
 x509-parser = { version = "0.18", default-features = false }
 # #799 Step 2: Raft consensus control plane (membership, partition map, leader leases).
-openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+openraft = { version = "0.9", features = ["serde", "storage-v2"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -74,6 +81,7 @@ seccompiler = "0.5"
 md-5 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
+awanfs = { path = ".", features = ["cluster"] }
 aws-credential-types = { version = "=1.3.1", features = ["hardcoded-credentials"] }
 aws-sigv4 = "=1.6.6"
 aws-smithy-runtime-api = { version = "=1.22.0", features = ["client"] }

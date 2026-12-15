@@ -10,6 +10,8 @@ on:
       - 'server/src/**'
       - 'server/tests/concurrent_io_test.rs'
       - 'server/tests/versioning_stream_race_test.rs'
+      - 'server/tests/compaction_inflight_test.rs'
+      - 'server/tests/scheduler_test.rs'
       - 'server/tsan.supp'
       - '.github/workflows/security.yml'
   pull_request:
@@ -20,6 +22,8 @@ on:
       - 'server/src/**'
       - 'server/tests/concurrent_io_test.rs'
       - 'server/tests/versioning_stream_race_test.rs'
+      - 'server/tests/compaction_inflight_test.rs'
+      - 'server/tests/scheduler_test.rs'
       - 'server/tsan.supp'
       - '.github/workflows/security.yml'
   workflow_dispatch:
@@ -58,8 +62,8 @@ jobs:
           key: miri-nightly-2026-12-01
       - name: Install pinned nightly with Miri
         run: rustup toolchain install nightly-2026-12-01 --profile minimal --component miri --component rust-src
-      - name: Run Miri over bucket_config and direct_io tests
-        run: cargo +nightly-2026-12-01 miri test --locked --manifest-path server/Cargo.toml --lib -- bucket_config::tests direct_io::tests
+      - name: Run Miri over bucket_config, direct_io, and sse unsafe tests
+        run: cargo +nightly-2026-12-01 miri test --locked --manifest-path server/Cargo.toml --lib -- bucket_config::tests direct_io::tests sse::miri_tests
 
   tsan:
     name: TSan (race tests)
@@ -82,4 +86,7 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             --manifest-path server/Cargo.toml \
             --test concurrent_io_test \
-            --test versioning_stream_race_test
+            --test versioning_stream_race_test \
+            --test bucket_config_test \
+            --test payload_cache_test \
+            --test scheduler_test

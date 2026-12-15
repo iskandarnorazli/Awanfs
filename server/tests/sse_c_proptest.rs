@@ -77,11 +77,17 @@ proptest! {
         let mut flipped = stored.clone();
         let idx = flip_idx_raw % flipped.len();
         flipped[idx] ^= flip_mask;
-        prop_assert!(decrypt_full(&dek, Some(prefix), 0, size as u64, &flipped).is_err());
+        prop_assert!(matches!(
+            decrypt_full(&dek, Some(prefix), 0, size as u64, &flipped),
+            Err(s3_server::sse::SseError::Corrupt(_) | s3_server::sse::SseError::CryptoFailed(_))
+        ));
 
         // 2. Truncation must fail decryption.
         let cut = stored.len().saturating_sub(trunc_drop.min(stored.len()));
-        prop_assert!(decrypt_full(&dek, Some(prefix), 0, size as u64, &stored[..cut]).is_err());
+        prop_assert!(matches!(
+            decrypt_full(&dek, Some(prefix), 0, size as u64, &stored[..cut]),
+            Err(s3_server::sse::SseError::Corrupt(_) | s3_server::sse::SseError::CryptoFailed(_))
+        ));
 
         // 3. Swapping chunk 0 and chunk 1 (each 64 KiB + 16B tag) must fail AEAD chunk_index binding.
         if size >= 2 * AWE1_CHUNK_PLAIN {
@@ -90,7 +96,10 @@ proptest! {
             let c1 = AWE1_HEADER_LEN + AWE1_CHUNK_STORED;
             let (left, right) = swapped.split_at_mut(c1);
             left[c0..c0 + AWE1_CHUNK_STORED].swap_with_slice(&mut right[..AWE1_CHUNK_STORED]);
-            prop_assert!(decrypt_full(&dek, Some(prefix), 0, size as u64, &swapped).is_err());
+            prop_assert!(matches!(
+                decrypt_full(&dek, Some(prefix), 0, size as u64, &swapped),
+                Err(s3_server::sse::SseError::Corrupt(_) | s3_server::sse::SseError::CryptoFailed(_))
+            ));
         }
     }
 }

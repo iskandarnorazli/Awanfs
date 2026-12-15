@@ -190,7 +190,7 @@ fn test_storage_engine_spill_on_capacity_limit() {
 
     // Delete a spilled object
     engine.delete_object(b_id, b"item_045.dat").expect("delete spilled object");
-    assert!(engine.get_object(b_id, b"item_045.dat").is_err());
+    assert_eq!(engine.get_object(b_id, b"item_045.dat"), Err(s3_server::meta_index::ERR_NOT_FOUND));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -662,23 +662,19 @@ pub fn replica_log_step(
             if seq == 0 {
                 return Err(INVALID_ARGUMENT);
             }
-            if epoch == state.max_seen_epoch {
-                if seq <= state.applied_seq {
-                    return Ok(ReplicaLogDecision::IdempotentDuplicate(state));
-                }
-                if seq != state.applied_seq.saturating_add(1) {
-                    return Err(REPLICATION_SEQ_GAP);
-                }
-                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+            if seq <= state.applied_seq {
+                return Ok(ReplicaLogDecision::IdempotentDuplicate(ReplicaLogState {
                     max_seen_epoch: epoch,
-                    applied_seq: seq,
-                }))
-            } else {
-                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
-                    max_seen_epoch: epoch,
-                    applied_seq: seq,
-                }))
+                    applied_seq: state.applied_seq,
+                }));
             }
+            if seq != state.applied_seq.saturating_add(1) {
+                return Err(REPLICATION_SEQ_GAP);
+            }
+            Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                max_seen_epoch: epoch,
+                applied_seq: seq,
+            }))
         }
     }
 }
@@ -722,6 +718,10 @@ pub enum PartitionLeaseEvent {
         now_ms: u64,
         lease_duration_ms: u64,
     },
+    /// Clear the active leader when a replica-set reconfiguration removes it, while
+    /// preserving `lease_expires_ms` so no other replica can acquire leadership before the
+    /// removed leader's lease expires (`AtMostOneActiveLeader`, #873).
+    DropLeader,
 }
 
 /// Pure partition leader lease and epoch fencing transition (`CLUSTERING.md` 4.4, #799 Step 2).
@@ -750,7 +750,7 @@ pub fn partition_lease_step(
             if lease_duration_ms == 0 {
                 return Err(INVALID_ARGUMENT);
             }
-            if state.leader.is_some() && now_ms < state.lease_expires_ms {
+            if now_ms < state.lease_expires_ms {
                 return Err(LEASE_ACTIVE);
             }
             let next_epoch = state.epoch.checked_add(1).ok_or(INVALID_ARGUMENT)?;
@@ -824,6 +824,11 @@ pub fn partition_lease_step(
                 lease_expires_ms: now_ms.saturating_add(lease_duration_ms),
             })
         }
+        PartitionLeaseEvent::DropLeader => Ok(PartitionLeaseState {
+            leader: None,
+            epoch: state.epoch,
+            lease_expires_ms: state.lease_expires_ms,
+        }),
     }
 }
 
@@ -936,21 +941,15 @@ mod tests {
                             assert_eq!(res, Err(STALE_EPOCH));
                         } else if seq == 0 {
                             assert_eq!(res, Err(INVALID_ARGUMENT));
-                        } else if epoch == state.max_seen_epoch {
-                            if seq <= state.applied_seq {
-                                assert_eq!(res, Ok(ReplicaLogDecision::IdempotentDuplicate(state)));
-                            } else if seq == state.applied_seq + 1 {
-                                assert_eq!(
-                                    res,
-                                    Ok(ReplicaLogDecision::Applied(ReplicaLogState {
-                                        max_seen_epoch: epoch,
-                                        applied_seq: seq,
-                                    }))
-                                );
-                            } else {
-                                assert_eq!(res, Err(REPLICATION_SEQ_GAP));
-                            }
-                        } else {
+                        } else if seq <= state.applied_seq {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::IdempotentDuplicate(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: state.applied_seq,
+                                }))
+                            );
+                        } else if seq == state.applied_seq + 1 {
                             assert_eq!(
                                 res,
                                 Ok(ReplicaLogDecision::Applied(ReplicaLogState {
@@ -958,6 +957,8 @@ mod tests {
                                     applied_seq: seq,
                                 }))
                             );
+                        } else {
+                            assert_eq!(res, Err(REPLICATION_SEQ_GAP));
                         }
                     }
                 }
@@ -1006,8 +1007,9 @@ mod tests {
     fn partition_lease_every_pair_is_decided() {
         let no_leader = PartitionLeaseState { leader: None, epoch: 0, lease_expires_ms: 0 };
         let released = PartitionLeaseState { leader: None, epoch: 3, lease_expires_ms: 0 };
+        let dropped_active = PartitionLeaseState { leader: None, epoch: 3, lease_expires_ms: 5_000 };
         let active = PartitionLeaseState { leader: Some(1), epoch: 3, lease_expires_ms: 5_000 };
-        let states = [no_leader, released, active];
+        let states = [no_leader, released, dropped_active, active];
 
         let events = [
             PartitionLeaseEvent::Acquire { candidate: 2, is_replica: false, now_ms: 6_000, lease_duration_ms: 3_000 },
@@ -1027,6 +1029,7 @@ mod tests {
             PartitionLeaseEvent::Transfer { from_leader: 2, from_epoch: 3, to_leader: 3, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 3_000 },
             PartitionLeaseEvent::Transfer { from_leader: 1, from_epoch: 2, to_leader: 2, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 3_000 },
             PartitionLeaseEvent::Transfer { from_leader: 1, from_epoch: 3, to_leader: 2, to_is_replica: true, now_ms: 3_000, lease_duration_ms: 3_000 },
+            PartitionLeaseEvent::DropLeader,
         ];
 
         for state in states {
@@ -1040,7 +1043,7 @@ mod tests {
                     | (_, PartitionLeaseEvent::Renew { lease_duration_ms: 0, .. }) => {
                         assert_eq!(res, Err(INVALID_ARGUMENT));
                     }
-                    (Some(_), PartitionLeaseEvent::Acquire { now_ms, .. }) if now_ms < state.lease_expires_ms => {
+                    (_, PartitionLeaseEvent::Acquire { now_ms, .. }) if now_ms < state.lease_expires_ms => {
                         assert_eq!(res, Err(LEASE_ACTIVE));
                     }
                     (_, PartitionLeaseEvent::Acquire { candidate, now_ms, lease_duration_ms, .. }) => {
@@ -1115,6 +1118,16 @@ mod tests {
                                 leader: Some(to_leader),
                                 epoch: state.epoch + 1,
                                 lease_expires_ms: now_ms + lease_duration_ms,
+                            })
+                        );
+                    }
+                    (_, PartitionLeaseEvent::DropLeader) => {
+                        assert_eq!(
+                            res,
+                            Ok(PartitionLeaseState {
+                                leader: None,
+                                epoch: state.epoch,
+                                lease_expires_ms: state.lease_expires_ms,
                             })
                         );
                     }

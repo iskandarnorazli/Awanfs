@@ -79,6 +79,22 @@ impl PoolConfig {
     }
 }
 
+/// Outcome of scrubbing one `.ec` sidecar shard on a pool drive (#864).
+#[derive(Debug, Clone)]
+pub enum EcShardScrubResult {
+    Good {
+        drive_idx: usize,
+        ec_id: String,
+        key: String,
+    },
+    Bad {
+        drive_idx: usize,
+        ec_id: String,
+        key: String,
+        error: String,
+    },
+}
+
 #[derive(Debug)]
 pub enum PoolError {
     Io(io::Error),
@@ -154,6 +170,8 @@ pub struct EcObjectRecord {
     pub ec_id: String,
     pub bucket_id: u32,
     pub key: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
     pub size: u64,
     pub etag_hi: u64,
     pub etag_lo: u64,
@@ -169,13 +187,15 @@ pub struct EcObjectRecord {
     pub deleted: bool,
 }
 
+type EcObjectKey = (u32, String, Option<String>);
+
 pub struct VolumePool {
     drives: Vec<DriveSlot>,
     erasure: ErasureConfig,
     erasure_threshold: u64,
     stripe_data_size: usize,
     rr_cursor: AtomicUsize,
-    ec_objects: RwLock<HashMap<(u32, String), EcObjectRecord>>,
+    ec_objects: RwLock<HashMap<EcObjectKey, EcObjectRecord>>,
     next_ec_seq: AtomicU64,
 }
 
@@ -328,11 +348,47 @@ impl VolumePool {
     }
 
     pub fn is_ec_object(&self, bucket_id: u32, key: &str) -> bool {
-        self.ec_objects.read().contains_key(&(bucket_id, key.to_string()))
+        self.is_ec_object_version(bucket_id, key, None)
+    }
+
+    pub fn is_ec_object_version(&self, bucket_id: u32, key: &str, version_id: Option<&str>) -> bool {
+        self.ec_objects
+            .read()
+            .contains_key(&(bucket_id, key.to_string(), version_id.map(str::to_string)))
     }
 
     pub fn get_ec_record(&self, bucket_id: u32, key: &str) -> Option<EcObjectRecord> {
-        self.ec_objects.read().get(&(bucket_id, key.to_string())).cloned()
+        self.get_ec_record_version(bucket_id, key, None)
+    }
+
+    pub fn get_ec_record_version(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> Option<EcObjectRecord> {
+        self.ec_objects
+            .read()
+            .get(&(bucket_id, key.to_string(), version_id.map(str::to_string)))
+            .cloned()
+    }
+
+    /// Removes a stale EC entry from the in-memory index without writing a tombstone (used on
+    /// boot when a newer volume needle or tombstone supersedes an unversioned EC manifest).
+    pub fn remove_ec_in_memory(&self, bucket_id: u32, key: &str, version_id: Option<&str>) {
+        self.ec_objects
+            .write()
+            .remove(&(bucket_id, key.to_string(), version_id.map(str::to_string)));
+    }
+
+    /// Updates `vol_offset` on any in-memory EC record whose needle was relocated by compaction (#862).
+    pub fn update_ec_vol_offset(&self, bucket_id: u32, key: &str, old_offset: u64, new_offset: u64) {
+        let mut map = self.ec_objects.write();
+        for ((b, k, _), rec) in map.iter_mut() {
+            if *b == bucket_id && k == key && rec.vol_offset == old_offset {
+                rec.vol_offset = new_offset;
+            }
+        }
     }
 
     fn alloc_ec_id(&self, bucket_id: u32, key: &str, created_at_ns: u64) -> String {
@@ -356,10 +412,42 @@ impl VolumePool {
         flags: u16,
         vol_offset: u64,
     ) -> Result<EcObjectRecord, PoolError> {
-        let mut cursor = io::Cursor::new(data);
-        self.write_ec_object_from_reader(
+        self.write_ec_object_from_slice_version(
             bucket_id,
             key,
+            None,
+            data,
+            etag_hi,
+            etag_lo,
+            etag,
+            part_count,
+            created_at_ns,
+            flags,
+            vol_offset,
+        )
+    }
+
+    /// Version-aware variant of `write_ec_object_from_slice` (#862).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_ec_object_from_slice_version(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<String>,
+        data: &[u8],
+        etag_hi: u64,
+        etag_lo: u64,
+        etag: String,
+        part_count: u16,
+        created_at_ns: u64,
+        flags: u16,
+        vol_offset: u64,
+    ) -> Result<EcObjectRecord, PoolError> {
+        let mut cursor = io::Cursor::new(data);
+        self.write_ec_object_from_reader_version(
+            bucket_id,
+            key,
+            version_id,
             &mut cursor,
             data.len() as u64,
             etag_hi,
@@ -392,10 +480,47 @@ impl VolumePool {
     where
         F: Fn(&PartExtent) -> io::Result<Bytes>,
     {
-        let mut reader = PartChainReader::new(extents, read_part);
-        self.write_ec_object_from_reader(
+        self.write_ec_object_from_parts_version(
             bucket_id,
             key,
+            None,
+            extents,
+            total_size,
+            etag_hi,
+            etag_lo,
+            etag,
+            created_at_ns,
+            flags,
+            vol_offset,
+            read_part,
+        )
+    }
+
+    /// Version-aware variant of `write_ec_object_from_parts` (#862).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_ec_object_from_parts_version<F>(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<String>,
+        extents: &[PartExtent],
+        total_size: u64,
+        etag_hi: u64,
+        etag_lo: u64,
+        etag: String,
+        created_at_ns: u64,
+        flags: u16,
+        vol_offset: u64,
+        read_part: F,
+    ) -> Result<EcObjectRecord, PoolError>
+    where
+        F: Fn(&PartExtent) -> io::Result<Bytes>,
+    {
+        let mut reader = PartChainReader::new(extents, read_part);
+        self.write_ec_object_from_reader_version(
+            bucket_id,
+            key,
+            version_id,
             &mut reader,
             total_size,
             etag_hi,
@@ -408,11 +533,15 @@ impl VolumePool {
         )
     }
 
+    /// Streams an arbitrary `std::io::Read` source stripe-by-stripe into Reed-Solomon (`K+M`)
+    /// `.ec` shard files and replicated JSON manifests without materializing the full object in
+    /// heap RAM (#862).
     #[allow(clippy::too_many_arguments)]
-    fn write_ec_object_from_reader<R: Read>(
+    pub fn write_ec_object_from_reader_version<R: Read>(
         &self,
         bucket_id: u32,
         key: &str,
+        version_id: Option<String>,
         reader: &mut R,
         total_size: u64,
         etag_hi: u64,
@@ -555,6 +684,7 @@ impl VolumePool {
             ec_id: ec_id.clone(),
             bucket_id,
             key: key.to_string(),
+            version_id: version_id.clone(),
             size: total_size,
             etag_hi,
             etag_lo,
@@ -571,10 +701,32 @@ impl VolumePool {
         };
 
         self.persist_ec_manifest(&record)?;
-        self.ec_objects
+        let prev = self
+            .ec_objects
             .write()
-            .insert((bucket_id, key.to_string()), record.clone());
+            .insert((bucket_id, key.to_string(), version_id), record.clone());
+        // Clean up superseded `.ec` shards and `.json` manifests after committing the replacement
+        // so repeated overwrites of the same key/version never leak disk space (#862).
+        if let Some(old) = prev {
+            if old.ec_id != record.ec_id {
+                self.remove_ec_files(&old.ec_id, true);
+            }
+        }
         Ok(record)
+    }
+
+    fn remove_ec_files(&self, ec_id: &str, remove_manifest: bool) {
+        for slot in &self.drives {
+            if !slot.is_available() {
+                continue;
+            }
+            let shard_path = slot.dir.join("ec").join(format!("{}.ec", ec_id));
+            let _ = fs::remove_file(shard_path);
+            if remove_manifest {
+                let manifest_path = slot.dir.join("ec").join("manifests").join(format!("{}.json", ec_id));
+                let _ = fs::remove_file(manifest_path);
+            }
+        }
     }
 
     fn persist_ec_manifest(&self, record: &EcObjectRecord) -> Result<(), PoolError> {
@@ -619,7 +771,18 @@ impl VolumePool {
         key: &str,
         metrics: &Metrics,
     ) -> Result<Option<Bytes>, PoolError> {
-        let record = match self.get_ec_record(bucket_id, key) {
+        self.read_ec_object_version(bucket_id, key, None, metrics)
+    }
+
+    /// Version-aware variant of `read_ec_object` (#862).
+    pub fn read_ec_object_version(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+        metrics: &Metrics,
+    ) -> Result<Option<Bytes>, PoolError> {
+        let record = match self.get_ec_record_version(bucket_id, key, version_id) {
             Some(r) => r,
             None => return Ok(None),
         };
@@ -637,12 +800,56 @@ impl VolumePool {
         len: u64,
         metrics: &Metrics,
     ) -> Result<Option<Bytes>, PoolError> {
-        let record = match self.get_ec_record(bucket_id, key) {
+        self.read_ec_range_version(bucket_id, key, None, start, len, metrics)
+    }
+
+    /// Version-aware variant of `read_ec_range` (#862).
+    pub fn read_ec_range_version(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+        start: u64,
+        len: u64,
+        metrics: &Metrics,
+    ) -> Result<Option<Bytes>, PoolError> {
+        let record = match self.get_ec_record_version(bucket_id, key, version_id) {
             Some(r) => r,
             None => return Ok(None),
         };
         let bytes = self.read_ec_range_inner(&record, start, len, metrics)?;
         Ok(Some(bytes))
+    }
+
+    /// Streams an erasure-coded object stripe-by-stripe into `sink`, transparently reconstructing
+    /// up to `M` missing or corrupt shards without materializing the full object in RAM (#862).
+    pub fn stream_ec_object_version<F>(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+        metrics: &Metrics,
+        mut sink: F,
+    ) -> Result<Option<u64>, PoolError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PoolError>,
+    {
+        let record = match self.get_ec_record_version(bucket_id, key, version_id) {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        if record.size == 0 {
+            return Ok(Some(0));
+        }
+        let stripe_size = record.stripe_data_size as u64;
+        let mut pos = 0u64;
+        while pos < record.size {
+            let chunk_len = (record.size - pos).min(stripe_size);
+            let chunk = self.read_ec_range_inner(&record, pos, chunk_len, metrics)?;
+            sink(&chunk)?;
+            pos += chunk_len;
+        }
+        Ok(Some(record.size))
     }
 
     fn read_ec_range_inner(
@@ -764,18 +971,26 @@ impl VolumePool {
     /// Deletes an erasure-coded object from the in-memory index and writes a tombstone
     /// manifest across online drives (and removes its `.ec` shard files).
     pub fn delete_ec_object(&self, bucket_id: u32, key: &str, deleted_at_ns: u64) {
-        let removed = self.ec_objects.write().remove(&(bucket_id, key.to_string()));
+        self.delete_ec_object_version(bucket_id, key, None, deleted_at_ns);
+    }
+
+    /// Version-aware variant of `delete_ec_object` (#862).
+    pub fn delete_ec_object_version(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+        deleted_at_ns: u64,
+    ) {
+        let removed = self
+            .ec_objects
+            .write()
+            .remove(&(bucket_id, key.to_string(), version_id.map(str::to_string)));
         if let Some(mut rec) = removed {
             rec.deleted = true;
             rec.created_at_ns = deleted_at_ns.max(rec.created_at_ns.saturating_add(1));
             let _ = self.persist_ec_manifest(&rec);
-            for slot in &self.drives {
-                if !slot.is_available() {
-                    continue;
-                }
-                let shard_path = slot.dir.join("ec").join(format!("{}.ec", rec.ec_id));
-                let _ = fs::remove_file(shard_path);
-            }
+            self.remove_ec_files(&rec.ec_id, false);
         }
     }
 
@@ -809,10 +1024,10 @@ impl VolumePool {
     }
 
     /// Scans `ec/manifests/*.json` across all online drives at boot, deduplicates by
-    /// `(bucket_id, key)` keeping the newest `created_at_ns`, populates the in-memory EC
-    /// index, and returns all live (non-deleted) `EcObjectRecord`s.
+    /// `(bucket_id, key, version_id)` keeping the newest `created_at_ns`, populates the in-memory
+    /// EC index, and returns all live (non-deleted) `EcObjectRecord`s.
     pub fn load_ec_manifests_at_boot(&self) -> Vec<EcObjectRecord> {
-        let mut latest: HashMap<(u32, String), EcObjectRecord> = HashMap::new();
+        let mut latest: HashMap<EcObjectKey, EcObjectRecord> = HashMap::new();
         for slot in &self.drives {
             if !slot.is_available() {
                 continue;
@@ -832,7 +1047,7 @@ impl VolumePool {
                 let Ok(rec) = serde_json::from_slice::<EcObjectRecord>(&bytes) else {
                     continue;
                 };
-                let k = (rec.bucket_id, rec.key.clone());
+                let k = (rec.bucket_id, rec.key.clone(), rec.version_id.clone());
                 match latest.get(&k) {
                     Some(prev) if prev.created_at_ns > rec.created_at_ns => {}
                     Some(prev) if prev.created_at_ns == rec.created_at_ns && prev.deleted && !rec.deleted => {}
@@ -852,6 +1067,102 @@ impl VolumePool {
             }
         }
         live
+    }
+
+    /// Scrubs every `.ec` sidecar shard of every live erasure-coded object across all online
+    /// pool drives at up to `rate_bytes_per_sec` (0 = unlimited), verifying both the `AWEC`
+    /// header and per-stripe CRC32C checksums (#864).
+    pub fn scrub_ec_shards<F>(&self, rate_bytes_per_sec: u64, stop: &AtomicBool, mut visitor: F)
+    where
+        F: FnMut(EcShardScrubResult),
+    {
+        let records: Vec<EcObjectRecord> = self.ec_objects.read().values().cloned().collect();
+        let started = std::time::Instant::now();
+        let mut spent: u64 = 0;
+
+        for rec in records {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let total_shards = rec.data_shards + rec.parity_shards;
+            let stripe_size = rec.stripe_data_size as u64;
+            for shard_idx in 0..total_shards {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(slot) = self.drives.get(shard_idx) else {
+                    continue;
+                };
+                if !slot.is_available() {
+                    continue;
+                }
+                let path = slot.dir.join("ec").join(format!("{}.ec", rec.ec_id));
+                let mut err_msg: Option<String> = None;
+                match open_and_verify_ec_shard(&path, shard_idx as u16, &rec) {
+                    Ok(mut file) => {
+                        for stripe_idx in 0..rec.stripe_count {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let stripe_start = (stripe_idx as u64) * stripe_size;
+                            let stripe_orig_len =
+                                (rec.size.saturating_sub(stripe_start)).min(stripe_size) as usize;
+                            let expected_shard_len = stripe_orig_len.div_ceil(rec.data_shards);
+                            match read_stripe_record(&mut file, expected_shard_len) {
+                                Ok(shard) => {
+                                    spent = spent.saturating_add(shard.data.len() as u64);
+                                    if crc32c::crc32c(&shard.data) != shard.crc32c {
+                                        err_msg = Some(format!(
+                                            "stripe {} CRC32C mismatch in {}",
+                                            stripe_idx,
+                                            path.display()
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    err_msg = Some(format!(
+                                        "stripe {} read/format error in {}: {}",
+                                        stripe_idx,
+                                        path.display(),
+                                        e
+                                    ));
+                                    break;
+                                }
+                            }
+                            if rate_bytes_per_sec > 0 {
+                                let want_secs = spent as f64 / rate_bytes_per_sec as f64;
+                                let elapsed = started.elapsed().as_secs_f64();
+                                if want_secs > elapsed {
+                                    std::thread::sleep(std::time::Duration::from_secs_f64(
+                                        (want_secs - elapsed).min(0.25),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        err_msg = Some(format!("header/open error in {}: {}", path.display(), e));
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match err_msg {
+                    None => visitor(EcShardScrubResult::Good {
+                        drive_idx: shard_idx,
+                        ec_id: rec.ec_id.clone(),
+                        key: rec.key.clone(),
+                    }),
+                    Some(error) => visitor(EcShardScrubResult::Bad {
+                        drive_idx: shard_idx,
+                        ec_id: rec.ec_id.clone(),
+                        key: rec.key.clone(),
+                        error,
+                    }),
+                }
+            }
+        }
     }
 }
 

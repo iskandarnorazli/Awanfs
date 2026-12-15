@@ -83,7 +83,7 @@ pub fn zeroize_string(s: &mut str) {
     zeroize(unsafe { s.as_bytes_mut() });
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -591,7 +591,7 @@ impl SseKmsStore {
                     }
                 }
             }
-            unsafe { zeroize(val.as_bytes_mut()) };
+            zeroize_string(&mut val);
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -2864,5 +2864,80 @@ mod tests {
             k1.unwrap_dek_v2_with_fp(wn, &wrapped, &swapped_fp).is_err(),
             "unwrap with swapped key_fp must fail AAD authentication"
         );
+    }
+}
+
+/// Pure-Rust unit tests covering every `unsafe` primitive in `sse.rs` (`zeroize`, `zeroize_string`,
+/// `ct_eq`) without invoking `ring` C/assembly FFI so Miri can check them exhaustively (#866).
+#[cfg(test)]
+mod miri_tests {
+    use super::*;
+
+    #[test]
+    fn miri_zeroize_covers_empty_stack_and_heap_slices() {
+        let mut empty: [u8; 0] = [];
+        zeroize(&mut empty);
+
+        let mut stack = [0xAAu8; 32];
+        zeroize(&mut stack);
+        assert_eq!(stack, [0u8; 32]);
+
+        let mut heap = vec![0x5Au8; 129];
+        zeroize(&mut heap[1..128]);
+        assert_eq!(heap[0], 0x5A);
+        assert!(heap[1..128].iter().all(|&b| b == 0));
+        assert_eq!(heap[128], 0x5A);
+        zeroize(&mut heap);
+        assert!(heap.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn miri_zeroize_string_preserves_utf8_on_ascii_and_multibyte() {
+        let mut s = String::from("secret-token-é-日本語-🔐");
+        let byte_len = s.len();
+        zeroize_string(&mut s);
+        assert_eq!(s.len(), byte_len);
+        assert!(s.as_bytes().iter().all(|&b| b == 0));
+        assert_eq!(s.chars().count(), byte_len);
+    }
+
+    #[test]
+    fn miri_ct_eq_handles_equal_differing_and_mismatched_lengths() {
+        assert!(ct_eq(&[], &[]));
+        assert!(!ct_eq(&[], &[0]));
+        assert!(!ct_eq(&[1, 2], &[1, 2, 3]));
+        let a = [0x11u8; 32];
+        let mut b = a;
+        assert!(ct_eq(&a, &b));
+        b[0] ^= 0x01;
+        assert!(!ct_eq(&a, &b));
+        b[0] ^= 0x01;
+        b[31] ^= 0x80;
+        assert!(!ct_eq(&a, &b));
+    }
+
+    #[test]
+    fn miri_parse_single_key_text_and_sse_attr_encode_decode() {
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let raw = parse_single_key_text(hex_key).expect("valid 64-hex key");
+        assert_eq!(raw[0], 0x01);
+        assert_eq!(raw[31], 0xef);
+        let err = parse_single_key_text("too-short").expect_err("short key must fail");
+        assert!(
+            err.contains("SSE master key must be 32 raw bytes"),
+            "unexpected error: {err}"
+        );
+
+        let attr = SseAttr::SseC {
+            multipart: true,
+            plaintext_size: 123_456,
+            nonce_prefix: [1, 2, 3, 4],
+            key_md5: [0x11; 16],
+            key_salt: [0x22; 16],
+            verifier_mac: [0x33; 32],
+        };
+        let encoded = attr.encode();
+        let decoded = SseAttr::decode(&encoded).expect("valid SseC attr");
+        assert_eq!(decoded, attr);
     }
 }
