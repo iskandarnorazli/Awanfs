@@ -2961,7 +2961,7 @@ impl S3ServiceState {
         if batches.is_empty() {
             return 0;
         }
-        let now_secs = self.clock.now_ns() / 1_000_000_000;
+        let now_secs = self.sample_clock().0 / 1_000_000_000;
         let mut delivered = 0usize;
         for (key, lines) in batches {
             if lines.is_empty() {
@@ -3657,7 +3657,7 @@ impl S3ServiceState {
         etag_hi: u64,
         etag_lo: u64,
         created_at: u64,
-    ) -> Result<(u64, u16), VolumeError> {
+    ) -> Result<(u64, u16, u64, u64), VolumeError> {
         let eff_flags = if dst_attrs.is_empty() {
             dst_flags
         } else {
@@ -3667,104 +3667,115 @@ impl S3ServiceState {
         let dst_key_s = dst_key.to_string();
         let src_key_s = src_key.to_string();
         let attrs_vec = dst_attrs.to_vec();
-        let res = tokio::task::spawn_blocking(move || -> Result<(Arc<VolumeManager>, NeedleLocation, u64), VolumeError> {
+        let res = tokio::task::spawn_blocking(move || -> Result<(Arc<VolumeManager>, NeedleLocation, u64, u64, u64), VolumeError> {
             let mut writer = state.begin_needle_on_active(dst_b_id, &dst_key_s, &attrs_vec, src_size, eff_flags)?;
             writer.set_created_at(created_at);
 
-            let copy_res: Result<(), VolumeError> = if src_flags & AWAN_FLAG_MULTIPART == 0 {
-                let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
-                let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        state.record_read_corruption(src_vol_offset, &src_key_s, &e);
-                        return Err(e);
+            let (copy_res, final_etag_hi, final_etag_lo): (Result<(), VolumeError>, u64, u64) =
+                if src_flags & AWAN_FLAG_MULTIPART == 0 {
+                    let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
+                    let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                            return Err(e);
+                        }
+                    };
+                    if stored_sz != src_size {
+                        return Err(VolumeError::CorruptIndex);
                     }
-                };
-                if stored_sz != src_size {
-                    return Err(VolumeError::CorruptIndex);
-                }
-                if let Err(e) = src_vm.copy_payload(src_local, expected_crc, |piece| writer.write(piece)) {
-                    state.record_read_corruption(src_vol_offset, &src_key_s, &e);
-                    Err(e)
-                } else {
-                    Ok(())
-                }
-            } else {
-                let extents = state
-                    .manifest_extents(src_b_id, src_vol_offset)
-                    .or_else(|| state.multipart.get_completed_extents(src_b_id, &src_key_s))
-                    .ok_or(VolumeError::CorruptIndex)?;
-                let mut copied = 0u64;
-                let mut buf = vec![0u8; crate::volume::STREAM_CHUNK];
-                let mut res = Ok(());
-                for ext in &extents {
-                    if let Some(ref path) = ext.staged_path {
-                        let file = match std::fs::File::open(path) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                res = Err(VolumeError::Io(e));
-                                break;
-                            }
-                        };
-                        let mut pos = 0u64;
-                        while pos < ext.part_size {
-                            let n = (crate::volume::STREAM_CHUNK as u64).min(ext.part_size - pos) as usize;
-                            state.work.disk_read();
-                            if let Err(e) = crate::direct_io::read_exact_at(&file, pos, &mut buf[..n]) {
-                                res = Err(VolumeError::Io(e));
-                                break;
-                            }
-                            if let Err(e) = writer.write(&buf[..n]) {
-                                res = Err(e);
-                                break;
-                            }
-                            pos += n as u64;
-                            copied += n as u64;
-                        }
-                        if res.is_err() {
-                            break;
-                        }
+                    let r = if let Err(e) = src_vm.copy_payload(src_local, expected_crc, |piece| writer.write(piece)) {
+                        state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                        Err(e)
                     } else {
-                        let (part_vm, part_local) = match state.volume_for(ext.vol_offset) {
-                            Ok(x) => x,
-                            Err(e) => {
-                                res = Err(e);
+                        Ok(())
+                    };
+                    (r, etag_hi, etag_lo)
+                } else {
+                    use md5::Digest as _;
+                    let extents = state
+                        .manifest_extents(src_b_id, src_vol_offset)
+                        .or_else(|| state.multipart.get_completed_extents(src_b_id, &src_key_s))
+                        .ok_or(VolumeError::CorruptIndex)?;
+                    let mut copied = 0u64;
+                    let mut buf = vec![0u8; crate::volume::STREAM_CHUNK];
+                    let mut plain_md5 = md5::Md5::new();
+                    let mut res = Ok(());
+                    for ext in &extents {
+                        if let Some(ref path) = ext.staged_path {
+                            let file = match std::fs::File::open(path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    res = Err(VolumeError::Io(e));
+                                    break;
+                                }
+                            };
+                            let mut pos = 0u64;
+                            while pos < ext.part_size {
+                                let n = (crate::volume::STREAM_CHUNK as u64).min(ext.part_size - pos) as usize;
+                                state.work.disk_read();
+                                if let Err(e) = crate::direct_io::read_exact_at(&file, pos, &mut buf[..n]) {
+                                    res = Err(VolumeError::Io(e));
+                                    break;
+                                }
+                                plain_md5.update(&buf[..n]);
+                                if let Err(e) = writer.write(&buf[..n]) {
+                                    res = Err(e);
+                                    break;
+                                }
+                                pos += n as u64;
+                                copied += n as u64;
+                            }
+                            if res.is_err() {
                                 break;
                             }
-                        };
-                        let (_, stored_sz, expected_crc) = match part_vm.payload_extent_with_crc(src_b_id, part_local) {
-                            Ok(x) => x,
-                            Err(e) => {
+                        } else {
+                            let (part_vm, part_local) = match state.volume_for(ext.vol_offset) {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            };
+                            let (_, stored_sz, expected_crc) = match part_vm.payload_extent_with_crc(src_b_id, part_local) {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    state.record_read_corruption(ext.vol_offset, &src_key_s, &e);
+                                    res = Err(e);
+                                    break;
+                                }
+                            };
+                            if stored_sz != ext.part_size {
+                                res = Err(VolumeError::CorruptIndex);
+                                break;
+                            }
+                            if let Err(e) = part_vm.copy_payload(part_local, expected_crc, |piece| {
+                                plain_md5.update(piece);
+                                writer.write(piece)
+                            }) {
                                 state.record_read_corruption(ext.vol_offset, &src_key_s, &e);
                                 res = Err(e);
                                 break;
                             }
-                        };
-                        if stored_sz != ext.part_size {
-                            res = Err(VolumeError::CorruptIndex);
-                            break;
+                            copied += ext.part_size;
                         }
-                        if let Err(e) = part_vm.copy_payload(part_local, expected_crc, |piece| writer.write(piece)) {
-                            state.record_read_corruption(ext.vol_offset, &src_key_s, &e);
-                            res = Err(e);
-                            break;
-                        }
-                        copied += ext.part_size;
                     }
-                }
-                if res.is_ok() && copied != src_size {
-                    res = Err(VolumeError::CorruptIndex);
-                }
-                res
-            };
+                    if res.is_ok() && copied != src_size {
+                        res = Err(VolumeError::CorruptIndex);
+                    }
+                    let raw: [u8; 16] = plain_md5.finalize().into();
+                    let hi = u64::from_be_bytes(raw[0..8].try_into().unwrap());
+                    let lo = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+                    (res, hi, lo)
+                };
 
             copy_res?;
             let vm = Arc::clone(writer.volume());
             let g = global_offset(vm.id(), writer.offset());
-            match writer.finish(etag_hi, etag_lo) {
+            match writer.finish(final_etag_hi, final_etag_lo) {
                 Ok(l) => {
                     state.streams.note_append(dst_b_id, &dst_key_s, g);
-                    Ok((vm, l, g))
+                    Ok((vm, l, g, final_etag_hi, final_etag_lo))
                 }
                 Err(VolumeError::AfterRecord { loc, flags, cause }) => {
                     state.streams.note_append(dst_b_id, &dst_key_s, g);
@@ -3776,7 +3787,7 @@ impl S3ServiceState {
         .await
         .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
 
-        let (vm, loc, g) = match res {
+        let (vm, loc, g, final_etag_hi, final_etag_lo) = match res {
             Ok(x) => x,
             Err(VolumeError::AfterRecord { loc, flags, cause }) => {
                 self.note_record(dst_b_id, &loc);
@@ -3793,7 +3804,7 @@ impl S3ServiceState {
             });
         }
         self.note_record(dst_b_id, &loc);
-        Ok((g, eff_flags))
+        Ok((g, eff_flags, final_etag_hi, final_etag_lo))
     }
 
     /// `store_payload` for a whole object: compressed when its bucket asks for it and the
@@ -4164,9 +4175,22 @@ impl S3ServiceState {
         if active.id() != full.id() {
             return Ok(());
         }
-        let next_id = self.volumes.read().keys().next_back().copied().unwrap_or(full.id()).max(full.id()) + 1;
+        let max_id = self
+            .volumes
+            .read()
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(full.id())
+            .max(full.id());
+        let next_id = max_id.checked_add(1).filter(|&id| id <= crate::volume::MAX_VOLUME_ID).ok_or_else(|| {
+            VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("next volume_id exceeds MAX_VOLUME_ID ({})", crate::volume::MAX_VOLUME_ID),
+            ))
+        })?;
         // New volumes grow as they are written (not 32 GiB sparse files).
-        let mut vm = VolumeManager::open_mode(full.dir(), next_id, false)?;
+        let mut vm = VolumeManager::open_mode_with_clock(full.dir(), next_id, false, Arc::clone(&self.clock))?;
         vm.attach_work_counters(full.work_counters());
         vm.set_max_span(full.max_span());
         vm.set_durability(full.durability());
@@ -4200,8 +4224,17 @@ impl S3ServiceState {
         if pool.active_volume_id(drive_idx) != Some(full.id()) {
             return Ok(());
         }
-        let next_id = full.id() + pool.drive_count() as u32;
-        let mut vm = VolumeManager::open_mode(full.dir(), next_id, false)?;
+        let next_id = full
+            .id()
+            .checked_add(pool.drive_count() as u32)
+            .filter(|&id| id <= crate::volume::MAX_VOLUME_ID)
+            .ok_or_else(|| {
+                VolumeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("next pool volume_id exceeds MAX_VOLUME_ID ({})", crate::volume::MAX_VOLUME_ID),
+                ))
+            })?;
+        let mut vm = VolumeManager::open_mode_with_clock(full.dir(), next_id, false, Arc::clone(&self.clock))?;
         vm.attach_work_counters(full.work_counters());
         vm.set_max_span(full.max_span());
         vm.set_durability(full.durability());
@@ -4475,7 +4508,7 @@ impl S3ServiceState {
         .await
     }
 
-    fn resolve_attr_target_locked(
+    pub(crate) fn resolve_attr_target_locked(
         &self,
         b_id: u32,
         key: &str,
@@ -4604,7 +4637,7 @@ impl S3ServiceState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn set_attribute_group_locked(
+    pub(crate) async fn set_attribute_group_locked(
         &self,
         b_id: u32,
         key: &str,

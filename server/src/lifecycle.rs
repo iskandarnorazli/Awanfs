@@ -708,6 +708,9 @@ pub async fn run_lifecycle_sweep_async(
             }
             let (did, hit_budget) = {
                 let _key_guard = state.lock_key(b_id, &key_str).await;
+                if state.check_clock_jump() {
+                    return false;
+                }
                 let Some(lc_cfg) = current_bucket_lifecycle(state, b_id, &bucket_name) else {
                     continue;
                 };
@@ -762,24 +765,41 @@ pub async fn run_lifecycle_sweep_async(
                 .collect()
         };
         for (uid, key_str, initiated_sec) in uploads {
+            if state.check_clock_jump() {
+                return false;
+            }
             if actions_done >= budget {
                 return true;
             }
-            let Some(lc_cfg) = current_bucket_lifecycle(state, b_id, &bucket_name) else {
-                break;
-            };
-            let acts = collect_rule_actions(&lc_cfg, &key_str, 0, &[], disable_prefix);
-            let facts = ExpiryFacts {
-                target: LifecycleTarget::MultipartUpload { initiated_sec },
-                lock: Lock::default(),
-                now_sec,
-                day_seconds,
-            };
-            if expiry_step(facts, &acts) == ExpiryAction::AbortUpload {
-                if state.multipart.abort_upload(&uid).is_ok() {
-                    state.lifecycle.record_aborted();
-                    actions_done += 1;
+            let aborted = {
+                // Serialize against CompleteMultipartUpload on the same key (#858).
+                let _key_guard = state.lock_key(b_id, &key_str).await;
+                if state.check_clock_jump() {
+                    return false;
                 }
+                let Some(lc_cfg) = current_bucket_lifecycle(state, b_id, &bucket_name) else {
+                    break;
+                };
+                let acts = collect_rule_actions(&lc_cfg, &key_str, 0, &[], disable_prefix);
+                let facts = ExpiryFacts {
+                    target: LifecycleTarget::MultipartUpload { initiated_sec },
+                    lock: Lock::default(),
+                    now_sec,
+                    day_seconds,
+                };
+                if expiry_step(facts, &acts) == ExpiryAction::AbortUpload {
+                    if state.multipart.abort_upload(&uid).is_ok() {
+                        state.lifecycle.record_aborted();
+                        actions_done += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if aborted {
                 tokio::task::yield_now().await;
             }
         }
