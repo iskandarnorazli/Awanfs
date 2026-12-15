@@ -105,7 +105,7 @@ proptest! {
                             prop_assert_eq!(meta.size, expected.len() as u64);
                         }
                         None => {
-                            prop_assert!(res.is_err());
+                            prop_assert_eq!(res, Err(s3_server::meta_index::ERR_NOT_FOUND));
                         }
                     }
                 }
@@ -117,7 +117,7 @@ proptest! {
                             prop_assert!(res.is_ok());
                         }
                         None => {
-                            prop_assert!(res.is_err());
+                            prop_assert_eq!(res, Err(s3_server::meta_index::ERR_NOT_FOUND));
                         }
                     }
                 }

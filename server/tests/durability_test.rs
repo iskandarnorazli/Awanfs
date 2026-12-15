@@ -266,9 +266,9 @@ fn a_failed_group_sync_is_reported_and_poisons_the_volume() {
     let vm = volume("failed_sync", Durability::Group);
     let seq = vm.write_needle(1, "k", b"payload", 1, 0, 0).unwrap().seq;
     vm.fail_next_sync();
-    assert!(vm.make_durable(seq).is_err(), "the writer that ran the failed sync gets the error");
+    assert!(matches!(vm.make_durable(seq), Err(s3_server::VolumeError::Io(_))), "the writer that ran the failed sync gets the error");
     assert_eq!(syncs(&vm), 0, "the failed sync counted no disk sync");
-    assert!(vm.make_durable(seq).is_err(), "asking again is not answered with durable");
+    assert!(matches!(vm.make_durable(seq), Err(s3_server::VolumeError::Io(_))), "asking again is not answered with durable");
     assert_eq!(syncs(&vm), 0, "and runs no new sync");
     assert_eq!(vm.phase(), s3_server::fsm::VolumePhase::Poisoned);
 }
@@ -349,8 +349,8 @@ mod during_a_sync {
             let data = fs.file(&dir.join("volume_0001.dat")).unwrap();
             data.lose_writes_on_next_failed_sync();
             data.arm(SimOp::Sync, SimFault::Eio);
-            assert!(vm.make_durable(lost).is_err(), "{:?}: the writer whose sync failed gets the error", mode);
-            assert!(vm.make_durable(lost).is_err(), "{:?}: asking again is not answered with durable", mode);
+            assert!(matches!(vm.make_durable(lost), Err(VolumeError::Io(_))), "{:?}: the writer whose sync failed gets the error", mode);
+            assert!(matches!(vm.make_durable(lost), Err(VolumeError::Io(_))), "{:?}: asking again is not answered with durable", mode);
             vm.make_durable(durable).expect("a write durable before the failure stays durable");
             assert_eq!(vm.phase(), VolumePhase::Poisoned, "{:?}", mode);
             assert!(
@@ -358,7 +358,7 @@ mod during_a_sync {
                 "{:?}: no new write lands in a poisoned volume",
                 mode
             );
-            assert!(vm.sync_now().is_err(), "{:?}: a sync of a poisoned volume still reports the failure", mode);
+            assert!(matches!(vm.sync_now(), Err(VolumeError::Io(_))), "{:?}: a sync of a poisoned volume still reports the failure", mode);
             assert_eq!(reopened_keys(&fs, dir), vec!["before"], "{:?}: only the acknowledged write survives", mode);
         }
     }
@@ -372,7 +372,7 @@ mod during_a_sync {
         let vm = sim_volume(dir, &fs, Durability::Fast);
         vm.write_needle(1, "a", b"one", 1, 0, 0).unwrap();
         fs.file(&dir.join("volume_0001.dat")).unwrap().arm(SimOp::Sync, SimFault::Eio);
-        assert!(vm.flush_if_dirty().is_err());
+        assert!(matches!(vm.flush_if_dirty(), Err(VolumeError::Io(_))));
         assert_eq!(vm.phase(), VolumePhase::Poisoned);
         assert!(matches!(vm.write_needle(1, "b", b"two", 1, 0, 0), Err(VolumeError::VolumeFull { .. })));
         assert!(!vm.flush_if_dirty().unwrap(), "the flusher stops syncing a poisoned volume");

@@ -439,7 +439,10 @@ impl CombinedS3Harness {
         volumes.insert(1, vm);
         // Object Lock buckets require versioning = Enabled (`versioning_step` enforces this).
         let versioning = versioning_step(Versioning::Unset, Versioning::Enabled, true).unwrap();
-        assert!(versioning_step(versioning, Versioning::Suspended, true).is_err());
+        assert_eq!(
+            versioning_step(versioning, Versioning::Suspended, true),
+            Err(s3_server::fsm::INVALID_BUCKET_STATE)
+        );
 
         Self {
             dir,

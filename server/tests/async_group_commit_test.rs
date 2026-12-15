@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 use s3_server::clock::{Clock, SystemClock};
 use s3_server::fsm::VolumePhase;
 use s3_server::sim::{SimFault, SimFs, SimOp};
-use s3_server::{start_s3_reactor, Durability, S3ServiceState, VolumeManager};
+use s3_server::{start_s3_reactor, Durability, S3ServiceState, VolumeError, VolumeManager};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -310,12 +310,24 @@ async fn poisoned_volume_wakes_all_async_waiters_with_error() {
     journal.arm(SimOp::Sync, SimFault::Eio);
     release_tx.send(()).unwrap();
 
-    assert!(tokio::time::timeout(Duration::from_secs(5), h_sync).await.unwrap().unwrap().is_err());
-    assert!(tokio::time::timeout(Duration::from_secs(5), fut3).await.unwrap().is_err());
-    assert!(tokio::time::timeout(Duration::from_secs(5), fut4).await.unwrap().is_err());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), h_sync).await.unwrap().unwrap(),
+        Err(VolumeError::Io(_))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), fut3).await.unwrap(),
+        Err(VolumeError::Io(_))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), fut4).await.unwrap(),
+        Err(VolumeError::Io(_))
+    ));
     assert_eq!(vm.phase(), VolumePhase::Poisoned);
     assert!(vm.make_durable_async(durable).await.is_ok(), "already durable write stays durable");
-    assert!(vm.make_durable_async(s3).await.is_err(), "poisoned volume refuses later waits");
+    assert!(
+        matches!(vm.make_durable_async(s3).await, Err(VolumeError::Io(_))),
+        "poisoned volume refuses later waits"
+    );
 }
 
 fn temp_dir(name: &str) -> PathBuf {

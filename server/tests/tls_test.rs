@@ -31,9 +31,19 @@ async fn https_put_and_get_with_a_trusted_certificate_and_refused_otherwise() {
     assert_eq!(c.get(format!("{}/tls-bkt/k", url)).send().await.unwrap().text().await.unwrap(), "over tls");
 
     let untrusting = reqwest::Client::new();
-    assert!(untrusting.get(format!("{}/tls-bkt/k", url)).send().await.is_err(), "a client that does not trust the certificate");
+    let e_untrusted = untrusting
+        .get(format!("{}/tls-bkt/k", url))
+        .send()
+        .await
+        .expect_err("a client that does not trust the certificate");
+    assert!(e_untrusted.is_connect() || e_untrusted.is_request(), "{:?}", e_untrusted);
     let other = client_trusting("cert2.pem");
-    assert!(other.get(format!("{}/tls-bkt/k", url)).send().await.is_err(), "trusting a different certificate");
+    let e_other = other
+        .get(format!("{}/tls-bkt/k", url))
+        .send()
+        .await
+        .expect_err("trusting a different certificate");
+    assert!(e_other.is_connect() || e_other.is_request(), "{:?}", e_other);
     let plain = reqwest::Client::new().get(format!("http://127.0.0.1:{}/tls-bkt/k", handle.local_addr.port())).send().await;
     assert!(plain.map(|r| !r.status().is_success()).unwrap_or(true), "plain HTTP on the TLS port gets no object");
 
@@ -51,11 +61,17 @@ async fn https_put_and_get_with_a_trusted_certificate_and_refused_otherwise() {
     std::fs::copy(fixture("key2.pem"), &kp).unwrap();
     assert!(rc2.reload().unwrap());
     assert!(client_trusting("cert2.pem").get(format!("{}/", url2)).send().await.is_ok(), "the reloaded certificate is presented");
-    assert!(client_trusting("cert.pem").get(format!("{}/", url2)).send().await.is_err(), "the old one is not");
+    let e_old = client_trusting("cert.pem")
+        .get(format!("{}/", url2))
+        .send()
+        .await
+        .expect_err("the old one is not");
+    assert!(e_old.is_connect() || e_old.is_request(), "{:?}", e_old);
 
     // A broken file keeps the current certificate.
     std::fs::write(&cp, b"not a certificate").unwrap();
-    assert!(rc2.reload().is_err());
+    let reload_err = rc2.reload().expect_err("broken PEM must fail reload");
+    assert!(!reload_err.is_empty());
     assert!(client_trusting("cert2.pem").get(format!("{}/", url2)).send().await.is_ok());
 }
 
@@ -75,4 +91,6 @@ fn cert_without_key_stops_the_binary() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.to_lowercase().contains("key"), "expected missing key diagnostic, got: {}", stderr);
 }

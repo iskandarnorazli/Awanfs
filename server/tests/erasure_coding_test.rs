@@ -85,7 +85,10 @@ fn test_erasure_coding_4_plus_2_roundtrip_and_loss() {
     fatal_damaged[0] = None;
     fatal_damaged[1] = None;
     fatal_damaged[2] = None;
-    assert!(codec.decode(&mut fatal_damaged, payload.len()).is_err());
+    assert!(matches!(
+        codec.decode(&mut fatal_damaged, payload.len()),
+        Err(s3_server::erasure::ErasureError::TooFewShards { available: 3, required: 4 })
+    ));
 }
 
 #[test]

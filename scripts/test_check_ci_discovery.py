@@ -1,0 +1,65 @@
+"""Self-tests for scripts/check_ci_discovery.py."""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_ci_discovery as c  # noqa: E402
+
+
+class CiDiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self._write("server/fuzz/fuzz_targets/alpha.rs", "fn main() {}")
+        self._write(
+            ".github/workflows/fuzz.yml",
+            "    matrix:\n      target: [ alpha ]\n",
+        )
+        self._write(
+            ".github/workflows/fuzz-rc.yml",
+            "    matrix:\n      target: [ alpha ]\n",
+        )
+        self._write("server/src/fsm.rs", "#[kani::proof]\nfn proof_a() {}\n")
+        self._write(
+            ".github/workflows/kani.yml",
+            '  paths:\n    - "server/src/fsm.rs"\n    - "server/Cargo.toml"\n',
+        )
+        self._write("verification/tla/SpecA.tla", "---- MODULE SpecA ----\n====\n")
+        self._write("verification/run_tlc.sh", "module=SpecA\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, text):
+        full = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_clean_tree_passes(self):
+        self.assertEqual(c.check_all(self.root), [])
+
+    def test_detects_unlisted_fuzz_target_and_extra_target(self):
+        self._write("server/fuzz/fuzz_targets/beta.rs", "fn main() {}")
+        probs = c.check_all(self.root)
+        self.assertTrue(any("fuzz.yml: missing fuzz target 'beta'" in p for p in probs))
+        self.assertTrue(any("fuzz-rc.yml: missing fuzz target 'beta'" in p for p in probs))
+
+    def test_detects_missing_kani_file_in_paths(self):
+        self._write("server/src/extra.rs", "#[kani::proof]\nfn proof_extra() {}\n")
+        probs = c.check_all(self.root)
+        self.assertTrue(any("missing #[kani::proof] file 'server/src/extra.rs'" in p for p in probs))
+
+    def test_detects_unwired_tla_module(self):
+        self._write("verification/tla/SpecB.tla", "---- MODULE SpecB ----\n====\n")
+        probs = c.check_all(self.root)
+        self.assertTrue(any("missing TLA+ module 'SpecB.tla'" in p for p in probs))
+
+    def test_real_repo_passes(self):
+        self.assertEqual(c.check_all(c.ROOT), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

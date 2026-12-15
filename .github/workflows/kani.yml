@@ -55,7 +55,19 @@ jobs:
           set -euo pipefail
           # Pre-build goto binaries once so compilation does not count against per-harness timeouts.
           cargo kani --manifest-path server/Cargo.toml --lib --only-codegen
-          harnesses=$(grep -RhoE 'fn proof_[A-Za-z0-9_]+' server/src | awk '{print $2}' | sort -u)
+          # Auto-discover every function annotated with #[kani::proof] across server/src/ (#866).
+          harnesses=$(python3 -c '
+import os, re
+names = set()
+pat = re.compile(r"#\[kani::proof\](?:\s*#\[[^\]]+\])*\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)", re.S)
+for d, _, fs in os.walk("server/src"):
+    for f in fs:
+        if f.endswith(".rs"):
+            with open(os.path.join(d, f), encoding="utf-8") as fh:
+                names.update(pat.findall(fh.read()))
+for n in sorted(names):
+    print(n)
+')
           count=0
           failed=0
           for h in $harnesses; do

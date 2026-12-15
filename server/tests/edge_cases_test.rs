@@ -74,9 +74,18 @@ async fn test_key_validation_and_path_traversal_defenses() {
     client.put(format!("{}/sec-bucket", base_url)).send().await.unwrap();
 
     // 1. Direct key validator tests
-    assert!(validate_s3_key("../../etc/passwd").is_err());
-    assert!(validate_s3_key("a\0b.txt").is_err());
-    assert!(validate_s3_key(&"a".repeat(1025)).is_err());
+    assert_eq!(
+        validate_s3_key("../../etc/passwd").expect_err("traversal must fail"),
+        s3_server::error::S3ErrorCode::InvalidObjectName
+    );
+    assert_eq!(
+        validate_s3_key("a\0b.txt").expect_err("nul must fail"),
+        s3_server::error::S3ErrorCode::InvalidObjectName
+    );
+    assert_eq!(
+        validate_s3_key(&"a".repeat(1025)).expect_err("overlong key must fail"),
+        s3_server::error::S3ErrorCode::KeyTooLongError
+    );
     assert!(validate_s3_key("valid/path/file.txt").is_ok());
 
     // 2. Wire rejection: Key > 1024 bytes -> 400 Bad Request
