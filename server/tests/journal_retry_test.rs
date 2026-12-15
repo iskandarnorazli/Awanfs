@@ -31,7 +31,10 @@ fn keys(vm: &VolumeManager) -> Vec<String> {
 fn gap_then_late_record(vm: &VolumeManager) {
     vm.write_needle(1, "n1", &pattern(5000, 1), 1, 0, 0).unwrap();
     vm.fail_next_write();
-    assert!(vm.write_needle(1, "n2", &pattern(5000, 2), 1, 0, 0).is_err());
+    assert!(matches!(
+        vm.write_needle(1, "n2", &pattern(5000, 2), 1, 0, 0),
+        Err(VolumeError::Io(_))
+    ));
     vm.fail_next_index();
     match vm.write_needle(1, "n3", &pattern(5000, 3), 1, 0, 0) {
         Err(VolumeError::AfterRecord { .. }) => {}

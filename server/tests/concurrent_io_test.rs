@@ -110,9 +110,8 @@ fn test_negative_control_overlapping_offset_corruption_detected() {
     // 3. NEGATIVE CONTROL: Reading beyond valid volume file returns error
     let unwritten_offset = loc.offset + loc.total_len + 4096;
     let empty_read = vol_mgr.read_needle(loc.volume_id, unwritten_offset, 0);
-    assert!(empty_read.is_err(), "Reading unwritten needle must fail");
-    match empty_read.err().unwrap() {
-        VolumeError::InvalidMagic { .. } | VolumeError::HeaderCrcMismatch { .. } | VolumeError::Io(_) | VolumeError::TornNeedleAtOffset(_) => {}
+    match empty_read {
+        Err(VolumeError::InvalidMagic { .. } | VolumeError::HeaderCrcMismatch { .. } | VolumeError::Io(_) | VolumeError::TornNeedleAtOffset(_)) => {}
         other => panic!("Expected InvalidMagic, HeaderCrcMismatch, TornNeedleAtOffset or Io error, got: {:?}", other),
     }
 

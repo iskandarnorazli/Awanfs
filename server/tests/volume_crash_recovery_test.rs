@@ -76,7 +76,10 @@ fn torn_idx_tail_is_truncated_on_open_and_synced_delete_does_not_resurrect() {
         assert_eq!(idx.len().unwrap(), IDX_RECORD);
 
         vm.fail_next_write();
-        assert!(vm.write_needle(1, "gap-obj", &pattern(5000, 2), AWAN_FLAG_ACTIVE, 0, 0).is_err());
+        assert!(matches!(
+            vm.write_needle(1, "gap-obj", &pattern(5000, 2), AWAN_FLAG_ACTIVE, 0, 0),
+            Err(s3_server::volume::VolumeError::Io(_))
+        ));
 
         vm.write_needle(1, "victim", &[], AWAN_FLAG_TOMBSTONE, 0, 0).unwrap();
         vm.sync_now().unwrap();
@@ -114,7 +117,7 @@ fn seeded_crash_tearing_idx_tail_recovers_aligned_journal_across_reopen() {
         // #412: k2's record is written by a sync, after the volume sync. The journal's own sync
         // fails, so the record stays unsynced and a crash can tear it.
         assert!(fs.arm(&idx_path, SimOp::Sync, SimFault::Eio));
-        assert!(vm.sync_now().is_err());
+        assert!(matches!(vm.sync_now(), Err(s3_server::volume::VolumeError::Io(_))));
     }
 
     let mut saw_torn_idx = false;
@@ -135,7 +138,10 @@ fn seeded_crash_tearing_idx_tail_recovers_aligned_journal_across_reopen() {
         );
 
         vm.fail_next_write();
-        assert!(vm.write_needle(1, "gap", &pattern(5000, 3), AWAN_FLAG_ACTIVE, 0, 0).is_err());
+        assert!(matches!(
+            vm.write_needle(1, "gap", &pattern(5000, 3), AWAN_FLAG_ACTIVE, 0, 0),
+            Err(s3_server::volume::VolumeError::Io(_))
+        ));
         vm.write_needle(1, "k1", &[], AWAN_FLAG_TOMBSTONE, 0, 0).unwrap();
         vm.sync_now().unwrap();
 

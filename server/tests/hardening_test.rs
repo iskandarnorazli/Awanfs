@@ -158,7 +158,10 @@ fn upload_ids_that_leave_the_staging_directory_are_refused() {
     let err = mp.begin_part("../escaped", 1).err().expect("a path-traversal upload id must be refused");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(!root.join("escaped").exists(), "nothing may be created outside the staging directory");
-    assert!(mp.write_staged_part("..", 1, b"x").is_err());
+    assert_eq!(
+        mp.write_staged_part("..", 1, b"x").expect_err("traversal upload id must fail").kind(),
+        std::io::ErrorKind::InvalidInput
+    );
     assert_eq!(mp.validate_upload_target("../escaped", "b", "k"), Err("NoSuchUpload"));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -186,7 +189,8 @@ fn a_header_claiming_gigabytes_does_not_reserve_them() {
     let (payload, logical) = payload_claiming_gigabytes();
     assert_eq!(compress::logical_size(&payload), Some(logical));
     let (largest, res) = largest_allocation(|| compress::decode_range(&payload, 0, logical));
-    assert!(res.is_err(), "garbage blocks must not decode");
+    let err_range = res.expect_err("garbage blocks must not decode");
+    assert!(!format!("{:?}", err_range).is_empty());
     assert!(
         largest <= 64 << 20,
         "decode_range reserved {} bytes for a {}-byte payload",
@@ -194,7 +198,8 @@ fn a_header_claiming_gigabytes_does_not_reserve_them() {
         payload.len()
     );
     let (largest, res) = largest_allocation(|| compress::decode(&payload));
-    assert!(res.is_err());
+    let err_full = res.expect_err("garbage blocks must not decode");
+    assert!(!format!("{:?}", err_full).is_empty());
     assert!(largest <= 64 << 20, "decode reserved {} bytes", largest);
 }
 

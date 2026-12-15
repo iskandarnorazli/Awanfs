@@ -195,8 +195,10 @@ async fn an_unmapped_certificate_authenticates_nobody() {
 async fn bad_certificates_fail_the_handshake() {
     let s = server(&fixture("ca.pem"), ClientCertMode::Optional).await;
     for bad in ["expired", "writer_ca2", "server_usage"] {
-        let r = request(s.port, Some(bad), None, "GET", "/", b"").await;
-        assert!(r.is_err(), "{} got an HTTP answer: {:?}", bad, r);
+        let err = request(s.port, Some(bad), None, "GET", "/", b"")
+            .await
+            .expect_err(&format!("{} got an HTTP answer", bad));
+        assert!(!err.is_empty(), "{}: expected TLS handshake/transport error message", bad);
     }
     assert_eq!(request(s.port, Some("writer"), None, "GET", "/", b"").await, Ok(200), "a good one still works");
 }
@@ -213,8 +215,10 @@ async fn without_a_certificate_optional_keeps_sigv4_and_anonymous_as_today() {
 #[tokio::test]
 async fn required_refuses_a_connection_without_a_certificate() {
     let s = server(&fixture("ca.pem"), ClientCertMode::Required).await;
-    let r = request(s.port, None, Some(("AKPLAIN", "plain-secret")), "GET", "/", b"").await;
-    assert!(r.is_err(), "no certificate got an HTTP answer: {:?}", r);
+    let err = request(s.port, None, Some(("AKPLAIN", "plain-secret")), "GET", "/", b"")
+        .await
+        .expect_err("no certificate got an HTTP answer");
+    assert!(!err.is_empty());
     assert_eq!(request(s.port, Some("writer"), None, "GET", "/", b"").await, Ok(200));
 }
 
@@ -233,15 +237,22 @@ async fn a_replaced_client_ca_is_used_after_reload_and_a_broken_one_is_not() {
     std::fs::copy(fixture("ca.pem"), &ca_file).unwrap();
     let s = server(&ca_file, ClientCertMode::Optional).await;
     assert_eq!(request(s.port, Some("writer"), None, "GET", "/", b"").await, Ok(200));
-    assert!(request(s.port, Some("writer_ca2"), None, "GET", "/", b"").await.is_err());
+    let err_ca2 = request(s.port, Some("writer_ca2"), None, "GET", "/", b"")
+        .await
+        .expect_err("untrusted ca2 cert must fail handshake");
+    assert!(!err_ca2.is_empty());
 
     std::fs::copy(fixture("ca2.pem"), &ca_file).unwrap();
     assert!(s.ca.reload().unwrap());
     assert_eq!(request(s.port, Some("writer_ca2"), None, "GET", "/", b"").await, Ok(200), "the new CA's certificate");
-    assert!(request(s.port, Some("writer"), None, "GET", "/", b"").await.is_err(), "the old CA's certificate");
+    let err_old = request(s.port, Some("writer"), None, "GET", "/", b"")
+        .await
+        .expect_err("the old CA's certificate must fail handshake");
+    assert!(!err_old.is_empty());
 
     std::fs::write(&ca_file, b"not a certificate").unwrap();
-    assert!(s.ca.reload().is_err());
+    let reload_err = s.ca.reload().expect_err("broken CA file must fail reload");
+    assert!(!reload_err.is_empty());
     assert_eq!(request(s.port, Some("writer_ca2"), None, "GET", "/", b"").await, Ok(200), "a broken file keeps the loaded CA");
 }
 
