@@ -25,7 +25,9 @@ impl AlignedBuffer {
         let len = if min_capacity == 0 {
             SECTOR_SIZE
         } else {
-            min_capacity.div_ceil(SECTOR_SIZE) * SECTOR_SIZE
+            min_capacity
+                .checked_next_multiple_of(SECTOR_SIZE)
+                .expect("AlignedBuffer capacity overflow")
         };
 
         let layout = Layout::from_size_align(len, SECTOR_SIZE)
