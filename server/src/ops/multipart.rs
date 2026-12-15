@@ -1107,6 +1107,18 @@ pub async fn complete_multipart_upload(
             let stamp = state.version_stamp(b_id, key);
             let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
             let mp_flags = AWAN_FLAG_ACTIVE | AWAN_FLAG_MULTIPART | attrs_flag | stamp.map_or(0, |s| s.0);
+            let ec_vid = crate::ops::object::ec_version_id_for_stamp(stamp);
+            if let Some(ref pool) = state.pool {
+                if total_size >= pool.erasure_threshold() && complete_sse.is_none() {
+                    let k = pool.erasure_config().data_shards;
+                    if pool.drives_online() < k {
+                        return Ok(crate::s3_api::service_unavailable_response(
+                            key,
+                            &format!("insufficient online pool drives for erasure coding: need {}", k),
+                        ));
+                    }
+                }
+            }
             // A manifest whole in the volume is replayed by recovery as the object, and it
             // points at the parts: the upload is committed and indexed as on success, then the
             // request answers 500 (#184, owner decision 4B). A retried Complete gets the
@@ -1125,9 +1137,10 @@ pub async fn complete_multipart_upload(
             if let Some(ref pool) = state.pool {
                 if total_size >= pool.erasure_threshold() && complete_sse.is_none() {
                     let state_ref = &state;
-                    if let Err(e) = pool.write_ec_object_from_parts(
+                    if let Err(e) = pool.write_ec_object_from_parts_version(
                         b_id,
                         key,
+                        ec_vid,
                         &extents,
                         total_size,
                         hi,
@@ -1142,13 +1155,16 @@ pub async fn complete_multipart_upload(
                                 .map_err(|err| std::io::Error::other(format!("{:?}", err)))
                         },
                     ) {
+                        state
+                            .rollback_orphan_ec_needle(b_id, key, stamp, old_info.is_some(), created_ns)
+                            .await;
                         return Ok(crate::s3_api::service_unavailable_response(
                             key,
                             &format!("could not stripe multipart object across pool drives: {}", e),
                         ));
                     }
-                } else {
-                    pool.delete_ec_object(b_id, key, created_ns);
+                } else if ec_vid.is_none() || ec_vid.as_deref() == Some("null") {
+                    pool.delete_ec_object_version(b_id, key, ec_vid.as_deref(), created_ns);
                 }
             }
             if let Err(code) = state.multipart.commit_complete(upload_id, extents.clone()) {

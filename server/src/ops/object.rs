@@ -922,6 +922,15 @@ pub(super) fn precondition_failure_response(
     }
 }
 
+/// Maps a `version_stamp` (`Option<(u16, u64)>`) to the `EcObjectRecord.version_id` key (#862).
+pub(crate) fn ec_version_id_for_stamp(stamp: Option<(u16, u64)>) -> Option<String> {
+    match stamp {
+        None => None,
+        Some((extra, _)) if extra & crate::meta_index::FLAG_NULL_ID != 0 => Some("null".to_string()),
+        Some((_, ts)) => Some(crate::versions::id_string(ts)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn version_get_response(
     state: &S3ServiceState,
@@ -997,7 +1006,20 @@ fn version_get_response(
     };
     let view = match state.object_view_for(b_id, key, v.id(), v.vol_offset, v.flags) {
         Ok(view) => view,
-        Err(e) => return internal_error_response(key, &format!("could not read the version's attributes: {:?}", e)),
+        Err(e) => {
+            let vid_s = v.id_string();
+            if state
+                .pool
+                .as_ref()
+                .is_some_and(|p| p.is_ec_object_version(b_id, key, Some(&vid_s)))
+            {
+                crate::s3_api::ObjectView {
+                    attrs: crate::attrs::Attrs::new(),
+                }
+            } else {
+                return internal_error_response(key, &format!("could not read the version's attributes: {:?}", e));
+            }
+        }
     };
     let stored_sse = match view.attrs.sse() {
         Ok(s) => s,
@@ -1225,6 +1247,84 @@ fn version_get_response(
             .header(CONTENT_LENGTH, v.size.to_string())
             .body(body)
             .or_500();
+    }
+    if !head && !is_compressed {
+        if let Some(ref pool) = state.pool {
+            let vid_s = v.id_string();
+            if let Some(rec) = pool.get_ec_record_version(b_id, key, Some(&vid_s)) {
+                if rec.vol_offset == v.vol_offset || state.volume_for(v.vol_offset).is_err() {
+                    if let Some(h) = range {
+                        match parse_range_header(h, v.size) {
+                            Ok(Some(r)) => {
+                                let len = r.end - r.start + 1;
+                                let sub_bytes = match pool.read_ec_range_version(
+                                    b_id,
+                                    key,
+                                    Some(&vid_s),
+                                    r.start,
+                                    len,
+                                    &state.metrics,
+                                ) {
+                                    Ok(Some(b)) => b,
+                                    Ok(None) => {
+                                        return crate::s3_api::service_unavailable_response(
+                                            key,
+                                            "erasure-coded object metadata missing",
+                                        )
+                                    }
+                                    Err(e) => {
+                                        return crate::s3_api::service_unavailable_response(
+                                            key,
+                                            &format!("could not reconstruct erasure-coded range: {}", e),
+                                        )
+                                    }
+                                };
+                                return builder
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
+                                    .header(CONTENT_LENGTH, len.to_string())
+                                    .body(full_body(sub_bytes))
+                                    .or_500();
+                            }
+                            Err(()) => {
+                                return Response::builder()
+                                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                    .header(CONTENT_TYPE, "application/xml")
+                                    .header(CONTENT_RANGE, format!("bytes */{}", v.size))
+                                    .body(full_body(Bytes::from(s3_error_xml(
+                                        "InvalidRange",
+                                        "The requested range cannot be satisfied.",
+                                        key,
+                                        "req-range-err",
+                                    ))))
+                                    .or_500();
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                    let payload = match pool.read_ec_object_version(b_id, key, Some(&vid_s), &state.metrics) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => {
+                            return crate::s3_api::service_unavailable_response(
+                                key,
+                                "erasure-coded object metadata missing",
+                            )
+                        }
+                        Err(e) => {
+                            return crate::s3_api::service_unavailable_response(
+                                key,
+                                &format!("could not reconstruct erasure-coded object: {}", e),
+                            )
+                        }
+                    };
+                    return with_checksum_headers(builder, &view.attrs, cksum_mode)
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, v.size.to_string())
+                        .body(full_body(payload))
+                        .or_500();
+                }
+            }
+        }
     }
     if !head && !is_compressed && v.size > VERIFY_WHILE_SENDING_MIN {
         let what = format!("{}/{}", bucket, key);
@@ -1637,6 +1737,22 @@ pub async fn copy_object(
     let stamp = state.version_stamp(b_id, key);
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+    let dst_ec_vid = ec_version_id_for_stamp(stamp);
+    if let Some(ref pool) = state.pool {
+        if src_size >= pool.erasure_threshold()
+            && dst_sse_pair.is_none()
+            && flags & crate::meta_index::FLAG_COMPRESSED == 0
+        {
+            let k = pool.erasure_config().data_shards;
+            if pool.drives_online() < k {
+                return Ok(crate::s3_api::service_unavailable_response(
+                    key,
+                    &format!("insufficient online pool drives for erasure coding: need {}", k),
+                ));
+            }
+        }
+    }
+    let src_ec_vid = version_opt.as_ref().map(|v| v.id_string());
     let (vol_offset, flags, mut late) = if stream_copy && any_encrypted {
         let src_pair = src_sse.clone().zip(src_dek.clone());
         let dst_pair = dst_sse_pair.clone();
@@ -1669,13 +1785,14 @@ pub async fn copy_object(
         }
     } else if stream_copy {
         match state
-            .stream_copy_object(
+            .stream_copy_object_version(
                 b_id,
                 key,
                 &copy_attrs,
                 flags,
                 src_b_id,
                 src_key,
+                src_ec_vid,
                 src_vol_offset,
                 src_size,
                 src_flags,
@@ -1705,6 +1822,75 @@ pub async fn copy_object(
         }
     };
     let etag_hex = md5_to_etag_hex(dst_etag_hi, dst_etag_lo);
+    if let Some(ref pool) = state.pool {
+        if src_size >= pool.erasure_threshold()
+            && dst_sse_pair.is_none()
+            && flags & crate::meta_index::FLAG_COMPRESSED == 0
+        {
+            let ec_res = if stream_copy {
+                let pool_c = Arc::clone(pool);
+                let state_c = Arc::clone(&state);
+                let key_s = key.to_string();
+                let vid_c = dst_ec_vid.clone();
+                let etag_c = etag_hex.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let (dst_vm, dst_local) = state_c
+                        .volume_for(vol_offset)
+                        .map_err(|e| format!("{:?}", e))?;
+                    let mut reader = dst_vm
+                        .open_needle_payload_reader(b_id, dst_local)
+                        .map_err(|e| format!("{:?}", e))?;
+                    pool_c
+                        .write_ec_object_from_reader_version(
+                            b_id,
+                            &key_s,
+                            vid_c,
+                            &mut reader,
+                            src_size,
+                            dst_etag_hi,
+                            dst_etag_lo,
+                            etag_c,
+                            0,
+                            created_ns,
+                            flags,
+                            vol_offset,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+            } else {
+                pool.write_ec_object_from_slice_version(
+                    b_id,
+                    key,
+                    dst_ec_vid.clone(),
+                    &bytes,
+                    dst_etag_hi,
+                    dst_etag_lo,
+                    etag_hex.clone(),
+                    0,
+                    created_ns,
+                    flags,
+                    vol_offset,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            };
+            if let Err(e) = ec_res {
+                state
+                    .rollback_orphan_ec_needle(b_id, key, stamp, old_info.is_some(), created_ns)
+                    .await;
+                return Ok(crate::s3_api::service_unavailable_response(
+                    key,
+                    &format!("could not stripe copied object across pool drives: {}", e),
+                ));
+            }
+        } else if dst_ec_vid.is_none() || dst_ec_vid.as_deref() == Some("null") {
+            pool.delete_ec_object_version(b_id, key, dst_ec_vid.as_deref(), created_ns);
+        }
+    }
     let dst_sse_attr = dst_sse_pair.as_ref().map(|(a, _)| a);
     if let Some((_, ts)) = stamp {
         let vid = match finish_version_put(
@@ -2385,6 +2571,17 @@ where
         }
         writer.set_flags(flags);
         let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+        if let Some(ref pool) = state.pool {
+            if len >= pool.erasure_threshold() && stream_sse_attr.is_none() {
+                let k = pool.erasure_config().data_shards;
+                if pool.drives_online() < k {
+                    return Ok(crate::s3_api::service_unavailable_response(
+                        key,
+                        &format!("insufficient online pool drives for erasure coding: need {}", k),
+                    ));
+                }
+            }
+        }
         writer.set_created_at(created_ns);
         let first_vm = Arc::clone(writer.volume());
         let first_offset = global_offset(first_vm.id(), writer.offset());
@@ -2429,28 +2626,49 @@ where
         drop(ticket);
         state.total_volume_bytes.fetch_add(loc.total_len, Ordering::Relaxed);
         if let Some(ref pool) = state.pool {
+            let ec_vid = ec_version_id_for_stamp(stamp);
             if len >= pool.erasure_threshold() && stream_sse_attr.is_none() {
-                if let Ok(full_bytes) = vm.read_needle_unmapped_verified(b_id, loc.offset) {
-                    if let Err(e) = pool.write_ec_object_from_slice(
-                        b_id,
+                let pool_c = Arc::clone(pool);
+                let vm_c = Arc::clone(&vm);
+                let key_s = key.to_string();
+                let etag_c = etag_hex.clone();
+                let local_off = loc.offset;
+                let ec_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let mut reader = vm_c
+                        .open_needle_payload_reader(b_id, local_off)
+                        .map_err(|e| format!("{:?}", e))?;
+                    pool_c
+                        .write_ec_object_from_reader_version(
+                            b_id,
+                            &key_s,
+                            ec_vid,
+                            &mut reader,
+                            len,
+                            etag_hi,
+                            etag_lo,
+                            etag_c,
+                            0,
+                            created_ns,
+                            flags,
+                            vol_offset,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                if let Err(e) = ec_res {
+                    state
+                        .rollback_orphan_ec_needle(b_id, key, stamp, old_info.is_some(), created_ns)
+                        .await;
+                    return Ok(crate::s3_api::service_unavailable_response(
                         key,
-                        &full_bytes,
-                        etag_hi,
-                        etag_lo,
-                        etag_hex.clone(),
-                        0,
-                        created_ns,
-                        flags,
-                        vol_offset,
-                    ) {
-                        return Ok(crate::s3_api::service_unavailable_response(
-                            key,
-                            &format!("could not stripe object across pool drives: {}", e),
-                        ));
-                    }
+                        &format!("could not stripe object across pool drives: {}", e),
+                    ));
                 }
-            } else {
-                pool.delete_ec_object(b_id, key, created_ns);
+            } else if ec_vid.is_none() || ec_vid.as_deref() == Some("null") {
+                pool.delete_ec_object_version(b_id, key, ec_vid.as_deref(), created_ns);
             }
         }
         state.hook("put_stored", key);
@@ -2651,6 +2869,21 @@ where
     let stamp = state.version_stamp(b_id, key);
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+    let ec_vid = ec_version_id_for_stamp(stamp);
+    if let Some(ref pool) = state.pool {
+        if payload_len >= pool.erasure_threshold()
+            && buf_sse_attr.is_none()
+            && flags & crate::meta_index::FLAG_COMPRESSED == 0
+        {
+            let k = pool.erasure_config().data_shards;
+            if pool.drives_online() < k {
+                return Ok(crate::s3_api::service_unavailable_response(
+                    key,
+                    &format!("insufficient online pool drives for erasure coding: need {}", k),
+                ));
+            }
+        }
+    }
     let (vol_offset, flags, late) = match state
         .store_object(b_id, bucket, key, &buf_attrs, &stored_bytes, flags, etag_hi, etag_lo, Some(created_ns))
         .await
@@ -2666,9 +2899,10 @@ where
             && buf_sse_attr.is_none()
             && flags & crate::meta_index::FLAG_COMPRESSED == 0
         {
-            if let Err(e) = pool.write_ec_object_from_slice(
+            if let Err(e) = pool.write_ec_object_from_slice_version(
                 b_id,
                 key,
+                ec_vid,
                 &stored_bytes,
                 etag_hi,
                 etag_lo,
@@ -2678,13 +2912,16 @@ where
                 flags,
                 vol_offset,
             ) {
+                state
+                    .rollback_orphan_ec_needle(b_id, key, stamp, old_info.is_some(), created_ns)
+                    .await;
                 return Ok(crate::s3_api::service_unavailable_response(
                     key,
                     &format!("could not stripe object across pool drives: {}", e),
                 ));
             }
-        } else {
-            pool.delete_ec_object(b_id, key, created_ns);
+        } else if ec_vid.is_none() || ec_vid.as_deref() == Some("null") {
+            pool.delete_ec_object_version(b_id, key, ec_vid.as_deref(), created_ns);
         }
     }
     state.hook("put_stored", key);
@@ -2993,9 +3230,12 @@ pub async fn get_or_head_object(
                 }
                 if !is_head {
                     if let Some(ref pool) = state.pool {
-                        if pool.is_ec_object(b_id, key) {
+                        if pool
+                            .get_ec_record_version(b_id, key, None)
+                            .is_some_and(|rec| rec.vol_offset == meta.vol_offset || state.volume_for(meta.vol_offset).is_err())
+                        {
                             let len = range.end - range.start + 1;
-                            let sub_bytes = match pool.read_ec_range(b_id, key, range.start, len, &state.metrics) {
+                            let sub_bytes = match pool.read_ec_range_version(b_id, key, None, range.start, len, &state.metrics) {
                                 Ok(Some(b)) => b,
                                 Ok(None) => return Ok(crate::s3_api::service_unavailable_response(key, "erasure-coded object metadata missing")),
                                 Err(e) => return Ok(crate::s3_api::service_unavailable_response(key, &format!("could not reconstruct erasure-coded range: {}", e))),
@@ -3196,8 +3436,11 @@ pub async fn get_or_head_object(
 
     if !is_head {
         if let Some(ref pool) = state.pool {
-            if pool.is_ec_object(b_id, key) {
-                let payload = match pool.read_ec_object(b_id, key, &state.metrics) {
+            if pool
+                .get_ec_record_version(b_id, key, None)
+                .is_some_and(|rec| rec.vol_offset == meta.vol_offset || state.volume_for(meta.vol_offset).is_err())
+            {
+                let payload = match pool.read_ec_object_version(b_id, key, None, &state.metrics) {
                     Ok(Some(b)) => b,
                     Ok(None) => return Ok(crate::s3_api::service_unavailable_response(key, "erasure-coded object metadata missing")),
                     Err(e) => return Ok(crate::s3_api::service_unavailable_response(key, &format!("could not reconstruct erasure-coded object: {}", e))),
@@ -3387,9 +3630,6 @@ pub async fn delete_object(
         }
         Err(crate::s3_api::DeleteError::Internal(e)) => return Ok(internal_error_response(key, &e)),
     };
-    if let Some(ref pool) = state.pool {
-        pool.delete_ec_object(b_id, key, state.clock.now_ns());
-    }
     let mut b = Response::builder().status(StatusCode::NO_CONTENT).header(CONTENT_LENGTH, "0");
     if let Some(m) = marker {
         b = b.header("x-amz-delete-marker", "true").header("x-amz-version-id", m);
