@@ -83,7 +83,7 @@ pub fn zeroize_string(s: &mut str) {
     zeroize(unsafe { s.as_bytes_mut() });
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

@@ -537,6 +537,10 @@ impl ControlPlaneNode {
         &self.raft
     }
 
+    pub fn state_machine(&self) -> &FileStateMachine {
+        &self.sm
+    }
+
     pub fn replica_store(&self) -> &Arc<ReplicaStore> {
         &self.replica_store
     }

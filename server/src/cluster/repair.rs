@@ -870,18 +870,40 @@ impl RepairCoordinator {
         epoch: Epoch,
         replicas: &[NodeId],
         snap: &ClusterSnapshot,
-    ) {
+    ) -> Result<usize, RepairError> {
         let req = FenceEpochRequest { partition, epoch };
+        let mut fenced = 0usize;
+        let mut errors = Vec::new();
         for &id in replicas {
             if id == self.node_id {
-                let _ = self.replica_store.fence_epoch(partition, epoch);
+                match self.replica_store.fence_epoch(partition, epoch) {
+                    Ok(_) => fenced += 1,
+                    Err(e) => errors.push(format!("local node {id}: {e}")),
+                }
             } else if let Some(info) = snap.nodes.get(&id) {
-                let _ = send_fence_epoch(&info.addr, &req).await.map(|r| match r {
-                    FenceEpochResponse::Fenced { .. } => Ok(()),
-                    FenceEpochResponse::Rejected(e) => Err(e),
-                });
+                match send_fence_epoch(&info.addr, &req).await {
+                    Ok(FenceEpochResponse::Fenced { .. }) => fenced += 1,
+                    Ok(FenceEpochResponse::Rejected(e)) => {
+                        errors.push(format!("node {id} rejected fence: {e}"));
+                    }
+                    Err(e) => errors.push(format!("node {id} fence rpc error: {e}")),
+                }
+            } else {
+                errors.push(format!("node {id} missing from cluster snapshot"));
             }
         }
+        let quorum = (replicas.len() / 2) + 1;
+        if fenced < quorum {
+            return Err(RepairError::HandoverFailed {
+                partition,
+                reason: format!(
+                    "epoch {epoch} fencing reached only {fenced}/{} replicas (need {quorum}): {}",
+                    replicas.len(),
+                    errors.join("; ")
+                ),
+            });
+        }
+        Ok(fenced)
     }
 
     /// Gracefully hand over partition leadership from the current leader to `to_leader`
@@ -971,7 +993,7 @@ impl RepairCoordinator {
             }
         }
         self.fence_replicas(partition, new_assignment.epoch, &fence_targets, &snap)
-            .await;
+            .await?;
 
         self.metrics.lease_handovers.fetch_add(1, Ordering::Relaxed);
         Ok(new_assignment)
