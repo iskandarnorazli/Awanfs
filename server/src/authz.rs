@@ -325,15 +325,12 @@ fn authorize_for(
     if let Some(b) = bucket {
         // H3: Under ObjectWriter, a bucket policy authored by the bucket owner cannot grant
         // access to an object owned by a different account.
-        let bucket_owner_owns_obj = match (target_kind, b.ownership, object) {
+        let bucket_owner_owns_obj = !matches!(
+            (target_kind, b.ownership, object),
             (TargetKind::Object, BucketOwnership::ObjectWriter, Some(o))
                 if !o.owner_account.is_empty()
-                    && normalize_owner(o.owner_account) != normalize_owner(b.owner_account) =>
-            {
-                false
-            }
-            _ => true,
-        };
+                    && normalize_owner(o.owner_account) != normalize_owner(b.owner_account)
+        );
         let public_blocked = b.policy.is_public && pab.restrict_public_buckets && !caller_owns_bucket;
         if bucket_owner_owns_obj
             && b.policy.allow
