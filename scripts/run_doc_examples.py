@@ -382,8 +382,19 @@ def _wait_for_ready(url: str, proc: subprocess.Popen, timeout: float = 30.0) -> 
     return last_err or f"timed out waiting for {url}"
 
 
+_FAILURE_LINE_RE = re.compile(
+    r"(?:\bFAILED\b|panicked at\b|assertion\b|\berror(?:\[E\d+\])?:|\bTraceback\b)",
+    re.IGNORECASE,
+)
+
+
 def _tail_text(text: str, lines: int = 12) -> str:
     cleaned = [ln for ln in text.splitlines() if ln.strip()]
+    if not cleaned:
+        return ""
+    matched = [ln for ln in cleaned if _FAILURE_LINE_RE.search(ln)]
+    if matched:
+        return " | ".join(matched[-lines:])
     return " | ".join(cleaned[-lines:])
 
 

@@ -296,6 +296,18 @@ class FixtureExecutionTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertIn("unmarked.md:3", out)
 
+    def test_tail_text_surfaces_mid_output_cargo_failure(self):
+        lines = [
+            "running 2 tests",
+            "test some_failing_test ... FAILED",
+            "thread 'some_failing_test' panicked at server/tests/foo.rs:42:5:",
+            "assertion `left == right` failed",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored",
+        ] + [f"test later_passing_test_{i} ... ok" for i in range(25)]
+        summary = rde._tail_text("\n".join(lines))
+        self.assertIn("test some_failing_test ... FAILED", summary)
+        self.assertIn("panicked at server/tests/foo.rs:42:5:", summary)
+
 
 class RepoDocsValidationTests(unittest.TestCase):
     def test_every_fenced_block_in_repo_docs_is_classified(self):

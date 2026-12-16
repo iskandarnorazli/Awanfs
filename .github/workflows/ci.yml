@@ -254,8 +254,20 @@ jobs:
           srv="$RUNNER_TEMP/release"; mkdir -p "$srv/latest/download"
           cp server/target/debug/awanfs "$srv/latest/download/$asset"
           (cd "$srv/latest/download" && (sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset") > "$asset.sha256")
-          (cd "$srv" && python3 -m http.server 8765 >"$RUNNER_TEMP/http.log" 2>&1 &)
-          sleep 2
+          (cd "$srv" && python3 -m http.server 8765 --bind 127.0.0.1 >"$RUNNER_TEMP/http.log" 2>&1 &)
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:8765/latest/download/$asset.sha256" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "mock HTTP server did not become ready on 127.0.0.1:8765"
+            cat "$RUNNER_TEMP/http.log" || true
+            exit 1
+          fi
           export AWANFS_INSTALL_BASE_URL=http://127.0.0.1:8765
           sh install.sh $flags --prefix "$RUNNER_TEMP/inst"
           "$RUNNER_TEMP/inst/bin/awanfs" --version
@@ -286,8 +298,21 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dl | Out-Null
           Copy-Item server\target\debug\awanfs.exe (Join-Path $dl $asset)
           "$((Get-FileHash -Algorithm SHA256 (Join-Path $dl $asset)).Hash.ToLower())  $asset" | Set-Content -NoNewline (Join-Path $dl "$asset.sha256")
-          Start-Process python -ArgumentList '-m', 'http.server', '8765' -WorkingDirectory $srv -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'http.log')
-          Start-Sleep 3
+          $httpLog = Join-Path $env:RUNNER_TEMP 'http.log'
+          Start-Process python -ArgumentList '-u', '-m', 'http.server', '8765', '--bind', '127.0.0.1' -WorkingDirectory $srv -RedirectStandardError $httpLog
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:8765/latest/download/$asset.sha256" -TimeoutSec 2
+              if ($resp.StatusCode -eq 200) { $ready = $true; break }
+            } catch {
+              Start-Sleep -Milliseconds 500
+            }
+          }
+          if (-not $ready) {
+            if (Test-Path $httpLog) { Get-Content $httpLog | Write-Output }
+            throw 'mock HTTP server did not become ready on 127.0.0.1:8765'
+          }
           $env:AWANFS_INSTALL_BASE_URL = 'http://127.0.0.1:8765'
           foreach ($shell in 'pwsh', 'powershell') {
             $env:AWANFS_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "inst-$shell"
