@@ -2,18 +2,19 @@
   <a href="https://iskandarnorazli.github.io/Awanfs/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-      <img src="docs/assets/banner-light.svg" alt="AwanFS - Pure-Rust S3-Compatible Object Storage Daemon" width="100%">
+      <img src="docs/assets/banner-light.svg" alt="AwanFS - Pure-Rust S3-Compatible Object Storage" width="100%">
     </picture>
   </a>
 </p>
 
 <p align="center">
-  <strong>Pure-Rust single-node S3-compatible object storage</strong> with 4096-byte WORM needle volumes, a 64-byte columnar <code>ObjectMeta</code> index, and group-commit fsync durability.
+  <strong>Pure-Rust S3-compatible object storage</strong> built on 4096-byte WORM needle volumes, a 64-byte columnar <code>ObjectMeta</code> index, and group-commit fsync durability.<br>
+  Single-node binary, 4-drive JBOD with hybrid SIMD Reed-Solomon EC, and 3-node quorum replication under Apache-2.0.
 </p>
 
 <p align="center">
   <a href="https://github.com/iskandarnorazli/Awanfs/actions/workflows/ci.yml"><img src="https://github.com/iskandarnorazli/Awanfs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://iskandarnorazli.github.io/Awanfs/"><img src="https://img.shields.io/badge/Website-AwanFS_Docs-0ea5e9?style=flat" alt="Website & Docs"></a>
+  <a href="https://iskandarnorazli.github.io/Awanfs/"><img src="https://img.shields.io/badge/Website-AwanFS_Docs-0ea5e9?style=flat" alt="Website and Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-6366f1?style=flat" alt="Apache-2.0"></a>
   <a href="tests/s3tests/passing.txt"><img src="https://img.shields.io/badge/Ceph_s3--tests-688_passing-10b981?style=flat" alt="688 Ceph s3-tests"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-Hardened_%26_Sandboxed-f97316?style=flat" alt="Security"></a>
@@ -30,62 +31,68 @@
   <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
+> **Latest release ([`v0.2.2`](https://github.com/iskandarnorazli/Awanfs/releases/tag/v0.2.2)):** Ships single-node Format-3 WORM storage, 4-drive JBOD with hybrid SIMD Reed-Solomon EC (`#27`), 3-node linearizable quorum replication (`#799`), and strict SigV4 scope and protocol security hardening (`#882`, `#886`).
+
 ---
 
-## Single-Node Maturity & Compatibility
+## What AwanFS Ships Today
 
-AwanFS targets **single-node S3 deployments** (Phases 1-3 storage and operations core, Phase 5 packaging and DX, plus single-node multi-drive JBOD volume pools with hybrid Reed-Solomon erasure coding via `--pool-dirs`, `#27`). Multi-node clustering and cross-node replication are tracked under **Phase 4** ([`ROADMAP_AND_DEPENDENCIES.md`](ROADMAP_AND_DEPENDENCIES.md), `#799`) and gated behind the non-default `cluster` Cargo feature until wired into `main.rs`.
-
-| Area | Status Today | Details |
+| Layer | Implementation (`v0.2.2`) | Key Details |
 | :--- | :--- | :--- |
-| **Storage & Durability** | Single-node & multi-drive JBOD/EC implemented | 4096-byte sector-aligned format-3 WORM needle volumes (`32 GiB` rollover, auto-compaction, `--reclaim-within`, background scrub), `--pool-dirs` multi-drive JBOD pools with hybrid Reed-Solomon erasure coding (`#27`), 64-byte columnar `ObjectMeta` index with leveled spill segments, global and per-bucket `--durability group\|fast\|strict` (`group` default, `#359`), and forward wall-clock jump freeze (`#800`). |
-| **S3 API Conformance** | `688` Ceph `s3-tests` passing on PRs | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) tracks 54 features from `features.toml` (`39` supported, `4` partial, `1` not supported, `10` out of scope), including static website hosting (`#801`), buffered bucket server access log delivery (`#802`), Object Lock, lifecycle, SSE-S3/KMS/C, ACLs/ownership, policies, and multipart uploads; [`tests/s3tests/passing.txt`](tests/s3tests/passing.txt), [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md), [`CONFORMANCE_DESIGN.md`](CONFORMANCE_DESIGN.md). |
-| **Clients & SDKs** | `109 / 110` matrix tasks passing | [`docs/client-compatibility.md`](docs/client-compatibility.md) verifies 10 clients/SDKs (`aws-cli`, `boto3`, `rclone`, `s3cmd`, `mc`, Go, JS, Java, .NET, Rust; `s3cmd` presigned SigV2 out of scope) plus MinIO Mint (`522 / 656` passing); [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) covers 9 data/backup adapters (`9 / 9`). |
-| **Security & Operations** | Hardened single-node runtime | SigV4 header/query/`aws-chunked` auth, TOML IAM policies (`--config`, `#53`), TLS/mTLS + SPIFFE IAM (`#360`), SSE-S3/KMS (with multi-key rotation & live hot-reload)/C, Linux `--sandbox` (Landlock + seccomp), Distroless UID `10001` container, native Windows Service, Prometheus/Grafana, and OTLP traces. |
-| **Migration** | CI-verified over S3 API | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md) and [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) (Garage, SeaweedFS, RustFS). |
-| **Multi-Node Clustering (Phase 4)** | Feature-gated / planned (`#799`) | Single-node multi-drive JBOD and hybrid Reed-Solomon erasure coding (`--pool-dirs`, `#27`) are live; cross-node Raft replication and failover routing (`#799`) are gated behind `--features cluster` pending end-to-end `main.rs` wiring. |
+| **Single-Node Core** | Format-3 WORM volumes + 64-byte SoA index | 4096-byte aligned needles (`32 GiB` rollover, auto-compaction, `--reclaim-within`, background scrub), leveled metadata spill segments, group-commit fsync (`group` default, `fast`, `strict`), and per-bucket durability (`#359`: `x-awanfs-durability` and `?durability`). |
+| **4-Drive JBOD & Hybrid SIMD RS EC (`#27`)** | `--pool-dirs` / repeatable `--data-dir` | Small objects write whole needles across least-loaded drives with zero chunk-splitting write amplification. Objects `>= 5 MiB` stripe into per-drive CRC32C-verified `.ec` shards (`K+M`), transparently reconstruct on `GET`/`Range GET` across up to `M` drive dropouts, and return clean `503 ServiceUnavailable` on `M+1` failures. |
+| **3-Node Quorum & Failover CAS (`#799`)** | `openraft` control plane + partition log shipping | Rack-aware partition map, epoch-fenced leader leases, 3-replica quorum durability (`fast`/`group`/`strict`) under `<data-dir>/cluster/replication/`, leader forwarding, read-index follower reads, linearizable conditional `PUT`/`DELETE` CAS (`If-None-Match: *`, `If-Match`) across failover, and anti-entropy repair/rebalancing. |
+| **S3 Features & Compliance** | Static website, access logs, clock-jump freeze | Static website hosting (`#801`, `?website`), buffered S3 server access-log object delivery into `TargetBucket`/`TargetPrefix` (`#802`), forward wall-clock jump freeze `> 15m` (`900s`) protecting lifecycle expiration and Object Lock `COMPLIANCE` retention (`#800`, `clock.checkpoint`), plus SSE-S3/KMS/C and versioning. |
+| **Security & Operations** | Sandboxed binary, mTLS SPIFFE IAM, native OS services | SigV4 header/query/`aws-chunked`, TOML IAM policies, mTLS + SPIFFE SAN URI mapping (`#360`, `--client-ca`, `--client-cert`, `client_cert_uri`), Linux Landlock + seccomp `--sandbox`, Distroless UID `10001` image, native Windows Service, Prometheus/Grafana, and OTLP traces. |
+| **Verification & Conformance** | Formal models, fuzzing, fault injection, S3 suites | `688` Ceph `s3-tests`, `109 / 110` client SDK tasks (10 clients), `9 / 9` ecosystem adapters, `519 / 656` MinIO Mint, `20` wired FSMs, `50` TLA+ configs, `10/10` Kani proofs, `38` libFuzzers, SimFs & multi-node DST, `dm-flakey` crash harness, `ENOSPC` tmpfs recovery, Miri, and TSan. |
 
-## Measured Benchmarks
+---
 
-Both AwanFS (`group` durability, default) and MinIO sync every PUT before returning HTTP 200 on the 4-CPU Linux ratio check ([`measurements/ratio_2026-11-13.md`](measurements/ratio_2026-11-13.md), run `43400978818`), and ARM64 edge footprint runs with `--memory-budget` `128MiB`/`256MiB` at 64 connections ([`measurements/2026-11-27-edge-footprint.md`](measurements/2026-11-27-edge-footprint.md), run `45902220481`).
+## Verified Numbers
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-throughput-dark.svg">
-    <img src="docs/assets/bench-throughput-light.svg" alt="AwanFS vs MinIO Throughput Ratio Chart" width="100%">
-  </picture>
-</p>
+### 4-CPU Linux Ratio vs MinIO (5 alternating `warp` runs, both syncing every PUT)
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-memory-dark.svg">
-    <img src="docs/assets/bench-memory-light.svg" alt="AwanFS vs MinIO Peak RSS Memory Footprint Chart" width="100%">
-  </picture>
-</p>
+Source: CI run `49258868849` (AwanFS default `group` durability vs MinIO default erasure, Linux).
 
-- **ARM edge footprint (`128 MiB` and `256 MiB` budgets):** `4 KiB` PUT/GET at 64 connections measured `52.1` to `53.8 MiB` peak RSS (`10,070` to `10,609` PUT ops/s, `14,079` to `14,109` GET ops/s) in [`measurements/2026-11-27-edge-footprint.md`](measurements/2026-11-27-edge-footprint.md) (run `45902220481`).
-- **4-CPU Linux ratio to MinIO (both syncing every PUT):** `1.08x` to `3.15x` throughput across 64 KiB and 1 MiB workloads in [`measurements/ratio_2026-11-13.md`](measurements/ratio_2026-11-13.md) (run `43400978818`).
-- **16-core laptop Cold GET (`warm page cache`, 3-run spread):** measured on `LAPTOP-6RBIQUM5` (31.4 GB RAM, [`measurements/2026-11-18-market-claims.md`](measurements/2026-11-18-market-claims.md), run `44312933524`) with `--cold-set-mib 32` (`32 MiB` dataset) and `--memory-budget 16MiB` (6 MiB payload cache), so misses read from warm page cache (`>31.4 GB` cold disk reads: `not measured`). MinIO `warp` against AwanFS was `not measured` in run `44312933524` (pending rerun after #260). Full tables and unmeasured items are in [`docs/benchmarks.md`](docs/benchmarks.md) (older pre-split reports keep `benchmarks/s3_warp/` commands).
+| Workload | AwanFS | MinIO | Throughput Ratio | CPU Ratio |
+| :--- | :---: | :---: | :---: | :---: |
+| **PUT 64 KiB** | `169.40 MiB/s` | `102.87 MiB/s` | **`1.65x`** | `0.42x` |
+| **GET 64 KiB** | `1,356.71 MiB/s` | `475.86 MiB/s` | **`2.85x`** | `0.16x` |
+| **Range GET 4 KiB** | `49.67 MiB/s` | `26.08 MiB/s` | **`1.90x`** | `0.16x` |
+| **Mixed 64 KiB** | `732.21 MiB/s` | `283.02 MiB/s` | **`2.59x`** | `0.25x` |
+| **PUT 1 MiB** | `186.26 MiB/s` | `166.61 MiB/s` | **`1.12x`** | - |
+| **GET 1 MiB** | `6,156.61 MiB/s` | `2,636.54 MiB/s` | **`2.34x`** | `0.31x` |
 
-| Workload (http client) | AwanFS `group` (default, durable) | AwanFS `strict` (per-write sync) | AwanFS `fast` (NO-SYNC) | MinIO (4-dir erasure) | RustFS (`1.0.5`) |
+- **Peak RSS (Linux 4-CPU, run `49258868849`):** `1,889.8 MiB` at default auto-budget; with `--memory-budget 256MiB`: `210.3 MiB` (`4 KiB` workload) / `295.5 MiB` (`1 MiB` workload), PUT file pages `8.7 MiB`.
+
+### ARM64 Edge Footprint & 10,000,000-Object Boot
+
+| Benchmark | Configuration | Measured Result | CI Run |
+| :--- | :--- | :--- | :---: |
+| **ARM64 Edge (`128MiB` budget)** | `ubuntu-24.04-arm`, `--memory-budget 128MiB` | `134.0 MiB` peak RSS; `18,950 ops/s` 4 KiB GET (P99 `11.56 ms`); `1,787 MiB/s` 1 MiB GET | `49258880117` |
+| **ARM64 Edge (`256MiB` budget)** | `ubuntu-24.04-arm`, `--memory-budget 256MiB` | `208.7 MiB` peak RSS; `19,352 ops/s` 4 KiB GET (P99 `10.43 ms`); `2,092 MiB/s` 1 MiB GET | `49258880117` |
+| **10M-Object Cold Boot (Linux)** | `10,000,000` objects, `41.6 GB` across 2 volumes | `253.2s` (`39,500 obj/s`), **`77.99 MiB` peak RSS**, `1,000/1,000` verified | `49258874408` |
+| **10M-Object Replay (Windows)** | `10,000,000` objects, `41.6 GB` across 2 volumes | `247.5s` (`40,404 obj/s`), **`74.51 MiB` peak RSS**, `1,000/1,000` verified | `49258874408` |
+
+Full benchmark methodology, interactive multi-store scaling explorer, and historical runs live in [`docs/benchmarks.md`](docs/benchmarks.md).
+
+<details>
+<summary><strong>Cold GET Warm-Page-Cache Reference (<code>measurements/2026-11-18-market-claims.md</code>, run <code>44312933524</code>)</strong></summary>
+
+Measured on `LAPTOP-6RBIQUM5` (31.4 GB RAM, [`measurements/2026-11-18-market-claims.md`](measurements/2026-11-18-market-claims.md), run `44312933524`) with `--cold-set-mib 32` (`32 MiB` dataset) and `--memory-budget 16MiB` (6 MiB payload cache), so misses read from warm page cache (`>31.4 GB` cold disk reads: `not measured`). MinIO `warp` against AwanFS was `not measured` in run `44312933524`.
+
+| Workload | AwanFS | MinIO | RustFS | Garage | SeaweedFS |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **64 KiB Cold GET (`16MiB` budget, >6 MiB cache, `32 MiB` dataset, warm page cache)** | 294.9 (281.9..298.9) MiB/s<br>4718.6 (4510.6..4782.1) ops/s | 285.9 (285.4..295.2) MiB/s<br>4573.9 (4566.2..4724.0) ops/s | 293.3 (292.5..299.8) MiB/s<br>4692.2 (4680.3..4796.5) ops/s | 86.7 (85.2..91.3) MiB/s<br>1387.3 (1363.1..1460.5) ops/s | 262.1 (252.3..266.8) MiB/s<br>4194.2 (4037.1..4269.0) ops/s |
 | **1 MiB Cold GET (`16MiB` budget, >6 MiB cache, `32 MiB` dataset, warm page cache)** | 1404.6 (1370.9..1448.4) MiB/s | 1473.9 (1429.8..1486.3) MiB/s | 1473.2 (1434.7..1477.7) MiB/s | 815.7 (813.8..824.7) MiB/s | 731.8 (701.0..737.9) MiB/s |
 
-## Architecture Overview
+</details>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-    <img src="docs/assets/architecture-light.svg" alt="AwanFS Storage and Request Pipeline Architecture" width="100%">
-  </picture>
-</p>
-
-See [`ARCHITECTURE.md`](ARCHITECTURE.md#0-decisions-2026-11-12) for numbered design decisions, [`FORMAT.md`](FORMAT.md) for on-disk needle/journal layouts, [`STATE_MACHINES.md`](STATE_MACHINES.md) for pure transition functions, and [`VERIFICATION.md`](VERIFICATION.md) for TLA+ models and test suites.
+---
 
 ## 30-Second Start
 
-Install the release binary for your machine, checked against its `.sha256` (#668):
+Install the SHA-256 verified release binary (`#668`):
 
 ```bash norun: downloads and installs release binary from GitHub
 curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.sh | sh
@@ -95,7 +102,7 @@ curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install
 irm https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/install.ps1 | iex
 ```
 
-`install.sh` takes `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (Linux, glibc instead of the static musl build), `--force` and `--systemd` (Linux, as root: the unit, the `awanfs` user and `/etc/awanfs/awanfs.env` with new keys); `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR` and `AWANFS_INSTALL_FORCE=1`. Standalone binaries can later check and install newer releases with `awanfs update [--check] [--version vX.Y.Z] [--force]` ([`docs/operations.md`](docs/operations.md#self-update)). Or install from crates.io or build from source:
+Or install from crates.io or build from source:
 
 ```bash norun: installs from crates.io or builds release binary (covered in quickstart.md)
 cargo install awanfs
@@ -103,7 +110,7 @@ cargo install awanfs
 cargo build --locked --release --manifest-path server/Cargo.toml
 ```
 
-Listens on `127.0.0.1:9000` with `group` durability by default. Once built, start the server and round-trip `hello.txt` in `4` commands:
+`awanfs` listens on `127.0.0.1:9000` with `group` durability by default. Start the server and round-trip `hello.txt` in 4 commands:
 
 ### Linux (bash)
 
@@ -129,9 +136,24 @@ $env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AW
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
 ```
 
-### Linux Packages (`.deb` / `.rpm`)
+### 4-Drive JBOD & Hybrid SIMD Reed-Solomon EC
 
-Debian, Ubuntu and Fedora packages (from a release's assets; #655) install `/usr/bin/awanfs`, the systemd unit, an `awanfs` user, `/var/lib/awanfs` and a commented `/etc/awanfs/awanfs.toml`. Replace that config's example users and secrets before you start the service; it is not started for you:
+To run a 4-drive JBOD pool with hybrid SIMD Reed-Solomon erasure coding (`#27`), pass `--pool-dirs` (or repeatable `--data-dir`):
+
+```bash norun: blocking foreground server command requiring four mounted directories
+AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret awanfs --port 9000 --pool-dirs /mnt/d1,/mnt/d2,/mnt/d3,/mnt/d4
+```
+
+---
+
+## Reference Appendices
+
+<details>
+<summary><strong>Linux Packages, Containers, Helm, and Self-Update</strong></summary>
+
+- **Installer flags:** `install.sh` accepts `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (glibc instead of static musl), `--force`, and `--systemd` (installs systemd unit, `awanfs` user, and `/etc/awanfs/awanfs.env` with generated keys). `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR`, and `AWANFS_INSTALL_FORCE=1`.
+- **Self-update:** `awanfs update [--check] [--version vX.Y.Z] [--force]` verifies SHA-256 (plus optional Ed25519 `AWANFS_UPDATE_PUBKEY` / `AWANFS_UPDATE_REQUIRE_SIG=1`, custom mirror `AWANFS_UPDATE_BASE_URL`, and custom CA bundle `AWANFS_UPDATE_CA_FILE`); see [`docs/operations.md`](docs/operations.md#self-update).
+- **Debian / Ubuntu / Fedora packages (`.deb` / `.rpm`, `#655`):** installs `/usr/bin/awanfs`, systemd unit, `awanfs` user, `/var/lib/awanfs`, and commented `/etc/awanfs/awanfs.toml` (edit credentials before starting):
 
 ```bash norun: requires published .deb/.rpm packages, root, interactive editor, and systemd
 sudo apt install ./awanfs_0.2.2_amd64.deb        # or ..._arm64.deb
@@ -139,41 +161,47 @@ sudo dnf install ./awanfs-0.2.2.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 ```
 
-See [`docs/quickstart.md`](docs/quickstart.md) for Windows PowerShell commands, `aws` CLI verification, and the test suite.
+- **Distroless container (`UID 10001`), Compose & Helm:** multi-arch image at `ghcr.io/iskandarnorazli/awanfs`; Prometheus + Grafana stack via `docker compose -f deploy/compose/docker-compose.yml up -d` ([`deploy/compose/README.md`](deploy/compose/README.md)); Kubernetes chart via `helm install awanfs deploy/helm/awanfs` ([`deploy/helm/awanfs`](deploy/helm/awanfs)).
 
-## Documentation
+</details>
 
-**Live website & documentation book:** <https://iskandarnorazli.github.io/Awanfs/> ([book index](https://iskandarnorazli.github.io/Awanfs/docs/))
+<details>
+<summary><strong>Documentation Index</strong> (guides, matrices, and design specs)</summary>
+
+**Live website & book:** <https://iskandarnorazli.github.io/Awanfs/> ([book index](https://iskandarnorazli.github.io/Awanfs/docs/))
 
 | Topic | Guide | Summary |
 | :--- | :--- | :--- |
-| **Get Started** | [`docs/quickstart.md`](docs/quickstart.md) | Source builds, 6 release targets with `.sha256` (`x86_64`/`aarch64` Linux gnu & musl, Windows, macOS, `#651`), AWS CLI checks, and test suites. |
+| **Get Started** | [`docs/quickstart.md`](docs/quickstart.md) | Source builds, 6 release targets with `.sha256` (`x86_64`/`aarch64` Linux gnu & musl, Windows, macOS), AWS CLI checks, and test suites. |
 | **Clients & SDKs** | [`docs/clients.md`](docs/clients.md) | Recipes for `boto3`, Polars, DuckDB, JS, Go, Rust, `aws` CLI, `s5cmd`, and `rclone`. |
-| **Configuration** | [`docs/configuration.md`](docs/configuration.md) | Flags, environment variables, durability modes, TLS, IAM policies ([`deploy/awanfs.example.toml`](deploy/awanfs.example.toml)), and memory budget. |
-| **Operations** | [`docs/operations.md`](docs/operations.md) | Multi-arch container image (`ghcr.io/iskandarnorazli/awanfs`), systemd, Windows Service, health/metrics/logging/OTLP, and SSE key rotation. |
-| **S3 Compatibility** | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) | Feature-by-feature S3 API & server matrix generated from `features.toml` with Ceph test counts. |
-| **Client & Ecosystem** | [`docs/client-compatibility.md`](docs/client-compatibility.md), [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) | Automated compatibility matrices across 10 S3 clients/SDKs, MinIO Mint, and 9 data/backup adapters. |
-| **Migration** | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md), [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) | CI-verified migration guides from MinIO, Garage, SeaweedFS, and RustFS. |
-| **Benchmarks** | [`docs/benchmarks.md`](docs/benchmarks.md) | Nightly MinIO ratio, ARM edge footprint, interactive multi-store scaling explorer, and local benchmarking ([`benchmarks/README.md`](benchmarks/README.md)). |
-| **Packaging & Specs** | [`PACKAGING.md`](PACKAGING.md), [`FEATURES.md`](FEATURES.md), [`API_SPECIFICATION.md`](API_SPECIFICATION.md), [`TUTORIAL_AND_MIGRATION_GUIDE.md`](TUTORIAL_AND_MIGRATION_GUIDE.md) | Offline vendored tarball (`awanfs-<version>-src.tar.gz`), full feature/setting spec, and API reference. |
+| **Configuration** | [`docs/configuration.md`](docs/configuration.md) | Flags, env vars, durability modes, TLS/mTLS, IAM policies ([`deploy/awanfs.example.toml`](deploy/awanfs.example.toml)), and memory budget. |
+| **Operations** | [`docs/operations.md`](docs/operations.md) | Container image, systemd, native Windows Service, health/metrics/logging/OTLP, self-update, and SSE key rotation. |
+| **ENOSPC Recovery** | [`docs/how-to/enospc-recovery.md`](docs/how-to/enospc-recovery.md) | Handling disk exhaustion, compaction reclaim, and recovery checks. |
+| **S3 Compatibility** | [`docs/s3-compatibility.md`](docs/s3-compatibility.md) | S3 API matrix generated from `features.toml`, Ceph `s3-tests` counts ([`tests/s3tests/passing.txt`](tests/s3tests/passing.txt), [`tests/s3tests/CONFORMANCE_MAP.md`](tests/s3tests/CONFORMANCE_MAP.md)). |
+| **Client & Ecosystem** | [`docs/client-compatibility.md`](docs/client-compatibility.md), [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) | Automated matrices across 10 S3 clients/SDKs (`109/110`), MinIO Mint (`519/656`), and 9 data/backup adapters (`9/9`). |
+| **Migration** | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md), [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) | CI-verified S3 API migration guides from MinIO, Garage, SeaweedFS, and RustFS. |
+| **Benchmarks** | [`docs/benchmarks.md`](docs/benchmarks.md) | Linux ratio vs MinIO, ARM64 edge footprint, 10M-object boot, and local benchmarking ([`benchmarks/README.md`](benchmarks/README.md)). |
+| **Architecture & Specs** | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`FORMAT.md`](FORMAT.md), [`CLUSTERING.md`](CLUSTERING.md), [`STATE_MACHINES.md`](STATE_MACHINES.md), [`VERIFICATION.md`](VERIFICATION.md), [`FEATURES.md`](FEATURES.md) | Numbered design decisions, on-disk formats, clustering spec, 20 pure FSMs, formal verification, and full feature index. |
 
-## Settings Index
+</details>
 
-Full table and defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) and [`docs/configuration.md`](docs/configuration.md). Every operator flag and environment variable read by `awanfs`:
+<details>
+<summary><strong>Settings & CLI Index</strong> (all flags, environment variables, subcommands, and admin endpoints)</summary>
 
-- **Network & TLS:** `--listen` (`AWANFS_LISTEN`), `--cert` (`AWANFS_TLS_CERT`), `--key` (`AWANFS_TLS_KEY`), `--client-ca` (`AWANFS_CLIENT_CA`) and `--client-cert optional|required` (`AWANFS_CLIENT_CERT`) for client certificates mapped to users by `client_cert_uri`, `--http-port`, `--admin-listen` (`AWANFS_ADMIN_LISTEN`: health, metrics and scrub on their own plain-HTTP address, off the S3 ports), `--worker-threads` (`AWANFS_WORKER_THREADS`), `--max-connections` (`AWANFS_MAX_CONNECTIONS`), `--body-idle-timeout`.
-- **Sandbox (Linux):** `--sandbox` (`AWANFS_SANDBOX=1`) applies Landlock file rules and a seccomp denylist before any thread starts: the data directory is read-write, the directories of `--config`, `--cert`, `--key`, `--client-ca` and the SSE key files are read-only, `/proc/meminfo` and `/sys/fs/cgroup` are readable, the `--access-log` directory may append; everything else is refused, and `execve`, `ptrace`, `bpf`, `mount` and the namespace calls fail with `EPERM`. It needs `--data-dir`, is refused with `--otlp-endpoint` (name resolution reads `/etc`), and the server exits 2 rather than run unsandboxed on a kernel without Landlock or off Linux.
-- **Auth, Policy & Encryption:** `AWANFS_ACCESS_KEY`, `AWANFS_SECRET_KEY`, `--config` (`AWANFS_CONFIG`), `--allow-anonymous` (`AWANFS_ALLOW_ANONYMOUS`), `--profile` (`AWANFS_PROFILE`), `--default-bucket-ownership` (`AWANFS_DEFAULT_BUCKET_OWNERSHIP`), `--allow-ssec-over-http` (`AWANFS_ALLOW_SSEC_OVER_HTTP`), `--sse-master-key-file` (`AWANFS_SSE_MASTER_KEY_FILE`), `--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`).
-- **Durability, Storage & Memory:** `--pool-dirs` (`AWANFS_POOL_DIRS`, or repeatable `--data-dir` for a multi-drive JBOD volume pool with hybrid Reed-Solomon erasure coding), `--durability` (`AWANFS_DURABILITY`), `--verify-payloads-at-boot` (`AWANFS_VERIFY_PAYLOADS_AT_BOOT`), `--compaction-rate` (`AWANFS_COMPACTION_RATE_MB`), `--auto-compaction` (`AWANFS_AUTO_COMPACTION`), `--reclaim-within <30d|12h|15m|90s>` (`AWANFS_RECLAIM_WITHIN`: deleted and overwritten bytes leave the volume files within the duration plus one compaction pass, for erasure requests; dead bytes found at a restart count as due, so the first pass after a restart compacts them; key names in tombstones go with the tombstone's own volume), `--scrub-mib-per-sec` (`AWANFS_SCRUB_MIB_PER_SEC`), `--memory-budget` (`AWANFS_MEMORY_BUDGET`), `--region` (`AWANFS_REGION`), `--allow-small-parts`, `--lifecycle-day-seconds`.
-- **Metrics stack:** `docker compose -f deploy/compose/docker-compose.yml up -d` starts AwanFS with Prometheus and Grafana, the dashboard and alert rules loaded ([`deploy/compose/README.md`](deploy/compose/README.md)). Kubernetes single-node chart: `helm install awanfs deploy/helm/awanfs` ([`deploy/helm/awanfs`](deploy/helm/awanfs)).
-- **Admin endpoints:** `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`, described in [`docs/admin-openapi.yaml`](docs/admin-openapi.yaml).
-- **Observability & CLI:** `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`), `--help` (`-h`), `--version` (`-V`: `awanfs <version> (<commit>, format <n>, <target>)`; the same facts are the first startup line and the `awanfs_build_info` metric), `awanfs status [--url <URL>] [--json]` (one-screen summary from `/_awanfs/` endpoints; exits 0 ready, 1 not ready, 2 unreachable), `awanfs inspect-volume <data-dir> [--json]` (strictly read-only volume and journal inspection when the server is stopped; refuses while `.awanfs.lock` is held), `awanfs update [--check] [--version <vX.Y.Z>] [--force]` (checksum-verified standalone binary self-update over HTTPS with `AWANFS_UPDATE_BASE_URL`, `AWANFS_UPDATE_CA_FILE`, and optional Ed25519 `AWANFS_UPDATE_PUBKEY` / fail-closed `AWANFS_UPDATE_REQUIRE_SIG`; see [`docs/operations.md`](docs/operations.md#self-update)), and on Windows `awanfs service install|uninstall|start|stop|status` (native Windows Service Control Manager integration running as `NT SERVICE\awanfs` with boot auto-start, failure restart recovery, and graceful shutdown; see [`docs/operations.md`](docs/operations.md#windows-service)).
-- **Config subcommands:** `awanfs init-config [--profile production] > awanfs.toml` prints a starting config: one administrator whose keys come from the OS random source (a 32-byte secret, base64), and every setting at its default as comments. `awanfs check-config --config awanfs.toml [--profile production] [flags...]` reports every problem the server would refuse at startup (`error: <setting>: <reason>`), exits 0 when it would start and 2 when it would not, and opens no data directory and no port (#659).
+Full defaults live in [`FEATURES.md#settings`](FEATURES.md#settings) and [`docs/configuration.md`](docs/configuration.md).
 
-## Contributors
+- **Network & TLS:** `--listen` (`AWANFS_LISTEN`), `-p`/`--port` (`S3_PORT`/`AWAN_S3_PORT`), `--cert` (`AWANFS_TLS_CERT`), `--key` (`AWANFS_TLS_KEY`), `--client-ca` (`AWANFS_CLIENT_CA`), `--client-cert optional|required` (`AWANFS_CLIENT_CERT`, mapped to IAM users by `client_cert_uri` SPIFFE SAN URI, `#360`), `--http-port`, `--admin-listen` (`AWANFS_ADMIN_LISTEN`: serves `/_awanfs/` only on a dedicated plain-HTTP listener), `--worker-threads` (`AWANFS_WORKER_THREADS`), `--max-connections` (`AWANFS_MAX_CONNECTIONS`), `--body-idle-timeout`.
+- **Linux Sandbox:** `--sandbox` (`AWANFS_SANDBOX=1`) applies Landlock file rules and a seccomp denylist (`execve`, `ptrace`, `bpf`, `mount`, namespaces return `EPERM`) before worker threads start; requires `--data-dir`, is refused with `--otlp-endpoint`, and exits `2` rather than running unsandboxed when unsupported.
+- **Auth, Policy & Encryption:** `AWANFS_ACCESS_KEY`, `AWANFS_SECRET_KEY`, `--config` (`AWANFS_CONFIG`), `--allow-anonymous` (`AWANFS_ALLOW_ANONYMOUS`), `--profile default|production` (`AWANFS_PROFILE`), `--default-bucket-ownership` (`AWANFS_DEFAULT_BUCKET_OWNERSHIP`), `--allow-ssec-over-http` (`AWANFS_ALLOW_SSEC_OVER_HTTP`), `--sse-master-key-file` (`AWANFS_SSE_MASTER_KEY_FILE`), `--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`).
+- **Storage, Durability & Memory:** `-d`/`--data-dir` (repeatable for multi-drive pools), `--pool-dirs` (`AWANFS_POOL_DIRS`: JBOD volume pool + hybrid SIMD Reed-Solomon EC, `#27`), `--durability group|fast|strict` (`AWANFS_DURABILITY`; overridable per bucket via `x-awanfs-durability` or `?durability`, `#359`), `--verify-payloads-at-boot` (`AWANFS_VERIFY_PAYLOADS_AT_BOOT`), `--compaction-rate` (`AWANFS_COMPACTION_RATE_MB`), `--auto-compaction` (`AWANFS_AUTO_COMPACTION`), `--reclaim-within <30d|12h|15m|90s>` (`AWANFS_RECLAIM_WITHIN`), `--scrub-mib-per-sec` (`AWANFS_SCRUB_MIB_PER_SEC`), `--memory-budget` (`AWANFS_MEMORY_BUDGET`), `--region` (`AWANFS_REGION`), `--allow-small-parts`, `--lifecycle-day-seconds`.
+- **Observability & Admin Endpoints:** `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub` ([`docs/admin-openapi.yaml`](docs/admin-openapi.yaml)); `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `--access-log` (`AWANFS_ACCESS_LOG`), `AWANFS_LOG`, `--per-bucket-metrics` (`AWANFS_PER_BUCKET_METRICS`).
+- **CLI Subcommands:** `awanfs init-config [--profile production]`, `awanfs check-config --config awanfs.toml [--profile production] [flags...]`, `awanfs status [--url <URL>] [--json]`, `awanfs inspect-volume <data-dir> [--json]` (strictly read-only while stopped), `awanfs update [--check] [--version <vX.Y.Z>] [--force]`, and on Windows `awanfs service install|uninstall|start|stop|status`, plus `-V`/`--version` and `-h`/`--help`.
 
-- **Iskandar Norazli** ([@iskandarnorazli](https://github.com/iskandarnorazli)): creator and maintainer
+</details>
 
-## License
+---
 
-Apache License 2.0: see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Security reports: [`SECURITY.md`](SECURITY.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md).
+## Maintainer & License
+
+- **Creator and maintainer:** Iskandar Norazli ([@iskandarnorazli](https://github.com/iskandarnorazli))
+- **License:** Apache License 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Security policy: [`SECURITY.md`](SECURITY.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md).
