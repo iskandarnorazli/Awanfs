@@ -2134,11 +2134,13 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                             ..
                         }
                     );
-                // Cross-account bucket policies conditioned on `s3:RequestObjectTag/*` for
-                // `s3:PutObject` (access_control_test::policy_conditions_operators_and_keys)
-                // still require the caller's own identity policy to allow `s3:PutObjectTagging`
-                // and never override ExplicitDeny.
-                let cross_acct_tag_via_put_policy = sec_action == "s3:PutObjectTagging"
+                // When a bucket policy or bucket WRITE ACL authorizes the primary write
+                // (`PutObject`/`CopyObject`/`CreateMultipartUpload`/`PostObject`), AWS S3 permits
+                // setting an initial ACL or tags on the new object as long as there is no
+                // ExplicitDeny on the secondary action AND any authenticated IAM user is still
+                // allowed the secondary action by their own identity policy. Object Lock
+                // (`s3:PutObjectRetention`, `s3:PutObjectLegalHold`) NEVER gets this fallback.
+                let initial_acl_or_tag_via_primary = matches!(sec_action, "s3:PutObjectTagging" | "s3:PutObjectAcl")
                     && matches!(
                         sec_dec,
                         Decision::Deny {
@@ -2146,12 +2148,17 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                             ..
                         }
                     )
-                    && matches!(decision, Decision::Allow(crate::authz::Reason::BucketPolicy))
+                    && matches!(
+                        decision,
+                        Decision::Allow(crate::authz::Reason::BucketPolicy | crate::authz::Reason::Acl)
+                    )
                     && matches!(
                         (&r.auth.principal, sec_id_pol),
-                        (Principal::User { .. }, PolicyMatch::Allow) | (Principal::Root, _)
+                        (Principal::User { .. }, PolicyMatch::Allow)
+                            | (Principal::Root, _)
+                            | (Principal::Anonymous, _)
                     );
-                if !anon_ok && !cross_acct_tag_via_put_policy {
+                if !anon_ok && !initial_acl_or_tag_via_primary {
                     record_authz_reason(sec_dec.reason().as_str());
                     return Err(access_denied_response(c.parts.uri.path()));
                 }
