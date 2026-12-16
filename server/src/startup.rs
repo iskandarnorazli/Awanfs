@@ -486,6 +486,11 @@ pub fn check(o: &Options) -> Report {
     // unsigned request accepted by --allow-anonymous would get more access than any user the
     // config restricts. Refuse the combination rather than serve that. --allow-anonymous on its
     // own is still allowed. A policy model for public access is #122.
+    if auth.allow_anonymous {
+        if let Some(ref r) = iam {
+            r.set_forbid_users(true);
+        }
+    }
     if has_users && auth.allow_anonymous {
         errors.push(problem(
             "allow-anonymous",
@@ -654,6 +659,10 @@ pub fn check(o: &Options) -> Report {
             root_secret,
             user_secrets,
             durability_fast: matches!(durability, Some(Durability::Fast)),
+            has_durable_storage: o.data_dir.is_some() || !o.pool_dirs.is_empty(),
+            admin_listen: o.admin_listen.as_deref(),
+            has_test_flags: o.lifecycle_day_seconds != 86_400 || o.allow_small_parts,
+            allow_ssec_over_http: o.allow_ssec_over_http,
         };
         for p in crate::profile::production_problems(&facts) {
             errors.push(problem("profile", format!("--profile production: {}", p)));

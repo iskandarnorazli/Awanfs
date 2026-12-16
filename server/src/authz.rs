@@ -202,7 +202,8 @@ pub fn authorize(
         && matches!(
             op,
             Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
-        );
+        )
+        && bucket.is_some_and(|b| normalize_owner(b.owner_account) == crate::iam::ROOT_ACCOUNT);
     let unlocked;
     let bucket = match bucket {
         Some(b) if recovering && b.policy.explicit_deny => {
@@ -234,7 +235,7 @@ pub fn authorize_bypass_governance(
     authorize_for(
         principal,
         TargetKind::Object,
-        Some(AclPermission::Write),
+        None,
         false,
         bucket,
         object,
@@ -322,15 +323,31 @@ fn authorize_for(
         _ => true,
     };
     if let Some(b) = bucket {
+        // H3: Under ObjectWriter, a bucket policy authored by the bucket owner cannot grant
+        // access to an object owned by a different account.
+        let bucket_owner_owns_obj = match (target_kind, b.ownership, object) {
+            (TargetKind::Object, BucketOwnership::ObjectWriter, Some(o))
+                if !o.owner_account.is_empty()
+                    && normalize_owner(o.owner_account) != normalize_owner(b.owner_account) =>
+            {
+                false
+            }
+            _ => true,
+        };
         let public_blocked = b.policy.is_public && pab.restrict_public_buckets && !caller_owns_bucket;
-        if b.policy.allow && b.policy.conditions_hold && !public_blocked && cross_account_id_ok {
+        if bucket_owner_owns_obj
+            && b.policy.allow
+            && b.policy.conditions_hold
+            && !public_blocked
+            && cross_account_id_ok
+        {
             return Decision::Allow(Reason::BucketPolicy);
         }
     }
 
     // Step 5: ACL on the resource grants the permission (unless BucketOwnerEnforced).
     if let Some(b) = bucket {
-        if b.ownership != BucketOwnership::BucketOwnerEnforced {
+        if b.ownership != BucketOwnership::BucketOwnerEnforced && cross_account_id_ok {
             let acl = match target_kind {
                 TargetKind::Object => object.map(|o| o.acl).unwrap_or(b.acl),
                 TargetKind::Service | TargetKind::Bucket => b.acl,

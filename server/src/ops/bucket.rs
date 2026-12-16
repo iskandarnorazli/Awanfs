@@ -187,6 +187,15 @@ pub async fn create_bucket(
 
     let explicit_durability = match headers.get("x-awanfs-durability").and_then(|v| v.to_str().ok()) {
         Some(raw) => match crate::volume::Durability::parse(raw.trim()) {
+            Some(crate::volume::Durability::Fast)
+                if crate::profile::active() == crate::profile::Profile::Production =>
+            {
+                return Ok(bad_request(
+                    "InvalidArgument",
+                    "Durability mode 'fast' is forbidden under --profile production",
+                    bucket,
+                ));
+            }
             Some(mode) => Some(mode),
             None => {
                 return Ok(bad_request(
@@ -463,6 +472,18 @@ pub async fn put_bucket_durability(
         return Ok(bad_request(
             "InvalidArgument",
             "Missing durability mode: expected group, fast, or strict",
+            bucket,
+        ));
+    }
+    if crate::profile::active() == crate::profile::Profile::Production
+        && std::str::from_utf8(&raw_bytes)
+            .ok()
+            .and_then(|s| crate::volume::Durability::parse(s.trim()))
+            == Some(crate::volume::Durability::Fast)
+    {
+        return Ok(bad_request(
+            "InvalidArgument",
+            "Durability mode 'fast' is forbidden under --profile production",
             bucket,
         ));
     }

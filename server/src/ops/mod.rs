@@ -241,7 +241,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetBucketVersioning,
         name: "GetBucketVersioning",
         iam_action: Some("s3:GetBucketVersioning"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -257,7 +257,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetBucketLifecycle,
         name: "GetBucketLifecycle",
         iam_action: Some("s3:GetLifecycleConfiguration"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -281,7 +281,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetBucketCors,
         name: "GetBucketCors",
         iam_action: Some("s3:GetBucketCORS"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -305,7 +305,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetBucketTagging,
         name: "GetBucketTagging",
         iam_action: Some("s3:GetBucketTagging"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -482,7 +482,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetObjectLockConfiguration,
         name: "GetObjectLockConfiguration",
         iam_action: Some("s3:GetBucketObjectLockConfiguration"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
@@ -498,7 +498,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetObjectRetention,
         name: "GetObjectRetention",
         iam_action: Some("s3:GetObjectRetention"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Object,
         requires_existing_bucket: true,
     },
@@ -506,7 +506,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::PutObjectRetention,
         name: "PutObjectRetention",
         iam_action: Some("s3:PutObjectRetention"),
-        acl_permission: Some(AclPermission::Write),
+        acl_permission: None,
         target: TargetKind::Object,
         requires_existing_bucket: true,
     },
@@ -514,7 +514,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetObjectLegalHold,
         name: "GetObjectLegalHold",
         iam_action: Some("s3:GetObjectLegalHold"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Object,
         requires_existing_bucket: true,
     },
@@ -522,7 +522,7 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::PutObjectLegalHold,
         name: "PutObjectLegalHold",
         iam_action: Some("s3:PutObjectLegalHold"),
-        acl_permission: Some(AclPermission::Write),
+        acl_permission: None,
         target: TargetKind::Object,
         requires_existing_bucket: true,
     },
@@ -682,14 +682,14 @@ pub const OPS: &[OpSpec] = &[
         op: Operation::GetBucketDurability,
         name: "GetBucketDurability",
         iam_action: Some("s3:ListBucket"),
-        acl_permission: Some(AclPermission::Read),
+        acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
     },
     OpSpec {
         op: Operation::PutBucketDurability,
         name: "PutBucketDurability",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketDurability"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -697,7 +697,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::DeleteBucketDurability,
         name: "DeleteBucketDurability",
-        iam_action: Some("s3:CreateBucket"),
+        iam_action: Some("s3:PutBucketDurability"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -1872,7 +1872,27 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                 )
                 .is_allowed()
             };
-        if !allow_missing_404 {
+        if allow_missing_404 {
+            // H10: return 404 directly rather than Ok(Authorized) so a concurrent PutObject
+            // cannot turn a ListBucket-only 404 probe into a 200 OK secret leak.
+            let is_head = c.op == Operation::HeadObject;
+            let body = if is_head {
+                empty_body()
+            } else {
+                full_body(Bytes::from(s3_error_xml(
+                    "NoSuchKey",
+                    "The specified key does not exist.",
+                    c.key.as_deref().unwrap_or(""),
+                    "req-404",
+                )))
+            };
+            return Err(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(body)
+                .or_500());
+        }
+        {
             let allow_anon_fallback = matches!(decision, Decision::Deny { reason: crate::authz::Reason::DefaultDeny, .. })
                 && state.auth.allow_anonymous
                 && matches!(r.auth.principal, Principal::Anonymous)
@@ -2066,13 +2086,6 @@ fn authorize_key_action(
     secure_transport: bool,
     bypass: bool,
 ) -> bool {
-    if state.auth.allow_anonymous
-        && state.auth.credentials.is_none()
-        && matches!(principal, Principal::Anonymous)
-        && iam.is_none_or(|i| i.is_empty())
-    {
-        return true;
-    }
     let meta = resolve_object_meta(state, b_id, key, vid);
     let pctx = crate::policy::PolicyRequestContext {
         existing_tags: &meta.tags,
