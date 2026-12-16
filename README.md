@@ -74,7 +74,19 @@ Source: CI run `49258868849` (AwanFS default `group` durability vs MinIO default
 | **10M-Object Cold Boot (Linux)** | `10,000,000` objects, `41.6 GB` across 2 volumes | `253.2s` (`39,500 obj/s`), **`77.99 MiB` peak RSS**, `1,000/1,000` verified | `49258874408` |
 | **10M-Object Replay (Windows)** | `10,000,000` objects, `41.6 GB` across 2 volumes | `247.5s` (`40,404 obj/s`), **`74.51 MiB` peak RSS**, `1,000/1,000` verified | `49258874408` |
 
-Full benchmark methodology and historical runs live in [`docs/benchmarks.md`](docs/benchmarks.md).
+Full benchmark methodology, interactive multi-store scaling explorer, and historical runs live in [`docs/benchmarks.md`](docs/benchmarks.md).
+
+<details>
+<summary><strong>Cold GET Warm-Page-Cache Reference (<code>measurements/2026-11-18-market-claims.md</code>, run <code>44312933524</code>)</strong></summary>
+
+Measured on `LAPTOP-6RBIQUM5` (31.4 GB RAM, [`measurements/2026-11-18-market-claims.md`](measurements/2026-11-18-market-claims.md), run `44312933524`) with `--cold-set-mib 32` (`32 MiB` dataset) and `--memory-budget 16MiB` (6 MiB payload cache), so misses read from warm page cache (`>31.4 GB` cold disk reads: `not measured`). MinIO `warp` against AwanFS was `not measured` in run `44312933524`.
+
+| Workload | AwanFS | MinIO | RustFS | Garage | SeaweedFS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **64 KiB Cold GET (`16MiB` budget, >6 MiB cache, `32 MiB` dataset, warm page cache)** | 294.9 (281.9..298.9) MiB/s<br>4718.6 (4510.6..4782.1) ops/s | 285.9 (285.4..295.2) MiB/s<br>4573.9 (4566.2..4724.0) ops/s | 293.3 (292.5..299.8) MiB/s<br>4692.2 (4680.3..4796.5) ops/s | 86.7 (85.2..91.3) MiB/s<br>1387.3 (1363.1..1460.5) ops/s | 262.1 (252.3..266.8) MiB/s<br>4194.2 (4037.1..4269.0) ops/s |
+| **1 MiB Cold GET (`16MiB` budget, >6 MiB cache, `32 MiB` dataset, warm page cache)** | 1404.6 (1370.9..1448.4) MiB/s | 1473.9 (1429.8..1486.3) MiB/s | 1473.2 (1434.7..1477.7) MiB/s | 815.7 (813.8..824.7) MiB/s | 731.8 (701.0..737.9) MiB/s |
+
+</details>
 
 ---
 
@@ -107,9 +119,8 @@ AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awa
 ```
 
 ```bash run id=readme-quickstart-linux needs=server os=linux
-printf 'hello awanfs\n' > hello.txt
 export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
-aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+printf 'hello awanfs\n' > hello.txt && aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
 ```
 
@@ -120,11 +131,12 @@ $env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\server\ta
 ```
 
 ```powershell run id=readme-quickstart-windows needs=server os=windows
-"hello awanfs" | Set-Content -NoNewline hello.txt
 $env:AWS_ACCESS_KEY_ID="s3admin"; $env:AWS_SECRET_ACCESS_KEY="s3secret"; $env:AWS_DEFAULT_REGION="us-east-1"; aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
-aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
+"hello awanfs" | Set-Content -NoNewline hello.txt; aws --endpoint-url http://127.0.0.1:9000 s3 cp hello.txt s3://quickstart-bkt/hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hello.out
 ```
+
+### 4-Drive JBOD & Hybrid SIMD Reed-Solomon EC
 
 To run a 4-drive JBOD pool with hybrid SIMD Reed-Solomon erasure coding (`#27`), pass `--pool-dirs` (or repeatable `--data-dir`):
 
