@@ -1619,3 +1619,216 @@ fn negative_control_lifecycle_ignoring_lock_violates_invariant() {
         "negative control: lifecycle sweep ignoring Object Lock MUST trip the DST invariant"
     );
 }
+
+#[test]
+fn sim_fs_object_versions_trace_matches_committed_tlc_trace_data() {
+    // #891: Drive real VolumeManager<SimFs> + VersionStore across unversioned PUT,
+    // enabling bucket versioning, versioned PUT, 0x200 attribute update, and versioned DELETE;
+    // verify exact parity with verification/tla/ObjectVersionsTraceData.tla (replayed against ObjectVersions.tla).
+    #[derive(Clone)]
+    struct OvStep {
+        op: &'static str,
+        p: &'static str,
+        present: bool,
+        val: &'static str,
+        attr: &'static str,
+        hist: bool,
+        versioning: bool,
+    }
+
+    let dir = PathBuf::from("sim/tlc_ov_trace");
+    let clock = Arc::new(ManualClock::new(BASE_EPOCH_SEC * 1_000_000_000));
+    let work = Arc::new(WorkCounters::default());
+    let fs = Arc::new(SimFs::new());
+    let vm = open_volume(&fs, &dir, 1, 256 * 1024, Arc::clone(&clock), &work).unwrap();
+    let mut versions = VersionStore::default();
+    let mut versioning_on = false;
+    let mut unversioned_val: Option<&'static str> = None;
+    let unversioned_attr: &'static str = "none";
+    let mut ver_labels: BTreeMap<u64, (&'static str, &'static str)> = BTreeMap::new();
+    let mut steps: Vec<OvStep> = Vec::new();
+
+    let observe = |versions: &VersionStore,
+                   versioning_on: bool,
+                   unver_val: Option<&'static str>,
+                   unver_attr: &'static str,
+                   labels: &BTreeMap<u64, (&'static str, &'static str)>|
+     -> (bool, &'static str, &'static str, bool, bool) {
+        if let Some(cur) = versions.current(BUCKET_ID, "k1") {
+            if cur.marker {
+                (false, "none", "none", true, versioning_on)
+            } else {
+                let &(v, a) = labels.get(&cur.ts).unwrap_or(&("w1", "none"));
+                (true, v, a, true, versioning_on)
+            }
+        } else {
+            match unver_val {
+                Some(v) => (true, v, unver_attr, false, versioning_on),
+                None => (false, "none", "none", false, versioning_on),
+            }
+        }
+    };
+
+    let push = |steps: &mut Vec<OvStep>,
+                op: &'static str,
+                p: &'static str,
+                obs: (bool, &'static str, &'static str, bool, bool)| {
+        steps.push(OvStep {
+            op,
+            p,
+            present: obs.0,
+            val: obs.1,
+            attr: obs.2,
+            hist: obs.3,
+            versioning: obs.4,
+        });
+    };
+
+    // 1. Unversioned PUT w1: Acquire -> Reserve -> Write -> Index -> Release
+    push(&mut steps, "Acquire", "w1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Reserve", "w1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    let _loc1 = vm.write_needle_with_attrs(BUCKET_ID_U16, "k1", &[], b"body-w1", FLAG_ACTIVE, 1, 7, None).unwrap();
+    vm.sync_now().unwrap();
+    push(&mut steps, "Write", "w1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    unversioned_val = Some("w1");
+    push(&mut steps, "Index", "w1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Release", "w1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+
+    // 2. VersionOn (PutBucketVersioning Enabled)
+    versioning_on = true;
+    push(&mut steps, "VersionOn", "w1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+
+    // 3. Versioned PUT w2: Acquire -> Reserve -> Write -> Index -> Release
+    push(&mut steps, "Acquire", "w2", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Reserve", "w2", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    let ts2 = clock.now_ns() + 1;
+    let loc2 = vm
+        .write_needle_with_attrs(BUCKET_ID_U16, "k1", &[], b"body-w2", FLAG_ACTIVE | FLAG_VERSIONED, 2, 7, Some(ts2))
+        .unwrap();
+    vm.sync_now().unwrap();
+    push(&mut steps, "Write", "w2", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    // Promote unversioned row as null version (ts=0) and record w2 as current version.
+    let null_ver = Version {
+        ts: 0,
+        modified: 0,
+        null: true,
+        marker: false,
+        vol_offset: global_offset(1, 0),
+        size: 7,
+        etag_hi: 1,
+        etag_lo: 7,
+        part_count: 0,
+        flags: FLAG_ACTIVE,
+    };
+    versions.apply(BUCKET_ID, "k1", VersionEvent::Put(null_ver));
+    let w2_ver = Version {
+        ts: ts2,
+        modified: ts2,
+        null: false,
+        marker: false,
+        vol_offset: global_offset(1, loc2.offset),
+        size: 7,
+        etag_hi: 2,
+        etag_lo: 7,
+        part_count: 0,
+        flags: FLAG_ACTIVE | FLAG_VERSIONED,
+    };
+    versions.apply(BUCKET_ID, "k1", VersionEvent::Put(w2_ver));
+    ver_labels.insert(ts2, ("w2", "none"));
+    push(&mut steps, "Index", "w2", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Release", "w2", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+
+    // 4. Attribute update u1 (0x200 needle targeting w2)
+    push(&mut steps, "Acquire", "u1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Reserve", "u1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    let mut attrs = Attrs::new();
+    attrs.set_legal_hold(true);
+    let attr_bytes = encode_attr_update(ts2, &attrs).expect("encode attr update");
+    let _loc_u1 = vm
+        .write_needle_with_attrs(BUCKET_ID_U16, "k1", &[], &attr_bytes, FLAG_ACTIVE | FLAG_ATTR_UPDATE, ts2, attr_bytes.len() as u64, Some(ts2 + 1))
+        .unwrap();
+    vm.sync_now().unwrap();
+    push(&mut steps, "Write", "u1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    ver_labels.insert(ts2, ("w2", "u1"));
+    push(&mut steps, "Index", "u1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Release", "u1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+
+    // 5. Versioned DELETE d1 (delete marker becomes current)
+    push(&mut steps, "Acquire", "d1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Reserve", "d1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    let ts_del = ts2 + 2;
+    let loc_d1 = vm
+        .write_needle_with_attrs(BUCKET_ID_U16, "k1", &[], &[], FLAG_TOMBSTONE | FLAG_VERSIONED, 0, 0, Some(ts_del))
+        .unwrap();
+    vm.sync_now().unwrap();
+    push(&mut steps, "Write", "d1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    let del_ver = Version {
+        ts: ts_del,
+        modified: ts_del,
+        null: false,
+        marker: true,
+        vol_offset: global_offset(1, loc_d1.offset),
+        size: 0,
+        etag_hi: 0,
+        etag_lo: 0,
+        part_count: 0,
+        flags: FLAG_TOMBSTONE | FLAG_VERSIONED,
+    };
+    versions.apply(BUCKET_ID, "k1", VersionEvent::Put(del_ver));
+    push(&mut steps, "Index", "d1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+    push(&mut steps, "Release", "d1", observe(&versions, versioning_on, unversioned_val, unversioned_attr, &ver_labels));
+
+    assert_eq!(steps.len(), 21);
+
+    // Negative control: corrupt Index(d1) (index 19) so key stays present=TRUE ("w2") after delete marker.
+    let mut illegal_steps = steps.clone();
+    assert_eq!(illegal_steps[19].op, "Index");
+    assert_eq!(illegal_steps[19].p, "d1");
+    illegal_steps[19].present = true;
+    illegal_steps[19].val = "w2";
+
+    let b = |v: bool| if v { "TRUE" } else { "FALSE" };
+    let format_steps = |list: &[OvStep]| -> String {
+        let mut out = String::new();
+        for (idx, s) in list.iter().enumerate() {
+            let comma = if idx + 1 < list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "  [op |-> \"{}\", p |-> \"{}\", present |-> {}, val |-> \"{}\", attr |-> \"{}\", hist |-> {}, versioning |-> {}]{}\n",
+                s.op, s.p, b(s.present), s.val, s.attr, b(s.hist), b(s.versioning), comma
+            ));
+        }
+        out
+    };
+
+    let rendered = format!(
+        "--------------------- MODULE ObjectVersionsTraceData ---------------------\n\
+         \\* Auto-verified by server/tests/sim_s3_stateful_test.rs::sim_fs_object_versions_trace_matches_committed_tlc_trace_data (#891).\n\
+         \\* Do not hand-edit; run with UPDATE_TLC_TRACE=1 if the deterministic ObjectVersions DST trace changes.\n\
+         ValidTrace == <<\n\
+         {}>>\n\
+         \n\
+         IllegalTrace == <<\n\
+         {}>>\n\
+         ================================================================================\n",
+        format_steps(&steps),
+        format_steps(&illegal_steps),
+    );
+
+    let trace_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("verification")
+        .join("tla")
+        .join("ObjectVersionsTraceData.tla");
+
+    if std::env::var("UPDATE_TLC_TRACE").ok().as_deref() == Some("1") {
+        std::fs::write(&trace_path, &rendered).unwrap();
+    }
+
+    let committed = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", trace_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        committed, rendered,
+        "verification/tla/ObjectVersionsTraceData.tla is out of sync with real ObjectVersions DST execution; re-run with UPDATE_TLC_TRACE=1 and re-verify with verification/run_tlc.sh"
+    );
+}

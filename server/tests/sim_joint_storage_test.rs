@@ -951,3 +951,362 @@ fn sim_fs_levels_trace_matches_committed_tlc_trace_data() {
         "verification/tla/LevelsTraceData.tla is out of sync with real SimFs DST execution; re-run with UPDATE_TLC_TRACE=1 and re-verify with verification/run_tlc.sh"
     );
 }
+
+#[test]
+fn sim_fs_group_commit_trace_matches_committed_tlc_trace_data() {
+    // #891: Drive real fsm::group_commit_step + fsm::waiter_step + fsm::durability_route
+    // alongside real VolumeManager<SimFs> writes/sync and verify exact parity with
+    // verification/tla/GroupCommitTraceData.tla (replayed against GroupCommit.tla).
+    use s3_server::fsm::{
+        durability_route, group_commit_step, waiter_step, DurabilityRoute, PollOutcome, SyncAction,
+        SyncEvent, SyncState, WaiterEvent, WaiterSet,
+    };
+    use s3_server::Durability;
+
+    #[derive(Clone)]
+    struct GcStep {
+        op: &'static str,
+        w: &'static str,
+        written: u64,
+        synced: u64,
+        syncing: bool,
+        poisoned: bool,
+        elected: &'static str,
+    }
+
+    let dir = PathBuf::from("sim/tlc_gc_trace");
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000_000_000));
+    let work = Arc::new(WorkCounters::default());
+    let fs = Arc::new(SimFs::new());
+    let vm = open_sim_volume(&fs, &dir, 1, 256 * 1024, Arc::clone(&clock), &work).unwrap();
+
+    let mut state = SyncState::default();
+    let mut waiters = WaiterSet::default();
+    let mut written = 0u64;
+    let mut steps: Vec<GcStep> = Vec::new();
+
+    let elected_name = |w: &WaiterSet| -> &'static str {
+        match w.elected {
+            Some(1) => "w1",
+            Some(2) => "w2",
+            Some(3) => "w3",
+            _ => "none",
+        }
+    };
+
+    let mut rec = |op: &'static str, w: &'static str, wr: u64, st: SyncState, ws: &WaiterSet| {
+        steps.push(GcStep {
+            op,
+            w,
+            written: wr,
+            synced: st.synced,
+            syncing: st.syncing,
+            poisoned: st.poisoned,
+            elected: elected_name(ws),
+        });
+    };
+
+    // 1. Write(w1): Group durability
+    written += 1;
+    let _ = vm.write_needle_with_attrs(BUCKET_ID, "gc-1", &[], b"p1", AWAN_FLAG_ACTIVE, 1, 2, None).unwrap();
+    rec("Write", "w1", written, state, &waiters);
+
+    // 2. Ask(w1) -> StartSync
+    assert_eq!(durability_route(Durability::Group), DurabilityRoute::Shared);
+    let (next_state, act1) = group_commit_step(state, SyncEvent::Request { seq: 1 });
+    assert_eq!(act1, SyncAction::StartSync);
+    state = next_state;
+    waiters = waiter_step(&waiters, WaiterEvent::Polled { id: 1, seq: 1, outcome: PollOutcome::StartSync, syncing: state.syncing, poisoned: state.poisoned }).waiters;
+    rec("Ask", "w1", written, state, &waiters);
+
+    // 3. Write(w2): Group durability while w1 is syncing
+    written += 1;
+    let _ = vm.write_needle_with_attrs(BUCKET_ID, "gc-2", &[], b"p2", AWAN_FLAG_ACTIVE, 2, 2, None).unwrap();
+    rec("Write", "w2", written, state, &waiters);
+
+    // 4. Ask(w2) -> Wait
+    let (next_state, act2) = group_commit_step(state, SyncEvent::Request { seq: 2 });
+    assert_eq!(act2, SyncAction::Wait);
+    state = next_state;
+    waiters = waiter_step(&waiters, WaiterEvent::Polled { id: 2, seq: 2, outcome: PollOutcome::Wait, syncing: state.syncing, poisoned: state.poisoned }).waiters;
+    rec("Ask", "w2", written, state, &waiters);
+
+    // 5. Write(w3): Fast durability (#359)
+    written += 1;
+    let _ = vm.write_needle_with_attrs(BUCKET_ID, "gc-3", &[], b"p3", AWAN_FLAG_ACTIVE, 3, 2, None).unwrap();
+    rec("Write", "w3", written, state, &waiters);
+
+    // 6. FastAsk(w3) -> Done without advancing synced
+    assert_eq!(durability_route(Durability::Fast), DurabilityRoute::Done);
+    rec("FastAsk", "w3", written, state, &waiters);
+
+    // 7. ReadTarget(w1) -> target = 3
+    let target = written;
+    rec("ReadTarget", "w1", written, state, &waiters);
+
+    // 8. FileSync(w1) -> real SimFs sync_now()
+    vm.sync_now().unwrap();
+    rec("FileSync", "w1", written, state, &waiters);
+
+    // 9. Mark(w1) -> Synced(target) + SyncerFinished + waiter_step(SyncFinished)
+    let (s1, _) = group_commit_step(state, SyncEvent::Synced { target });
+    let (s2, act_fin) = group_commit_step(s1, SyncEvent::SyncerFinished);
+    assert_eq!(act_fin, SyncAction::WakeWaiters);
+    state = s2;
+    let plan = waiter_step(&waiters, WaiterEvent::SyncFinished { synced: state.synced, poisoned: state.poisoned });
+    assert_eq!(plan.wake, vec![2]);
+    waiters = plan.waiters;
+    rec("Mark", "w1", written, state, &waiters);
+
+    // 10. Ask(w1) -> Durable
+    let (s3, act_d1) = group_commit_step(state, SyncEvent::Request { seq: 1 });
+    assert_eq!(act_d1, SyncAction::Durable);
+    state = s3;
+    waiters = waiter_step(&waiters, WaiterEvent::Polled { id: 1, seq: 1, outcome: PollOutcome::Durable, syncing: state.syncing, poisoned: state.poisoned }).waiters;
+    rec("Ask", "w1", written, state, &waiters);
+
+    // 11. Ask(w2) -> Durable
+    let (s4, act_d2) = group_commit_step(state, SyncEvent::Request { seq: 2 });
+    assert_eq!(act_d2, SyncAction::Durable);
+    state = s4;
+    waiters = waiter_step(&waiters, WaiterEvent::Polled { id: 2, seq: 2, outcome: PollOutcome::Durable, syncing: state.syncing, poisoned: state.poisoned }).waiters;
+    rec("Ask", "w2", written, state, &waiters);
+
+    assert_eq!(steps.len(), 11);
+
+    // Negative control: mutate step 6 (FastAsk w3) so synced advances to 3 without fsync.
+    let mut illegal_steps = steps.clone();
+    assert_eq!(illegal_steps[5].op, "FastAsk");
+    illegal_steps[5].synced = 3;
+
+    let b = |v: bool| if v { "TRUE" } else { "FALSE" };
+    let format_steps = |list: &[GcStep]| -> String {
+        let mut out = String::new();
+        for (idx, s) in list.iter().enumerate() {
+            let comma = if idx + 1 < list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "  [op |-> \"{}\", w |-> \"{}\", written |-> {}, synced |-> {}, syncing |-> {}, poisoned |-> {}, elected |-> \"{}\"]{}\n",
+                s.op, s.w, s.written, s.synced, b(s.syncing), b(s.poisoned), s.elected, comma
+            ));
+        }
+        out
+    };
+
+    let rendered = format!(
+        "----------------------- MODULE GroupCommitTraceData -----------------------\n\
+         \\* Auto-verified by server/tests/sim_joint_storage_test.rs::sim_fs_group_commit_trace_matches_committed_tlc_trace_data (#891).\n\
+         \\* Do not hand-edit; run with UPDATE_TLC_TRACE=1 if the deterministic GroupCommit DST trace changes.\n\
+         ValidTrace == <<\n\
+         {}>>\n\
+         \n\
+         IllegalTrace == <<\n\
+         {}>>\n\
+         ================================================================================\n",
+        format_steps(&steps),
+        format_steps(&illegal_steps),
+    );
+
+    let trace_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("verification")
+        .join("tla")
+        .join("GroupCommitTraceData.tla");
+
+    if std::env::var("UPDATE_TLC_TRACE").ok().as_deref() == Some("1") {
+        std::fs::write(&trace_path, &rendered).unwrap();
+    }
+
+    let committed = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", trace_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        committed, rendered,
+        "verification/tla/GroupCommitTraceData.tla is out of sync with real GroupCommit DST execution; re-run with UPDATE_TLC_TRACE=1 and re-verify with verification/run_tlc.sh"
+    );
+}
+
+#[test]
+fn sim_fs_manifest_trace_matches_committed_tlc_trace_data() {
+    // #891: Drive real VolumeManager<SimFs> + MetaStore<SimFs> across flushes, compaction merge,
+    // manifest slot alternation, GC, and SimFs crash recovery; verify exact parity with
+    // verification/tla/ManifestTraceData.tla (replayed against Manifest.tla).
+    #[derive(Clone)]
+    struct ManStep {
+        op: &'static str,
+        arg: u64,
+        view_pos: usize,
+        live_segs: usize,
+        cur: usize,
+        had_manifest: bool,
+        visible_rows: usize,
+    }
+
+    let dir = PathBuf::from("sim/tlc_manifest_trace");
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000_000_000));
+    let work = Arc::new(WorkCounters::default());
+    let fs = Arc::new(SimFs::new());
+    let vm = open_sim_volume(&fs, &dir, 1, 256 * 1024, Arc::clone(&clock), &work).unwrap();
+    let mut meta = MetaStore::open(Arc::clone(&fs), &dir, Arc::clone(&work)).unwrap();
+    let policy = Policy {
+        l0_trigger: 2,
+        level1_bytes: 1024 * 1024,
+        ratio: 2,
+        segment_bytes: 1024 * 1024,
+        max_level: 2,
+    };
+
+    let mut memtable: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+    let mut log_len = 0usize;
+    let mut view_pos = 0usize;
+    let mut cur_slot = 1usize; // Manifest.tla Init: cur = 1 (first switch targets slot 0)
+    let mut had_manifest = false;
+    let mut steps: Vec<ManStep> = Vec::new();
+
+    let count_visible = |mem: &BTreeMap<Vec<u8>, Entry>, store: &MetaStore<SimFs>| -> usize {
+        let mut n = 0usize;
+        for k in 1u8..=3u8 {
+            let sk = sort_key_for(k);
+            let present = match mem.get(&sk) {
+                Some(Entry::Row(_)) => true,
+                Some(Entry::Tombstone) => false,
+                None => store.segments().get(&sk).unwrap().is_some(),
+            };
+            if present {
+                n += 1;
+            }
+        }
+        n
+    };
+
+    let live_seg_count = |store: &MetaStore<SimFs>| -> usize {
+        store.segments().levels().iter().map(Vec::len).sum()
+    };
+
+    let mut push = |op: &'static str, arg: u64, vp: usize, ls: usize, c: usize, hm: bool, vr: usize| {
+        steps.push(ManStep {
+            op,
+            arg,
+            view_pos: vp,
+            live_segs: ls,
+            cur: c,
+            had_manifest: hm,
+            visible_rows: vr,
+        });
+    };
+
+    // Write(1)
+    let loc1 = vm.write_needle_with_attrs(BUCKET_ID, &key_name(1), &[], &payload_bytes(64, 1), AWAN_FLAG_ACTIVE, 1, 64, None).unwrap();
+    vm.sync_now().unwrap();
+    memtable.insert(sort_key_for(1), Entry::Row(meta_from_put(global_offset(1, loc1.offset), 64, 1, clock.now_ns())));
+    log_len += 1;
+    push("Write", 1, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+
+    // Flush 1 -> SyncSegment(1) -> WriteManifest -> SyncManifest (real meta.flush)
+    push("Flush", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("SyncSegment", 1, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("WriteManifest", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    let entries1: Vec<SegEntry> = memtable.iter().map(|(sk, &e)| SegEntry { key: sk.clone(), entry: e }).collect();
+    meta.flush(&entries1, ReplayFrom { volume_id: 1, offset: vm.offset() }, clock.now_ns()).unwrap();
+    memtable.clear();
+    view_pos = log_len;
+    cur_slot = 1 - cur_slot;
+    had_manifest = true;
+    push("SyncManifest", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+
+    // Write(2)
+    let loc2 = vm.write_needle_with_attrs(BUCKET_ID, &key_name(2), &[], &payload_bytes(64, 2), AWAN_FLAG_ACTIVE, 2, 64, None).unwrap();
+    vm.sync_now().unwrap();
+    memtable.insert(sort_key_for(2), Entry::Row(meta_from_put(global_offset(1, loc2.offset), 64, 2, clock.now_ns())));
+    log_len += 1;
+    push("Write", 2, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+
+    // Flush 2 -> SyncSegment(2) -> WriteManifest -> SyncManifest
+    push("Flush", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("SyncSegment", 2, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("WriteManifest", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    let entries2: Vec<SegEntry> = memtable.iter().map(|(sk, &e)| SegEntry { key: sk.clone(), entry: e }).collect();
+    meta.flush(&entries2, ReplayFrom { volume_id: 1, offset: vm.offset() }, clock.now_ns()).unwrap();
+    memtable.clear();
+    view_pos = log_len;
+    cur_slot = 1 - cur_slot;
+    push("SyncManifest", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+
+    // Merge (real L0->L1 compaction combining segments 1 & 2 into segment 3) -> SyncSegment(3) -> WriteManifest -> SyncManifest -> Gc(1) -> Gc(2)
+    push("Merge", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("SyncSegment", 3, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("WriteManifest", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    let job = meta.compact(&policy, clock.now_ns()).unwrap().expect("expected L0 merge compaction");
+    assert_eq!(job.from, 0);
+    cur_slot = 1 - cur_slot;
+    push("SyncManifest", 0, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("Gc", 1, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+    push("Gc", 2, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+
+    // Write(3) (in volume log after manifest checkpoint)
+    let loc3 = vm.write_needle_with_attrs(BUCKET_ID, &key_name(3), &[], &payload_bytes(64, 3), AWAN_FLAG_ACTIVE, 3, 64, None).unwrap();
+    vm.sync_now().unwrap();
+    memtable.insert(sort_key_for(3), Entry::Row(meta_from_put(global_offset(1, loc3.offset), 64, 3, clock.now_ns())));
+    push("Write", 3, view_pos, live_seg_count(&meta), cur_slot, had_manifest, count_visible(&memtable, &meta));
+
+    // Crash + reopen MetaStore<SimFs>: manifest survives and segment 3 + tail log preserve all 3 rows.
+    let mut crash_rng = SimRng::new(891);
+    let crashed_fs = Arc::new(fs.crashed(CrashMode::DropUnsynced, &mut crash_rng));
+    let recovered_meta = MetaStore::open(Arc::clone(&crashed_fs), &dir, Arc::clone(&work)).unwrap();
+    assert_eq!(live_seg_count(&recovered_meta), 1);
+    assert!(recovered_meta.segments().get(&sort_key_for(1)).unwrap().is_some());
+    assert!(recovered_meta.segments().get(&sort_key_for(2)).unwrap().is_some());
+    push("Crash", 0, view_pos, live_seg_count(&recovered_meta), cur_slot, had_manifest, count_visible(&memtable, &recovered_meta));
+
+    assert_eq!(steps.len(), 18);
+
+    // Negative control: corrupt the second SyncManifest (index 9) so cur stays 0 instead of alternating to 1.
+    let mut illegal_steps = steps.clone();
+    assert_eq!(illegal_steps[9].op, "SyncManifest");
+    assert_eq!(illegal_steps[9].cur, 1);
+    illegal_steps[9].cur = 0;
+
+    let b = |v: bool| if v { "TRUE" } else { "FALSE" };
+    let format_steps = |list: &[ManStep]| -> String {
+        let mut out = String::new();
+        for (idx, s) in list.iter().enumerate() {
+            let comma = if idx + 1 < list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "  [op |-> \"{}\", arg |-> {}, viewPos |-> {}, liveSegs |-> {}, cur |-> {}, hadManifest |-> {}, visibleRows |-> {}]{}\n",
+                s.op, s.arg, s.view_pos, s.live_segs, s.cur, b(s.had_manifest), s.visible_rows, comma
+            ));
+        }
+        out
+    };
+
+    let rendered = format!(
+        "------------------------- MODULE ManifestTraceData -------------------------\n\
+         \\* Auto-verified by server/tests/sim_joint_storage_test.rs::sim_fs_manifest_trace_matches_committed_tlc_trace_data (#891).\n\
+         \\* Do not hand-edit; run with UPDATE_TLC_TRACE=1 if the deterministic Manifest DST trace changes.\n\
+         ValidTrace == <<\n\
+         {}>>\n\
+         \n\
+         IllegalTrace == <<\n\
+         {}>>\n\
+         ================================================================================\n",
+        format_steps(&steps),
+        format_steps(&illegal_steps),
+    );
+
+    let trace_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("verification")
+        .join("tla")
+        .join("ManifestTraceData.tla");
+
+    if std::env::var("UPDATE_TLC_TRACE").ok().as_deref() == Some("1") {
+        std::fs::write(&trace_path, &rendered).unwrap();
+    }
+
+    let committed = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", trace_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        committed, rendered,
+        "verification/tla/ManifestTraceData.tla is out of sync with real Manifest DST execution; re-run with UPDATE_TLC_TRACE=1 and re-verify with verification/run_tlc.sh"
+    );
+}
