@@ -12,6 +12,9 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Fixed
+- Fix `aarch64-unknown-linux-musl` compilation in `server/src/sandbox.rs` by defining `SYS_KEXEC_FILE_LOAD = 294` (`__NR_kexec_file_load`) where `libc` omits `SYS_kexec_file_load`, and silence `unused_mut` on non-`x86_64` Linux targets (#886).
+
 ## [0.2.1] - 2026-12-16
 
 ### Security

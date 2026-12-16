@@ -250,6 +250,13 @@ fn landlock_files(plan: &Plan) -> Result<Enforcement, String> {
     })
 }
 
+/// `kexec_file_load` syscall number (`libc` omits `SYS_kexec_file_load` on `aarch64-unknown-linux-musl`,
+/// where Linux `asm-generic/unistd.h` defines `__NR_kexec_file_load = 294`).
+#[cfg(all(target_os = "linux", not(all(target_arch = "aarch64", target_env = "musl"))))]
+const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+
 /// The syscalls refused with `EPERM` (F47: expanded denylist).
 #[cfg(target_os = "linux")]
 pub const DENIED_SYSCALLS: &[i64] = &[
@@ -276,7 +283,7 @@ pub const DENIED_SYSCALLS: &[i64] = &[
     libc::SYS_io_uring_register,
     libc::SYS_userfaultfd,
     libc::SYS_kexec_load,
-    libc::SYS_kexec_file_load,
+    SYS_KEXEC_FILE_LOAD,
     libc::SYS_init_module,
     libc::SYS_finit_module,
     libc::SYS_delete_module,
@@ -289,6 +296,7 @@ fn seccomp_denylist() -> Result<(), String> {
     use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
     use std::collections::BTreeMap;
     let arch: TargetArch = std::env::consts::ARCH.try_into().map_err(|e| format!("seccomp: {:?}", e))?;
+    #[allow(unused_mut)]
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = DENIED_SYSCALLS.iter().map(|&n| (n, Vec::new())).collect();
     // F67: On x86_64, x32 ABI syscalls share AUDIT_ARCH_X86_64 with bit 30 (0x40000000) set.
     // Also deny the x32-tagged variant of every denied syscall so x32 ABI cannot bypass the filter.
@@ -358,6 +366,14 @@ mod tests {
     fn rules_for_files_go_on_their_directories() {
         assert_eq!(rule_dir(Path::new("/etc/awanfs/cert.pem")), PathBuf::from("/etc/awanfs"));
         assert!(rule_dir(Path::new("cert.pem")).is_absolute());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn denied_syscalls_includes_kexec_file_load() {
+        assert!(DENIED_SYSCALLS.contains(&SYS_KEXEC_FILE_LOAD));
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(SYS_KEXEC_FILE_LOAD, 294);
     }
 
     #[test]
