@@ -199,15 +199,36 @@ async fn h2_control_plane_node_start_requires_auth_and_post_json_wires_token() {
         "expected 403 Forbidden, got: {wrong_err}"
     );
 
-    // Correct token reaches Raft (not rejected with 401/403).
+    // Correct token reaches Raft (not rejected with 401 Unauthorized / 403 Forbidden).
     let res = send_client_write_with_auth(&addr, &cmd, &auth).await;
     if let Err(ref e) = res {
         assert!(
-            !e.contains("401") && !e.contains("403"),
+            !is_rpc_auth_rejection(e),
             "authenticated RPC must not fail auth, got: {e}"
         );
     }
 
     let _ = node.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn is_rpc_auth_rejection(err: &str) -> bool {
+    err.contains("401 Unauthorized") || err.contains("403 Forbidden")
+}
+
+#[test]
+fn rpc_auth_rejection_classifier_ignores_ephemeral_port_digits() {
+    // Regression for #895: ephemeral port 38403 contains "403", port 40100 contains "401".
+    assert!(!is_rpc_auth_rejection(
+        "peer 127.0.0.1:38403/cluster/raft/write returned 409 Conflict: has to forward request to: None, None"
+    ));
+    assert!(!is_rpc_auth_rejection(
+        "peer 127.0.0.1:40100/cluster/raft/write returned 409 Conflict: not leader"
+    ));
+    assert!(is_rpc_auth_rejection(
+        "peer 127.0.0.1:38403/cluster/raft/write returned 401 Unauthorized: missing token"
+    ));
+    assert!(is_rpc_auth_rejection(
+        "peer 127.0.0.1:38403/cluster/raft/write returned 403 Forbidden: invalid token"
+    ));
 }
