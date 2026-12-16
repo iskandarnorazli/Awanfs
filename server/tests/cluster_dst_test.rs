@@ -1525,3 +1525,262 @@ fn negative_control_disable_cas_check_catches_duplicate_if_none_match_winner() {
         "expected IfNoneMatchAtMostOnce violation, got: {violation}"
     );
 }
+
+#[test]
+fn cluster_dst_trace_matches_committed_tlc_trace_data() {
+    // #891: Drive real ClusterState + 3 ReplicaStore nodes and verify the emitted trace
+    // matches verification/tla/ClusterReplicationTraceData.tla, replayed by TLC against
+    // ClusterReplication.tla (plus a negative-control illegal trace).
+    #[derive(Clone)]
+    struct TraceStep {
+        op: &'static str,
+        client: &'static str,
+        node: &'static str,
+        expected: &'static str,
+        src: &'static str,
+        dst: &'static str,
+        epoch: u64,
+        leader: &'static str,
+        acked_count: usize,
+        log_lens: [usize; 3],
+    }
+
+    let mut cluster = DstCluster::new("tlc_trace", 891, 3, 1, 3, false);
+    let partition = 0u32;
+    let full_key = scoped_key(BUCKET, "trace-key");
+
+    // Map the 3 real replica NodeIds onto TLA+ node names ("n1" = initial leader,
+    // "n2" = failover leader, "n3" = crashed follower) so InitLeader = "n1".
+    let n1_id = cluster.control.partitions[&partition].leader.expect("initial leader");
+    let others: Vec<NodeId> = cluster.control.partitions[&partition]
+        .replicas
+        .iter()
+        .copied()
+        .filter(|&id| id != n1_id)
+        .collect();
+    assert_eq!(others.len(), 2);
+    let n2_id = others[0];
+    let n3_id = others[1];
+    assert_eq!(cluster.control.partitions[&partition].epoch, 1);
+
+    let node_name = |id: NodeId| {
+        if id == n1_id {
+            "n1"
+        } else if id == n2_id {
+            "n2"
+        } else if id == n3_id {
+            "n3"
+        } else {
+            unreachable!()
+        }
+    };
+
+    let mut steps: Vec<TraceStep> = Vec::new();
+    let mut acked_count = 0usize;
+
+    let observe = |c: &DstCluster, acked: usize| -> (u64, &'static str, usize, [usize; 3]) {
+        let p = &c.control.partitions[&partition];
+        let ep = p.epoch;
+        let ldr = node_name(p.leader.expect("active leader"));
+        let lens = [
+            c.nodes[&n1_id].store.partition_state(partition).log.len(),
+            c.nodes[&n2_id].store.partition_state(partition).log.len(),
+            c.nodes[&n3_id].store.partition_state(partition).log.len(),
+        ];
+        (ep, ldr, acked, lens)
+    };
+
+    let push_step = |steps: &mut Vec<TraceStep>,
+                     op: &'static str,
+                     client: &'static str,
+                     node: &'static str,
+                     expected: &'static str,
+                     src: &'static str,
+                     dst: &'static str,
+                     obs: (u64, &'static str, usize, [usize; 3])| {
+        steps.push(TraceStep {
+            op,
+            client,
+            node,
+            expected,
+            src,
+            dst,
+            epoch: obs.0,
+            leader: obs.1,
+            acked_count: obs.2,
+            log_lens: obs.3,
+        });
+    };
+
+    // 1. AcceptWrite(c1, n1, none): If-None-Match: * on leader n1 (epoch 1)
+    let f1 = cluster.nodes[&n1_id]
+        .store
+        .prepare_and_apply_leader_write(
+            partition,
+            1,
+            ReplicationOp::ConditionalPut {
+                key: full_key.clone(),
+                value: b"v1".to_vec(),
+                etag: "c1".to_string(),
+                if_none_match: true,
+                if_match: None,
+            },
+            Durability::Group,
+        )
+        .expect("c1 accept");
+    push_step(&mut steps, "AcceptWrite", "c1", "n1", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    // 2. Replicate(n1, n2)
+    cluster.nodes[&n2_id]
+        .store
+        .apply_frame(f1.clone(), Durability::Group)
+        .expect("n2 apply f1");
+    push_step(&mut steps, "Replicate", "c1", "n1", "none", "n1", "n2", observe(&cluster, acked_count));
+
+    // 3. AckWrite(c1) - 2-of-3 quorum satisfied
+    assert_eq!(quorum_required_followers(3, Durability::Group), 1);
+    acked_count += 1;
+    push_step(&mut steps, "AckWrite", "c1", "n1", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    // 4. ExpireLease(n1)
+    cluster.now_ms += 60_000;
+    push_step(&mut steps, "ExpireLease", "c1", "n1", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    // 5. Failover(n2) -> epoch 2
+    let resp = cluster.control.apply(ControlCommand::AcquireLease {
+        partition,
+        candidate: n2_id,
+        now_ms: cluster.now_ms,
+        lease_duration_ms: LEASE_DURATION_MS,
+    });
+    match resp {
+        ControlResponse::LeaseGranted(a) => {
+            assert_eq!(a.leader, Some(n2_id));
+            assert_eq!(a.epoch, 2);
+        }
+        other => panic!("expected failover lease for n2 at epoch 2, got: {other:?}"),
+    }
+    push_step(&mut steps, "Failover", "c1", "n2", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    // 6. AcceptWrite(c2, n2, c1): If-Match: c1 on new leader n2 (epoch 2)
+    let f2 = cluster.nodes[&n2_id]
+        .store
+        .prepare_and_apply_leader_write(
+            partition,
+            2,
+            ReplicationOp::ConditionalPut {
+                key: full_key.clone(),
+                value: b"v2".to_vec(),
+                etag: "c2".to_string(),
+                if_none_match: false,
+                if_match: Some("c1".to_string()),
+            },
+            Durability::Group,
+        )
+        .expect("c2 accept on n2");
+    push_step(&mut steps, "AcceptWrite", "c2", "n2", "c1", "n1", "n1", observe(&cluster, acked_count));
+
+    // 7. Replicate(n2, n1)
+    cluster.nodes[&n1_id]
+        .store
+        .apply_frame(f2.clone(), Durability::Group)
+        .expect("n1 apply f2");
+    push_step(&mut steps, "Replicate", "c2", "n2", "c1", "n2", "n1", observe(&cluster, acked_count));
+
+    // 8. AckWrite(c2)
+    acked_count += 1;
+    push_step(&mut steps, "AckWrite", "c2", "n2", "c1", "n1", "n1", observe(&cluster, acked_count));
+
+    // 9. CrashNode(n3)
+    cluster.nodes.get_mut(&n3_id).unwrap().crashed = true;
+    push_step(&mut steps, "CrashNode", "c2", "n3", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    // 10. AcceptWrite(c3, n2, none): unconditional Put on surviving quorum (n2 + n1)
+    let f3 = cluster.nodes[&n2_id]
+        .store
+        .prepare_and_apply_leader_write(
+            partition,
+            2,
+            ReplicationOp::Put {
+                key: full_key.clone(),
+                value: b"v3".to_vec(),
+                etag: "c3".to_string(),
+            },
+            Durability::Group,
+        )
+        .expect("c3 accept on n2");
+    push_step(&mut steps, "AcceptWrite", "c3", "n2", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    // 11. Replicate(n2, n1)
+    cluster.nodes[&n1_id]
+        .store
+        .apply_frame(f3, Durability::Group)
+        .expect("n1 apply f3");
+    push_step(&mut steps, "Replicate", "c3", "n2", "none", "n2", "n1", observe(&cluster, acked_count));
+
+    // 12. AckWrite(c3)
+    acked_count += 1;
+    push_step(&mut steps, "AckWrite", "c3", "n2", "none", "n1", "n1", observe(&cluster, acked_count));
+
+    assert_eq!(steps.len(), 12);
+
+    // Negative control: ack c1 immediately after AcceptWrite(c1, n1) before replicating to n2.
+    let mut illegal_steps = steps.clone();
+    illegal_steps[1] = TraceStep {
+        op: "AckWrite",
+        client: "c1",
+        node: "n1",
+        expected: "none",
+        src: "n1",
+        dst: "n1",
+        epoch: 1,
+        leader: "n1",
+        acked_count: 1,
+        log_lens: [1, 0, 0],
+    };
+
+    let format_steps = |list: &[TraceStep]| -> String {
+        let mut out = String::new();
+        for (idx, s) in list.iter().enumerate() {
+            let comma = if idx + 1 < list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "  [op |-> \"{}\", client |-> \"{}\", node |-> \"{}\", expected |-> \"{}\", src |-> \"{}\", dst |-> \"{}\", epoch |-> {}, leader |-> \"{}\", ackedCount |-> {}, logLens |-> [n1 |-> {}, n2 |-> {}, n3 |-> {}]]{}\n",
+                s.op, s.client, s.node, s.expected, s.src, s.dst, s.epoch, s.leader, s.acked_count,
+                s.log_lens[0], s.log_lens[1], s.log_lens[2], comma
+            ));
+        }
+        out
+    };
+
+    let rendered = format!(
+        "-------------------- MODULE ClusterReplicationTraceData --------------------\n\
+         \\* Auto-verified by server/tests/cluster_dst_test.rs::cluster_dst_trace_matches_committed_tlc_trace_data (#891).\n\
+         \\* Do not hand-edit; run with UPDATE_TLC_TRACE=1 if the deterministic Cluster DST trace changes.\n\
+         ValidTrace == <<\n\
+         {}>>\n\
+         \n\
+         IllegalTrace == <<\n\
+         {}>>\n\
+         ================================================================================\n",
+        format_steps(&steps),
+        format_steps(&illegal_steps),
+    );
+
+    let trace_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("verification")
+        .join("tla")
+        .join("ClusterReplicationTraceData.tla");
+
+    if std::env::var("UPDATE_TLC_TRACE").ok().as_deref() == Some("1") {
+        std::fs::write(&trace_path, &rendered).unwrap();
+    }
+
+    let committed = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", trace_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        committed, rendered,
+        "verification/tla/ClusterReplicationTraceData.tla is out of sync with real Cluster DST execution; re-run with UPDATE_TLC_TRACE=1 and re-verify with verification/run_tlc.sh"
+    );
+}
