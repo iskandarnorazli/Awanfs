@@ -339,14 +339,14 @@ name = "helper-with-bypass"
 account = "acct1"
 access_key = "AKBYP"
 secret_key = "secret-byp"
-policy = '{"Statement": {"Effect": "Allow", "Action": ["s3:PutObjectRetention", "s3:DeleteObject", "s3:BypassGovernanceRetention"], "Resource": "*"}}'
+policy = '{"Statement": {"Effect": "Allow", "Action": ["s3:PutObjectRetention", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:BypassGovernanceRetention"], "Resource": "*"}}'
 
 [[users]]
 name = "helper-no-bypass"
 account = "acct1"
 access_key = "AKNOBYP"
 secret_key = "secret-nobyp"
-policy = '{"Statement": {"Effect": "Allow", "Action": ["s3:PutObjectRetention", "s3:DeleteObject"], "Resource": "*"}}'
+policy = '{"Statement": {"Effect": "Allow", "Action": ["s3:PutObjectRetention", "s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": "*"}}'
 "#;
     let dir2 = temp_dir("iam_bypass_2");
     let iam2 = ReloadingIam::open(&write_users_toml(&dir2, cfg2)).unwrap();

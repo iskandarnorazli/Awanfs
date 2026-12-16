@@ -283,3 +283,234 @@ fn auto_discover_no_control_plane_op_uses_unverified_read_body_admitted() {
     // Also sanity-check OPS table isn't empty.
     assert!(!OPS.is_empty());
 }
+
+#[test]
+fn c6_effective_iam_action_dispatches_versioned_actions() {
+    use s3_server::iam::Iam;
+    use s3_server::ops::effective_iam_action;
+
+    assert_eq!(effective_iam_action(Operation::GetObject, false), Some("s3:GetObject"));
+    assert_eq!(effective_iam_action(Operation::GetObject, true), Some("s3:GetObjectVersion"));
+    assert_eq!(effective_iam_action(Operation::HeadObject, true), Some("s3:GetObjectVersion"));
+    assert_eq!(effective_iam_action(Operation::DeleteObject, false), Some("s3:DeleteObject"));
+    assert_eq!(effective_iam_action(Operation::DeleteObject, true), Some("s3:DeleteObjectVersion"));
+    assert_eq!(effective_iam_action(Operation::GetObjectAcl, true), Some("s3:GetObjectVersionAcl"));
+    assert_eq!(effective_iam_action(Operation::PutObjectAcl, true), Some("s3:PutObjectVersionAcl"));
+    assert_eq!(effective_iam_action(Operation::GetObjectTagging, true), Some("s3:GetObjectVersionTagging"));
+    assert_eq!(effective_iam_action(Operation::PutObjectTagging, true), Some("s3:PutObjectVersionTagging"));
+    assert_eq!(effective_iam_action(Operation::DeleteObjectTagging, true), Some("s3:DeleteObjectVersionTagging"));
+    assert_eq!(effective_iam_action(Operation::GetObjectAttributes, true), Some("s3:GetObjectVersionAttributes"));
+
+    // DeleteObjects precheck allows a user who only has s3:DeleteObjectVersion (per-key enforces exact action).
+    let iam = Iam::parse(
+        r#"
+[[users]]
+name = "verdel"
+account = "root"
+access_key = "AKVERDEL000000000001"
+secret_key = "verdel-secret-key-0123456789abcdefgh"
+policy = '{"Statement":[{"Effect":"Allow","Action":"s3:DeleteObjectVersion","Resource":"arn:aws:s3:::bkt/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::bkt/*"}]}'
+"#,
+    )
+    .expect("parse iam");
+    assert_eq!(
+        iam.may_delete_in_bucket("verdel", "bkt"),
+        PolicyMatch::Allow,
+        "C6: DeleteObjects precheck must not blanket-deny a user allowed s3:DeleteObjectVersion"
+    );
+}
+
+#[tokio::test]
+async fn c5_and_c6_authorize_blocks_worm_downgrade_and_versioned_explicit_deny() {
+    use reqwest::{Method, StatusCode};
+    use s3_server::request_log::clf_time;
+    use s3_server::{
+        compute_sigv4_signature, sha256_hex, start_s3_reactor, AuthConfig, S3ServiceState,
+        SigV4KeyCache,
+    };
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let tmp_cfg = std::env::temp_dir().join(format!("awanfs_c5_c6_iam_{}.toml", std::process::id()));
+    std::fs::write(
+        &tmp_cfg,
+        r#"
+[[users]]
+name = "putonly"
+account = "root"
+access_key = "AKPUTONLY00000000001"
+secret_key = "putonly-secret-key-0123456789abcdefg"
+policy = '{"Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::c5bkt/*"},{"Effect":"Deny","Action":["s3:GetObjectVersion","s3:DeleteObjectVersion"],"Resource":"arn:aws:s3:::c5bkt/*"}]}'
+"#,
+    )
+    .expect("write temp iam");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut state = S3ServiceState::new();
+    state.auth = AuthConfig {
+        credentials: Some(("ROOTAK".to_string(), "ROOTSK0123456789abcdef0123456789".to_string())),
+        allow_anonymous: false,
+    };
+    *state.iam.write() = Some(s3_server::iam::ReloadingIam::open(&tmp_cfg).expect("open iam"));
+    let handle = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::new(state))
+        .await
+        .expect("start_s3_reactor");
+    let host = handle.local_addr.to_string();
+    let client = reqwest::Client::new();
+
+    let send_signed = |method: Method, path: &str, query: &str, extra_hdrs: &[(&str, &str)], ak: &str, sk: &str| {
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let t = clf_time(secs);
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let m = months.iter().position(|x| *x == &t[3..6]).unwrap() + 1;
+        let amz_date = format!("{}{:02}{}T{}{}{}Z", &t[7..11], m, &t[0..2], &t[12..14], &t[15..17], &t[18..20]);
+        let date8 = &amz_date[..8];
+        let payload_hash = sha256_hex(b"");
+        let mut hdrs: Vec<(String, String)> = vec![
+            ("host".to_string(), host.clone()),
+            ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+            ("x-amz-date".to_string(), amz_date.clone()),
+        ];
+        for (k, v) in extra_hdrs {
+            hdrs.push((k.to_ascii_lowercase(), (*v).to_string()));
+        }
+        hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+        let signed_headers: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
+        let mut canon_hdrs = String::new();
+        for (k, v) in &hdrs {
+            canon_hdrs.push_str(k);
+            canon_hdrs.push(':');
+            canon_hdrs.push_str(v.trim());
+            canon_hdrs.push('\n');
+        }
+        let canon_req = format!("{}\n{path}\n{query}\n{canon_hdrs}\n{signed_headers}\n{payload_hash}", method.as_str());
+        let cr_hash = sha256_hex(canon_req.as_bytes());
+        let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{date8}/us-east-1/s3/aws4_request\n{cr_hash}");
+        let cache = SigV4KeyCache::new();
+        let sig = compute_sigv4_signature(&cache, sk, date8, "us-east-1", "s3", &sts);
+        let auth_hdr = format!(
+            "AWS4-HMAC-SHA256 Credential={ak}/{date8}/us-east-1/s3/aws4_request, SignedHeaders={signed_headers}, Signature={sig}"
+        );
+        let url = if query.is_empty() {
+            format!("http://{host}{path}")
+        } else {
+            format!("http://{host}{path}?{query}")
+        };
+        let is_put = method == Method::PUT;
+        let mut rb = client.request(method, url);
+        for (k, v) in &hdrs {
+            if k != "host" {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+        }
+        if is_put {
+            rb = rb.header("content-length", "0");
+        }
+        rb.header("authorization", auth_hdr).body(Vec::new())
+    };
+
+    // Root creates bucket c5bkt.
+    let create_resp = send_signed(Method::PUT, "/c5bkt", "", &[], "ROOTAK", "ROOTSK0123456789abcdef0123456789")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+
+    // 1. Plain PutObject by putonly user succeeds.
+    let ok_resp = send_signed(Method::PUT, "/c5bkt/plain", "", &[], "AKPUTONLY00000000001", "putonly-secret-key-0123456789abcdefg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK, "plain PutObject must succeed");
+
+    // 2. C5: PutObject with x-amz-object-lock-mode (WORM downgrade attempt) must be 403 AccessDenied.
+    let worm_resp = send_signed(
+        Method::PUT,
+        "/c5bkt/worm",
+        "",
+        &[
+            ("x-amz-object-lock-mode", "GOVERNANCE"),
+            ("x-amz-object-lock-retain-until-date", "2099-01-01T00:00:00Z"),
+        ],
+        "AKPUTONLY00000000001",
+        "putonly-secret-key-0123456789abcdefg",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        worm_resp.status(),
+        StatusCode::FORBIDDEN,
+        "C5: PutObject-only user must not set x-amz-object-lock-mode"
+    );
+
+    // 3. C5: PutObject with x-amz-acl must be 403 AccessDenied without s3:PutObjectAcl.
+    let acl_resp = send_signed(
+        Method::PUT,
+        "/c5bkt/acl",
+        "",
+        &[("x-amz-acl", "public-read")],
+        "AKPUTONLY00000000001",
+        "putonly-secret-key-0123456789abcdefg",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        acl_resp.status(),
+        StatusCode::FORBIDDEN,
+        "C5: PutObject-only user must not set x-amz-acl"
+    );
+
+    // 4. C5: PutObject with x-amz-tagging must be 403 AccessDenied without s3:PutObjectTagging.
+    let tag_resp = send_signed(
+        Method::PUT,
+        "/c5bkt/tag",
+        "",
+        &[("x-amz-tagging", "env=prod")],
+        "AKPUTONLY00000000001",
+        "putonly-secret-key-0123456789abcdefg",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        tag_resp.status(),
+        StatusCode::FORBIDDEN,
+        "C5: PutObject-only user must not set x-amz-tagging"
+    );
+
+    // 5. C6: Unversioned GET succeeds, but versioned GET (?versionId=null) hits ExplicitDeny on s3:GetObjectVersion.
+    let get_unver = send_signed(Method::GET, "/c5bkt/plain", "", &[], "AKPUTONLY00000000001", "putonly-secret-key-0123456789abcdefg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_unver.status(), StatusCode::OK);
+
+    let get_ver = send_signed(Method::GET, "/c5bkt/plain", "versionId=null", &[], "AKPUTONLY00000000001", "putonly-secret-key-0123456789abcdefg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        get_ver.status(),
+        StatusCode::FORBIDDEN,
+        "C6: versioned GET must enforce ExplicitDeny on s3:GetObjectVersion"
+    );
+
+    let del_ver = send_signed(Method::DELETE, "/c5bkt/plain", "versionId=null", &[], "AKPUTONLY00000000001", "putonly-secret-key-0123456789abcdefg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        del_ver.status(),
+        StatusCode::FORBIDDEN,
+        "C6: versioned DELETE must enforce ExplicitDeny on s3:DeleteObjectVersion"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_file(&tmp_cfg);
+}

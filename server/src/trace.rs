@@ -248,8 +248,10 @@ pub fn init_with_clock(endpoint: &str, service: &str, clock: Arc<dyn Clock>) -> 
             batch.clear();
             let req = hyper::Request::post(url.clone()).header("content-type", "application/json").body(Full::new(Bytes::from(body)));
             if let Ok(req) = req {
-                if let Err(e) = client.request(req).await {
-                    eprintln!("OTLP export failed: {}", e);
+                match tokio::time::timeout(std::time::Duration::from_secs(10), client.request(req)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => eprintln!("OTLP export failed: {}", e),
+                    Err(_) => eprintln!("OTLP export timed out after 10s"),
                 }
             }
         }

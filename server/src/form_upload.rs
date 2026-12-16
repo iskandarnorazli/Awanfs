@@ -135,6 +135,8 @@ fn parse_param_value(raw: &str) -> Result<String, Refusal> {
 }
 
 
+const MAX_PREAMBLE_BYTES: usize = 64 * 1024;
+
 /// Streaming `multipart/form-data` parser with bounded internal buffers.
 pub struct FormParser {
     boundary_invalid: bool,
@@ -144,6 +146,8 @@ pub struct FormParser {
     state: FormState,
     /// Still at the very start of the body (the first delimiter has no CRLF before it).
     at_start: bool,
+    /// Bytes discarded in the unauthenticated preamble before the first boundary (M6).
+    preamble_bytes: usize,
     /// The field whose value is being read.
     field_name: Option<String>,
     seen_fields: HashSet<String>,
@@ -174,6 +178,7 @@ impl FormParser {
             limits,
             state: FormState::Preamble,
             at_start: true,
+            preamble_bytes: 0,
             field_name: None,
             seen_fields: HashSet::new(),
             field_count: 0,
@@ -259,6 +264,9 @@ impl FormParser {
                         return Ok(());
                     }
                     if let Some(pos) = find_subslice(&self.buf, &self.delim) {
+                        if self.preamble_bytes.saturating_add(pos) > MAX_PREAMBLE_BYTES {
+                            return Err(MALFORMED_POST_REQUEST);
+                        }
                         self.buf.drain(..pos + 2);
                         self.step(FormInput::Boundary)?;
                         continue;
@@ -266,6 +274,10 @@ impl FormParser {
                     let keep = self.delim.len().saturating_sub(1);
                     if self.buf.len() > keep {
                         let drop_n = self.buf.len() - keep;
+                        self.preamble_bytes = self.preamble_bytes.saturating_add(drop_n);
+                        if self.preamble_bytes > MAX_PREAMBLE_BYTES {
+                            return Err(MALFORMED_POST_REQUEST);
+                        }
                         self.buf.drain(..drop_n);
                     }
                     self.at_start = false;

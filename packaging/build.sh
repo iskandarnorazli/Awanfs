@@ -30,10 +30,13 @@ esac
 out_abs=$(cd "$out" && pwd)
 bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 rel=${PKG_RELEASE:-1}
-config_src="$root/deploy/awanfs.example.toml"
+config_src="$out_abs/awanfs.toml"
+# F46: Comment out example entries so packages never ship live default credentials
+# in /etc/awanfs/awanfs.toml (fail closed until the operator configures real keys).
+sed -e '/^[[:space:]]*$/b' -e '/^[[:space:]]*#/b' -e 's/^/# /' \
+    "$root/deploy/awanfs.example.toml" >"$config_src"
 if [ "$rel" != 1 ]; then
-    config_src="$out_abs/awanfs.toml"
-    { cat "$root/deploy/awanfs.example.toml"; printf '\n# Shipped with package release %s.\n' "$rel"; } >"$config_src"
+    printf '\n# Shipped with package release %s.\n' "$rel" >>"$config_src"
 fi
 if [ "$rel" = 1 ]; then deb_name="awanfs_${version}_${arch}.deb"; rpm_name="awanfs-${version}.${rpm_arch}.rpm"
 else deb_name="awanfs_${version}-${rel}_${arch}.deb"; rpm_name="awanfs-${version}-${rel}.${rpm_arch}.rpm"; fi

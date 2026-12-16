@@ -25,9 +25,13 @@ fn h2_cluster_rpc_auth_debug_redacts_secret_and_rejects_empty_token() {
         s3_server::cluster::rpc::CLUSTER_TOKEN_HEADER,
         hyper::header::HeaderValue::from_static(""),
     );
-    assert!(
-        empty.verify(&headers).is_err(),
-        "H2: empty SharedSecret must never authenticate a request"
+    assert_eq!(
+        empty.verify(&headers),
+        Err((
+            hyper::StatusCode::FORBIDDEN,
+            "empty cluster authentication secret is invalid"
+        )),
+        "H2: empty SharedSecret must fail closed with 403"
     );
 }
 
@@ -89,4 +93,121 @@ fn d4_blackbox_binary_production_profile_refuses_volatile_ram_mode() {
         combined.contains("durable storage is off"),
         "expected durable storage refusal in output, got: {combined}"
     );
+}
+
+#[test]
+fn l3_corrupt_security_config_in_buckets_manifest_fails_startup() {
+    use s3_server::bucket_config::{BucketConfigStore, ValidatorRegistry};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "awanfs_l3_corrupt_manifest_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    for kind in [
+        "policy",
+        "public-access-block",
+        "object-lock",
+        "ownership",
+        "acl",
+        "encryption",
+    ] {
+        let path = tmp.join(format!("buckets_{kind}.manifest"));
+        // Valid bucket creation record followed by a corrupt security config payload (base64("{{{")).
+        let manifest = format!("+1:secbucket:1700000000000000000:root\n=1:{kind}:e3t7\n");
+        std::fs::write(&path, manifest).expect("write manifest");
+        let err = BucketConfigStore::open(Some(path), ValidatorRegistry::with_default_validators())
+            .err()
+            .unwrap_or_else(|| panic!("L3: corrupt {kind} in buckets.manifest must fail startup"));
+        assert!(
+            err.contains("corrupt security configuration"),
+            "L3: expected corrupt security configuration error for {kind}, got: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn h2_control_plane_node_start_requires_auth_and_post_json_wires_token() {
+    use s3_server::cluster::raft::{ControlPlaneConfig, ControlPlaneNode};
+    use s3_server::cluster::rpc::{send_client_write, send_client_write_with_auth};
+    use std::net::SocketAddr;
+
+    let tmp = std::env::temp_dir().join(format!("awanfs_h2_live_node_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // 1. Default ControlPlaneConfig (rpc_auth: None) must fail closed.
+    let err = ControlPlaneNode::start(
+        1,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &tmp.join("unconfigured"),
+        ControlPlaneConfig::default(),
+    )
+    .await
+    .err()
+    .expect("H2: ControlPlaneNode::start with default config must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("requires explicit rpc_auth"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Real ControlPlaneNode::start with SharedSecret enforces token auth on its live listener.
+    let auth = ClusterRpcAuth::shared_secret("live-cluster-token-0123456789abcdef");
+    let node = ControlPlaneNode::start(
+        1,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &tmp.join("authed"),
+        ControlPlaneConfig {
+            rpc_auth: Some(auth.clone()),
+            ..ControlPlaneConfig::default()
+        },
+    )
+    .await
+    .expect("start authed control plane node");
+    let addr = node.addr().to_string();
+    let cmd = ControlCommand::RegisterNode(NodeInfo {
+        id: 1,
+        addr: addr.clone(),
+        rack: "z1".to_string(),
+        status: NodeStatus::Healthy,
+    });
+
+    // Unauthenticated client must receive 401 Unauthorized.
+    let unauth_err = send_client_write(&addr, &cmd)
+        .await
+        .expect_err("H2: unauthenticated RPC to live ControlPlaneNode must fail");
+    assert!(
+        unauth_err.contains("401 Unauthorized"),
+        "expected 401 Unauthorized, got: {unauth_err}"
+    );
+
+    // Wrong token must receive 403 Forbidden.
+    let wrong_err = send_client_write_with_auth(
+        &addr,
+        &cmd,
+        &ClusterRpcAuth::shared_secret("wrong-token"),
+    )
+    .await
+    .expect_err("H2: wrong-token RPC to live ControlPlaneNode must fail");
+    assert!(
+        wrong_err.contains("403 Forbidden"),
+        "expected 403 Forbidden, got: {wrong_err}"
+    );
+
+    // Correct token reaches Raft (not rejected with 401/403).
+    let res = send_client_write_with_auth(&addr, &cmd, &auth).await;
+    if let Err(ref e) = res {
+        assert!(
+            !e.contains("401") && !e.contains("403"),
+            "authenticated RPC must not fail auth, got: {e}"
+        );
+    }
+
+    let _ = node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
 }

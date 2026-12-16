@@ -243,6 +243,28 @@ pub fn authorize_bypass_governance(
     )
 }
 
+/// Evaluates a secondary IAM/policy action triggered by request headers on a primary operation
+/// (such as `s3:PutObjectRetention`, `s3:PutObjectLegalHold`, `s3:PutObjectAcl`,
+/// `s3:PutObjectTagging`, or `s3:PutBucketAcl`, C5). Never ACL-authorized.
+pub fn authorize_secondary_action(
+    principal: &Principal,
+    target_kind: TargetKind,
+    create_new_bucket: bool,
+    bucket: Option<&BucketTarget<'_>>,
+    object: Option<&ObjectTarget<'_>>,
+    context: &AuthzContext<'_>,
+) -> Decision {
+    authorize_for(
+        principal,
+        target_kind,
+        None,
+        create_new_bucket,
+        bucket,
+        object,
+        context,
+    )
+}
+
 fn authorize_for(
     principal: &Principal,
     target_kind: TargetKind,

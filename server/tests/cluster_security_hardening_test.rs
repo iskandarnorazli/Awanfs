@@ -161,7 +161,10 @@ async fn cluster_rpc_enforces_auth_token_body_cap_and_router_local_clock_guard()
         1,
         SocketAddr::from(([127, 0, 0, 1], 0)),
         &dir,
-        ControlPlaneConfig::default(),
+        ControlPlaneConfig {
+            rpc_auth: Some(ClusterRpcAuth::Disabled),
+            ..ControlPlaneConfig::default()
+        },
     )
     .await
     .expect("start control plane node");

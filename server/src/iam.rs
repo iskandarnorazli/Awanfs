@@ -414,7 +414,8 @@ impl Iam {
     }
 
     /// Pre-check for `DeleteObjects` (`POST /bucket?delete`): Allow if any statement permits
-    /// `s3:DeleteObject` inside `bucket`, ExplicitDeny if a blanket statement denies all keys.
+    /// `s3:DeleteObject` or `s3:DeleteObjectVersion` inside `bucket`, ExplicitDeny if a blanket
+    /// statement denies both actions on all keys (per-key checks enforce the exact action, C6).
     pub fn may_delete_in_bucket(&self, name: &str, bucket: &str) -> crate::authz::PolicyMatch {
         let Some(u) = self.user_by_name(name) else {
             return crate::authz::PolicyMatch::NoOpinion;
@@ -422,22 +423,26 @@ impl Iam {
         let bucket_arn = format!("arn:aws:s3:::{}", bucket);
         let key_prefix = format!("arn:aws:s3:::{}/", bucket);
         let probe_key = format!("{}__awanfs_probe__", key_prefix);
-        let blanket_deny = u.statements.iter().any(|s| {
-            s.effect == Effect::Deny
-                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
-                && s.resources.iter().any(|r| {
-                    r == "*"
-                        || r == "arn:aws:s3:::*"
-                        || r == &format!("{}*", key_prefix)
-                        || glob_match(r, &bucket_arn)
-                })
-        });
-        if blanket_deny {
+        let denies_all_for = |action: &str| {
+            u.statements.iter().any(|s| {
+                s.effect == Effect::Deny
+                    && s.actions.iter().any(|a| action_match(a, action))
+                    && s.resources.iter().any(|r| {
+                        r == "*"
+                            || r == "arn:aws:s3:::*"
+                            || r == &format!("{}*", key_prefix)
+                            || glob_match(r, &bucket_arn)
+                    })
+            })
+        };
+        if denies_all_for("s3:DeleteObject") && denies_all_for("s3:DeleteObjectVersion") {
             return crate::authz::PolicyMatch::ExplicitDeny;
         }
         let any_allow = u.statements.iter().any(|s| {
             s.effect == Effect::Allow
-                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
+                && s.actions.iter().any(|a| {
+                    action_match(a, "s3:DeleteObject") || action_match(a, "s3:DeleteObjectVersion")
+                })
                 && s.resources.iter().any(|r| {
                     glob_match(r, &probe_key)
                         || glob_match(r, &bucket_arn)

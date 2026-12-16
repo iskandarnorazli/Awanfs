@@ -31,7 +31,7 @@ use crate::cluster::replication::{
     replicate_with_assignment, ReplicaStore, ReplicationError, ReplicationOp, ReplicationReceipt,
 };
 use crate::cluster::router::{ClusterRequest, ClusterResponse, ClusterRouter, RouterError};
-use crate::cluster::rpc::{serve_rpc, HttpNetworkFactory};
+use crate::cluster::rpc::{serve_rpc_with_auth, ClusterRpcAuth, HttpNetworkFactory};
 use crate::cluster::state::ClusterState;
 use crate::cluster::types::{
     ClusterSnapshot, ControlCommand, ControlResponse, NodeId, NodeInfo, PartitionAssignment,
@@ -53,13 +53,15 @@ openraft::declare_raft_types!(
 /// Concrete `openraft::Raft` handle for the cluster control plane.
 pub type ControlRaft = Raft<ControlTypeConfig>;
 
-/// Tunable Raft timing parameters for the control plane.
+/// Tunable Raft timing and security parameters for the control plane.
 #[derive(Debug, Clone)]
 pub struct ControlPlaneConfig {
     pub heartbeat_interval_ms: u64,
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
     pub snapshot_policy_logs: u64,
+    /// Peer RPC authentication policy. Must be explicitly set (fail-closed by default, H2 / D6).
+    pub rpc_auth: Option<ClusterRpcAuth>,
 }
 
 impl Default for ControlPlaneConfig {
@@ -69,6 +71,7 @@ impl Default for ControlPlaneConfig {
             election_timeout_min_ms: 450,
             election_timeout_max_ms: 900,
             snapshot_policy_logs: 500,
+            rpc_auth: None,
         }
     }
 }
@@ -464,6 +467,28 @@ impl ControlPlaneNode {
         data_dir: &Path,
         cfg: ControlPlaneConfig,
     ) -> io::Result<Self> {
+        let rpc_auth = match cfg.rpc_auth {
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ControlPlaneNode::start requires explicit rpc_auth (ClusterRpcAuth::SharedSecret)",
+                ));
+            }
+            Some(ClusterRpcAuth::SharedSecret(ref s)) if s.is_empty() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cluster RPC shared secret must not be empty",
+                ));
+            }
+            Some(ClusterRpcAuth::Disabled) if !bind_addr.ip().is_loopback() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ClusterRpcAuth::Disabled is only permitted on loopback bind addresses",
+                ));
+            }
+            Some(auth) => auth,
+        };
+
         let cluster_dir = data_dir.join("cluster");
         let log_store = FileLogStore::open(&cluster_dir)?;
         let sm = FileStateMachine::open(&cluster_dir)?;
@@ -483,7 +508,7 @@ impl ControlPlaneNode {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
         );
 
-        let network = HttpNetworkFactory;
+        let network = HttpNetworkFactory::with_auth(rpc_auth.clone());
         let raft = Raft::new(node_id, raft_cfg, network, log_store, sm.clone())
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -504,11 +529,12 @@ impl ControlPlaneNode {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let rpc_handle = tokio::spawn(serve_rpc(
+        let rpc_handle = tokio::spawn(serve_rpc_with_auth(
             listener,
             raft.clone(),
             replica_store.clone(),
             router.clone(),
+            rpc_auth,
             shutdown_rx,
         ));
 

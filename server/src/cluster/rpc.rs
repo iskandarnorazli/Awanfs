@@ -104,7 +104,15 @@ impl ClusterRpcAuth {
 
 /// Factory creating HTTP/JSON [`HttpNetwork`] clients to peer control-plane nodes.
 #[derive(Debug, Default, Clone)]
-pub struct HttpNetworkFactory;
+pub struct HttpNetworkFactory {
+    auth: ClusterRpcAuth,
+}
+
+impl HttpNetworkFactory {
+    pub fn with_auth(auth: ClusterRpcAuth) -> Self {
+        Self { auth }
+    }
+}
 
 impl RaftNetworkFactory<ControlTypeConfig> for HttpNetworkFactory {
     type Network = HttpNetwork;
@@ -112,6 +120,7 @@ impl RaftNetworkFactory<ControlTypeConfig> for HttpNetworkFactory {
     async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
         HttpNetwork {
             addr: node.addr.clone(),
+            auth: self.auth.clone(),
         }
     }
 }
@@ -120,9 +129,23 @@ impl RaftNetworkFactory<ControlTypeConfig> for HttpNetworkFactory {
 #[derive(Debug, Clone)]
 pub struct HttpNetwork {
     addr: String,
+    auth: ClusterRpcAuth,
 }
 
 async fn post_json<Req, Resp>(addr: &str, path: &str, payload: &Req) -> Result<Resp, String>
+where
+    Req: Serialize,
+    Resp: DeserializeOwned,
+{
+    post_json_with_auth(addr, path, payload, &ClusterRpcAuth::Disabled).await
+}
+
+async fn post_json_with_auth<Req, Resp>(
+    addr: &str,
+    path: &str,
+    payload: &Req,
+    auth: &ClusterRpcAuth,
+) -> Result<Resp, String>
 where
     Req: Serialize,
     Resp: DeserializeOwned,
@@ -147,11 +170,17 @@ where
         let _ = conn.await;
     });
 
-    let req = Request::builder()
+    let mut req_builder = Request::builder()
         .method(Method::POST)
         .uri(path)
         .header("host", addr)
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    if let ClusterRpcAuth::SharedSecret(ref tok) = auth {
+        if !tok.is_empty() {
+            req_builder = req_builder.header(CLUSTER_TOKEN_HEADER, tok.as_str());
+        }
+    }
+    let req = req_builder
         .body(Full::new(Bytes::from(body_bytes)))
         .map_err(|e| format!("build request: {e}"))?;
 
@@ -181,6 +210,15 @@ where
 /// Forward a [`ControlCommand`] to a remote control-plane node over HTTP/JSON.
 pub async fn send_client_write(addr: &str, cmd: &ControlCommand) -> Result<ControlResponse, String> {
     post_json(addr, "/cluster/raft/write", cmd).await
+}
+
+/// Forward a [`ControlCommand`] to a remote control-plane node with explicit peer authentication (H2).
+pub async fn send_client_write_with_auth(
+    addr: &str,
+    cmd: &ControlCommand,
+    auth: &ClusterRpcAuth,
+) -> Result<ControlResponse, String> {
+    post_json_with_auth(addr, "/cluster/raft/write", cmd, auth).await
 }
 
 /// Ship a [`ReplicateRequest`] mutation frame to a follower over HTTP/JSON (#799 Step 3).
@@ -238,7 +276,7 @@ impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let res: Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>> =
-            post_json(&self.addr, "/cluster/raft/append", &rpc)
+            post_json_with_auth(&self.addr, "/cluster/raft/append", &rpc, &self.auth)
                 .await
                 .map_err(|e| RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e))))?;
         res.map_err(|e| RPCError::RemoteError(RemoteError::new(0, e)))
@@ -253,7 +291,7 @@ impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
         RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
         let res: Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>> =
-            post_json(&self.addr, "/cluster/raft/snapshot", &rpc)
+            post_json_with_auth(&self.addr, "/cluster/raft/snapshot", &rpc, &self.auth)
                 .await
                 .map_err(|e| RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e))))?;
         res.map_err(|e| RPCError::RemoteError(RemoteError::new(0, e)))
@@ -265,7 +303,7 @@ impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let res: Result<VoteResponse<NodeId>, RaftError<NodeId>> =
-            post_json(&self.addr, "/cluster/raft/vote", &rpc)
+            post_json_with_auth(&self.addr, "/cluster/raft/vote", &rpc, &self.auth)
                 .await
                 .map_err(|e| RPCError::Network(NetworkError::new(&std::io::Error::other(e))))?;
         res.map_err(|e| RPCError::RemoteError(RemoteError::new(0, e)))

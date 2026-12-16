@@ -984,6 +984,7 @@ pub struct CopySourceResolved {
     pub object_tags: Vec<(String, String)>,
     pub object_exists: bool,
     pub bucket_exists: bool,
+    pub has_version_id: bool,
 }
 
 pub struct Resolved {
@@ -1401,6 +1402,7 @@ pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolv
                         object_tags: src_meta.tags,
                         object_exists: src_meta.exists,
                         bucket_exists: true,
+                        has_version_id: src.version_id.is_some(),
                     })
                 }
                 Err(_) => Some(CopySourceResolved {
@@ -1412,6 +1414,7 @@ pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolv
                     object_tags: Vec::new(),
                     object_exists: false,
                     bucket_exists: false,
+                    has_version_id: src.version_id.is_some(),
                 }),
             }
         } else {
@@ -1438,12 +1441,32 @@ fn record_authz_reason(reason: &'static str) {
     tracing::Span::current().record("authz_reason", reason);
 }
 
+/// Returns the effective IAM action for `op`, dispatching `s3:*ObjectVersion*` when a
+/// `versionId` query parameter is present (C6).
+pub fn effective_iam_action(op: Operation, has_version_id: bool) -> Option<&'static str> {
+    if has_version_id {
+        match op {
+            Operation::GetObject | Operation::HeadObject => return Some("s3:GetObjectVersion"),
+            Operation::DeleteObject => return Some("s3:DeleteObjectVersion"),
+            Operation::GetObjectAcl => return Some("s3:GetObjectVersionAcl"),
+            Operation::PutObjectAcl => return Some("s3:PutObjectVersionAcl"),
+            Operation::GetObjectTagging => return Some("s3:GetObjectVersionTagging"),
+            Operation::PutObjectTagging => return Some("s3:PutObjectVersionTagging"),
+            Operation::DeleteObjectTagging => return Some("s3:DeleteObjectVersionTagging"),
+            Operation::GetObjectAttributes => return Some("s3:GetObjectVersionAttributes"),
+            _ => {}
+        }
+    }
+    spec(op).iam_action
+}
+
 fn identity_policy_for(
     principal: &Principal,
     iam: Option<&Iam>,
     op: Operation,
     bucket: Option<&str>,
     key: Option<&str>,
+    has_version_id: bool,
 ) -> PolicyMatch {
     let Principal::User { name, .. } = principal else {
         return PolicyMatch::NoOpinion;
@@ -1458,7 +1481,7 @@ fn identity_policy_for(
         };
     }
     let s = spec(op);
-    let Some(action) = s.iam_action else {
+    let Some(action) = effective_iam_action(op, has_version_id) else {
         return PolicyMatch::NoOpinion;
     };
     let resource = match (s.target, bucket, key) {
@@ -1470,7 +1493,10 @@ fn identity_policy_for(
     iam.evaluate_user(name, action, &resource)
 }
 
-fn policy_actions_for(op: Operation) -> Vec<&'static str> {
+fn policy_actions_for(op: Operation, has_version_id: bool) -> Vec<&'static str> {
+    if op == Operation::DeleteObjects {
+        return vec!["s3:DeleteObject", "s3:DeleteObjectVersion"];
+    }
     let real = match op {
         Operation::ListObjectVersions => Some("s3:ListBucketVersions"),
         Operation::GetBucketVersioning => Some("s3:GetBucketVersioning"),
@@ -1480,8 +1506,7 @@ fn policy_actions_for(op: Operation) -> Vec<&'static str> {
         Operation::PutBucketCors | Operation::DeleteBucketCors => Some("s3:PutBucketCors"),
         Operation::GetBucketTagging => Some("s3:GetBucketTagging"),
         Operation::PutBucketTagging | Operation::DeleteBucketTagging => Some("s3:PutBucketTagging"),
-        Operation::DeleteObjects => Some("s3:DeleteObject"),
-        _ => spec(op).iam_action,
+        _ => effective_iam_action(op, has_version_id),
     };
     real.into_iter().collect()
 }
@@ -1544,13 +1569,14 @@ fn evaluate_bucket_policy_decision(
     op: Operation,
     bucket: &str,
     key: Option<&str>,
+    has_version_id: bool,
     ctx: &crate::policy::PolicyRequestContext<'_>,
 ) -> BucketPolicyDecision {
     let resource = match (spec(op).target, key) {
         (TargetKind::Object, Some(k)) => format!("arn:aws:s3:::{}/{}", bucket, k),
         _ => format!("arn:aws:s3:::{}", bucket),
     };
-    let actions = policy_actions_for(op);
+    let actions = policy_actions_for(op, has_version_id);
     evaluate_bucket_policy_actions(cfg, principal, &actions, &resource, ctx)
 }
 
@@ -1750,6 +1776,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         .and_then(|cfg| cfg.acl())
         .map(|a| a.to_authz_grants())
         .unwrap_or_default();
+    let has_version_id = c.query_map.contains_key("versionId");
     let bucket_pol_decision = match (r.b_id, c.bucket.as_deref()) {
         (Some(_), Some(b)) => evaluate_bucket_policy_decision(
             r.bucket_cfg.as_deref(),
@@ -1757,6 +1784,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             c.op,
             b,
             c.key.as_deref(),
+            has_version_id,
             &pctx,
         ),
         _ => BucketPolicyDecision::none(),
@@ -1807,6 +1835,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
         c.op,
         c.bucket.as_deref(),
         c.key.as_deref(),
+        has_version_id,
     );
     let ctx = AuthzContext {
         identity_policy: id_pol,
@@ -1843,6 +1872,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                     Operation::ListObjects,
                     b,
                     None,
+                    false,
                     &list_ctx,
                 );
                 let list_b_target = bucket_target_for(
@@ -1858,6 +1888,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                     Operation::ListObjects,
                     Some(b),
                     None,
+                    false,
                 );
                 let list_authz_ctx = AuthzContext {
                     identity_policy: list_id_pol,
@@ -1947,12 +1978,14 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             .and_then(|cfg| cfg.acl())
             .map(|a| a.to_authz_grants())
             .unwrap_or_default();
+        let src_has_vid = src.has_version_id;
         let src_b_pol = evaluate_bucket_policy_decision(
             src.bucket_cfg.as_deref(),
             &r.auth.principal,
             Operation::GetObject,
             &src.bucket,
             Some(&src.key),
+            src_has_vid,
             &src_pctx,
         );
         let src_bucket = bucket_target_for(
@@ -1974,6 +2007,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             Operation::GetObject,
             Some(&src.bucket),
             Some(&src.key),
+            src_has_vid,
         );
         let src_ctx = AuthzContext {
             identity_policy: src_pol,
@@ -2003,6 +2037,124 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             } else {
                 record_authz_reason(src_dec.reason().as_str());
                 return Err(access_denied_response(c.parts.uri.path()));
+            }
+        }
+    }
+
+    // C5: Secondary IAM/policy action checks triggered by request headers on write operations
+    // (prevents a PutObject-only caller from downgrading bucket default COMPLIANCE retention via
+    // x-amz-object-lock-mode: GOVERNANCE, or setting ACLs/legal-hold/tags without permission).
+    {
+        let mut secondary_actions: Vec<(&'static str, TargetKind)> = Vec::new();
+        let has_grant_hdr = c.parts.headers.keys().any(|k| k.as_str().starts_with("x-amz-grant-"));
+        match c.op {
+            Operation::PutObject
+            | Operation::CopyObject
+            | Operation::CreateMultipartUpload
+            | Operation::PostObject => {
+                if c.parts.headers.contains_key("x-amz-object-lock-mode")
+                    || c.parts.headers.contains_key("x-amz-object-lock-retain-until-date")
+                {
+                    secondary_actions.push(("s3:PutObjectRetention", TargetKind::Object));
+                }
+                if c.parts.headers.contains_key("x-amz-object-lock-legal-hold") {
+                    secondary_actions.push(("s3:PutObjectLegalHold", TargetKind::Object));
+                }
+                let has_acl_hdr = c.parts.headers.contains_key("x-amz-acl")
+                    || has_grant_hdr
+                    || (c.op == Operation::PostObject
+                        && c.form.as_deref().is_some_and(|f| f.fields.get("acl").is_some()));
+                if has_acl_hdr {
+                    secondary_actions.push(("s3:PutObjectAcl", TargetKind::Object));
+                }
+                let has_tag_hdr = c.parts.headers.contains_key("x-amz-tagging")
+                    || (c.op == Operation::PostObject
+                        && c.form.as_deref().is_some_and(|f| f.fields.get("tagging").is_some()));
+                if has_tag_hdr {
+                    secondary_actions.push(("s3:PutObjectTagging", TargetKind::Object));
+                }
+            }
+            Operation::CreateBucket
+                if c.parts.headers.contains_key("x-amz-acl") || has_grant_hdr =>
+            {
+                secondary_actions.push(("s3:PutBucketAcl", TargetKind::Bucket));
+            }
+            _ => {}
+        }
+        for (sec_action, sec_target) in secondary_actions {
+            let sec_res_arn = match (sec_target, c.bucket.as_deref(), c.key.as_deref()) {
+                (TargetKind::Object, Some(b), Some(k)) => format!("arn:aws:s3:::{}/{}", b, k),
+                (TargetKind::Bucket, Some(b), _) => format!("arn:aws:s3:::{}", b),
+                _ => continue,
+            };
+            let sec_id_pol = match (&r.auth.principal, r.auth.iam.as_deref()) {
+                (Principal::User { name, .. }, Some(iam)) => {
+                    iam.evaluate_user(name, sec_action, &sec_res_arn)
+                }
+                _ => PolicyMatch::NoOpinion,
+            };
+            let sec_b_pol = if r.b_id.is_some() {
+                evaluate_bucket_policy_actions(
+                    r.bucket_cfg.as_deref(),
+                    &r.auth.principal,
+                    &[sec_action],
+                    &sec_res_arn,
+                    &pctx,
+                )
+            } else {
+                BucketPolicyDecision::none()
+            };
+            let sec_bucket = c.bucket.as_deref().filter(|_| r.b_id.is_some()).map(|b| {
+                bucket_target_for(
+                    b,
+                    r.bucket_cfg.as_deref(),
+                    default_own,
+                    sec_b_pol,
+                    &empty_acl,
+                )
+            });
+            let sec_ctx = AuthzContext {
+                identity_policy: sec_id_pol,
+                _marker: PhantomData,
+            };
+            let sec_dec = crate::authz::authorize_secondary_action(
+                &r.auth.principal,
+                sec_target,
+                c.op == Operation::CreateBucket,
+                sec_bucket.as_ref(),
+                object_target.as_ref(),
+                &sec_ctx,
+            );
+            if matches!(sec_dec, Decision::Deny { .. }) {
+                let anon_ok = bypassed_allow_anonymous
+                    && matches!(
+                        sec_dec,
+                        Decision::Deny {
+                            reason: crate::authz::Reason::DefaultDeny,
+                            ..
+                        }
+                    );
+                // Cross-account bucket policies conditioned on `s3:RequestObjectTag/*` for
+                // `s3:PutObject` (access_control_test::policy_conditions_operators_and_keys)
+                // still require the caller's own identity policy to allow `s3:PutObjectTagging`
+                // and never override ExplicitDeny.
+                let cross_acct_tag_via_put_policy = sec_action == "s3:PutObjectTagging"
+                    && matches!(
+                        sec_dec,
+                        Decision::Deny {
+                            reason: crate::authz::Reason::DefaultDeny,
+                            ..
+                        }
+                    )
+                    && matches!(decision, Decision::Allow(crate::authz::Reason::BucketPolicy))
+                    && matches!(
+                        (&r.auth.principal, sec_id_pol),
+                        (Principal::User { .. }, PolicyMatch::Allow) | (Principal::Root, _)
+                    );
+                if !anon_ok && !cross_acct_tag_via_put_policy {
+                    record_authz_reason(sec_dec.reason().as_str());
+                    return Err(access_denied_response(c.parts.uri.path()));
+                }
             }
         }
     }
@@ -2144,16 +2296,18 @@ fn authorize_key_action(
             .and_then(|c| c.acl())
             .map(|a| a.to_authz_grants())
             .unwrap_or_default();
+        let has_vid = vid.is_some();
         let b_pol = evaluate_bucket_policy_decision(
             bucket_cfg,
             principal,
             Operation::DeleteObject,
             bucket,
             Some(key),
+            has_vid,
             &pctx,
         );
         let b_target = bucket_target_for(bucket, bucket_cfg, state.default_bucket_ownership, b_pol, &b_acl);
-        let id_pol = identity_policy_for(principal, iam, Operation::DeleteObject, Some(bucket), Some(key));
+        let id_pol = identity_policy_for(principal, iam, Operation::DeleteObject, Some(bucket), Some(key), has_vid);
         let ctx = AuthzContext {
             identity_policy: id_pol,
             _marker: PhantomData,
