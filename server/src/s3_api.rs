@@ -230,6 +230,43 @@ where
     }
 }
 
+/// Reads a control-plane request body within `budget` and verifies `x-amz-content-sha256`
+/// against the received bytes before returning them to the handler.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_body_verified<B>(
+    budget: &crate::memory::BodyBudget,
+    work: &Arc<WorkCounters>,
+    headers: &hyper::HeaderMap,
+    body: B,
+    limit: u64,
+    estimated_bytes: Option<u64>,
+    idle_timeout: std::time::Duration,
+    resource: &str,
+) -> Result<Result<(Bytes, (crate::memory::AdmissionGuard, crate::work::InflightGuard)), Response<ResponseBody>>, hyper::Error>
+where
+    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Unpin,
+{
+    match read_body_admitted(budget, work, body, limit, estimated_bytes, idle_timeout, resource).await? {
+        Ok((bytes, guards)) => {
+            if !crate::auth::control_plane_payload_hash_ok(headers, &bytes) {
+                let xml = s3_error_xml(
+                    "XAmzContentSHA256Mismatch",
+                    "The provided 'x-amz-content-sha256' header does not match what was computed.",
+                    resource,
+                    "req-sha256",
+                );
+                return Ok(Err(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .unwrap()));
+            }
+            Ok(Ok((bytes, guards)))
+        }
+        Err(resp) => Ok(Err(resp)),
+    }
+}
+
 /// A response body sent as a list of chunks, one frame each: the parts of a multipart object
 /// go out from their mmaps without being copied into one buffer (#36).
 pub(crate) struct ChunksBody(pub(crate) std::collections::VecDeque<Bytes>);
@@ -6350,16 +6387,38 @@ fn content_length(h: &hyper::HeaderMap) -> u64 {
 
 pub async fn handle_s3_request(
     state: Arc<S3ServiceState>,
-    req: Request<hyper::body::Incoming>,
+    mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
+    if let Some(auth) = req.uri().authority().cloned() {
+        let auth_str = auth.as_str();
+        match req.headers().get(HOST) {
+            Some(h) => match h.to_str() {
+                Ok(hs) if hs.eq_ignore_ascii_case(auth_str) => {}
+                _ => {
+                    return Ok(bad_request(
+                        "InvalidRequest",
+                        "Host header does not match request URI authority.",
+                        req.uri().path(),
+                    ));
+                }
+            },
+            None => {
+                if let Ok(val) = hyper::header::HeaderValue::from_str(auth_str) {
+                    req.headers_mut().insert(HOST, val);
+                }
+            }
+        }
+    }
     let role = req.extensions().get::<crate::reactor::ConnectionInfo>().map(|c| c.role).unwrap_or_default();
     let admin_path = req.uri().path().starts_with(ADMIN_PREFIX);
     match (role, admin_path) {
-        // #631: with --admin-listen the S3 listeners hide the admin endpoints, and the admin
-        // listener serves nothing else.
-        (crate::reactor::ListenerRole::S3Only, true) | (crate::reactor::ListenerRole::AdminOnly, false) => {
+        // #631 / H6: with --admin-listen the S3 listeners never serve admin endpoints (fall
+        // through to S3 so vhost keys starting with `_awanfs/` work), and the admin listener
+        // serves nothing else.
+        (crate::reactor::ListenerRole::AdminOnly, false) => {
             return Ok(plain(StatusCode::NOT_FOUND, "no such endpoint"));
         }
+        (crate::reactor::ListenerRole::S3Only, _) => {}
         (_, true) => return Ok(admin_response(&state, req.method(), req.uri().path())),
         (_, false) => {}
     }

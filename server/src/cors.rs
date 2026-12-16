@@ -116,6 +116,9 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if path.len() >= crate::request_xml::MAX_XML_DEPTH {
+                    return Err(malformed_xml("XML nesting depth exceeds limit"));
+                }
                 let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if name != "CORSConfiguration" {
@@ -132,6 +135,9 @@ pub fn parse_cors_xml(xml_str: &str) -> Result<Vec<CorsRule>, Refusal> {
                 path.push(name);
             }
             Ok(Event::Empty(e)) => {
+                if path.len() >= crate::request_xml::MAX_XML_DEPTH {
+                    return Err(malformed_xml("XML nesting depth exceeds limit"));
+                }
                 let name = e.local_name().as_ref().to_string();
                 if path.is_empty() {
                     if name != "CORSConfiguration" {

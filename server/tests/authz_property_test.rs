@@ -111,14 +111,26 @@ fn norm_owner(s: &str) -> &str {
 fn op_forbids_acl(op: Operation) -> bool {
     matches!(
         op,
-        Operation::PutBucketVersioning
+        Operation::GetBucketVersioning
+            | Operation::PutBucketVersioning
+            | Operation::GetBucketLifecycle
             | Operation::PutBucketLifecycle
             | Operation::DeleteBucketLifecycle
+            | Operation::GetBucketCors
             | Operation::PutBucketCors
             | Operation::DeleteBucketCors
+            | Operation::GetBucketTagging
             | Operation::PutBucketTagging
             | Operation::DeleteBucketTagging
+            | Operation::GetObjectLockConfiguration
             | Operation::PutObjectLockConfiguration
+            | Operation::GetObjectRetention
+            | Operation::PutObjectRetention
+            | Operation::GetObjectLegalHold
+            | Operation::PutObjectLegalHold
+            | Operation::GetBucketDurability
+            | Operation::PutBucketDurability
+            | Operation::DeleteBucketDurability
             | Operation::GetBucketPolicy
             | Operation::PutBucketPolicy
             | Operation::DeleteBucketPolicy
@@ -196,9 +208,9 @@ fn authz_invariants_hold_over_20000_seeded_cases() {
         // 7. Total: never panics.
         let dec = authorize(&principal, op, b_opt, o_opt, &ctx);
 
-        // 1. Explicit deny wins (except Principal::Root on Get/Put/DeleteBucketPolicy recovery).
+        // 1. Explicit deny wins (except Principal::Root on root-owned Get/Put/DeleteBucketPolicy recovery, M12).
         let root_policy_recovery = matches!(principal, Principal::Root)
-            && b_opt.is_some()
+            && b_opt.is_some_and(|b| norm_owner(b.owner_account) == ROOT_ACCOUNT)
             && matches!(
                 op,
                 Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
@@ -245,6 +257,26 @@ fn authz_invariants_hold_over_20000_seeded_cases() {
                     principal,
                     op,
                     dec
+                );
+            }
+        }
+
+        // 2b. Under ObjectWriter, bucket owner's bucket policy cannot grant access to another
+        // account's object (H3).
+        if let (Some(b), Some(o)) = (b_opt, o_opt) {
+            if spec(op).target == TargetKind::Object
+                && b.ownership == BucketOwnership::ObjectWriter
+                && !o.owner_account.is_empty()
+                && norm_owner(o.owner_account) != norm_owner(b.owner_account)
+            {
+                assert_ne!(
+                    dec,
+                    Decision::Allow(Reason::BucketPolicy),
+                    "seed={:#x} case={}: invariant 2b (ObjectWriter cross-account bucket policy) failed for {:?} on {:?}",
+                    SEED,
+                    case,
+                    principal,
+                    op
                 );
             }
         }

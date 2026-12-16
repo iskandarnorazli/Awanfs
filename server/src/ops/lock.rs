@@ -3,7 +3,7 @@
 use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::{Response, StatusCode};
+use hyper::{HeaderMap, Response, StatusCode};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::object_lock::{
     retention_xml, legal_hold_xml,
 };
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, read_body_admitted,
+    bad_request, empty_body, full_body, internal_error_response, read_body_verified,
     ResponseBody, S3ServiceState, SetAttrError, MAX_XML_BODY,
 };
 use crate::xml::s3_error_xml;
@@ -164,11 +164,13 @@ pub async fn put_object_lock_configuration(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -254,6 +256,7 @@ pub async fn get_object_retention(
         .or_500())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn put_object_retention(
     state: Arc<S3ServiceState>,
     b_id: u32,
@@ -261,14 +264,16 @@ pub async fn put_object_retention(
     path: &str,
     query_map: &HashMap<String, String>,
     bypass_governance: bool,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     if state.bucket_object_lock(b_id).is_none() {
         return Ok(no_lock_config_bucket_error(key));
     }
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -366,14 +371,16 @@ pub async fn put_object_legal_hold(
     key: &str,
     path: &str,
     query_map: &HashMap<String, String>,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     if state.bucket_object_lock(b_id).is_none() {
         return Ok(no_lock_config_bucket_error(key));
     }
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,

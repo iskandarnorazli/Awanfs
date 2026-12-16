@@ -1025,6 +1025,15 @@ fn version_get_response(
         Ok(s) => s,
         Err(e) => return internal_error_response(key, &format!("could not read encryption metadata: {:?}", e)),
     };
+    let sse_dek = match crate::sse::authorize_read_sse(
+        stored_sse.as_ref(),
+        read_sse.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return sse_error_response(e, key, head),
+    };
     let mp_part_extents = if let Some(pn) = part_num {
         if v.flags & AWAN_FLAG_MULTIPART != 0 {
             let extents = match state
@@ -1064,15 +1073,6 @@ fn version_get_response(
         }
     } else {
         None
-    };
-    let sse_dek = match crate::sse::authorize_read_sse(
-        stored_sse.as_ref(),
-        read_sse.as_ref(),
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
-        Ok(d) => d,
-        Err(e) => return sse_error_response(e, key, head),
     };
     match precondition(headers, Some(&facts), false) {
         PreconditionOutcome::Proceed => {}
@@ -1669,6 +1669,9 @@ pub async fn copy_object(
         Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
     };
 
+    if src_size > MAX_OBJECT_BODY {
+        return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
+    }
     let any_encrypted = src_sse.is_some() || dst_sse_pair.is_some();
     let stream_copy = src_size > STREAM_PUT_MIN
         && (any_encrypted || ((src_flags & crate::meta_index::FLAG_COMPRESSED == 0) && !state.compresses(bucket)));
@@ -2243,11 +2246,34 @@ where
             Ok(w) => w,
             Err(e) => return Ok(internal_error_response(key, &format!("could not store the object: {:?}", e))),
         };
-        let declared_sha = signed_headers
-            .get("x-amz-content-sha256")
-            .and_then(|v| v.to_str().ok())
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|h| h.to_ascii_lowercase());
+        let declared_sha = match signed_headers.get("x-amz-content-sha256") {
+            Some(raw) => match raw.to_str() {
+                Ok("UNSIGNED-PAYLOAD")
+                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+                | Ok("STREAMING-UNSIGNED-PAYLOAD-TRAILER") => None,
+                Ok(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(h.to_ascii_lowercase())
+                }
+                _ => {
+                    drop(writer);
+                    return Ok(bad_request(
+                        "XAmzContentSHA256Mismatch",
+                        "The provided 'x-amz-content-sha256' header is invalid.",
+                        key,
+                    ));
+                }
+            },
+            None if signed_headers.contains_key("authorization") => {
+                drop(writer);
+                return Ok(bad_request(
+                    "XAmzContentSHA256Mismatch",
+                    "Missing x-amz-content-sha256 header on signed streaming upload.",
+                    key,
+                ));
+            }
+            None => None,
+        };
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
         let mut digest = Some(crate::digest::StreamingDigest::new_md5_only());
         let mut cksum_hasher = req_checksum.as_ref().map(|(alg, _)| crate::checksum::Checksum::new(*alg));
@@ -2519,6 +2545,20 @@ where
                         (etag_hi, etag_lo, etag_hex)
                     };
                     let trailer_cksum = trailer_cksum_slot.lock().take();
+                    let trailer_promised = signed_headers.contains_key("x-amz-trailer");
+                    if trailer_promised && trailer_cksum.is_none() {
+                        drop(writer);
+                        pipe.abort(
+                            crate::fsm::PipelineEvent::HashError,
+                            key,
+                            Ok(bad_request(
+                                "BadDigest",
+                                "The declared x-amz-trailer checksum was not provided in the chunked body.",
+                                key,
+                            )),
+                        );
+                        continue;
+                    }
                     let stream_cksum_out = match (req_checksum.as_ref(), cksum_hasher.take()) {
                         (Some((alg, expected_opt)), Some(h)) => {
                             let got = h.finish_base64();
@@ -2546,7 +2586,22 @@ where
                             }
                             Some((*alg, got))
                         }
-                        _ => None,
+                        _ => {
+                            if trailer_cksum.is_some() {
+                                drop(writer);
+                                pipe.abort(
+                                    crate::fsm::PipelineEvent::HashError,
+                                    key,
+                                    Ok(bad_request(
+                                        "InvalidRequest",
+                                        "Checksum trailer requires x-amz-trailer or x-amz-sdk-checksum-algorithm header.",
+                                        key,
+                                    )),
+                                );
+                                continue;
+                            }
+                            None
+                        }
                     };
                     match pipe.step(crate::fsm::PipelineEvent::Drained) {
                         Ok(crate::fsm::PipelineState::Done) => {
@@ -2818,7 +2873,22 @@ where
             }
             Ok(())
         }) {
-            Ok(b) => b,
+            Ok(b) => {
+                if let Some(exp_decoded) = signed_headers
+                    .get("x-amz-decoded-content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if (b.len() as u64) != exp_decoded {
+                        return Ok(bad_request(
+                            "IncompleteBody",
+                            "Decoded chunked body length does not match x-amz-decoded-content-length.",
+                            key,
+                        ));
+                    }
+                }
+                b
+            }
             Err(e) => {
                 let xml = s3_error_xml(e, "Error decoding chunked body", key, "req-put-obj");
                 return Ok(Response::builder()
@@ -2835,6 +2905,13 @@ where
     } else {
         raw_bytes
     };
+    if signed_headers.contains_key("x-amz-trailer") && buf_trailer_cksum.is_none() {
+        return Ok(bad_request(
+            "BadDigest",
+            "The declared x-amz-trailer checksum was not provided in the chunked body.",
+            key,
+        ));
+    }
 
     let payload_len = decoded_bytes.len() as u64;
     let mut digest = crate::digest::StreamingDigest::new_md5_only();

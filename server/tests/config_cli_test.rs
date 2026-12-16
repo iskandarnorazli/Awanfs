@@ -157,9 +157,24 @@ fn init_config_output_passes_check_config_and_loads() {
 
     let prod = init_config(&["--profile", "production"]);
     let p = write_config(&prod);
+    let data_dir = p.parent().unwrap().join("prod-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let (cert, key) = (fixture("cert.pem"), fixture("key.pem"));
-    let (code, out) =
-        check_config(&["--config", p.to_str().unwrap(), "--profile", "production", "--cert", &cert, "--key", &key], &[]);
+    let (code, out) = check_config(
+        &[
+            "--config",
+            p.to_str().unwrap(),
+            "--profile",
+            "production",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--cert",
+            &cert,
+            "--key",
+            &key,
+        ],
+        &[],
+    );
     assert_eq!(code, Some(0), "{}", out);
 }
 

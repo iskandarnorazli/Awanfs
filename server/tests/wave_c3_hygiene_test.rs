@@ -251,8 +251,23 @@ async fn commit_events_emit_accurate_keys_for_ownership_pab_durability_and_loggi
                 format!("{query}=")
             };
             let payload_hash = s3_server::sha256_hex(&body);
-            let canonical_headers = format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
-            let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+            let (canonical_headers, signed_headers) = if let Some((ref k, ref v)) = extra {
+                let mut pairs = [
+                    ("host".to_string(), host.clone()),
+                    ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+                    ("x-amz-date".to_string(), amz_date.clone()),
+                    (k.to_ascii_lowercase(), v.to_string()),
+                ];
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                let ch = pairs.iter().map(|(hk, hv)| format!("{hk}:{hv}\n")).collect::<String>();
+                let sh = pairs.iter().map(|(hk, _)| hk.as_str()).collect::<Vec<_>>().join(";");
+                (ch, sh)
+            } else {
+                (
+                    format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"),
+                    "host;x-amz-content-sha256;x-amz-date".to_string(),
+                )
+            };
             let canonical_req = format!(
                 "{}\n{}\n{}\n{}\n{}\n{}",
                 method.as_str(),

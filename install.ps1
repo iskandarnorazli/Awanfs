@@ -32,7 +32,7 @@ function Install-AwanfsBinary {
     $base = if ($env:AWANFS_INSTALL_BASE_URL) { $env:AWANFS_INSTALL_BASE_URL } else { 'https://github.com/iskandarnorazli/Awanfs/releases' }
     $tag = $env:AWANFS_VERSION
     if ($tag) {
-        if ($tag -notmatch '^v\d+\.\d+\.\d+') { throw "install.ps1: AWANFS_VERSION takes vX.Y.Z, not $tag" }
+        if ($tag -notmatch '^v\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') { throw "install.ps1: AWANFS_VERSION takes vX.Y.Z, not $tag" }
         $url = "$base/download/$tag/$asset"
     } else {
         $url = "$base/latest/download/$asset"

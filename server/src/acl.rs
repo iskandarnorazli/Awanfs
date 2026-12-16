@@ -338,6 +338,9 @@ fn parse_acl_xml_mode(xml: &str, iam: Option<&Iam>, strict_users: bool) -> Resul
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if tag_stack.len() >= crate::request_xml::MAX_XML_DEPTH {
+                    return Err(bad());
+                }
                 let name = e.local_name().as_ref().to_string();
                 text_buf.clear();
                 if !seen_root {

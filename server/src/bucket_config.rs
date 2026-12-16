@@ -109,6 +109,20 @@ impl ConfigKind {
     pub const fn bit(self) -> u16 {
         1u16 << (self as u8)
     }
+
+    /// Returns true for security-critical configurations whose corruption must fail startup
+    /// rather than silently dropping protections (L3 / D6).
+    pub const fn is_security_critical(self) -> bool {
+        matches!(
+            self,
+            ConfigKind::Policy
+                | ConfigKind::PublicAccessBlock
+                | ConfigKind::ObjectLock
+                | ConfigKind::Ownership
+                | ConfigKind::Acl
+                | ConfigKind::Encryption
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -1016,10 +1030,18 @@ impl BucketConfigStore {
                         let next = bucket_step(prev, BucketEvent::PutConfig(kind))
                             .map_err(|r| format!("buckets.manifest replay error on ={}:{}: {}", id, kind.as_str(), r.code))?;
                         store.fsm_states.insert(id, next);
-                        let parsed = store
-                            .validators
-                            .validate(kind, &data)
-                            .unwrap_or_else(|_| ParsedConfig::raw(Bytes::from(data)));
+                        let parsed = match store.validators.validate(kind, &data) {
+                            Ok(p) => p,
+                            Err(e) if kind.is_security_critical() => {
+                                return Err(format!(
+                                    "buckets.manifest replay error: corrupt security configuration for bucket {} kind {}: {}",
+                                    id,
+                                    kind.as_str(),
+                                    e
+                                ));
+                            }
+                            Err(_) => ParsedConfig::raw(Bytes::from(data)),
+                        };
                         let mut cfg = (**existing).clone();
                         cfg.configs[kind as usize] = Some(parsed);
                         map.insert(id, Arc::new(cfg));

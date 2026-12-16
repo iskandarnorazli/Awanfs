@@ -99,6 +99,22 @@ pub struct ClusterState {
     pub replication_factor: usize,
 }
 
+fn is_valid_node_addr(addr: &str) -> bool {
+    if addr.is_empty() || addr.len() > 255 || addr.contains("://") || addr.contains('/') || addr.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return false;
+    }
+    if addr.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || port_str.parse::<u16>().is_err() {
+        return false;
+    }
+    host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 impl ClusterState {
     pub fn snapshot(&self) -> ClusterSnapshot {
         ClusterSnapshot {
@@ -118,8 +134,16 @@ impl ClusterState {
 
     /// Apply one committed [`ControlCommand`] deterministically.
     pub fn apply(&mut self, cmd: ControlCommand) -> ControlResponse {
+        const MAX_CLUSTER_PARTITIONS: u32 = 16_384;
+        const MAX_REPLICATION_FACTOR: usize = 16;
         match cmd {
             ControlCommand::RegisterNode(info) => {
+                if !is_valid_node_addr(&info.addr) {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidArgument".to_string(),
+                        message: "node addr must be a valid host:port address".to_string(),
+                    });
+                }
                 self.nodes.insert(info.id, info);
                 ControlResponse::Ok
             }
@@ -135,6 +159,12 @@ impl ClusterState {
                     return ControlResponse::Rejected(ControlError {
                         code: "InvalidArgument".to_string(),
                         message: "num_partitions and replication_factor must be > 0".to_string(),
+                    });
+                }
+                if num_partitions > MAX_CLUSTER_PARTITIONS || replication_factor > MAX_REPLICATION_FACTOR {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidArgument".to_string(),
+                        message: "num_partitions or replication_factor exceeds maximum allowed bound".to_string(),
                     });
                 }
                 let node_list: Vec<NodeInfo> = self.nodes.values().cloned().collect();

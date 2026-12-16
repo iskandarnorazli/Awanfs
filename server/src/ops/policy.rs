@@ -4,7 +4,7 @@
 use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::{Response, StatusCode};
+use hyper::{HeaderMap, Response, StatusCode};
 use std::sync::Arc;
 
 use crate::acl::{
@@ -15,7 +15,7 @@ use crate::bucket_config::{ConfigError, ConfigKind};
 use crate::iam::Iam;
 use crate::policy::{parse_bucket_policy_for_bucket, policy_status_xml, MAX_POLICY_BYTES};
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, read_body_admitted, ResponseBody,
+    bad_request, empty_body, full_body, internal_error_response, read_body_verified, ResponseBody,
     S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::s3_error_xml;
@@ -85,11 +85,13 @@ pub async fn put_bucket_policy(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_POLICY_BYTES as u64,
         None,
@@ -108,21 +110,25 @@ pub async fn put_bucket_policy(
         Ok(p) => p,
         Err(r) => return Ok(bad_request(r.code, r.why, bucket)),
     };
-    let pab = state
-        .bucket_config_reader
-        .load_bucket(b_id)
-        .map(|c| c.public_access_block())
-        .unwrap_or_default();
-    if parsed.is_public && pab.block_public_policy {
-        let xml = s3_error_xml("AccessDenied", "Access Denied", bucket, "req-pab");
-        return Ok(Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .header(CONTENT_TYPE, "application/xml")
-            .body(full_body(Bytes::from(xml)))
-            .or_500());
-    }
-    if let Err(e) = state.bucket_configs.lock().put_config(b_id, ConfigKind::Policy, &body_bytes) {
-        return Ok(config_err_response(e, bucket));
+    {
+        // M14: hold bucket_configs.lock() across PAB check and policy write to prevent TOCTOU race.
+        let mut bc = state.bucket_configs.lock();
+        let pab = state
+            .bucket_config_reader
+            .load_bucket(b_id)
+            .map(|c| c.public_access_block())
+            .unwrap_or_default();
+        if parsed.is_public && pab.block_public_policy {
+            let xml = s3_error_xml("AccessDenied", "Access Denied", bucket, "req-pab");
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(CONTENT_TYPE, "application/xml")
+                .body(full_body(Bytes::from(xml)))
+                .or_500());
+        }
+        if let Err(e) = bc.put_config(b_id, ConfigKind::Policy, &body_bytes) {
+            return Ok(config_err_response(e, bucket));
+        }
     }
     state.emit_bucket_config_event(b_id, bucket, "policy", crate::events::CommitKind::BucketConfig, body_bytes.len() as u64);
     Ok(Response::builder()
@@ -197,11 +203,13 @@ pub async fn put_bucket_ownership_controls(
     bucket: &str,
     path: &str,
     iam: Option<&Iam>,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -301,11 +309,13 @@ pub async fn put_public_access_block(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,

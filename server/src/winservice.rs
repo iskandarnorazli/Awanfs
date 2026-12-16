@@ -469,10 +469,19 @@ fn format_service_error(action: &str, err: &ServiceError) -> String {
     })
 }
 
+fn icacls_exe() -> PathBuf {
+    // F40: always invoke System32\icacls.exe explicitly, never bare "icacls" via PATH/CWD.
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("icacls.exe")
+}
+
 fn run_icacls(path: &Path, permission: &str, recursive: bool) -> Result<(), String> {
     let grant = format!("{}:{}", SERVICE_ACCOUNT, permission);
-    let mut cmd = Command::new("icacls");
-    cmd.arg(path).arg("/grant").arg(&grant);
+    let mut cmd = Command::new(icacls_exe());
+    // F41: pass /L so icacls operates on symbolic links/junctions themselves rather than following them.
+    cmd.arg(path).arg("/L").arg("/grant").arg(&grant);
     if recursive {
         cmd.arg("/T");
     }

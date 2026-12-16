@@ -54,6 +54,21 @@ ctr "$install_cmd"
 ctr "command -v setpriv >/dev/null || { command -v dnf >/dev/null && dnf install -y -q util-linux; }"
 ctr "id awanfs && ls -ld /var/lib/awanfs /etc/awanfs/awanfs.toml && /usr/bin/awanfs --version"
 ctr "stat -c '%U %a %n' /var/lib/awanfs /etc/awanfs/awanfs.toml" | tee /dev/stderr | grep -q '^awanfs 600 /etc/awanfs/awanfs.toml$'
+# F46: packaged config must not ship uncommented default users or secrets.
+if ctr "grep -Eq '^[[:space:]]*(\[\[users\]\]|secret_key[[:space:]]*=)' /etc/awanfs/awanfs.toml"; then
+    echo "packaged /etc/awanfs/awanfs.toml contains live default credentials" >&2
+    exit 1
+fi
+ctr "cat >>/etc/awanfs/awanfs.toml <<'EOF'
+
+[[users]]
+name = \"pkgtest\"
+account = \"team-a\"
+access_key = \"AKPKGTESTINSTALL0001\"
+secret_key = \"pkgtest-install-secret-value-000000000001\"
+policy = '{\"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"s3:*\", \"Resource\": [\"arn:aws:s3:::team-a-data\", \"arn:aws:s3:::team-a-data/*\"]}]}'
+EOF
+chown awanfs:awanfs /etc/awanfs/awanfs.toml && chmod 600 /etc/awanfs/awanfs.toml"
 
 exec_start=$(ctr "sed -n 's/^ExecStart=//p' /usr/lib/systemd/system/awanfs.service")
 echo "ExecStart from the installed unit: $exec_start"
@@ -76,7 +91,7 @@ s3() { # s3 METHOD PATH [BODY_FILE]: prints the status, writes the body to /tmp/
 import os, sys
 sys.path.insert(0, os.environ["HERE"] + "/../scripts")
 import smoke_release_bin as s
-s.ACCESS_KEY, s.SECRET_KEY = "AKALICEEXAMPLE", "change-me-alice-to-a-long-random-secret"
+s.ACCESS_KEY, s.SECRET_KEY = "AKPKGTESTINSTALL0001", "pkgtest-install-secret-value-000000000001"
 method, path = sys.argv[1], sys.argv[2]
 body = open(sys.argv[3], "rb").read() if len(sys.argv) > 3 else b""
 status, out = s.s3(method, 9000, path, body)

@@ -33,10 +33,11 @@ pub const READ_CHUNK: usize = 4 << 20;
 pub fn read_chunk() -> usize {
     static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
+        const MIN_READ_CHUNK: usize = 64 * 1024;
         std::env::var("AWAN_READ_CHUNK")
             .ok()
             .and_then(|v| crate::memory::parse_size(&v))
-            .map(|n| (n as usize).clamp(SECTOR_SIZE, READ_CHUNK) / SECTOR_SIZE * SECTOR_SIZE)
+            .map(|n| (n as usize).clamp(MIN_READ_CHUNK, READ_CHUNK) / SECTOR_SIZE * SECTOR_SIZE)
             .unwrap_or(1 << 20)
     })
 }

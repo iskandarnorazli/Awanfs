@@ -438,7 +438,6 @@ design_section = "7.3"
 operations = ["PostObject"]
 ceph = ["re:^test_s3::test_post_object_"]
 mint = [
-  "aws-sdk-ruby::presignedPost(bucket_name,file_name,expires_in_sec,max_byte_size)",
   "minio-go: testPresignedPostPolicy::PresignedPostPolicy(policy)",
   "minio-go: testPresignedPostPolicyEmptyFileName::PresignedPostPolicy(policy)",
   "minio-go: testPresignedPostPolicyWrongFile::PresignedPostPolicy(policy)",

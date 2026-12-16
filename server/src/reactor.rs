@@ -425,6 +425,7 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(state.header_idle_timeout());
+    auto_builder.http2().max_concurrent_streams(256);
 
     tokio::spawn(async move {
         let graceful = GracefulShutdown::new();

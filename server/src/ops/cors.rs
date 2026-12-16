@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::bucket_config::ConfigKind;
 use crate::cors::{cors_xml, match_preflight, CorsAnswer, CorsRule};
 use crate::s3_api::{
-    empty_body, full_body, read_body_admitted, ResponseBody, S3ServiceState, MAX_XML_BODY,
+    empty_body, full_body, read_body_verified, ResponseBody, S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::s3_error_xml;
 
@@ -58,10 +58,11 @@ pub async fn put_bucket_cors(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let (body_bytes, _body_guard) =
-        match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             Ok(b) => b,
             Err(resp) => return Ok(resp),
         };

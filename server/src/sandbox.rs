@@ -250,7 +250,7 @@ fn landlock_files(plan: &Plan) -> Result<Enforcement, String> {
     })
 }
 
-/// The syscalls refused with `EPERM`.
+/// The syscalls refused with `EPERM` (F47: expanded denylist).
 #[cfg(target_os = "linux")]
 pub const DENIED_SYSCALLS: &[i64] = &[
     libc::SYS_execve,
@@ -263,6 +263,25 @@ pub const DENIED_SYSCALLS: &[i64] = &[
     libc::SYS_chroot,
     libc::SYS_unshare,
     libc::SYS_setns,
+    libc::SYS_pidfd_open,
+    libc::SYS_pidfd_getfd,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_fsopen,
+    libc::SYS_fsmount,
+    libc::SYS_move_mount,
+    libc::SYS_open_tree,
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    libc::SYS_userfaultfd,
+    libc::SYS_kexec_load,
+    libc::SYS_kexec_file_load,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_keyctl,
+    libc::SYS_open_by_handle_at,
 ];
 
 #[cfg(target_os = "linux")]
@@ -270,7 +289,23 @@ fn seccomp_denylist() -> Result<(), String> {
     use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
     use std::collections::BTreeMap;
     let arch: TargetArch = std::env::consts::ARCH.try_into().map_err(|e| format!("seccomp: {:?}", e))?;
-    let rules: BTreeMap<i64, Vec<SeccompRule>> = DENIED_SYSCALLS.iter().map(|&n| (n, Vec::new())).collect();
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = DENIED_SYSCALLS.iter().map(|&n| (n, Vec::new())).collect();
+    // F67: On x86_64, x32 ABI syscalls share AUDIT_ARCH_X86_64 with bit 30 (0x40000000) set.
+    // Also deny the x32-tagged variant of every denied syscall so x32 ABI cannot bypass the filter.
+    #[cfg(target_arch = "x86_64")]
+    {
+        const X32_SYSCALL_BIT: i64 = 0x4000_0000;
+        // Dedicated x32-compat syscall numbers (>= 512) that differ from their x86_64 numbers:
+        // execve (520), ptrace (521), kexec_load (528), process_vm_readv (539),
+        // process_vm_writev (540), execveat (545).
+        const X32_COMPAT_DENIED: &[i64] = &[520, 521, 528, 539, 540, 545];
+        for &n in DENIED_SYSCALLS {
+            rules.insert(n | X32_SYSCALL_BIT, Vec::new());
+        }
+        for &n in X32_COMPAT_DENIED {
+            rules.insert(n | X32_SYSCALL_BIT, Vec::new());
+        }
+    }
     let filter = SeccompFilter::new(rules, SeccompAction::Allow, SeccompAction::Errno(libc::EPERM as u32), arch)
         .map_err(|e| format!("seccomp: {}", e))?;
     let prog: BpfProgram = filter.try_into().map_err(|e: seccompiler::BackendError| format!("seccomp: {}", e))?;

@@ -9,7 +9,7 @@ use crate::meta_index::{
     unpack_flags, unpack_part_count, AWAN_ERR_BUCKET_NOT_EMPTY, AWAN_ERR_INVALID_ARG, AWAN_FLAG_MULTIPART,
 };
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, read_body_admitted,
+    bad_request, empty_body, full_body, internal_error_response, read_body_verified,
     s3_url_encode, ResponseBody, S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::{
@@ -187,6 +187,15 @@ pub async fn create_bucket(
 
     let explicit_durability = match headers.get("x-awanfs-durability").and_then(|v| v.to_str().ok()) {
         Some(raw) => match crate::volume::Durability::parse(raw.trim()) {
+            Some(crate::volume::Durability::Fast)
+                if crate::profile::active() == crate::profile::Profile::Production =>
+            {
+                return Ok(bad_request(
+                    "InvalidArgument",
+                    "Durability mode 'fast' is forbidden under --profile production",
+                    bucket,
+                ));
+            }
             Some(mode) => Some(mode),
             None => {
                 return Ok(bad_request(
@@ -227,7 +236,7 @@ pub async fn create_bucket(
         }
     }
 
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
@@ -449,12 +458,12 @@ pub async fn put_bucket_durability(
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let raw_bytes: Bytes = if let Some(h) = headers.get("x-awanfs-durability") {
-        if let Err(resp) = read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        if let Err(resp) = read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             return Ok(resp);
         }
         Bytes::copy_from_slice(h.as_bytes())
     } else {
-        match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             Ok((b, _guard)) => b,
             Err(resp) => return Ok(resp),
         }
@@ -463,6 +472,18 @@ pub async fn put_bucket_durability(
         return Ok(bad_request(
             "InvalidArgument",
             "Missing durability mode: expected group, fast, or strict",
+            bucket,
+        ));
+    }
+    if crate::profile::active() == crate::profile::Profile::Production
+        && std::str::from_utf8(&raw_bytes)
+            .ok()
+            .and_then(|s| crate::volume::Durability::parse(s.trim()))
+            == Some(crate::volume::Durability::Fast)
+    {
+        return Ok(bad_request(
+            "InvalidArgument",
+            "Durability mode 'fast' is forbidden under --profile production",
             bucket,
         ));
     }
@@ -582,11 +603,13 @@ pub async fn put_bucket_website(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -791,9 +814,10 @@ pub async fn put_bucket_versioning(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
@@ -1281,16 +1305,18 @@ struct DeletedOutcome<'a> {
     delete_marker_version_id: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn delete_objects(
     state: Arc<S3ServiceState>,
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     may_delete: impl Fn(&str, Option<&str>) -> bool,
     may_bypass: impl Fn(&str, Option<&str>) -> bool,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
@@ -1311,6 +1337,15 @@ pub async fn delete_objects(
     for obj in &req.objects {
         let k = &obj.key;
         let vid = obj.version_id.as_deref();
+        if let Err(code) = crate::s3_api::validate_s3_key(k) {
+            failed.push((
+                k.clone(),
+                vid.map(str::to_string),
+                code.as_str(),
+                "The specified key is not valid.".to_string(),
+            ));
+            continue;
+        }
         if !may_delete(k, vid) {
             failed.push((k.clone(), vid.map(str::to_string), "AccessDenied", "Access Denied".to_string()));
             continue;

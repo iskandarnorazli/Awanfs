@@ -358,7 +358,25 @@ fn validate_cidr(raw: &str) -> Result<(IpAddr, u8), Refusal> {
     }
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
 fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    let ip = canonical_ip(ip);
+    let (net, prefix) = match net {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) if prefix >= 96 => (IpAddr::V4(v4), prefix - 96),
+            _ => (IpAddr::V6(v6), prefix),
+        },
+        v4 => (v4, prefix),
+    };
     match (ip, net) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             if prefix == 0 {
@@ -385,14 +403,14 @@ fn parse_date_epoch(s: &str) -> Option<i64> {
     if let Some(ep) = parse_iso8601_epoch(s.trim()) {
         return Some(ep as i64);
     }
-    // Also accept RFC3339 `YYYY-MM-DDTHH:MM:SSZ` via digit extraction.
+    // Accept RFC3339 `YYYY-MM-DDTHH:MM:SS(Z|+HH:MM|-HH:MM)` with optional fractional seconds.
     let t = s.trim();
     let b = t.as_bytes();
     if t.is_ascii()
         && b.len() >= 20
         && b[4] == b'-'
         && b[7] == b'-'
-        && b[10] == b'T'
+        && (b[10] == b'T' || b[10] == b't')
         && b[13] == b':'
         && b[16] == b':'
     {
@@ -405,7 +423,25 @@ fn parse_date_epoch(s: &str) -> Option<i64> {
             &t[14..16],
             &t[17..19]
         );
-        return parse_iso8601_epoch(&compact).map(|e| e as i64);
+        let base = parse_iso8601_epoch(&compact)? as i64;
+        let mut tail = &t[19..];
+        if let Some(rest) = tail.strip_prefix('.') {
+            let digits = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
+            tail = &rest[digits..];
+        }
+        if tail.eq_ignore_ascii_case("Z") {
+            return Some(base);
+        }
+        if tail.len() == 6 && (tail.starts_with('+') || tail.starts_with('-')) && &tail[3..4] == ":" {
+            let sign: i64 = if tail.starts_with('+') { 1 } else { -1 };
+            let hh: i64 = tail[1..3].parse().ok()?;
+            let mm: i64 = tail[4..6].parse().ok()?;
+            if hh > 23 || mm > 59 {
+                return None;
+            }
+            return Some(base - sign * (hh * 3600 + mm * 60));
+        }
+        return None;
     }
     None
 }
@@ -462,11 +498,20 @@ fn parse_conditions(v: &Value) -> Result<Vec<ConditionClause>, Refusal> {
                 }
                 _ => {}
             }
+            // Preserve case of tag keys after `s3:ExistingObjectTag/` and `s3:RequestObjectTag/` (H5).
+            let lower = raw_key.to_ascii_lowercase();
+            let normalized_key = if lower.starts_with("s3:existingobjecttag/") {
+                format!("s3:existingobjecttag/{}", &raw_key["s3:existingobjecttag/".len()..])
+            } else if lower.starts_with("s3:requestobjecttag/") {
+                format!("s3:requestobjecttag/{}", &raw_key["s3:requestobjecttag/".len()..])
+            } else {
+                lower
+            };
             clauses.push(ConditionClause {
                 op,
                 if_exists,
                 qualifier,
-                key: raw_key.to_ascii_lowercase(),
+                key: normalized_key,
                 expected,
             });
         }
@@ -587,6 +632,70 @@ pub fn parse_bucket_policy(text: &str) -> Result<BucketPolicy, Refusal> {
     parse_bucket_policy_for_bucket(text, None)
 }
 
+fn cidrs_cover_all_ipv4(cidrs: &[String]) -> bool {
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    for c in cidrs {
+        if let Ok((IpAddr::V4(net), prefix)) = validate_cidr(c) {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0);
+            let start = u32::from(net) & mask;
+            let end = start | !mask;
+            intervals.push((start, end));
+        }
+    }
+    if intervals.is_empty() {
+        return false;
+    }
+    intervals.sort_unstable();
+    if intervals[0].0 != 0 {
+        return false;
+    }
+    let mut cur_end = intervals[0].1;
+    for (s, e) in intervals.into_iter().skip(1) {
+        if s > cur_end.saturating_add(1) {
+            return false;
+        }
+        if e > cur_end {
+            cur_end = e;
+        }
+    }
+    cur_end == u32::MAX
+}
+
+fn cidrs_cover_all_ipv6(cidrs: &[String]) -> bool {
+    let mut intervals: Vec<(u128, u128)> = Vec::new();
+    for c in cidrs {
+        if let Ok((IpAddr::V6(net), prefix)) = validate_cidr(c) {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX.checked_shl(128 - prefix as u32).unwrap_or(0);
+            let start = u128::from(net) & mask;
+            let end = start | !mask;
+            intervals.push((start, end));
+        }
+    }
+    if intervals.is_empty() {
+        return false;
+    }
+    intervals.sort_unstable();
+    if intervals[0].0 != 0 {
+        return false;
+    }
+    let mut cur_end = intervals[0].1;
+    for (s, e) in intervals.into_iter().skip(1) {
+        if s > cur_end.saturating_add(1) {
+            return false;
+        }
+        if e > cur_end {
+            cur_end = e;
+        }
+    }
+    cur_end == u128::MAX
+}
+
 fn compute_is_public(statements: &[PolicyStatement]) -> bool {
     statements.iter().any(|st| {
         if st.effect != Effect::Allow || st.not_principal || st.principal != PrincipalSpec::Any {
@@ -594,8 +703,8 @@ fn compute_is_public(statements: &[PolicyStatement]) -> bool {
         }
         // Per AWS S3 & ceph s3-tests (`test_get_nonpublicpolicy_acl_bucket_policy_status`), an IP
         // address restriction narrows a wildcard policy out of public status only when it is not
-        // `IfExists` and every CIDR narrows meaningfully (prefix >= 2, refusing `0.0.0.0/0`, `::/0`,
-        // and `/1` whole-space splits).
+        // `IfExists`, every CIDR is valid with prefix >= 2, and the union of CIDRs does not cover
+        // the entire IPv4 or IPv6 address space (H4: blocks 4x /2 splits).
         let narrowed_by_ip = st.conditions.iter().any(|c| {
             c.op == BaseOp::IpAddress
                 && !c.if_exists
@@ -604,6 +713,8 @@ fn compute_is_public(statements: &[PolicyStatement]) -> bool {
                 && c.expected
                     .iter()
                     .all(|cidr| validate_cidr(cidr).is_ok_and(|(_, p)| p >= 2))
+                && !cidrs_cover_all_ipv4(&c.expected)
+                && !cidrs_cover_all_ipv6(&c.expected)
         });
         !narrowed_by_ip
     })
@@ -677,7 +788,7 @@ fn context_values<'a>(key_lower: &str, ctx: &'a PolicyRequestContext<'a>) -> Vec
         return ctx
             .existing_tags
             .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(tag_key))
+            .filter(|(k, _)| k == tag_key)
             .map(|(_, v)| v.as_str())
             .collect();
     }
@@ -685,7 +796,7 @@ fn context_values<'a>(key_lower: &str, ctx: &'a PolicyRequestContext<'a>) -> Vec
         return ctx
             .request_tags
             .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(tag_key))
+            .filter(|(k, _)| k == tag_key)
             .map(|(_, v)| v.as_str())
             .collect();
     }
@@ -742,6 +853,9 @@ fn single_op_matches(op: BaseOp, actual: &str, expected: &str) -> bool {
             let (Ok(a), Ok(b)) = (actual.trim().parse::<f64>(), expected.trim().parse::<f64>()) else {
                 return false;
             };
+            if !a.is_finite() || !b.is_finite() {
+                return false;
+            }
             match op {
                 BaseOp::NumericEquals => a == b,
                 BaseOp::NumericNotEquals => a != b,

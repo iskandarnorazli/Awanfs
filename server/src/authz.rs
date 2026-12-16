@@ -202,7 +202,8 @@ pub fn authorize(
         && matches!(
             op,
             Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
-        );
+        )
+        && bucket.is_some_and(|b| normalize_owner(b.owner_account) == crate::iam::ROOT_ACCOUNT);
     let unlocked;
     let bucket = match bucket {
         Some(b) if recovering && b.policy.explicit_deny => {
@@ -234,8 +235,30 @@ pub fn authorize_bypass_governance(
     authorize_for(
         principal,
         TargetKind::Object,
-        Some(AclPermission::Write),
+        None,
         false,
+        bucket,
+        object,
+        context,
+    )
+}
+
+/// Evaluates a secondary IAM/policy action triggered by request headers on a primary operation
+/// (such as `s3:PutObjectRetention`, `s3:PutObjectLegalHold`, `s3:PutObjectAcl`,
+/// `s3:PutObjectTagging`, or `s3:PutBucketAcl`, C5). Never ACL-authorized.
+pub fn authorize_secondary_action(
+    principal: &Principal,
+    target_kind: TargetKind,
+    create_new_bucket: bool,
+    bucket: Option<&BucketTarget<'_>>,
+    object: Option<&ObjectTarget<'_>>,
+    context: &AuthzContext<'_>,
+) -> Decision {
+    authorize_for(
+        principal,
+        target_kind,
+        None,
+        create_new_bucket,
         bucket,
         object,
         context,
@@ -322,8 +345,21 @@ fn authorize_for(
         _ => true,
     };
     if let Some(b) = bucket {
+        // H3: Under ObjectWriter, a bucket policy authored by the bucket owner cannot grant
+        // access to an object owned by a different account.
+        let bucket_owner_owns_obj = !matches!(
+            (target_kind, b.ownership, object),
+            (TargetKind::Object, BucketOwnership::ObjectWriter, Some(o))
+                if !o.owner_account.is_empty()
+                    && normalize_owner(o.owner_account) != normalize_owner(b.owner_account)
+        );
         let public_blocked = b.policy.is_public && pab.restrict_public_buckets && !caller_owns_bucket;
-        if b.policy.allow && b.policy.conditions_hold && !public_blocked && cross_account_id_ok {
+        if bucket_owner_owns_obj
+            && b.policy.allow
+            && b.policy.conditions_hold
+            && !public_blocked
+            && cross_account_id_ok
+        {
             return Decision::Allow(Reason::BucketPolicy);
         }
     }

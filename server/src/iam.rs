@@ -414,7 +414,8 @@ impl Iam {
     }
 
     /// Pre-check for `DeleteObjects` (`POST /bucket?delete`): Allow if any statement permits
-    /// `s3:DeleteObject` inside `bucket`, ExplicitDeny if a blanket statement denies all keys.
+    /// `s3:DeleteObject` or `s3:DeleteObjectVersion` inside `bucket`, ExplicitDeny if a blanket
+    /// statement denies both actions on all keys (per-key checks enforce the exact action, C6).
     pub fn may_delete_in_bucket(&self, name: &str, bucket: &str) -> crate::authz::PolicyMatch {
         let Some(u) = self.user_by_name(name) else {
             return crate::authz::PolicyMatch::NoOpinion;
@@ -422,22 +423,26 @@ impl Iam {
         let bucket_arn = format!("arn:aws:s3:::{}", bucket);
         let key_prefix = format!("arn:aws:s3:::{}/", bucket);
         let probe_key = format!("{}__awanfs_probe__", key_prefix);
-        let blanket_deny = u.statements.iter().any(|s| {
-            s.effect == Effect::Deny
-                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
-                && s.resources.iter().any(|r| {
-                    r == "*"
-                        || r == "arn:aws:s3:::*"
-                        || r == &format!("{}*", key_prefix)
-                        || glob_match(r, &bucket_arn)
-                })
-        });
-        if blanket_deny {
+        let denies_all_for = |action: &str| {
+            u.statements.iter().any(|s| {
+                s.effect == Effect::Deny
+                    && s.actions.iter().any(|a| action_match(a, action))
+                    && s.resources.iter().any(|r| {
+                        r == "*"
+                            || r == "arn:aws:s3:::*"
+                            || r == &format!("{}*", key_prefix)
+                            || glob_match(r, &bucket_arn)
+                    })
+            })
+        };
+        if denies_all_for("s3:DeleteObject") && denies_all_for("s3:DeleteObjectVersion") {
             return crate::authz::PolicyMatch::ExplicitDeny;
         }
         let any_allow = u.statements.iter().any(|s| {
             s.effect == Effect::Allow
-                && s.actions.iter().any(|a| action_match(a, "s3:DeleteObject"))
+                && s.actions.iter().any(|a| {
+                    action_match(a, "s3:DeleteObject") || action_match(a, "s3:DeleteObjectVersion")
+                })
                 && s.resources.iter().any(|r| {
                     glob_match(r, &probe_key)
                         || glob_match(r, &bucket_arn)
@@ -479,6 +484,7 @@ pub struct ReloadingIam {
     generation: std::sync::atomic::AtomicU64,
     on_reload_hooks: RwLock<Vec<Arc<dyn Fn() + Send + Sync>>>,
     production_profile: std::sync::atomic::AtomicBool,
+    forbid_users: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ReloadingIam {
@@ -504,6 +510,7 @@ impl ReloadingIam {
             generation: std::sync::atomic::AtomicU64::new(next_iam_generation()),
             on_reload_hooks: RwLock::new(Vec::new()),
             production_profile: std::sync::atomic::AtomicBool::new(false),
+            forbid_users: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -526,12 +533,21 @@ impl ReloadingIam {
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
+    /// Forbids hot-reloading any `[[users]]` entries when `--allow-anonymous` is active (F45).
+    pub fn set_forbid_users(&self, forbid: bool) {
+        self.forbid_users
+            .store(forbid, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn current(&self) -> Arc<Iam> {
         Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn reload(&self) -> Result<(), String> {
         let iam = Iam::load(&self.path)?;
+        if self.forbid_users.load(std::sync::atomic::Ordering::Acquire) && !iam.is_empty() {
+            return Err("--allow-anonymous forbids loading [[users]] from --config".to_string());
+        }
         if self.production_profile.load(std::sync::atomic::Ordering::Acquire) {
             crate::profile::validate_production_user_secrets(
                 iam.users().map(|u| (u.name.as_str(), u.secret.as_str())),

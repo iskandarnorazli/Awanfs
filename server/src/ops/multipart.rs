@@ -19,7 +19,8 @@ use crate::precondition::{
 };
 use crate::s3_api::{
     bad_request, compute_md5, drain_body, empty_body, engine_error_response, full_body,
-    internal_error_response, percent_decode_path, read_body_admitted, request_timeout_response,
+    internal_error_response, percent_decode_path, read_body_admitted, read_body_verified,
+    request_timeout_response,
     s3_url_encode, ResponseBody, S3ServiceState, CHUNK_FRAMING_SLACK, MAX_OBJECT_BODY,
     MAX_XML_BODY, STREAM_PUT_MIN,
 };
@@ -422,11 +423,32 @@ pub async fn upload_part(
                 Ok(None)
             },
         ));
-        let declared_sha = signed_headers
-            .get("x-amz-content-sha256")
-            .and_then(|v| v.to_str().ok())
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|h| h.to_ascii_lowercase());
+        let declared_sha = match signed_headers.get("x-amz-content-sha256") {
+            Some(raw) => match raw.to_str() {
+                Ok("UNSIGNED-PAYLOAD")
+                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+                | Ok("STREAMING-UNSIGNED-PAYLOAD-TRAILER") => None,
+                Ok(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(h.to_ascii_lowercase())
+                }
+                _ => {
+                    return Ok(bad_request(
+                        "XAmzContentSHA256Mismatch",
+                        "The provided 'x-amz-content-sha256' header is invalid.",
+                        key,
+                    ));
+                }
+            },
+            None if signed_headers.contains_key("authorization") => {
+                return Ok(bad_request(
+                    "XAmzContentSHA256Mismatch",
+                    "Missing x-amz-content-sha256 header on signed streaming upload.",
+                    key,
+                ));
+            }
+            None => None,
+        };
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
         let mut md5 = Some(Md5::new());
         let mut sse_etag = upload_sse
@@ -777,6 +799,23 @@ pub async fn upload_part(
             .body(full_body(Bytes::from(xml)))
             .or_500());
     }
+    if !is_chunked {
+        if let Some(exp) = declared_len {
+            if (raw_bytes.len() as u64) < exp {
+                let xml = s3_error_xml(
+                    "IncompleteBody",
+                    "You did not provide the number of bytes specified by the Content-Length HTTP header.",
+                    key,
+                    "req-inc",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
+            }
+        }
+    }
     let mut buf_trailer_cksum: Option<(crate::checksum::ChecksumAlgorithm, String)> = None;
     let declared_buf_alg = req_checksum.as_ref().map(|(alg, _)| *alg);
     let decoded_bytes = if is_chunked {
@@ -793,7 +832,22 @@ pub async fn upload_part(
             }
             Ok(())
         }) {
-            Ok(b) => b,
+            Ok(b) => {
+                if let Some(exp_decoded) = signed_headers
+                    .get("x-amz-decoded-content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if (b.len() as u64) != exp_decoded {
+                        return Ok(bad_request(
+                            "IncompleteBody",
+                            "Decoded chunked body length does not match x-amz-decoded-content-length.",
+                            key,
+                        ));
+                    }
+                }
+                b
+            }
             Err(e) => {
                 let xml = s3_error_xml(e, "Error decoding chunked body", key, "req-up-part");
                 return Ok(Response::builder()
@@ -810,6 +864,14 @@ pub async fn upload_part(
     } else {
         raw_bytes
     };
+    let trailer_promised = signed_headers.contains_key("x-amz-trailer");
+    if trailer_promised && buf_trailer_cksum.is_none() {
+        return Ok(bad_request(
+            "BadDigest",
+            "The declared x-amz-trailer checksum was not provided in the chunked body.",
+            key,
+        ));
+    }
 
     let buf_cksum_out = if let Some((alg, expected_opt)) = req_checksum {
         let mut h = crate::checksum::Checksum::new(alg);
@@ -936,7 +998,7 @@ pub async fn complete_multipart_upload(
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
@@ -965,27 +1027,16 @@ pub async fn complete_multipart_upload(
     let upload_info = upload_complete_meta.as_ref().map(|(alg, ct, _, _)| (*alg, ct.clone()));
     let upload_attrs = upload_complete_meta.as_ref().map(|(_, _, _, attrs)| attrs.clone());
     let upload_tags = upload_complete_meta.and_then(|(_, _, tags, _)| tags);
-    let mut part_cksums = Vec::new();
-    if let Some((Some(alg), _)) = upload_info {
-        let open = format!("<{}>", alg.xml_name());
-        let close = format!("</{}>", alg.xml_name());
-        let mut cursor = body_str;
-        while let Some(start) = cursor.find("<Part>") {
-            let rest = &cursor[start + 6..];
-            let Some(part_end) = rest.find("</Part>") else { break };
-            let part_block = &rest[..part_end];
-            cursor = &rest[part_end + 7..];
-            let ck = part_block.find(&open).and_then(|s| {
-                let r = &part_block[s + open.len()..];
-                let e = r.find(&close)?;
-                Some(r[..e].trim().to_string())
-            });
-            part_cksums.push(ck);
-        }
-    }
+    let expected_alg = upload_info.as_ref().and_then(|(alg, _)| *alg);
     let mut declared_parts: Vec<(u32, String, Option<String>)> = Vec::with_capacity(parsed_parts.len());
-    for (i, p) in parsed_parts.into_iter().enumerate() {
-        let ck = part_cksums.get(i).cloned().flatten();
+    for p in parsed_parts {
+        let ck = expected_alg.and_then(|alg| match alg {
+            crate::checksum::ChecksumAlgorithm::Crc32 => p.checksum_crc32.clone(),
+            crate::checksum::ChecksumAlgorithm::Crc32c => p.checksum_crc32c.clone(),
+            crate::checksum::ChecksumAlgorithm::Crc64Nvme => p.checksum_crc64nvme.clone(),
+            crate::checksum::ChecksumAlgorithm::Sha1 => p.checksum_sha1.clone(),
+            crate::checksum::ChecksumAlgorithm::Sha256 => p.checksum_sha256.clone(),
+        });
         if let Some(last) = declared_parts.last_mut().filter(|(n, _, _)| *n == p.part_number) {
             last.1 = p.etag;
             last.2 = ck;
@@ -1617,6 +1668,23 @@ pub async fn upload_part_copy(
         }
     }
 
+    let copy_len = match range_req {
+        Some((s, e)) => e.saturating_sub(s).saturating_add(1),
+        None => src_size,
+    };
+    if copy_len > MAX_OBJECT_BODY {
+        return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
+    }
+    let _copy_budget = match state.body_budget.acquire_async(copy_len).await {
+        Ok(g) => g,
+        Err(_) => {
+            return Ok(crate::s3_api::slow_down_response(
+                key,
+                "Please reduce your request rate; in-flight body memory budget exhausted.",
+            ));
+        }
+    };
+
     let part_bytes = if let (Some(ref ss), Some(ref sdek)) = (&src_sse, &src_dek) {
         let (start, len) = match range_req {
             Some((s, e)) => (s, e - s + 1),
@@ -1674,9 +1742,13 @@ pub async fn upload_part_copy(
         (hi, lo, hex, raw_md5, part_bytes.clone())
     };
     let plain_len = part_slice.len() as u64;
-    let staged_path = match state.multipart.write_staged_part(upload_id, part_num, &write_slice) {
-        Ok(p) => Some(p),
-        Err(e) => return Ok(internal_error_response(key, &format!("could not store the part: {}", e))),
+    let mp = Arc::clone(&state.multipart);
+    let uid_owned = upload_id.to_string();
+    let ws = write_slice.clone();
+    let staged_path = match tokio::task::spawn_blocking(move || mp.write_staged_part(&uid_owned, part_num, &ws)).await {
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(e)) => return Ok(internal_error_response(key, &format!("could not store the part: {}", e))),
+        Err(e) => return Ok(internal_error_response(key, &format!("part staging task failed: {}", e))),
     };
 
     match state.multipart.upload_part(

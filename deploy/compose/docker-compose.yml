@@ -11,9 +11,14 @@ services:
       AWANFS_ACCESS_KEY: ${AWANFS_ACCESS_KEY:?set AWANFS_ACCESS_KEY in .env}
       AWANFS_SECRET_KEY: ${AWANFS_SECRET_KEY:?set AWANFS_SECRET_KEY in .env}
     ports:
-      - "${AWANFS_PORT:-9000}:9000"
+      - "127.0.0.1:${AWANFS_PORT:-9000}:9000"
     volumes:
       - awanfs-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -27,7 +32,11 @@ services:
       - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on: [awanfs]
     restart: unless-stopped
 
@@ -43,7 +52,11 @@ services:
       - ../grafana/awanfs-dashboard.json:/var/lib/grafana/dashboards/awanfs-dashboard.json:ro
       - grafana-data:/var/lib/grafana
     ports:
-      - "${GRAFANA_PORT:-3000}:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on: [prometheus]
     restart: unless-stopped
 

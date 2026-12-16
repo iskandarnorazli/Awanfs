@@ -947,7 +947,7 @@ fn make_staging_path(target_exe: &Path) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
-fn smoke_check_binary(bin_path: &Path) -> Result<String, String> {
+fn smoke_check_binary(bin_path: &Path, expected_ver: Option<&SemVer>) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1018,11 +1018,19 @@ fn smoke_check_binary(bin_path: &Path) -> Result<String, String> {
         ));
     };
     let ver_token = rest.split_whitespace().next().unwrap_or("");
-    if SemVer::parse(ver_token).is_err() {
-        return Err(format!(
+    let reported = SemVer::parse(ver_token).map_err(|_| {
+        format!(
             "smoke check failed: invalid version in --version output {:?}",
             first_line
-        ));
+        )
+    })?;
+    if let Some(min_ver) = expected_ver {
+        if &reported < min_ver {
+            return Err(format!(
+                "smoke check failed: downloaded binary reports version {:?}, older than current {:?} (rollback blocked)",
+                reported, min_ver
+            ));
+        }
     }
     Ok(first_line.to_string())
 }
@@ -1277,7 +1285,8 @@ async fn execute_update(opts: UpdateArgs) -> Result<(), String> {
         verify_ed25519_file(&staging_path, pk, sig)?;
     }
 
-    let version_line = smoke_check_binary(&staging_path)?;
+    let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).ok();
+    let version_line = smoke_check_binary(&staging_path, current_ver.as_ref())?;
     replace_executable(&staging_path, &exe_path)?;
     staging_guard.disarm();
 

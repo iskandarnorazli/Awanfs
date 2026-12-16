@@ -182,6 +182,51 @@ pub fn s3_access_log_line(
     )
 }
 
+fn sanitize_log_token(s: &str, escape_space: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            ' ' if escape_space => out.push_str("%20"),
+            '"' if !escape_space => out.push_str("%22"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("%{:02X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Redacts presigned credential query parameters (`X-Amz-Signature`, `X-Amz-Security-Token`,
+/// `Signature`) from a request URI before writing to access logs (H8).
+pub fn redact_uri_secrets(uri: &str) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let mut out = String::with_capacity(uri.len());
+    out.push_str(path);
+    out.push('?');
+    for (idx, part) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((k, _)) = part.split_once('=') {
+            if k.eq_ignore_ascii_case("x-amz-signature")
+                || k.eq_ignore_ascii_case("x-amz-security-token")
+                || k.eq_ignore_ascii_case("signature")
+            {
+                out.push_str(k);
+                out.push_str("=REDACTED");
+                continue;
+            }
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn s3_access_log_line_at(
     bucket: &str,
@@ -201,8 +246,9 @@ pub fn s3_access_log_line_at(
     auth_type: &str,
     now_secs: u64,
 ) -> String {
-    let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.replace(' ', "%20") };
-    let quote = |s: &str| format!("\"{}\"", s.replace('"', "%22"));
+    let dash = |s: &str| if s.is_empty() { "-".to_string() } else { sanitize_log_token(s, true) };
+    let quote = |s: &str| format!("\"{}\"", sanitize_log_token(s, false));
+    let safe_uri = redact_uri_secrets(request_uri);
     format!(
         "- {} [{}] {} {} {} {} {} {} {} {} {} - {} - - {} - - {} - {} {} -",
         dash(bucket),
@@ -212,7 +258,7 @@ pub fn s3_access_log_line_at(
         dash(request_id),
         operation,
         dash(key),
-        quote(request_uri),
+        quote(&safe_uri),
         status,
         error_code.map(dash).unwrap_or_else(|| "-".to_string()),
         if bytes_sent == 0 { "-".to_string() } else { bytes_sent.to_string() },
@@ -253,15 +299,17 @@ pub fn s3_bucket_access_log_line(
     sig_version: &str,
     auth_type: &str,
 ) -> String {
-    let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.replace(' ', "%20") };
+    let dash = |s: &str| if s.is_empty() { "-".to_string() } else { sanitize_log_token(s, true) };
     let quote_or_dash = |s: &str| {
         if s.is_empty() {
             "\"-\"".to_string()
         } else {
-            format!("\"{}\"", s.replace('"', "%22"))
+            format!("\"{}\"", sanitize_log_token(s, false))
         }
     };
-    let quote = |s: &str| format!("\"{}\"", s.replace('"', "%22"));
+    let quote = |s: &str| format!("\"{}\"", sanitize_log_token(s, false));
+    let safe_uri = redact_uri_secrets(request_uri);
+    let request_uri = safe_uri.as_str();
     format!(
         "{} {} [{}] {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} - {} - {} {} -",
         dash(bucket_owner),

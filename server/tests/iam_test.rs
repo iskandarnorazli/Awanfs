@@ -19,7 +19,17 @@ fn amz_date(secs: u64) -> String {
 }
 
 /// A SigV4-signed request (header form), signed in the test with the library's primitives.
-fn signed(c: &reqwest::Client, ak: &str, sk: &str, method: Method, host: &str, path_and_query: &str, body: &[u8]) -> reqwest::RequestBuilder {
+#[allow(clippy::too_many_arguments)]
+fn signed_headers(
+    c: &reqwest::Client,
+    ak: &str,
+    sk: &str,
+    method: Method,
+    host: &str,
+    path_and_query: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> reqwest::RequestBuilder {
     let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
     let mut q: Vec<(String, String)> = query
         .split('&')
@@ -33,18 +43,40 @@ fn signed(c: &reqwest::Client, ak: &str, sk: &str, method: Method, host: &str, p
     let canonical_query = q.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("&");
     let date = amz_date(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
     let hash = sha256_hex(body);
+    let mut hdrs: Vec<(String, String)> = vec![
+        ("host".to_string(), host.to_string()),
+        ("x-amz-content-sha256".to_string(), hash.clone()),
+        ("x-amz-date".to_string(), date.clone()),
+    ];
+    for (k, v) in extra {
+        hdrs.push((k.to_ascii_lowercase(), v.trim().to_string()));
+    }
+    hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+    let canonical_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed_names: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
     let canonical = format!(
-        "{}\n{}\n{}\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n\nhost;x-amz-content-sha256;x-amz-date\n{}",
-        method.as_str(), path, canonical_query, host, hash, date, hash
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method.as_str(), path, canonical_query, canonical_headers, signed_names, hash
     );
     let scope = format!("{}/us-east-1/s3/aws4_request", &date[..8]);
     let sts = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", date, scope, sha256_hex(canonical.as_bytes()));
     let sig = compute_sigv4_signature(&SigV4KeyCache::new(), sk, &date[..8], "us-east-1", "s3", &sts);
-    c.request(method, format!("http://{}{}", host, path_and_query))
+    let mut req = c
+        .request(method, format!("http://{}{}", host, path_and_query))
         .header("x-amz-date", date)
-        .header("x-amz-content-sha256", hash)
-        .header("authorization", format!("AWS4-HMAC-SHA256 Credential={}/{},SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature={}", ak, scope, sig))
-        .body(body.to_vec())
+        .header("x-amz-content-sha256", hash);
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    req.header(
+        "authorization",
+        format!("AWS4-HMAC-SHA256 Credential={}/{},SignedHeaders={},Signature={}", ak, scope, signed_names, sig),
+    )
+    .body(body.to_vec())
+}
+
+fn signed(c: &reqwest::Client, ak: &str, sk: &str, method: Method, host: &str, path_and_query: &str, body: &[u8]) -> reqwest::RequestBuilder {
+    signed_headers(c, ak, sk, method, host, path_and_query, &[], body)
 }
 
 const CONFIG: &str = r#"
@@ -131,7 +163,7 @@ async fn admin_reader_and_scoped_users_get_what_their_policies_say() {
     assert_eq!(scoped(Method::PUT, "/team-a/keep/z", b"z").send().await.unwrap().status(), StatusCode::OK);
     assert_eq!(scoped(Method::DELETE, "/team-a/keep/z", b"").send().await.unwrap().status(), StatusCode::FORBIDDEN, "explicit Deny");
     // CopyObject needs GetObject on the source too.
-    let res = scoped(Method::PUT, "/team-a/copy", b"").header("x-amz-copy-source", "/team-b/doc").send().await.unwrap();
+    let res = signed_headers(&c, "AKSCOPED", "scoped-secret", Method::PUT, &host, "/team-a/copy", &[("x-amz-copy-source", "/team-b/doc")], b"").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN, "copying from a bucket it cannot read");
     // DeleteObjects is checked per key.
     let body = b"<Delete><Object><Key>x</Key></Object><Object><Key>keep/z</Key></Object></Delete>";
@@ -487,7 +519,7 @@ policy = '{"Statement": {"Effect": "Allow", "Action": "s3:*", "Resource": "*"}}'
     let del_xml = b"<Delete><Object><Key>secret</Key></Object></Delete>";
     assert_eq!(bob(Method::POST, "/alice-bkt?delete", del_xml).send().await.unwrap().status(), StatusCode::FORBIDDEN);
     // CopyObject from Alice's bucket into Bob's bucket is denied for Bob.
-    let copy_res = bob(Method::PUT, "/bob-bkt/stolen", b"").header("x-amz-copy-source", "/alice-bkt/secret").send().await.unwrap();
+    let copy_res = signed_headers(&c, "AKBOB", "bob-secret-0000000000000000000000", Method::PUT, &host, "/bob-bkt/stolen", &[("x-amz-copy-source", "/alice-bkt/secret")], b"").send().await.unwrap();
     assert_eq!(copy_res.status(), StatusCode::FORBIDDEN);
     // CreateBucket on an already-existing bucket owned by another account returns 409 BucketAlreadyExists.
     let conflict = bob(Method::PUT, "/alice-bkt", b"").send().await.unwrap();

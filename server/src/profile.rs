@@ -58,6 +58,18 @@ pub const KNOWN_DEFAULT_SECRETS: &[&str] = &[
     "awanfs-alt-secret-for-s3-tests-00000000000",
     "awanfs-tenant-secret-for-s3-tests-0000000",
     "awanfs-main-secret-for-mint-tests-0000000",
+    // F46: published example/CI/doc secrets across deploy/, docs/, scripts/, .github/workflows/
+    "change-me-alice-to-a-long-random-secret",
+    "change-me-reports-to-a-long-random-secret",
+    "change-me-bob-to-a-long-random-secret",
+    "change-me-a-secret-of-at-least-32-characters",
+    "replace-with-a-32-byte-random-secret",
+    "compose-secret-for-the-ci-stack-000000",
+    "smoke-release-secret-0123456789abcdef",
+    "livedxsmokesecret0123456789abcdef",
+    "change-me-admin-secret-at-least-32-bytes-long",
+    "change-me-backup-secret-at-least-32-bytes-long",
+    "change-me-readonly-secret-at-least-32-bytes-long",
 ];
 
 /// What `main` knows at startup that decides whether production may run.
@@ -72,10 +84,21 @@ pub struct StartupFacts<'a> {
     pub user_secrets: Vec<(&'a str, &'a str)>,
     /// `--durability fast`: PUTs acknowledged before they are on disk.
     pub durability_fast: bool,
+    /// True when `--data-dir` or `--pool-dirs` is configured (D4: forbid volatile RAM in production).
+    pub has_durable_storage: bool,
+    /// `--admin-listen` address, if configured (D4: required when `--listen` is non-loopback, and must be loopback).
+    pub admin_listen: Option<&'a str>,
+    /// True when test-only overrides (`--lifecycle-day-seconds` != 86400 or `--allow-small-parts`) are set.
+    pub has_test_flags: bool,
+    /// True when `--allow-ssec-over-http` is set.
+    pub allow_ssec_over_http: bool,
 }
 
 pub(crate) fn secret_problem(who: &str, secret: &str) -> Option<String> {
-    if KNOWN_DEFAULT_SECRETS.contains(&secret) {
+    if KNOWN_DEFAULT_SECRETS.contains(&secret)
+        || secret.starts_with("change-me-")
+        || secret.starts_with("replace-with-")
+    {
         Some(format!("{}'s secret key is a published default: generate a new one", who))
     } else if secret.len() < MIN_SECRET_LEN {
         Some(format!("{}'s secret key is {} bytes; production needs at least {}", who, secret.len(), MIN_SECRET_LEN))
@@ -125,6 +148,32 @@ pub fn production_problems(facts: &StartupFacts) -> Vec<String> {
     if facts.durability_fast {
         out.push("--durability fast acknowledges PUTs before they are on disk".to_string());
     }
+    if !facts.has_durable_storage {
+        out.push("durable storage is off: pass --data-dir or --pool-dirs (volatile RAM mode is forbidden in production)".to_string());
+    }
+    let listen_host = facts.listen.trim_start_matches('[').trim_end_matches(']');
+    let listen_is_loopback = listen_host == "127.0.0.1" || listen_host == "::1" || listen_host.eq_ignore_ascii_case("localhost");
+    match facts.admin_listen {
+        None if !listen_is_loopback => {
+            out.push("--admin-listen is required when --listen is non-loopback so /_awanfs/* admin endpoints are not exposed on the S3 port".to_string());
+        }
+        Some(adm) => {
+            let adm_is_loopback = adm
+                .parse::<std::net::SocketAddr>()
+                .map(|sa| sa.ip().is_loopback())
+                .unwrap_or(false);
+            if !adm_is_loopback {
+                out.push(format!("--admin-listen {} must bind a loopback address in production", adm));
+            }
+        }
+        None => {}
+    }
+    if facts.has_test_flags {
+        out.push("test-only flags (--lifecycle-day-seconds / --allow-small-parts) are forbidden in production".to_string());
+    }
+    if facts.allow_ssec_over_http {
+        out.push("--allow-ssec-over-http is forbidden in production".to_string());
+    }
     out
 }
 
@@ -143,6 +192,10 @@ mod tests {
             root_secret: Some(GOOD),
             user_secrets: vec![("alice", GOOD)],
             durability_fast: false,
+            has_durable_storage: true,
+            admin_listen: Some("127.0.0.1:9001"),
+            has_test_flags: false,
+            allow_ssec_over_http: false,
         }
     }
 
