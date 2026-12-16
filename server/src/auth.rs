@@ -528,13 +528,10 @@ fn authenticate_inner(
             if s.starts_with("x-amz-sdk-") || s == "x-amz-user-agent" {
                 continue;
             }
-            if is_presigned
-                && s == "x-amz-content-sha256"
-                && headers
-                    .get("x-amz-content-sha256")
-                    .and_then(|v| v.to_str().ok())
-                    == Some("UNSIGNED-PAYLOAD")
-            {
+            if is_presigned && (s == "x-amz-content-sha256" || s == "x-amz-date") {
+                // On presigned URLs, `x-amz-content-sha256` was already validated above as either
+                // `UNSIGNED-PAYLOAD` or a 64-hex digest (verified against the body by
+                // `payload_hash_ok`), and `X-Amz-Date` is already bound in the signed query.
                 continue;
             }
             if !signed_headers_contains(p.signed_headers, s) {
