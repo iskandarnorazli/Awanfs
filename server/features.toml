@@ -1190,6 +1190,8 @@ ceph = [
 mint = [
   "aws-sdk-go-v2::PresignedPut",
   "aws-sdk-ruby::presignedGet(bucket_name,file_name)",
+  "aws-sdk-ruby::presignedPut(bucket_name,file_name)",
+  "minio-java::getPresignedObjectUrl()",
   "minio-js::presignedGetObject(bucketName, objectName, 1000, respHeaders, requestDate, cb)",
   "minio-js::presignedGetObject(bucketName, objectName, cb)",
   "minio-js::presignedGetObject(bucketName, objectName, expires)",
