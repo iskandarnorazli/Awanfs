@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::bucket_config::ConfigKind;
 use crate::bucket_logging::{bucket_logging_status_xml, parse_bucket_logging_status};
 use crate::policy::{PolicyRequestContext, LOGGING_SERVICE};
-use crate::s3_api::{full_body, read_body_admitted, ResponseBody, S3ServiceState, MAX_XML_BODY};
+use crate::s3_api::{full_body, read_body_verified, ResponseBody, S3ServiceState, MAX_XML_BODY};
 use crate::xml::s3_error_xml;
 
 fn xml_error(status: StatusCode, code: &str, msg: &str, resource: &str) -> Response<ResponseBody> {
@@ -56,6 +56,7 @@ pub async fn put_bucket_logging(
     bucket_owner: &str,
     caller_account: Option<&str>,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     // Only the source bucket's owner sets its logging, whatever a bucket policy allows
@@ -63,9 +64,10 @@ pub async fn put_bucket_logging(
     if caller_account != Some(bucket_owner) {
         return Ok(access_denied(bucket));
     }
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,

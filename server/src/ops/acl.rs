@@ -26,7 +26,7 @@ use crate::bucket_config::ConfigKind;
 use crate::meta_index::unpack_flags;
 use crate::iam::{Iam, ROOT_ACCOUNT};
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, read_body_admitted, ResponseBody,
+    bad_request, empty_body, full_body, internal_error_response, read_body_verified, ResponseBody,
     S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::s3_error_xml;
@@ -74,9 +74,10 @@ pub async fn put_bucket_acl(
     iam: Option<&Iam>,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -241,9 +242,10 @@ pub async fn put_object_acl(
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let req_vid = query_map.get("versionId").map(|s| s.as_str());
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,

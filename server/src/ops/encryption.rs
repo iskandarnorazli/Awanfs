@@ -1,12 +1,12 @@
 use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::{Response, StatusCode};
+use hyper::{HeaderMap, Response, StatusCode};
 use std::sync::Arc;
 
 use crate::bucket_config::ConfigKind;
 use crate::s3_api::{
-    empty_body, full_body, read_body_admitted, ResponseBody, S3ServiceState, MAX_XML_BODY,
+    empty_body, full_body, read_body_verified, ResponseBody, S3ServiceState, MAX_XML_BODY,
 };
 use crate::sse::bucket_encryption_xml;
 use crate::xml::s3_error_xml;
@@ -25,11 +25,13 @@ pub async fn put_bucket_encryption(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,

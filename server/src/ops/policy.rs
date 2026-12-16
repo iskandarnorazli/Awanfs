@@ -4,7 +4,7 @@
 use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::{Response, StatusCode};
+use hyper::{HeaderMap, Response, StatusCode};
 use std::sync::Arc;
 
 use crate::acl::{
@@ -15,7 +15,7 @@ use crate::bucket_config::{ConfigError, ConfigKind};
 use crate::iam::Iam;
 use crate::policy::{parse_bucket_policy_for_bucket, policy_status_xml, MAX_POLICY_BYTES};
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, read_body_admitted, ResponseBody,
+    bad_request, empty_body, full_body, internal_error_response, read_body_verified, ResponseBody,
     S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::s3_error_xml;
@@ -85,11 +85,13 @@ pub async fn put_bucket_policy(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_POLICY_BYTES as u64,
         None,
@@ -197,11 +199,13 @@ pub async fn put_bucket_ownership_controls(
     bucket: &str,
     path: &str,
     iam: Option<&Iam>,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -301,11 +305,13 @@ pub async fn put_public_access_block(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _guard) = match read_body_admitted(
+    let (body_bytes, _guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,

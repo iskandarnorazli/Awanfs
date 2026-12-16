@@ -9,7 +9,7 @@ use crate::meta_index::{
     unpack_flags, unpack_part_count, AWAN_ERR_BUCKET_NOT_EMPTY, AWAN_ERR_INVALID_ARG, AWAN_FLAG_MULTIPART,
 };
 use crate::s3_api::{
-    bad_request, empty_body, full_body, internal_error_response, read_body_admitted,
+    bad_request, empty_body, full_body, internal_error_response, read_body_verified,
     s3_url_encode, ResponseBody, S3ServiceState, MAX_XML_BODY,
 };
 use crate::xml::{
@@ -227,7 +227,7 @@ pub async fn create_bucket(
         }
     }
 
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
@@ -449,12 +449,12 @@ pub async fn put_bucket_durability(
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let raw_bytes: Bytes = if let Some(h) = headers.get("x-awanfs-durability") {
-        if let Err(resp) = read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        if let Err(resp) = read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             return Ok(resp);
         }
         Bytes::copy_from_slice(h.as_bytes())
     } else {
-        match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             Ok((b, _guard)) => b,
             Err(resp) => return Ok(resp),
         }
@@ -582,11 +582,13 @@ pub async fn put_bucket_website(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(
+    let (body_bytes, _body_guard) = match read_body_verified(
         &state.body_budget,
         &state.work,
+        headers,
         body,
         MAX_XML_BODY,
         None,
@@ -791,9 +793,10 @@ pub async fn put_bucket_versioning(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
@@ -1281,16 +1284,18 @@ struct DeletedOutcome<'a> {
     delete_marker_version_id: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn delete_objects(
     state: Arc<S3ServiceState>,
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     may_delete: impl Fn(&str, Option<&str>) -> bool,
     may_bypass: impl Fn(&str, Option<&str>) -> bool,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
-    let (body_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+    let (body_bytes, _body_guard) = match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };

@@ -216,7 +216,7 @@ fn hash_canonical_headers(
         for v in headers.get_all(name) {
             let b = v.as_bytes();
             if how == HeaderText::Utf8 && !b.is_ascii() && std::str::from_utf8(b).is_err() {
-                continue;
+                return Err("AuthorizationHeaderMalformed");
             }
             if count == 0 {
                 hasher.update(name.as_bytes());
@@ -261,6 +261,47 @@ fn parse_credential(cred: &str) -> Result<(&str, &str, &str, &str), &'static str
     Ok((ak, date8, region, service))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigV4Mode {
+    /// Generic AWS SigV4 (used by official SigV4 test vectors in `sigv4_vectors_test.rs`).
+    Generic,
+    /// Strict S3 SigV4 (enforces service == "s3", signed `host`, time header,
+    /// `x-amz-content-sha256`, and all present `x-amz-*` headers).
+    S3,
+}
+
+#[inline]
+fn signed_headers_contains(signed_headers: &str, needle: &str) -> bool {
+    signed_headers.split(';').any(|h| h == needle)
+}
+
+#[inline]
+pub fn is_valid_x_amz_content_sha256(val: &str) -> bool {
+    matches!(
+        val,
+        "UNSIGNED-PAYLOAD"
+            | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+            | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+            | "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+    ) || (val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[inline]
+pub fn is_signed_streaming_payload(val: &str) -> bool {
+    matches!(
+        val,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+    )
+}
+
+#[inline]
+pub fn requires_chunk_verifier(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_signed_streaming_payload)
+}
+
 /// Checks one request. `Err` carries the S3 error code to answer with.
 #[allow(clippy::too_many_arguments)]
 pub fn authenticate(
@@ -272,7 +313,7 @@ pub fn authenticate(
     headers: &HeaderMap,
     now_sec: u64,
 ) -> Result<(), &'static str> {
-    let p = authenticate_with(cfg, None, cache, method, raw_path, raw_query, headers, now_sec)?;
+    let p = authenticate_inner(cfg, None, cache, method, raw_path, raw_query, headers, now_sec, SigV4Mode::Generic)?;
     if matches!(p, Principal::Anonymous) && !cfg.allow_anonymous {
         return Err("AccessDenied");
     }
@@ -310,6 +351,21 @@ pub fn authenticate_with(
     headers: &HeaderMap,
     now_sec: u64,
 ) -> Result<Principal, &'static str> {
+    authenticate_inner(cfg, iam, cache, method, raw_path, raw_query, headers, now_sec, SigV4Mode::S3)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authenticate_inner(
+    cfg: &AuthConfig,
+    iam: Option<&Iam>,
+    cache: &SigV4KeyCache,
+    method: &str,
+    raw_path: &str,
+    raw_query: &str,
+    headers: &HeaderMap,
+    now_sec: u64,
+    mode: SigV4Mode,
+) -> Result<Principal, &'static str> {
     let has_auth_header = headers.contains_key("authorization");
     let auth_header = match headers.get("authorization") {
         Some(v) => Some(v.to_str().map_err(|_| "AuthorizationHeaderMalformed")?),
@@ -322,6 +378,12 @@ pub fn authenticate_with(
         || q("X-Amz-Credential").is_some()
         || raw_query.contains("X-Amz-Signature");
 
+    if has_auth_header && presigned {
+        return Err("InvalidArgument");
+    }
+    if has_auth_header && headers.get_all("authorization").iter().count() > 1 {
+        return Err("AuthorizationHeaderMalformed");
+    }
     if !has_auth_header && !presigned {
         return Ok(Principal::Anonymous);
     }
@@ -329,6 +391,7 @@ pub fn authenticate_with(
         return if cfg.allow_anonymous { Ok(Principal::Anonymous) } else { Err("InvalidAccessKeyId") };
     }
 
+    let is_presigned = auth_header.is_none();
     let (p, amz_date, payload_hash, skip): (Parsed<'_>, Cow<'_, str>, Cow<'_, str>, Option<&str>) = if let Some(h) = auth_header {
         let rest = h.strip_prefix("AWS4-HMAC-SHA256").ok_or("AuthorizationHeaderMalformed")?.trim();
         let mut cred = None;
@@ -346,28 +409,73 @@ pub fn authenticate_with(
         }
         let (access_key, date8, region, service) = parse_credential(cred.ok_or("AuthorizationHeaderMalformed")?)?;
         let (amz_date, req_epoch) = crate::sigv4::sigv4_request_time_cow(headers).ok_or("AuthorizationHeaderMalformed")?;
+        if amz_date.len() < 8 || &amz_date[..8] != date8 {
+            return Err("AuthorizationHeaderMalformed");
+        }
         if req_epoch.abs_diff(now_sec) > 900 {
             return Err("RequestTimeTooSkewed");
         }
-        let payload_hash = headers
-            .get("x-amz-content-sha256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(EMPTY_SHA256);
+        let signed_headers = signed.ok_or("AuthorizationHeaderMalformed")?;
+        let payload_hash = match mode {
+            SigV4Mode::S3 => {
+                if service != "s3" {
+                    return Err("AuthorizationHeaderMalformed");
+                }
+                let sha_val = headers
+                    .get("x-amz-content-sha256")
+                    .ok_or("AuthorizationHeaderMalformed")?
+                    .to_str()
+                    .map_err(|_| "AuthorizationHeaderMalformed")?;
+                if !is_valid_x_amz_content_sha256(sha_val) {
+                    return Err("InvalidArgument");
+                }
+                if !signed_headers_contains(signed_headers, "x-amz-content-sha256") {
+                    return Err("AuthorizationHeaderMalformed");
+                }
+                let time_hdr = if headers.contains_key("x-amz-date") { "x-amz-date" } else { "date" };
+                if !signed_headers_contains(signed_headers, time_hdr) {
+                    return Err("AuthorizationHeaderMalformed");
+                }
+                sha_val
+            }
+            SigV4Mode::Generic => headers
+                .get("x-amz-content-sha256")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(EMPTY_SHA256),
+        };
         let parsed = Parsed {
             access_key,
             date8,
             region,
             service,
-            signed_headers: signed.ok_or("AuthorizationHeaderMalformed")?,
+            signed_headers,
             signature: sig.ok_or("AuthorizationHeaderMalformed")?,
         };
         (parsed, amz_date, Cow::Borrowed(payload_hash), None)
     } else {
+        for auth_param in [
+            "X-Amz-Algorithm",
+            "X-Amz-Credential",
+            "X-Amz-Date",
+            "X-Amz-Expires",
+            "X-Amz-SignedHeaders",
+            "X-Amz-Signature",
+        ] {
+            if pairs.iter().filter(|(k, _)| k == auth_param).count() > 1 {
+                return Err("AuthorizationQueryParametersError");
+            }
+        }
         if q("X-Amz-Algorithm") != Some("AWS4-HMAC-SHA256") {
             return Err("AuthorizationQueryParametersError");
         }
         let (access_key, date8, region, service) = parse_credential(q("X-Amz-Credential").ok_or("AuthorizationQueryParametersError")?)?;
+        if mode == SigV4Mode::S3 && service != "s3" {
+            return Err("AuthorizationQueryParametersError");
+        }
         let amz_date = q("X-Amz-Date").ok_or("AuthorizationQueryParametersError")?;
+        if amz_date.len() < 8 || &amz_date[..8] != date8 {
+            return Err("AuthorizationQueryParametersError");
+        }
         let req_epoch = parse_iso8601_epoch(amz_date).ok_or("AuthorizationQueryParametersError")?;
         let expires: u64 = q("X-Amz-Expires").and_then(|v| v.parse().ok()).ok_or("AuthorizationQueryParametersError")?;
         if expires == 0 || expires > 604_800 {
@@ -379,6 +487,14 @@ pub fn authenticate_with(
         if req_epoch > now_sec + 900 {
             return Err("RequestTimeTooSkewed");
         }
+        if mode == SigV4Mode::S3 {
+            if let Some(v) = headers.get("x-amz-content-sha256") {
+                let s = v.to_str().map_err(|_| "AuthorizationQueryParametersError")?;
+                if !is_valid_x_amz_content_sha256(s) || is_signed_streaming_payload(s) {
+                    return Err("AuthorizationQueryParametersError");
+                }
+            }
+        }
         let parsed = Parsed {
             access_key,
             date8,
@@ -389,6 +505,25 @@ pub fn authenticate_with(
         };
         (parsed, Cow::Borrowed(amz_date), Cow::Borrowed("UNSIGNED-PAYLOAD"), Some("X-Amz-Signature"))
     };
+
+    let scope_err = if is_presigned {
+        "AuthorizationQueryParametersError"
+    } else {
+        "AuthorizationHeaderMalformed"
+    };
+    if p.signed_headers.is_empty() || !signed_headers_contains(p.signed_headers, "host") {
+        return Err(scope_err);
+    }
+    if mode == SigV4Mode::S3 {
+        // Bind every `x-amz-*` header present on the wire into SignedHeaders (prevents PickBucket
+        // and unsigned control-header injection such as x-amz-acl / x-amz-object-lock-*).
+        for name in headers.keys() {
+            let s = name.as_str();
+            if s.starts_with("x-amz-") && !signed_headers_contains(p.signed_headers, s) {
+                return Err(scope_err);
+            }
+        }
+    }
 
     let (principal, secret) = secret_for(cfg, iam, p.access_key).ok_or("InvalidAccessKeyId")?;
     let signing_key = cache.get_or_derive(secret, p.date8, p.region, p.service);
@@ -440,16 +575,46 @@ pub fn authenticate_with(
 }
 
 /// For a signed request whose `x-amz-content-sha256` is a hex digest: does the body match it?
-/// Unsigned and streaming payloads have nothing to compare and pass.
+/// Rejects unrecognized/bogus tokens and rejects non-empty bodies when header auth omitted
+/// `x-amz-content-sha256` (which signs `EMPTY_SHA256`).
 pub fn payload_hash_ok(headers: &HeaderMap, body: &[u8]) -> bool {
-    match headers.get("x-amz-content-sha256").and_then(|v| v.to_str().ok()) {
-        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            let digest: [u8; 32] = Sha256::digest(body).into();
-            let hex = crate::sigv4::hex_lower_32(&digest);
-            crate::sigv4::constant_time_eq_ascii_ci(&hex, h.as_bytes())
+    match headers.get("x-amz-content-sha256") {
+        Some(raw) => match raw.to_str() {
+            Ok("UNSIGNED-PAYLOAD") => true,
+            Ok(
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+                | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+                | "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            ) => true,
+            Ok(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                let digest: [u8; 32] = Sha256::digest(body).into();
+                let hex = crate::sigv4::hex_lower_32(&digest);
+                crate::sigv4::constant_time_eq_ascii_ci(&hex, h.as_bytes())
+            }
+            _ => false,
+        },
+        None => {
+            if headers.contains_key("authorization") {
+                body.is_empty()
+            } else {
+                true
+            }
         }
-        _ => true,
     }
+}
+
+/// Payload hash check for non-chunked control-plane endpoints (`PutBucketPolicy`,
+/// `DeleteObjects`, ACLs, Object Lock, `CompleteMultipartUpload`, etc.).
+/// Rejects `STREAMING-*` tokens since control-plane handlers do not decode `aws-chunked`.
+pub fn control_plane_payload_hash_ok(headers: &HeaderMap, body: &[u8]) -> bool {
+    if let Some(raw) = headers.get("x-amz-content-sha256") {
+        match raw.to_str() {
+            Ok(s) if s.starts_with("STREAMING-") => return false,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    payload_hash_ok(headers, body)
 }
 
 /// Hex SHA-256 of the empty string, part of every chunk's string to sign.
@@ -633,10 +798,20 @@ impl ChunkVerifier {
     }
 }
 
-/// Is this body `aws-chunked` framed? Any `STREAMING-*` content hash, or
-/// `Content-Encoding: aws-chunked`.
+/// Is this body `aws-chunked` framed? Recognizes only the standard AWS `STREAMING-*`
+/// payload tokens, or `Content-Encoding: aws-chunked` paired with `x-amz-decoded-content-length`.
 pub fn is_aws_chunked(headers: &HeaderMap) -> bool {
-    headers.get("x-amz-content-sha256").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("STREAMING-"))
+    headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            matches!(
+                v,
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+                    | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+                    | "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+            )
+        })
         || (headers.contains_key("x-amz-decoded-content-length")
             && headers
                 .get("content-encoding")

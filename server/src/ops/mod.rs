@@ -1093,7 +1093,9 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
         Ok(p) => p,
         Err(code) => {
             let status = match code {
-                "AuthorizationHeaderMalformed" | "AuthorizationQueryParametersError" => StatusCode::BAD_REQUEST,
+                "AuthorizationHeaderMalformed"
+                | "AuthorizationQueryParametersError"
+                | "InvalidArgument" => StatusCode::BAD_REQUEST,
                 _ => StatusCode::FORBIDDEN,
             };
             let xml = s3_error_xml(code, "Authentication failed", path, "req-auth");
@@ -2309,22 +2311,22 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::PutBucketDurability => bucket::put_bucket_durability(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketDurability => bucket::delete_bucket_durability(state, bucket_id!(), bucket).await,
         Operation::GetBucketWebsite => bucket::get_bucket_website(state, bucket_id!(), bucket).await,
-        Operation::PutBucketWebsite => bucket::put_bucket_website(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketWebsite => bucket::put_bucket_website(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketWebsite => bucket::delete_bucket_website(state, bucket_id!(), bucket).await,
         Operation::ListObjects => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, false, iam.as_deref()).await,
         Operation::ListObjectsV2 => bucket::list_objects(state, bucket_id!(), bucket, &c.query_map, true, iam.as_deref()).await,
         Operation::ListObjectVersions => bucket::list_object_versions(state, bucket_id!(), bucket, &c.query_map, iam.as_deref()).await,
         Operation::GetBucketLocation => bucket::get_bucket_location(state).await,
         Operation::GetBucketVersioning => bucket::get_bucket_versioning(state, bucket_id!()).await,
-        Operation::PutBucketVersioning => bucket::put_bucket_versioning(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketVersioning => bucket::put_bucket_versioning(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::GetBucketLifecycle => lifecycle::get_bucket_lifecycle(state, bucket_id!(), bucket).await,
-        Operation::PutBucketLifecycle => lifecycle::put_bucket_lifecycle(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketLifecycle => lifecycle::put_bucket_lifecycle(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketLifecycle => lifecycle::delete_bucket_lifecycle(state, bucket_id!(), bucket).await,
         Operation::GetBucketCors => cors::get_bucket_cors(state, bucket_id!(), bucket).await,
-        Operation::PutBucketCors => cors::put_bucket_cors(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketCors => cors::put_bucket_cors(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketCors => cors::delete_bucket_cors(state, bucket_id!(), bucket).await,
         Operation::GetBucketTagging => tagging::get_bucket_tagging(state, bucket_id!(), bucket).await,
-        Operation::PutBucketTagging => tagging::put_bucket_tagging(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketTagging => tagging::put_bucket_tagging(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketTagging => tagging::delete_bucket_tagging(state, bucket_id!(), bucket).await,
         Operation::CorsPreflight => cors::preflight(state, bucket_id!(), &path, &c.parts.headers).await,
         Operation::ListMultipartUploads => multipart::list_multipart_uploads(state, bucket, &c.query_map, iam.as_deref()).await,
@@ -2364,6 +2366,7 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
                 bid,
                 bucket,
                 &path,
+                &c.parts.headers,
                 move |k, vid| {
                     authorize_delete_key(
                         &st_for_del,
@@ -2401,6 +2404,13 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         }
         Operation::PutObject => {
             let verifier = crate::auth::ChunkVerifier::for_request_with(&state.auth, iam.as_deref(), &c.parts.headers);
+            if crate::auth::requires_chunk_verifier(&c.parts.headers) && verifier.is_none() {
+                return Ok(crate::s3_api::bad_request(
+                    "AuthorizationHeaderMalformed",
+                    "Signed streaming payload requires SigV4 Authorization header.",
+                    &path,
+                ));
+            }
             object::put_object(state, bucket_id!(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), verifier, c.body).await
         }
         Operation::PostObject => {
@@ -2426,6 +2436,13 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         }
         Operation::UploadPart => {
             let verifier = crate::auth::ChunkVerifier::for_request_with(&state.auth, iam.as_deref(), &c.parts.headers);
+            if crate::auth::requires_chunk_verifier(&c.parts.headers) && verifier.is_none() {
+                return Ok(crate::s3_api::bad_request(
+                    "AuthorizationHeaderMalformed",
+                    "Signed streaming payload requires SigV4 Authorization header.",
+                    &path,
+                ));
+            }
             multipart::upload_part(state, bucket, key, &path, &c.query_map, &c.parts.headers, verifier, c.body).await
         }
         Operation::UploadPartCopy => {
@@ -2437,16 +2454,16 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::AbortMultipartUpload => multipart::abort_multipart_upload(state, bucket_id!(), bucket, key, &c.query_map).await,
         Operation::ListParts => multipart::list_parts(state, bucket, key, &c.query_map, iam.as_deref()).await,
         Operation::GetObjectTagging => tagging::get_object_tagging(state, bucket_id!(), key, &c.query_map).await,
-        Operation::PutObjectTagging => tagging::put_object_tagging(state, bucket_id!(), key, &path, &c.query_map, c.body).await,
+        Operation::PutObjectTagging => tagging::put_object_tagging(state, bucket_id!(), key, &path, &c.query_map, &c.parts.headers, c.body).await,
         Operation::DeleteObjectTagging => tagging::delete_object_tagging(state, bucket_id!(), key, &c.query_map).await,
         Operation::GetObjectLockConfiguration => lock::get_object_lock_configuration(state, bucket_id!(), bucket).await,
-        Operation::PutObjectLockConfiguration => lock::put_object_lock_configuration(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutObjectLockConfiguration => lock::put_object_lock_configuration(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::GetObjectRetention => lock::get_object_retention(state, bucket_id!(), key, &c.query_map).await,
-        Operation::PutObjectRetention => lock::put_object_retention(state, bucket_id!(), key, &path, &c.query_map, bypass_governance, c.body).await,
+        Operation::PutObjectRetention => lock::put_object_retention(state, bucket_id!(), key, &path, &c.query_map, bypass_governance, &c.parts.headers, c.body).await,
         Operation::GetObjectLegalHold => lock::get_object_legal_hold(state, bucket_id!(), key, &c.query_map).await,
-        Operation::PutObjectLegalHold => lock::put_object_legal_hold(state, bucket_id!(), key, &path, &c.query_map, c.body).await,
+        Operation::PutObjectLegalHold => lock::put_object_legal_hold(state, bucket_id!(), key, &path, &c.query_map, &c.parts.headers, c.body).await,
         Operation::GetBucketPolicy => policy::get_bucket_policy(state, bucket_id!(), bucket).await,
-        Operation::PutBucketPolicy => policy::put_bucket_policy(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketPolicy => policy::put_bucket_policy(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketPolicy => policy::delete_bucket_policy(state, bucket_id!(), bucket).await,
         Operation::GetBucketPolicyStatus => policy::get_bucket_policy_status(state, bucket_id!(), bucket).await,
         Operation::GetBucketAcl => acl::get_bucket_acl(state, bucket_id!(), iam.as_deref()).await,
@@ -2454,17 +2471,17 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::GetObjectAcl => acl::get_object_acl(state, bucket_id!(), bucket, key, &c.query_map, iam.as_deref()).await,
         Operation::PutObjectAcl => acl::put_object_acl(state, bucket_id!(), bucket, key, &path, &c.query_map, &c.parts.headers, iam.as_deref(), c.body).await,
         Operation::GetBucketOwnershipControls => policy::get_bucket_ownership_controls(state, bucket_id!(), bucket).await,
-        Operation::PutBucketOwnershipControls => policy::put_bucket_ownership_controls(state, bucket_id!(), bucket, &path, iam.as_deref(), c.body).await,
+        Operation::PutBucketOwnershipControls => policy::put_bucket_ownership_controls(state, bucket_id!(), bucket, &path, iam.as_deref(), &c.parts.headers, c.body).await,
         Operation::DeleteBucketOwnershipControls => policy::delete_bucket_ownership_controls(state, bucket_id!(), bucket).await,
         Operation::GetPublicAccessBlock => policy::get_public_access_block(state, bucket_id!(), bucket).await,
-        Operation::PutPublicAccessBlock => policy::put_public_access_block(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutPublicAccessBlock => policy::put_public_access_block(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeletePublicAccessBlock => policy::delete_public_access_block(state, bucket_id!(), bucket).await,
         Operation::GetBucketEncryption => encryption::get_bucket_encryption(state, bucket_id!(), bucket).await,
-        Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, bucket_id!(), bucket, &path, c.body).await,
+        Operation::PutBucketEncryption => encryption::put_bucket_encryption(state, bucket_id!(), bucket, &path, &c.parts.headers, c.body).await,
         Operation::DeleteBucketEncryption => encryption::delete_bucket_encryption(state, bucket_id!(), bucket).await,
         Operation::GetBucketLogging => logging::get_bucket_logging(state, bucket_id!()).await,
         Operation::PutBucketLogging => {
-            logging::put_bucket_logging(state, bucket_id!(), bucket, &bucket_owner, principal.account(), &path, c.body).await
+            logging::put_bucket_logging(state, bucket_id!(), bucket, &bucket_owner, principal.account(), &path, &c.parts.headers, c.body).await
         }
     }
 }

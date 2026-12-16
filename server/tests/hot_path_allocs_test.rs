@@ -351,7 +351,7 @@ fn formatters_and_auth_edge_cases_parity() {
     let amz_date = "20261202T120000Z";
     let now_sec = parse_iso8601_epoch(amz_date).unwrap();
     let canonical = format!(
-        "GET\n/b/k\np=a%20b&z=1\nhost:127.0.0.1:9000\nx-amz-date:{amz_date}\nx-meta:foo bar\tbaz\n\nhost;x-amz-date;x-meta\nUNSIGNED-PAYLOAD"
+        "GET\n/b/k\np=a%20b&z=1\nhost:127.0.0.1:9000\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:{amz_date}\nx-meta:foo bar\tbaz\n\nhost;x-amz-content-sha256;x-amz-date;x-meta\nUNSIGNED-PAYLOAD"
     );
     let sts = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n20261202/us-east-1/s3/aws4_request\n{}",
@@ -366,7 +366,7 @@ fn formatters_and_auth_edge_cases_parity() {
     h.insert(
         "authorization",
         HeaderValue::from_str(&format!(
-            "AWS4-HMAC-SHA256 Credential=ak/20261202/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date;x-meta, Signature={sig}"
+            "AWS4-HMAC-SHA256 Credential=ak/20261202/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-meta, Signature={sig}"
         ))
         .unwrap(),
     );

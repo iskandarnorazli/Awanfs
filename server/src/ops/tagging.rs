@@ -1,7 +1,7 @@
 use super::OrInternalError;
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::{Response, StatusCode};
+use hyper::{HeaderMap, Response, StatusCode};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use crate::meta_index::unpack_flags;
 use crate::ops::object::{find_version, no_such_version};
 use crate::s3_api::{
     bad_request, empty_body, full_body, internal_error_response,
-    read_body_admitted, ResponseBody, S3ServiceState, SetAttrError, MAX_XML_BODY,
+    read_body_verified, ResponseBody, S3ServiceState, SetAttrError, MAX_XML_BODY,
 };
 use crate::tagging::{parse_tagging_xml, tagging_xml, Scope, TagSet};
 use crate::xml::s3_error_xml;
@@ -143,10 +143,11 @@ pub async fn put_object_tagging(
     key: &str,
     path: &str,
     query_map: &HashMap<String, String>,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let (body_bytes, _body_guard) =
-        match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             Ok(b) => b,
             Err(resp) => return Ok(resp),
         };
@@ -180,10 +181,11 @@ pub async fn put_bucket_tagging(
     b_id: u32,
     bucket: &str,
     path: &str,
+    headers: &HeaderMap,
     body: hyper::body::Incoming,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
     let (body_bytes, _body_guard) =
-        match read_body_admitted(&state.body_budget, &state.work, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
+        match read_body_verified(&state.body_budget, &state.work, headers, body, MAX_XML_BODY, None, state.body_idle_timeout(), path).await? {
             Ok(b) => b,
             Err(resp) => return Ok(resp),
         };
