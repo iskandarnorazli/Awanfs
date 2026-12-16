@@ -515,11 +515,29 @@ fn authenticate_inner(
         return Err(scope_err);
     }
     if mode == SigV4Mode::S3 {
-        // Bind every `x-amz-*` header present on the wire into SignedHeaders (prevents PickBucket
-        // and unsigned control-header injection such as x-amz-acl / x-amz-object-lock-*).
+        // Bind every operation/security-relevant `x-amz-*` header present on the wire into
+        // SignedHeaders (prevents PickBucket and unsigned control-header injection such as
+        // x-amz-copy-source / x-amz-acl / x-amz-object-lock-*). Telemetry-only SDK headers
+        // (`x-amz-sdk-*`, `x-amz-user-agent`) and redundant `x-amz-content-sha256: UNSIGNED-PAYLOAD`
+        // on presigned URLs are ignored by S3 handlers and exempted for SDK compatibility (mint).
         for name in headers.keys() {
             let s = name.as_str();
-            if s.starts_with("x-amz-") && !signed_headers_contains(p.signed_headers, s) {
+            if !s.starts_with("x-amz-") {
+                continue;
+            }
+            if s.starts_with("x-amz-sdk-") || s == "x-amz-user-agent" {
+                continue;
+            }
+            if is_presigned
+                && s == "x-amz-content-sha256"
+                && headers
+                    .get("x-amz-content-sha256")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("UNSIGNED-PAYLOAD")
+            {
+                continue;
+            }
+            if !signed_headers_contains(p.signed_headers, s) {
                 return Err(scope_err);
             }
         }

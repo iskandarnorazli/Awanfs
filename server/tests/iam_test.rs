@@ -19,6 +19,7 @@ fn amz_date(secs: u64) -> String {
 }
 
 /// A SigV4-signed request (header form), signed in the test with the library's primitives.
+#[allow(clippy::too_many_arguments)]
 fn signed_headers(
     c: &reqwest::Client,
     ak: &str,
