@@ -167,7 +167,11 @@ async fn fetch_endpoint_https(base_url: &str, path: &str) -> Result<HttpAnswer, 
         .get("x-awanfs-profile")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let collected = tokio::time::timeout(REQUEST_TIMEOUT, resp.into_body().collect())
+    const MAX_ADMIN_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let collected = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        http_body_util::Limited::new(resp.into_body(), MAX_ADMIN_RESP_BYTES).collect(),
+    )
         .await
         .map_err(|_| format!("timed out reading response from {}", full))?
         .map_err(|e| format!("error reading response from {}: {}", full, e))?;
@@ -203,7 +207,11 @@ async fn fetch_endpoint(
         .get("x-awanfs-profile")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let collected = tokio::time::timeout(REQUEST_TIMEOUT, resp.into_body().collect())
+    const MAX_ADMIN_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let collected = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        http_body_util::Limited::new(resp.into_body(), MAX_ADMIN_RESP_BYTES).collect(),
+    )
         .await
         .map_err(|_| format!("timed out reading response from {}", full))?
         .map_err(|e| format!("error reading response from {}: {}", full, e))?;

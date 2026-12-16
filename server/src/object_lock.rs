@@ -277,6 +277,9 @@ fn read_xml_fields(
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if path.len() >= crate::request_xml::MAX_XML_DEPTH {
+                    return Err(MALFORMED_XML);
+                }
                 let name = e.local_name().as_ref().to_string();
                 text_buf.clear();
                 if path.is_empty() {

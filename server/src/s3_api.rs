@@ -6434,11 +6434,6 @@ pub async fn handle_s3_request(
         .get("origin")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let cors_req_method = req
-        .headers()
-        .get("access-control-request-method")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
     let (bucket, key) = match target {
         ParsedTarget::Service => (String::new(), String::new()),
         ParsedTarget::Bucket { bucket } => (bucket, String::new()),
@@ -6498,8 +6493,7 @@ pub async fn handle_s3_request(
                 .and_then(|p| p.parsed.as_ref())
                 .and_then(|a| a.downcast_ref::<Vec<crate::cors::CorsRule>>())
             {
-                let cors_method = cors_req_method.as_deref().unwrap_or(method.as_str());
-                if let Some(answer) = crate::cors::match_actual(rules, origin, cors_method) {
+                if let Some(answer) = crate::cors::match_actual(rules, origin, method.as_str()) {
                     crate::ops::cors::apply_cors_headers(resp.headers_mut(), &answer, false);
                 }
             }

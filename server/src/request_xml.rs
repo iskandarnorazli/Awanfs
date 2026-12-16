@@ -10,6 +10,7 @@ use quick_xml::Reader;
 
 const MAX_DELETE_OBJECTS: usize = 1000;
 const MAX_COMPLETE_PARTS: usize = 10_000;
+pub const MAX_XML_DEPTH: usize = 32;
 
 const fn refuse(code: &'static str, status: u16) -> Refusal {
     Refusal { code, status, why: code }
@@ -133,6 +134,9 @@ pub fn parse_delete_objects(body: &str) -> Result<DeleteRequest, Refusal> {
                         return Err(MALFORMED_XML);
                     }
                     seen_root = true;
+                }
+                if path.len() >= MAX_XML_DEPTH {
+                    return Err(MALFORMED_XML);
                 }
                 path.push(name);
                 match path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {

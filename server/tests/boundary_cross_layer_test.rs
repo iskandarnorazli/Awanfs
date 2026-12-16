@@ -297,3 +297,68 @@ async fn l1_upload_id_is_not_predictable_sequential() {
         "upload_id must be CSPRNG random, not sequential {id1}"
     );
 }
+
+#[test]
+fn h7_m13_xml_parsers_reject_deep_nesting_dos() {
+    let depth = 500usize;
+    let open = "<a>".repeat(depth);
+    let close = "</a>".repeat(depth);
+
+    let del_xml = format!("<Delete>{open}{close}</Delete>");
+    assert!(
+        s3_server::request_xml::parse_delete_objects(&del_xml).is_err(),
+        "H7: parse_delete_objects must reject nesting depth {depth}"
+    );
+
+    let acl_xml = format!("<AccessControlPolicy>{open}{close}</AccessControlPolicy>");
+    assert!(
+        s3_server::acl::parse_acl_xml(&acl_xml, None).is_err(),
+        "M13: parse_acl_xml must reject nesting depth {depth}"
+    );
+
+    let cors_xml = format!("<CORSConfiguration>{open}{close}</CORSConfiguration>");
+    assert!(
+        s3_server::cors::parse_cors_xml(&cors_xml).is_err(),
+        "M13: parse_cors_xml must reject nesting depth {depth}"
+    );
+
+    let lock_xml = format!("<ObjectLockConfiguration>{open}{close}</ObjectLockConfiguration>");
+    assert!(
+        s3_server::object_lock::parse_lock_configuration(&lock_xml).is_err(),
+        "H7: parse_lock_configuration must reject nesting depth {depth}"
+    );
+}
+
+#[test]
+fn h8_f52_request_log_redacts_presigned_signature_and_escapes_crlf() {
+    let uri = "/bkt/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef0123456789abcdef&X-Amz-Security-Token=SECRETTOKEN";
+    let line = s3_server::request_log::s3_access_log_line(
+        "bkt",
+        "127.0.0.1",
+        "root",
+        "req-1",
+        "REST.GET.OBJECT",
+        "key\r\nFAKE LOG LINE",
+        uri,
+        200,
+        None,
+        10,
+        1,
+        "ua\r\ninjected",
+        "127.0.0.1:9000",
+        "SigV4",
+        "QueryString",
+    );
+    assert!(
+        !line.contains("deadbeef0123456789abcdef"),
+        "H8: X-Amz-Signature must be redacted in access log: {line}"
+    );
+    assert!(
+        !line.contains("SECRETTOKEN"),
+        "H8: X-Amz-Security-Token must be redacted in access log: {line}"
+    );
+    assert!(
+        !line.contains('\r') && !line.contains('\n'),
+        "F52: access log line must escape CR/LF to prevent log injection: {line:?}"
+    );
+}
