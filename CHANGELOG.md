@@ -12,6 +12,8 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
 ### Security
 - Enforce strict S3 SigV4 header scope (`host`, time header, `x-amz-content-sha256`, and all present `x-amz-*` headers required in `SignedHeaders`, blocking PickBucket and unsigned control-header injection), reject dual-auth and non-`s3`/date-mismatched credentials, verify `x-amz-content-sha256` across all 20 control-plane body-bearing endpoints, enforce mandatory `x-amz-trailer` checksums and decoded-length/truncation checks, and use parsed XML checksums in `CompleteMultipartUpload` (#882).
 - Bound needle keys (`<= 1024` bytes) and attrs (`<= u16::MAX`) in `VolumeManager` and validate keys in `DeleteObjects`, gate `x-amz-decoded-content-length` behind `is_aws_chunked()`, enforce 5 GiB caps and `BodyBudget` on `CopyObject`/`UploadPartCopy`, authorize SSE-C before `?partNumber=` inspection, switch multipart `upload_id` to 128-bit CSPRNG with active upload cap and atomic staging temp files, and validate EC manifest `ec_id` characters (#882).
