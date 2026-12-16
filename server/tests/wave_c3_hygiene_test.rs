@@ -252,7 +252,7 @@ async fn commit_events_emit_accurate_keys_for_ownership_pab_durability_and_loggi
             };
             let payload_hash = s3_server::sha256_hex(&body);
             let (canonical_headers, signed_headers) = if let Some((ref k, ref v)) = extra {
-                let mut pairs = vec![
+                let mut pairs = [
                     ("host".to_string(), host.clone()),
                     ("x-amz-content-sha256".to_string(), payload_hash.clone()),
                     ("x-amz-date".to_string(), amz_date.clone()),

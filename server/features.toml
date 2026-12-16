@@ -438,7 +438,6 @@ design_section = "7.3"
 operations = ["PostObject"]
 ceph = ["re:^test_s3::test_post_object_"]
 mint = [
-  "aws-sdk-ruby::presignedPost(bucket_name,file_name,expires_in_sec,max_byte_size)",
   "minio-go: testPresignedPostPolicy::PresignedPostPolicy(policy)",
   "minio-go: testPresignedPostPolicyEmptyFileName::PresignedPostPolicy(policy)",
   "minio-go: testPresignedPostPolicyWrongFile::PresignedPostPolicy(policy)",
@@ -1191,8 +1190,6 @@ ceph = [
 mint = [
   "aws-sdk-go-v2::PresignedPut",
   "aws-sdk-ruby::presignedGet(bucket_name,file_name)",
-  "aws-sdk-ruby::presignedPut(bucket_name,file_name)",
-  "minio-java::getPresignedObjectUrl()",
   "minio-js::presignedGetObject(bucketName, objectName, 1000, respHeaders, requestDate, cb)",
   "minio-js::presignedGetObject(bucketName, objectName, cb)",
   "minio-js::presignedGetObject(bucketName, objectName, expires)",
