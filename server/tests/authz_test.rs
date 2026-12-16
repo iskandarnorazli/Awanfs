@@ -259,7 +259,8 @@ fn reference_authorize(
         && matches!(
             op,
             Operation::GetBucketPolicy | Operation::PutBucketPolicy | Operation::DeleteBucketPolicy
-        );
+        )
+        && bucket.is_some_and(|b| b.owner_account.is_empty() || b.owner_account == "root");
     if !recovering && bucket.is_some_and(|b| b.policy.explicit_deny) {
         return false;
     }
@@ -338,8 +339,19 @@ fn reference_authorize(
         _ => true,
     };
     if let Some(b) = bucket {
+        let b_owner = if b.owner_account.is_empty() { "root" } else { b.owner_account };
+        let bucket_owner_owns_obj = !matches!(
+            (sp.target, b.ownership, object),
+            (TargetKind::Object, BucketOwnership::ObjectWriter, Some(o))
+                if !o.owner_account.is_empty() && o.owner_account != b_owner
+        );
         let policy_blocked = b.policy.is_public && pab.restrict_public_buckets && !caller_owns_bucket;
-        if b.policy.allow && b.policy.conditions_hold && !policy_blocked && cross_account_id_ok {
+        if bucket_owner_owns_obj
+            && b.policy.allow
+            && b.policy.conditions_hold
+            && !policy_blocked
+            && cross_account_id_ok
+        {
             return true;
         }
     }

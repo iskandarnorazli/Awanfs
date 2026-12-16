@@ -1024,11 +1024,11 @@ fn smoke_check_binary(bin_path: &Path, expected_ver: Option<&SemVer>) -> Result<
             first_line
         )
     })?;
-    if let Some(exp) = expected_ver {
-        if &reported != exp {
+    if let Some(min_ver) = expected_ver {
+        if &reported < min_ver {
             return Err(format!(
-                "smoke check failed: downloaded binary reports version {:?}, expected {:?} (possible rollback)",
-                reported, exp
+                "smoke check failed: downloaded binary reports version {:?}, older than current {:?} (rollback blocked)",
+                reported, min_ver
             ));
         }
     }
@@ -1285,7 +1285,8 @@ async fn execute_update(opts: UpdateArgs) -> Result<(), String> {
         verify_ed25519_file(&staging_path, pk, sig)?;
     }
 
-    let version_line = smoke_check_binary(&staging_path, Some(&target_ver))?;
+    let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).ok();
+    let version_line = smoke_check_binary(&staging_path, current_ver.as_ref())?;
     replace_executable(&staging_path, &exe_path)?;
     staging_guard.disarm();
 

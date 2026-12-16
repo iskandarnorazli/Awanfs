@@ -1969,7 +1969,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         created_at: Option<u64>,
     ) -> Result<NeedleLocation, VolumeError> {
         let key_bytes = key.as_bytes();
-        if key_bytes.len() > 1024 || attrs.len() > u16::MAX as usize {
+        if key_bytes.len() > u16::MAX as usize || attrs.len() > u16::MAX as usize {
             return Err(VolumeError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "needle key or attrs exceeds maximum supported length",
@@ -2209,7 +2209,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
     /// `begin_needle` with an attributes block, written before the payload (#150).
     pub fn begin_needle_with_attrs(self: &Arc<Self>, bucket_id: u16, key: &str, attrs: &[u8], payload_size: u64, flags: u16) -> Result<NeedleWriter<Fs>, VolumeError> {
         let key_len = key.len();
-        if key_len > 1024 || attrs.len() > u16::MAX as usize {
+        if key_len > SECTOR_SIZE - 64 || attrs.len() > u16::MAX as usize {
             return Err(VolumeError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "needle key or attrs exceeds maximum supported length",

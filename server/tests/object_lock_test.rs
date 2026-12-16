@@ -93,14 +93,15 @@ fn amz_date(unix_secs: u64) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)] // Test request builder helper; signature matches all test call sites
-fn signed_req(
+#[allow(clippy::too_many_arguments)]
+fn signed_req_headers(
     c: &reqwest::Client,
     ak: &str,
     sk: &str,
     method: Method,
     host: &str,
     path_and_query: &str,
+    extra: &[(&str, &str)],
     body: &[u8],
     now_sec: u64,
 ) -> reqwest::RequestBuilder {
@@ -117,30 +118,58 @@ fn signed_req(
     let canonical_query = q.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("&");
     let date = amz_date(now_sec);
     let hash = sha256_hex(body);
+    let mut hdrs: Vec<(String, String)> = vec![
+        ("host".to_string(), host.to_string()),
+        ("x-amz-content-sha256".to_string(), hash.clone()),
+        ("x-amz-date".to_string(), date.clone()),
+    ];
+    for (k, v) in extra {
+        hdrs.push((k.to_ascii_lowercase(), v.trim().to_string()));
+    }
+    hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+    let canonical_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed_names: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
     let canonical = format!(
-        "{}\n{}\n{}\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n\nhost;x-amz-content-sha256;x-amz-date\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         method.as_str(),
         path,
         canonical_query,
-        host,
-        hash,
-        date,
+        canonical_headers,
+        signed_names,
         hash
     );
     let scope = format!("{}/us-east-1/s3/aws4_request", &date[..8]);
     let sts = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", date, scope, sha256_hex(canonical.as_bytes()));
     let sig = compute_sigv4_signature(&SigV4KeyCache::new(), sk, &date[..8], "us-east-1", "s3", &sts);
-    c.request(method, format!("http://{}{}", host, path_and_query))
+    let mut req = c
+        .request(method, format!("http://{}{}", host, path_and_query))
         .header("x-amz-date", date)
-        .header("x-amz-content-sha256", hash)
-        .header(
-            "authorization",
-            format!(
-                "AWS4-HMAC-SHA256 Credential={}/{},SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature={}",
-                ak, scope, sig
-            ),
-        )
-        .body(body.to_vec())
+        .header("x-amz-content-sha256", hash);
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    req.header(
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={}/{},SignedHeaders={},Signature={}",
+            ak, scope, signed_names, sig
+        ),
+    )
+    .body(body.to_vec())
+}
+
+#[allow(clippy::too_many_arguments)] // Test request builder helper; signature matches all test call sites
+fn signed_req(
+    c: &reqwest::Client,
+    ak: &str,
+    sk: &str,
+    method: Method,
+    host: &str,
+    path_and_query: &str,
+    body: &[u8],
+    now_sec: u64,
+) -> reqwest::RequestBuilder {
+    signed_req_headers(c, ak, sk, method, host, path_and_query, &[], body, now_sec)
 }
 
 // covers: GetObjectLockConfiguration
@@ -331,68 +360,144 @@ policy = '{"Statement": {"Effect": "Allow", "Action": ["s3:PutObjectRetention", 
 
     let now_sec = clock.now_ns() / 1_000_000_000;
     // Admin creates lock bucket owned by acct1.
-    let res = signed_req(&c, "AKADMIN", "secret-admin", Method::PUT, host, "/bkt-iam", b"", now_sec)
-        .header("x-amz-bucket-object-lock-enabled", "true")
-        .send()
-        .await
-        .unwrap();
+    let res = signed_req_headers(
+        &c,
+        "AKADMIN",
+        "secret-admin",
+        Method::PUT,
+        host,
+        "/bkt-iam",
+        &[("x-amz-bucket-object-lock-enabled", "true")],
+        b"",
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     // Put GOVERNANCE object until 2030.
     let body = b"gov-data";
-    let put = signed_req(&c, "AKADMIN", "secret-admin", Method::PUT, host, "/bkt-iam/gov", body, now_sec)
-        .header("content-md5", md5_b64(body))
-        .header("x-amz-object-lock-mode", "GOVERNANCE")
-        .header("x-amz-object-lock-retain-until-date", "2030-01-01T00:00:00Z")
-        .send()
-        .await
-        .unwrap();
+    let put = signed_req_headers(
+        &c,
+        "AKADMIN",
+        "secret-admin",
+        Method::PUT,
+        host,
+        "/bkt-iam/gov",
+        &[
+            ("x-amz-object-lock-mode", "GOVERNANCE"),
+            ("x-amz-object-lock-retain-until-date", "2030-01-01T00:00:00Z"),
+        ],
+        body,
+        now_sec,
+    )
+    .header("content-md5", md5_b64(body))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(put.status(), StatusCode::OK);
     let vid_gov = put.headers().get("x-amz-version-id").unwrap().to_str().unwrap().to_string();
 
     // User WITHOUT s3:BypassGovernanceRetention tries to shorten governance WITH bypass header -> 403!
     let shorten_xml = b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2028-01-01T00:00:00Z</RetainUntilDate></Retention>";
-    let res = signed_req(&c, "AKNOBYP", "secret-nobyp", Method::PUT, host, "/bkt-iam/gov?retention", shorten_xml, now_sec)
-        .header("x-amz-bypass-governance-retention", "true")
-        .send()
-        .await
-        .unwrap();
+    let res = signed_req_headers(
+        &c,
+        "AKNOBYP",
+        "secret-nobyp",
+        Method::PUT,
+        host,
+        "/bkt-iam/gov?retention",
+        &[("x-amz-bypass-governance-retention", "true")],
+        shorten_xml,
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
     // Same user tries to delete version WITH bypass header -> 403!
-    let res = signed_req(&c, "AKNOBYP", "secret-nobyp", Method::DELETE, host, &format!("/bkt-iam/gov?versionId={vid_gov}"), b"", now_sec)
-        .header("x-amz-bypass-governance-retention", "true")
-        .send()
-        .await
-        .unwrap();
+    let res = signed_req_headers(
+        &c,
+        "AKNOBYP",
+        "secret-nobyp",
+        Method::DELETE,
+        host,
+        &format!("/bkt-iam/gov?versionId={vid_gov}"),
+        &[("x-amz-bypass-governance-retention", "true")],
+        b"",
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
     // User WITH s3:BypassGovernanceRetention shortens governance and deletes version -> 200 & 204!
-    let res = signed_req(&c, "AKBYP", "secret-byp", Method::PUT, host, "/bkt-iam/gov?retention", shorten_xml, now_sec)
-        .header("x-amz-bypass-governance-retention", "true")
-        .send()
-        .await
-        .unwrap();
+    let res = signed_req_headers(
+        &c,
+        "AKBYP",
+        "secret-byp",
+        Method::PUT,
+        host,
+        "/bkt-iam/gov?retention",
+        &[("x-amz-bypass-governance-retention", "true")],
+        shorten_xml,
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let res = signed_req(&c, "AKBYP", "secret-byp", Method::DELETE, host, &format!("/bkt-iam/gov?versionId={vid_gov}"), b"", now_sec)
-        .header("x-amz-bypass-governance-retention", "true")
-        .send()
-        .await
-        .unwrap();
+    let res = signed_req_headers(
+        &c,
+        "AKBYP",
+        "secret-byp",
+        Method::DELETE,
+        host,
+        &format!("/bkt-iam/gov?versionId={vid_gov}"),
+        &[("x-amz-bypass-governance-retention", "true")],
+        b"",
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
     // Put COMPLIANCE object until 2025-07-01T00:00:00Z (1751328000) in root-owned bucket.
-    let res = signed_req(&c, "AKROOT", "secret-root", Method::PUT, host, "/bkt-comp", b"", now_sec)
-        .header("x-amz-bucket-object-lock-enabled", "true")
-        .send()
-        .await
-        .unwrap();
+    let res = signed_req_headers(
+        &c,
+        "AKROOT",
+        "secret-root",
+        Method::PUT,
+        host,
+        "/bkt-comp",
+        &[("x-amz-bucket-object-lock-enabled", "true")],
+        b"",
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let put_c = signed_req(&c, "AKROOT", "secret-root", Method::PUT, host, "/bkt-comp/obj", body, now_sec)
-        .header("content-md5", md5_b64(body))
-        .header("x-amz-object-lock-mode", "COMPLIANCE")
-        .header("x-amz-object-lock-retain-until-date", "2025-07-01T00:00:00Z")
-        .send()
+    let put_c = signed_req_headers(
+        &c,
+        "AKROOT",
+        "secret-root",
+        Method::PUT,
+        host,
+        "/bkt-comp/obj",
+        &[
+            ("x-amz-object-lock-mode", "COMPLIANCE"),
+            ("x-amz-object-lock-retain-until-date", "2025-07-01T00:00:00Z"),
+        ],
+        body,
+        now_sec,
+    )
+    .header("content-md5", md5_b64(body))
+    .send()
         .await
         .unwrap();
     assert_eq!(put_c.status(), StatusCode::OK);
@@ -404,18 +509,36 @@ policy = '{"Statement": {"Effect": "Allow", "Action": ["s3:PutObjectRetention", 
         &b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2030-01-01T00:00:00Z</RetainUntilDate></Retention>"[..],
         &b"<Retention/>"[..],
     ] {
-        let r = signed_req(&c, "AKROOT", "secret-root", Method::PUT, host, &format!("/bkt-comp/obj?retention&versionId={vid_c}"), req_body, now_sec)
-            .header("x-amz-bypass-governance-retention", "true")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    }
-    let del = signed_req(&c, "AKROOT", "secret-root", Method::DELETE, host, &format!("/bkt-comp/obj?versionId={vid_c}"), b"", now_sec)
-        .header("x-amz-bypass-governance-retention", "true")
+        let r = signed_req_headers(
+            &c,
+            "AKROOT",
+            "secret-root",
+            Method::PUT,
+            host,
+            &format!("/bkt-comp/obj?retention&versionId={vid_c}"),
+            &[("x-amz-bypass-governance-retention", "true")],
+            req_body,
+            now_sec,
+        )
         .send()
         .await
         .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+    let del = signed_req_headers(
+        &c,
+        "AKROOT",
+        "secret-root",
+        Method::DELETE,
+        host,
+        &format!("/bkt-comp/obj?versionId={vid_c}"),
+        &[("x-amz-bypass-governance-retention", "true")],
+        b"",
+        now_sec,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(del.status(), StatusCode::FORBIDDEN);
 
     // Advance ManualClock past 2025-07-01T00:00:00Z -> COMPLIANCE expired -> delete succeeds!

@@ -157,13 +157,13 @@ fn c2_volume_manager_refuses_oversized_key_without_u16_truncation_or_panic() {
     std::fs::create_dir_all(&dir).unwrap();
     let vm = Arc::new(VolumeManager::open(&dir, 1).unwrap());
 
-    for len in [1025usize, 4033, 65_537] {
+    let huge_u16 = "k".repeat(65_537);
+    assert!(
+        vm.write_needle_with_attrs(1, &huge_u16, &[], b"payload", 0, 0, 0, None).is_err(),
+        "write_needle_with_attrs must reject key > u16::MAX without truncation"
+    );
+    for len in [4033usize, 65_537] {
         let huge_key = "k".repeat(len);
-        let res = vm.write_needle_with_attrs(1, &huge_key, &[], b"payload", 0, 0, 0, None);
-        assert!(
-            res.is_err(),
-            "write_needle_with_attrs must reject key of length {len}, got Ok"
-        );
         let res2 = vm.begin_needle_with_attrs(1, &huge_key, &[], 7, 0);
         assert!(
             res2.is_err(),

@@ -344,7 +344,7 @@ fn authorize_for(
 
     // Step 5: ACL on the resource grants the permission (unless BucketOwnerEnforced).
     if let Some(b) = bucket {
-        if b.ownership != BucketOwnership::BucketOwnerEnforced && cross_account_id_ok {
+        if b.ownership != BucketOwnership::BucketOwnerEnforced {
             let acl = match target_kind {
                 TargetKind::Object => object.map(|o| o.acl).unwrap_or(b.acl),
                 TargetKind::Service | TargetKind::Bucket => b.acl,

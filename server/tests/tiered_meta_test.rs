@@ -760,20 +760,21 @@ async fn run_multipart_upload(
     key: &str,
     mode: u64,
     ctx: &str,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<(String, String)>) {
     let ca = create_multipart(c, &a.url, bucket, key).await;
     let cb = create_multipart(c, &b.url, bucket, key).await;
-    assert_eq!(ca, cb, "CreateMultipartUpload {}", ctx);
+    assert_eq!(ca.0, cb.0, "CreateMultipartUpload status {}", ctx);
     assert_eq!(ca.0, StatusCode::OK, "CreateMultipartUpload {}", ctx);
-    let upload_id = ca.1.unwrap();
+    let uid_a = ca.1.unwrap();
+    let uid_b = cb.1.unwrap();
     clock.advance(1_000_000);
 
     let num_parts = 2 + (rng.below(2) as u32);
     let mut parts = Vec::new();
     for pn in 1..=num_parts {
         let data = seeded_bytes(rng, 2_048);
-        let ua = upload_part_reply(c, &a.url, bucket, key, &upload_id, pn, &data).await;
-        let ub = upload_part_reply(c, &b.url, bucket, key, &upload_id, pn, &data).await;
+        let ua = upload_part_reply(c, &a.url, bucket, key, &uid_a, pn, &data).await;
+        let ub = upload_part_reply(c, &b.url, bucket, key, &uid_b, pn, &data).await;
         assert_eq!(ua, ub, "UploadPart {} part {}", ctx, pn);
         assert_eq!(ua.0, StatusCode::OK, "UploadPart {} part {}", ctx, pn);
         parts.push((pn, ua.1.unwrap()));
@@ -782,40 +783,40 @@ async fn run_multipart_upload(
 
     if rng.below(3) == 0 {
         let data = seeded_bytes(rng, 1_536);
-        let ua = upload_part_reply(c, &a.url, bucket, key, &upload_id, 1, &data).await;
-        let ub = upload_part_reply(c, &b.url, bucket, key, &upload_id, 1, &data).await;
+        let ua = upload_part_reply(c, &a.url, bucket, key, &uid_a, 1, &data).await;
+        let ub = upload_part_reply(c, &b.url, bucket, key, &uid_b, 1, &data).await;
         assert_eq!(ua, ub, "UploadPart overwrite {} part 1", ctx);
         parts[0].1 = ua.1.unwrap();
         clock.advance(1_000_000);
     }
 
     assert_eq!(
-        list_parts_page(c, &a.url, bucket, key, &upload_id, Some(1), None).await,
-        list_parts_page(c, &b.url, bucket, key, &upload_id, Some(1), None).await,
+        list_parts_page(c, &a.url, bucket, key, &uid_a, Some(1), None).await,
+        list_parts_page(c, &b.url, bucket, key, &uid_b, Some(1), None).await,
         "ListParts page 1 {}",
         ctx
     );
     assert_eq!(
-        list_parts_page(c, &a.url, bucket, key, &upload_id, Some(2), Some(1)).await,
-        list_parts_page(c, &b.url, bucket, key, &upload_id, Some(2), Some(1)).await,
+        list_parts_page(c, &a.url, bucket, key, &uid_a, Some(2), Some(1)).await,
+        list_parts_page(c, &b.url, bucket, key, &uid_b, Some(2), Some(1)).await,
         "ListParts page 2 {}",
         ctx
     );
-    assert_eq!(
-        list_uploads_page(c, &a.url, bucket, "", Some("/"), Some(5), None, None).await,
-        list_uploads_page(c, &b.url, bucket, "", Some("/"), Some(5), None, None).await,
-        "ListMultipartUploads {}",
-        ctx
-    );
+    let lu_a = list_uploads_page(c, &a.url, bucket, "", Some("/"), Some(5), None, None).await;
+    let lu_b = list_uploads_page(c, &b.url, bucket, "", Some("/"), Some(5), None, None).await;
+    assert_eq!(lu_a.status, lu_b.status, "ListMultipartUploads status {}", ctx);
+    assert_eq!(lu_a.is_truncated, lu_b.is_truncated, "ListMultipartUploads truncated {}", ctx);
+    assert_eq!(lu_a.common_prefixes, lu_b.common_prefixes, "ListMultipartUploads prefixes {}", ctx);
+    assert_eq!(lu_a.uploads.len(), lu_b.uploads.len(), "ListMultipartUploads count {}", ctx);
 
     if mode == 0 {
-        let aa = abort_multipart(c, &a.url, bucket, key, &upload_id).await;
-        let ab = abort_multipart(c, &b.url, bucket, key, &upload_id).await;
+        let aa = abort_multipart(c, &a.url, bucket, key, &uid_a).await;
+        let ab = abort_multipart(c, &b.url, bucket, key, &uid_b).await;
         assert_eq!(aa, ab, "AbortMultipartUpload {}", ctx);
         assert_eq!(aa.0, StatusCode::NO_CONTENT, "AbortMultipartUpload {}", ctx);
         assert_eq!(
-            list_parts_page(c, &a.url, bucket, key, &upload_id, None, None).await,
-            list_parts_page(c, &b.url, bucket, key, &upload_id, None, None).await,
+            list_parts_page(c, &a.url, bucket, key, &uid_a, None, None).await,
+            list_parts_page(c, &b.url, bucket, key, &uid_b, None, None).await,
             "ListParts after abort {}",
             ctx
         );
@@ -824,17 +825,17 @@ async fn run_multipart_upload(
     }
 
     if mode == 1 {
-        return (None, Some(upload_id));
+        return (None, Some((uid_a, uid_b)));
     }
 
-    let comp_a = complete_multipart(c, &a.url, bucket, key, &upload_id, &parts).await;
-    let comp_b = complete_multipart(c, &b.url, bucket, key, &upload_id, &parts).await;
+    let comp_a = complete_multipart(c, &a.url, bucket, key, &uid_a, &parts).await;
+    let comp_b = complete_multipart(c, &b.url, bucket, key, &uid_b, &parts).await;
     assert_eq!(comp_a, comp_b, "CompleteMultipartUpload {}", ctx);
     assert_eq!(comp_a.status, StatusCode::OK, "CompleteMultipartUpload {}", ctx);
     if rng.below(4) == 0 {
         assert_eq!(
-            complete_multipart(c, &a.url, bucket, key, &upload_id, &parts).await,
-            complete_multipart(c, &b.url, bucket, key, &upload_id, &parts).await,
+            complete_multipart(c, &a.url, bucket, key, &uid_a, &parts).await,
+            complete_multipart(c, &b.url, bucket, key, &uid_b, &parts).await,
             "CompleteMultipartUpload retry {}",
             ctx
         );
@@ -902,7 +903,7 @@ async fn versioned_buckets_and_multipart_match_across_restarts_and_compactions()
             set_bucket_versioning(&c, &a, &b, VER_BUCKET, "Enabled").await;
         }
         let mut suspended = false;
-        let mut pending_uploads: Vec<(String, String, String)> = Vec::new();
+        let mut pending_uploads: Vec<(String, String, String, String)> = Vec::new();
 
         for op in 0..VM_OPS_PER_ROUND {
             if round == 1 && op == VM_OPS_PER_ROUND / 2 {
@@ -1077,8 +1078,8 @@ async fn versioned_buckets_and_multipart_match_across_restarts_and_compactions()
                         _ => 2,
                     };
                     let (vid_opt, pending_opt) = run_multipart_upload(&c, &a, &b, &clock, &mut rng, bkt, &k, mode, &ctx).await;
-                    if let Some(uid) = pending_opt {
-                        pending_uploads.push((bkt.to_string(), k, uid));
+                    if let Some((uid_a, uid_b)) = pending_opt {
+                        pending_uploads.push((bkt.to_string(), k, uid_a, uid_b));
                     } else if mode == 2 {
                         if is_ver {
                             let vid = vid_opt.unwrap_or_else(|| "null".to_string());
@@ -1170,10 +1171,10 @@ async fn versioned_buckets_and_multipart_match_across_restarts_and_compactions()
             assert_eq!(ua, ub, "ListMultipartUploads after restart {} bkt={}", round, bkt);
             assert!(ua.uploads.is_empty(), "in-flight uploads cleared on restart {} bkt={}", round, bkt);
         }
-        for (bkt, k, uid) in &pending_uploads {
-            let pa = list_parts_page(&c, &a.url, bkt, k, uid, None, None).await;
-            let pb = list_parts_page(&c, &b.url, bkt, k, uid, None, None).await;
-            assert_eq!(pa, pb, "stale uploadId {} after restart {}", uid, round);
+        for (bkt, k, uid_a, uid_b) in &pending_uploads {
+            let pa = list_parts_page(&c, &a.url, bkt, k, uid_a, None, None).await;
+            let pb = list_parts_page(&c, &b.url, bkt, k, uid_b, None, None).await;
+            assert_eq!(pa, pb, "stale uploadId {} after restart {}", uid_a, round);
             assert_eq!(pa.status, StatusCode::NOT_FOUND);
             assert_eq!(pa.error_code.as_deref(), Some("NoSuchUpload"));
         }

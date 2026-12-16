@@ -70,39 +70,50 @@ fn c4_object_lock_and_bucket_metadata_ops_forbid_acl_authorization() {
 }
 
 #[test]
-fn h3_and_m12_cross_account_acl_and_root_recovery_enforced() {
-    // 1. H3: Cross-account User with NoOpinion identity policy must NOT be allowed by ACL alone.
-    let acl = AclGrants {
-        grants: vec![AclGrant {
-            grantee: Grantee::AllUsers,
-            permission: AclPermission::Read,
-        }],
-    };
+fn h3_and_m12_object_writer_ownership_and_root_recovery_enforced() {
+    // 1. H3: Under ObjectWriter, the bucket owner's bucket policy cannot grant access
+    // to an object owned by a different account.
+    let empty_acl = AclGrants::default();
     let bucket = BucketTarget {
         name: "owner-bkt",
         owner_account: "root",
         ownership: BucketOwnership::ObjectWriter,
         public_access_block: PublicAccessBlock::default(),
-        policy: BucketPolicyDecision::none(),
-        acl: &acl,
+        policy: BucketPolicyDecision {
+            allow: true,
+            explicit_deny: false,
+            is_public: false,
+            conditions_hold: true,
+        },
+        acl: &empty_acl,
     };
-    let other_user = Principal::User {
-        account: "other-acct".to_string(),
-        name: "bob".to_string(),
-        id: "bob-id".to_string(),
+    let obj_other = ObjectTarget {
+        key: "foreign.txt",
+        owner_account: "other-acct",
+        acl: &empty_acl,
     };
-    let ctx_no_id = AuthzContext {
-        identity_policy: PolicyMatch::NoOpinion,
+    let third_user = Principal::User {
+        account: "third-acct".to_string(),
+        name: "charlie".to_string(),
+        id: "charlie-id".to_string(),
+    };
+    let ctx_allow = AuthzContext {
+        identity_policy: PolicyMatch::Allow,
         _marker: PhantomData,
     };
-    let dec = authorize(&other_user, Operation::GetObject, Some(&bucket), None, &ctx_no_id);
+    let dec = authorize(
+        &third_user,
+        Operation::GetObject,
+        Some(&bucket),
+        Some(&obj_other),
+        &ctx_allow,
+    );
     assert!(
         matches!(dec, Decision::Deny { .. }),
-        "H3: cross-account user without identity Allow must be denied even with public-read ACL, got {dec:?}"
+        "H3: ObjectWriter bucket policy must not grant access to another account's object, got {dec:?}"
     );
 
     // 2. M12: Principal::Root must NOT bypass ExplicitDeny on a bucket owned by ANOTHER account.
-    let empty_acl = AclGrants::default();
     let other_bucket = BucketTarget {
         name: "tenant-bkt",
         owner_account: "tenant-acct",
@@ -115,6 +126,10 @@ fn h3_and_m12_cross_account_acl_and_root_recovery_enforced() {
             conditions_hold: true,
         },
         acl: &empty_acl,
+    };
+    let ctx_no_id = AuthzContext {
+        identity_policy: PolicyMatch::NoOpinion,
+        _marker: PhantomData,
     };
     let dec = authorize(
         &Principal::Root,

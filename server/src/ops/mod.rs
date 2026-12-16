@@ -689,7 +689,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::PutBucketDurability,
         name: "PutBucketDurability",
-        iam_action: Some("s3:PutBucketDurability"),
+        iam_action: Some("s3:CreateBucket"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -697,7 +697,7 @@ pub const OPS: &[OpSpec] = &[
     OpSpec {
         op: Operation::DeleteBucketDurability,
         name: "DeleteBucketDurability",
-        iam_action: Some("s3:PutBucketDurability"),
+        iam_action: Some("s3:CreateBucket"),
         acl_permission: None,
         target: TargetKind::Bucket,
         requires_existing_bucket: true,
@@ -2129,7 +2129,16 @@ fn authorize_key_action(
             _marker: PhantomData,
         };
         let o_target_opt = if meta.exists { Some(&o_target) } else { None };
-        crate::authz::authorize_bypass_governance(principal, Some(&b_target), o_target_opt, &ctx).is_allowed()
+        let dec = crate::authz::authorize_bypass_governance(principal, Some(&b_target), o_target_opt, &ctx);
+        if dec.is_allowed() {
+            return true;
+        }
+        matches!(dec, Decision::Deny { reason: crate::authz::Reason::DefaultDeny, .. })
+            && state.auth.allow_anonymous
+            && state.auth.credentials.is_none()
+            && matches!(principal, Principal::Anonymous)
+            && iam.is_none_or(|i| i.is_empty())
+            && !b_target.public_access_block.restrict_public_buckets
     } else {
         let b_acl = bucket_cfg
             .and_then(|c| c.acl())
