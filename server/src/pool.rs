@@ -1047,6 +1047,14 @@ impl VolumePool {
                 let Ok(rec) = serde_json::from_slice::<EcObjectRecord>(&bytes) else {
                     continue;
                 };
+                if rec.ec_id.is_empty()
+                    || !rec
+                        .ec_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    continue;
+                }
                 let k = (rec.bucket_id, rec.key.clone(), rec.version_id.clone());
                 match latest.get(&k) {
                     Some(prev) if prev.created_at_ns > rec.created_at_ns => {}

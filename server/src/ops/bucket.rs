@@ -1316,6 +1316,15 @@ pub async fn delete_objects(
     for obj in &req.objects {
         let k = &obj.key;
         let vid = obj.version_id.as_deref();
+        if let Err(code) = crate::s3_api::validate_s3_key(k) {
+            failed.push((
+                k.clone(),
+                vid.map(str::to_string),
+                code.as_str(),
+                "The specified key is not valid.".to_string(),
+            ));
+            continue;
+        }
         if !may_delete(k, vid) {
             failed.push((k.clone(), vid.map(str::to_string), "AccessDenied", "Access Denied".to_string()));
             continue;

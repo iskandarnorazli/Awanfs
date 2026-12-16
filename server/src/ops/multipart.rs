@@ -1668,6 +1668,23 @@ pub async fn upload_part_copy(
         }
     }
 
+    let copy_len = match range_req {
+        Some((s, e)) => e.saturating_sub(s).saturating_add(1),
+        None => src_size,
+    };
+    if copy_len > MAX_OBJECT_BODY {
+        return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
+    }
+    let _copy_budget = match state.body_budget.acquire_async(copy_len).await {
+        Ok(g) => g,
+        Err(_) => {
+            return Ok(crate::s3_api::slow_down_response(
+                key,
+                "Please reduce your request rate; in-flight body memory budget exhausted.",
+            ));
+        }
+    };
+
     let part_bytes = if let (Some(ref ss), Some(ref sdek)) = (&src_sse, &src_dek) {
         let (start, len) = match range_req {
             Some((s, e)) => (s, e - s + 1),
@@ -1725,9 +1742,13 @@ pub async fn upload_part_copy(
         (hi, lo, hex, raw_md5, part_bytes.clone())
     };
     let plain_len = part_slice.len() as u64;
-    let staged_path = match state.multipart.write_staged_part(upload_id, part_num, &write_slice) {
-        Ok(p) => Some(p),
-        Err(e) => return Ok(internal_error_response(key, &format!("could not store the part: {}", e))),
+    let mp = Arc::clone(&state.multipart);
+    let uid_owned = upload_id.to_string();
+    let ws = write_slice.clone();
+    let staged_path = match tokio::task::spawn_blocking(move || mp.write_staged_part(&uid_owned, part_num, &ws)).await {
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(e)) => return Ok(internal_error_response(key, &format!("could not store the part: {}", e))),
+        Err(e) => return Ok(internal_error_response(key, &format!("part staging task failed: {}", e))),
     };
 
     match state.multipart.upload_part(

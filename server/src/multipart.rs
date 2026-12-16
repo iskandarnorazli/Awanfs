@@ -244,10 +244,18 @@ impl MultipartManager {
         key: &str,
         sse: Option<crate::sse::SseAttr>,
     ) -> std::io::Result<String> {
-        let mut id_gen = self.next_upload_id.write();
+        const MAX_ACTIVE_UPLOADS: usize = 10_000;
+        if self.uploads.read().len() >= MAX_ACTIVE_UPLOADS {
+            return Err(std::io::Error::other(
+                "too many active multipart uploads",
+            ));
+        }
+        let rng = ring::rand::SystemRandom::new();
         let upload_id = loop {
-            let id = format!("upload-{:016x}", *id_gen);
-            *id_gen += 1;
+            let mut rnd = [0u8; 16];
+            ring::rand::SecureRandom::fill(&rng, &mut rnd)
+                .map_err(|_| std::io::Error::other("CSPRNG failed"))?;
+            let id = format!("upload-{:032x}", u128::from_be_bytes(rnd));
             match std::fs::create_dir(self.staging_dir.join(&id)) {
                 Ok(()) => {
                     crate::vfile::sync_dir_path(&self.staging_dir)?;
@@ -257,7 +265,6 @@ impl MultipartManager {
                 Err(e) => return Err(e),
             }
         };
-        drop(id_gen);
 
         let now_ms = self.clock.now_ns() / 1_000_000;
 
@@ -440,13 +447,17 @@ impl MultipartManager {
         }
         let upload_dir = self.staging_dir.join(upload_id);
         let path = upload_dir.join(format!("part_{:05}.dat", part_number));
+        static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let nanos = self.clock.now_ns();
-        let tmp = upload_dir.join(format!("part_{:05}.dat.partial-{}", part_number, nanos));
-        let file = match std::fs::File::create(&tmp) {
+        let seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = upload_dir.join(format!("part_{:05}.dat.partial-{}-{}", part_number, nanos, seq));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let file = match opts.open(&tmp) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(&upload_dir)?;
-                std::fs::File::create(&tmp)?
+                opts.open(&tmp)?
             }
             Err(e) => return Err(e),
         };

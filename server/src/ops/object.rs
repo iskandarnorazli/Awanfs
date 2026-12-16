@@ -1025,6 +1025,15 @@ fn version_get_response(
         Ok(s) => s,
         Err(e) => return internal_error_response(key, &format!("could not read encryption metadata: {:?}", e)),
     };
+    let sse_dek = match crate::sse::authorize_read_sse(
+        stored_sse.as_ref(),
+        read_sse.as_ref(),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return sse_error_response(e, key, head),
+    };
     let mp_part_extents = if let Some(pn) = part_num {
         if v.flags & AWAN_FLAG_MULTIPART != 0 {
             let extents = match state
@@ -1064,15 +1073,6 @@ fn version_get_response(
         }
     } else {
         None
-    };
-    let sse_dek = match crate::sse::authorize_read_sse(
-        stored_sse.as_ref(),
-        read_sse.as_ref(),
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
-        Ok(d) => d,
-        Err(e) => return sse_error_response(e, key, head),
     };
     match precondition(headers, Some(&facts), false) {
         PreconditionOutcome::Proceed => {}
@@ -1669,6 +1669,9 @@ pub async fn copy_object(
         Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
     };
 
+    if src_size > MAX_OBJECT_BODY {
+        return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
+    }
     let any_encrypted = src_sse.is_some() || dst_sse_pair.is_some();
     let stream_copy = src_size > STREAM_PUT_MIN
         && (any_encrypted || ((src_flags & crate::meta_index::FLAG_COMPRESSED == 0) && !state.compresses(bucket)));

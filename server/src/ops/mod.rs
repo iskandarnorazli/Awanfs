@@ -2256,9 +2256,13 @@ pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
     } else {
         body_limit_for(&c.parts.method, &target)
     };
-    // A form's size is its Content-Length; `x-amz-decoded-content-length` is for aws-chunked
-    // PUT bodies and must not let a form past the limit.
-    let decoded = if c.op == Operation::PostObject { None } else { c.parts.headers.get("x-amz-decoded-content-length") };
+    // A form's size is its Content-Length; `x-amz-decoded-content-length` applies ONLY to
+    // aws-chunked bodies and must not let non-chunked PUTs or forms bypass `body_limit` (F70).
+    let decoded = if c.op != Operation::PostObject && crate::auth::is_aws_chunked(&c.parts.headers) {
+        c.parts.headers.get("x-amz-decoded-content-length")
+    } else {
+        None
+    };
     let declared = decoded
         .or_else(|| c.parts.headers.get(CONTENT_LENGTH))
         .and_then(|v| v.to_str().ok())

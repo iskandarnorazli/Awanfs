@@ -1968,8 +1968,14 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         etag_lo: u64,
         created_at: Option<u64>,
     ) -> Result<NeedleLocation, VolumeError> {
-        let flags = self.attrs_flags(attrs, flags)?;
         let key_bytes = key.as_bytes();
+        if key_bytes.len() > 1024 || attrs.len() > u16::MAX as usize {
+            return Err(VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "needle key or attrs exceeds maximum supported length",
+            )));
+        }
+        let flags = self.attrs_flags(attrs, flags)?;
         let key_len = key_bytes.len() as u16;
         let payload_size = payload.len() as u64;
         let key_hash = xxh3_64(key_bytes);
@@ -2202,8 +2208,14 @@ impl<Fs: VolFs> VolumeManager<Fs> {
 
     /// `begin_needle` with an attributes block, written before the payload (#150).
     pub fn begin_needle_with_attrs(self: &Arc<Self>, bucket_id: u16, key: &str, attrs: &[u8], payload_size: u64, flags: u16) -> Result<NeedleWriter<Fs>, VolumeError> {
-        let flags = self.attrs_flags(attrs, flags)?;
         let key_len = key.len();
+        if key_len > 1024 || attrs.len() > u16::MAX as usize {
+            return Err(VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "needle key or attrs exceeds maximum supported length",
+            )));
+        }
+        let flags = self.attrs_flags(attrs, flags)?;
         let data_start = 64 + key_len as u64 + attrs.len() as u64;
         let total_len = (data_start + payload_size).div_ceil(SECTOR_SIZE as u64) * SECTOR_SIZE as u64;
         // Counted until the writer is dropped, after its header is written or it is abandoned
