@@ -12,6 +12,12 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Security
+- Enforce strict S3 SigV4 header scope (`host`, time header, `x-amz-content-sha256`, and all present `x-amz-*` headers required in `SignedHeaders`, blocking PickBucket and unsigned control-header injection), reject dual-auth and non-`s3`/date-mismatched credentials, verify `x-amz-content-sha256` across all 20 control-plane body-bearing endpoints, enforce mandatory `x-amz-trailer` checksums and decoded-length/truncation checks, and use parsed XML checksums in `CompleteMultipartUpload` (#882).
+- Bound needle keys (`<= 1024` bytes) and attrs (`<= u16::MAX`) in `VolumeManager` and validate keys in `DeleteObjects`, gate `x-amz-decoded-content-length` behind `is_aws_chunked()`, enforce 5 GiB caps and `BodyBudget` on `CopyObject`/`UploadPartCopy`, authorize SSE-C before `?partNumber=` inspection, switch multipart `upload_id` to 128-bit CSPRNG with active upload cap and atomic staging temp files, and validate EC manifest `ec_id` characters (#882).
+- Clear unauthorized ACL grants on Object Lock and bucket metadata operations, enforce cross-account `cross_account_id_ok` on ACLs and `ObjectWriter` ownership on bucket policies, restrict `Principal::Root` policy recovery to root-owned buckets, return direct `404 NoSuchKey` in `allow_missing_404`, remove `--allow-anonymous` `ExplicitDeny` bypass in `DeleteObjects`, add exact IPv4/IPv6 CIDR interval-union coverage in PAB `compute_is_public()`, canonicalize IPv4-mapped IPv6 and RFC3339 offsets and case-sensitive tag keys and finite numbers in policy conditions, serialize PAB checks with policy writes, fix `S3Only` vhost shadowing on `/_awanfs/*`, and harden `--profile production` (require `--data-dir`/`--pool-dirs`, loopback `--admin-listen`, forbid per-bucket `fast` and test flags, forbid hot-reloading users under `--allow-anonymous`, and block all published repository secrets) (#882).
+- Cap XML nesting depth (`MAX_XML_DEPTH = 32`), redact presigned signatures and escape CR/LF in access logs, match actual CORS requests against the real HTTP method, expand Linux seccomp denylist with x32 ABI blocking, invoke explicit `System32\icacls.exe /L` in Windows service setup, assert `--version` equality in `awanfs update`, cap `admin_cli` response bodies, harden `ClusterRpcAuth` and `ClusterState` bounds, and harden `install.sh`, `install.ps1`, and `docker-compose.yml` (#882).
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

@@ -51,10 +51,10 @@ while [ $# -gt 0 ]; do
         *) die "unknown option $1" ;;
     esac
 done
-case "$version" in
-    "" | v[0-9]*.[0-9]*.[0-9]*) ;;
-    *) die "--version takes vX.Y.Z, not $version" ;;
-esac
+if [ -n "$version" ]; then
+    printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' \
+        || die "--version takes vX.Y.Z, not $version"
+fi
 
 # The release asset for this machine.
 os=$(uname -s)
@@ -86,13 +86,29 @@ else
 fi
 
 fetch() { # fetch URL FILE
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$2" "$1"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "$1"
-    else
-        die "neither curl nor wget is installed"
-    fi
+    case "$1" in
+        https://*)
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1"
+            elif command -v wget >/dev/null 2>&1; then
+                wget -q --https-only --secure-protocol=TLSv1_2 -O "$2" "$1"
+            else
+                die "neither curl nor wget is installed"
+            fi
+            ;;
+        http://127.0.0.1:* | http://localhost:*)
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL --retry 3 -o "$2" "$1"
+            elif command -v wget >/dev/null 2>&1; then
+                wget -q -O "$2" "$1"
+            else
+                die "neither curl nor wget is installed"
+            fi
+            ;;
+        *)
+            die "refusing insecure download URL $1 (must be https://)"
+            ;;
+    esac
 }
 
 sha256_of() {
@@ -156,9 +172,12 @@ if [ "$systemd" = 1 ]; then
     ref="${version:-main}"
     raw="${AWANFS_INSTALL_RAW_URL:-$REPO_RAW}"
     fetch "$raw/$ref/deploy/systemd/awanfs.service" "$tmp/awanfs.service" || die "could not download the systemd unit"
-    sed "s#/usr/local/bin/awanfs#$dest#" "$tmp/awanfs.service" >/etc/systemd/system/awanfs.service
+    # Escape sed replacement metacharacters (&, \, #) in $dest (F64).
+    escaped_dest=$(printf '%s' "$dest" | sed 's/[&#\\]/\\&/g')
+    sed "s#/usr/local/bin/awanfs#$escaped_dest#" "$tmp/awanfs.service" >/etc/systemd/system/awanfs.service
     id awanfs >/dev/null 2>&1 || useradd --system --home-dir /var/lib/awanfs --shell /usr/sbin/nologin awanfs
-    mkdir -p /var/lib/awanfs /etc/awanfs
+    install -d -m 0700 -o awanfs -g awanfs /var/lib/awanfs
+    install -d -m 0750 -o root -g awanfs /etc/awanfs
     if [ ! -f /etc/awanfs/awanfs.env ]; then
         key=$(od -An -N 10 -tx1 /dev/urandom | tr -d ' \n')
         secret=$(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n')
