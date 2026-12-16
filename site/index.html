@@ -1924,7 +1924,10 @@ durability = "group"</code></pre>
         const next = theme === 'dark' ? 'dark' : 'light';
         root.setAttribute('data-theme', next);
         navThemeLabel.textContent = next === 'dark' ? 'Warm Paper' : 'Dark Ink';
-        try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+        try {
+          localStorage.setItem(THEME_KEY, next);
+          localStorage.setItem('mdbook-theme', next === 'dark' ? 'navy' : 'light');
+        } catch (_) {}
       }
 
       try {
