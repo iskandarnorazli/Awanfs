@@ -48,13 +48,30 @@ pub const MAX_CLUSTER_RPC_BODY: usize = 64 * 1024 * 1024;
 pub const CLUSTER_TOKEN_HEADER: &str = "x-awanfs-cluster-token";
 
 /// Peer authentication policy for internal cluster RPC endpoints (#873).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub enum ClusterRpcAuth {
     /// Localhost in-process test clusters without a shared token.
     #[default]
     Disabled,
     /// Require matching `x-awanfs-cluster-token` verified in constant time.
     SharedSecret(String),
+}
+
+impl std::fmt::Debug for ClusterRpcAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("Disabled"),
+            Self::SharedSecret(_) => f.write_str("SharedSecret(\"[REDACTED]\")"),
+        }
+    }
+}
+
+impl Drop for ClusterRpcAuth {
+    fn drop(&mut self) {
+        if let Self::SharedSecret(ref mut s) = self {
+            crate::sse::zeroize_string(s);
+        }
+    }
 }
 
 impl ClusterRpcAuth {
@@ -66,6 +83,9 @@ impl ClusterRpcAuth {
         match self {
             Self::Disabled => Ok(()),
             Self::SharedSecret(expected) => {
+                if expected.is_empty() {
+                    return Err((StatusCode::FORBIDDEN, "empty cluster authentication secret is invalid"));
+                }
                 let Some(raw) = headers.get(CLUSTER_TOKEN_HEADER) else {
                     return Err((StatusCode::UNAUTHORIZED, "missing cluster authentication token"));
                 };
