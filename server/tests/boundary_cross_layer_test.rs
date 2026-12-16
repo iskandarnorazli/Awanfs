@@ -158,17 +158,29 @@ fn c2_volume_manager_refuses_oversized_key_without_u16_truncation_or_panic() {
     let vm = Arc::new(VolumeManager::open(&dir, 1).unwrap());
 
     let huge_u16 = "k".repeat(65_537);
-    assert!(
-        vm.write_needle_with_attrs(1, &huge_u16, &[], b"payload", 0, 0, 0, None).is_err(),
-        "write_needle_with_attrs must reject key > u16::MAX without truncation"
-    );
+    let err = vm
+        .write_needle_with_attrs(1, &huge_u16, &[], b"payload", 0, 0, 0, None)
+        .expect_err("write_needle_with_attrs must reject key > u16::MAX without truncation");
+    match err {
+        s3_server::VolumeError::Io(ref io_err) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput, "unexpected Io kind: {io_err}");
+            assert!(io_err.to_string().contains("key"), "expected key bound message, got: {io_err}");
+        }
+        other => panic!("expected VolumeError::Io(InvalidInput), got: {other:?}"),
+    }
     for len in [4033usize, 65_537] {
         let huge_key = "k".repeat(len);
-        let res2 = vm.begin_needle_with_attrs(1, &huge_key, &[], 7, 0);
-        assert!(
-            res2.is_err(),
-            "begin_needle_with_attrs must reject key of length {len} without panicking"
-        );
+        let err = match vm.begin_needle_with_attrs(1, &huge_key, &[], 7, 0) {
+            Err(e) => e,
+            Ok(_) => panic!("begin_needle_with_attrs must reject key of length {len} without panicking"),
+        };
+        match err {
+            s3_server::VolumeError::Io(ref io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput, "unexpected Io kind: {io_err}");
+                assert!(io_err.to_string().contains("key"), "expected key bound message, got: {io_err}");
+            }
+            other => panic!("expected VolumeError::Io(InvalidInput), got: {other:?}"),
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -305,28 +317,24 @@ fn h7_m13_xml_parsers_reject_deep_nesting_dos() {
     let close = "</a>".repeat(depth);
 
     let del_xml = format!("<Delete>{open}{close}</Delete>");
-    assert!(
-        s3_server::request_xml::parse_delete_objects(&del_xml).is_err(),
-        "H7: parse_delete_objects must reject nesting depth {depth}"
-    );
+    let del_err = s3_server::request_xml::parse_delete_objects(&del_xml)
+        .expect_err("H7: parse_delete_objects must reject nesting depth");
+    assert_eq!(del_err.code, "MalformedXML", "unexpected code: {del_err:?}");
 
     let acl_xml = format!("<AccessControlPolicy>{open}{close}</AccessControlPolicy>");
-    assert!(
-        s3_server::acl::parse_acl_xml(&acl_xml, None).is_err(),
-        "M13: parse_acl_xml must reject nesting depth {depth}"
-    );
+    let acl_err = s3_server::acl::parse_acl_xml(&acl_xml, None)
+        .expect_err("M13: parse_acl_xml must reject nesting depth");
+    assert_eq!(acl_err.code, "MalformedACLError", "unexpected code: {acl_err:?}");
 
     let cors_xml = format!("<CORSConfiguration>{open}{close}</CORSConfiguration>");
-    assert!(
-        s3_server::cors::parse_cors_xml(&cors_xml).is_err(),
-        "M13: parse_cors_xml must reject nesting depth {depth}"
-    );
+    let cors_err = s3_server::cors::parse_cors_xml(&cors_xml)
+        .expect_err("M13: parse_cors_xml must reject nesting depth");
+    assert_eq!(cors_err.code, "MalformedXML", "unexpected code: {cors_err:?}");
 
     let lock_xml = format!("<ObjectLockConfiguration>{open}{close}</ObjectLockConfiguration>");
-    assert!(
-        s3_server::object_lock::parse_lock_configuration(&lock_xml).is_err(),
-        "H7: parse_lock_configuration must reject nesting depth {depth}"
-    );
+    let lock_err = s3_server::object_lock::parse_lock_configuration(&lock_xml)
+        .expect_err("H7: parse_lock_configuration must reject nesting depth");
+    assert_eq!(lock_err.code, "MalformedXML", "unexpected code: {lock_err:?}");
 }
 
 #[test]

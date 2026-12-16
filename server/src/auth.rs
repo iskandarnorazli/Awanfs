@@ -515,17 +515,18 @@ fn authenticate_inner(
         return Err(scope_err);
     }
     if mode == SigV4Mode::S3 {
-        // Bind every operation/security-relevant `x-amz-*` header present on the wire into
-        // SignedHeaders (prevents PickBucket and unsigned control-header injection such as
-        // x-amz-copy-source / x-amz-acl / x-amz-object-lock-*). Telemetry-only SDK headers
-        // (`x-amz-sdk-*`, `x-amz-user-agent`) and redundant `x-amz-content-sha256: UNSIGNED-PAYLOAD`
-        // on presigned URLs are ignored by S3 handlers and exempted for SDK compatibility (mint).
+        // Bind every operation/security-relevant `x-amz-*` and `x-awanfs-*` header present on
+        // the wire into SignedHeaders (prevents PickBucket and unsigned control-header injection
+        // such as x-amz-copy-source / x-amz-acl / x-amz-object-lock-* / x-amz-sdk-checksum-algorithm
+        // / x-awanfs-durability). Only telemetry-only SDK headers (`x-amz-sdk-invocation-id`,
+        // `x-amz-sdk-request`, `x-amz-user-agent`) and redundant `x-amz-content-sha256` / `x-amz-date`
+        // on presigned URLs are exempted for SDK compatibility.
         for name in headers.keys() {
             let s = name.as_str();
-            if !s.starts_with("x-amz-") {
+            if !s.starts_with("x-amz-") && !s.starts_with("x-awanfs-") {
                 continue;
             }
-            if s.starts_with("x-amz-sdk-") || s == "x-amz-user-agent" {
+            if matches!(s, "x-amz-sdk-invocation-id" | "x-amz-sdk-request" | "x-amz-user-agent") {
                 continue;
             }
             if is_presigned && (s == "x-amz-content-sha256" || s == "x-amz-date") {

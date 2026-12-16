@@ -295,7 +295,14 @@ fn seccomp_denylist() -> Result<(), String> {
     #[cfg(target_arch = "x86_64")]
     {
         const X32_SYSCALL_BIT: i64 = 0x4000_0000;
+        // Dedicated x32-compat syscall numbers (>= 512) that differ from their x86_64 numbers:
+        // execve (520), ptrace (521), kexec_load (528), process_vm_readv (539),
+        // process_vm_writev (540), execveat (545).
+        const X32_COMPAT_DENIED: &[i64] = &[520, 521, 528, 539, 540, 545];
         for &n in DENIED_SYSCALLS {
+            rules.insert(n | X32_SYSCALL_BIT, Vec::new());
+        }
+        for &n in X32_COMPAT_DENIED {
             rules.insert(n | X32_SYSCALL_BIT, Vec::new());
         }
     }

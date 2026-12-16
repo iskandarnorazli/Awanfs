@@ -328,6 +328,62 @@ async fn c1_header_auth_rejects_unsigned_x_amz_headers_and_missing_host() {
         body.contains("<Code>AuthorizationHeaderMalformed</Code>"),
         "expected AuthorizationHeaderMalformed, got: {body}"
     );
+
+    // Unsigned x-amz-sdk-checksum-algorithm is consumed by handlers and MUST NOT be exempted
+    // alongside telemetry-only SDK headers.
+    let resp = build_signed_request(
+        &client,
+        Method::PUT,
+        &host,
+        "/wire-bucket/obj-cksum",
+        "",
+        &[],
+        &[("x-amz-sdk-checksum-algorithm", "SHA256")],
+        &hash,
+        data.to_vec(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unsigned x-amz-sdk-checksum-algorithm must fail: {body}");
+    assert!(
+        body.contains("<Code>AuthorizationHeaderMalformed</Code>"),
+        "expected AuthorizationHeaderMalformed, got: {body}"
+    );
+
+    // Unsigned x-awanfs-durability must also be rejected (prevents silent durability downgrade).
+    let empty_hash = sha256_hex(b"");
+    let resp = build_signed_request(
+        &client,
+        Method::PUT,
+        &host,
+        "/wire-bucket",
+        "durability",
+        &[],
+        &[("x-awanfs-durability", "fast")],
+        &empty_hash,
+        Vec::new(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unsigned x-awanfs-durability must fail: {body}");
+    assert!(
+        body.contains("<Code>AuthorizationHeaderMalformed</Code>"),
+        "expected AuthorizationHeaderMalformed, got: {body}"
+    );
 }
 
 #[tokio::test]
