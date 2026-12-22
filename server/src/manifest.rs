@@ -402,7 +402,10 @@ mod tests {
             d[n - 4..].copy_from_slice(&crc.to_le_bytes());
             assert_eq!(Manifest::decode(&d), None, "byte {} = {}", at, v);
         }
-        assert!(Manifest { segments: live(&[(1, MAX_LEVEL + 1)]), ..m.clone() }.encode().is_err());
+        assert!(matches!(
+            Manifest { segments: live(&[(1, MAX_LEVEL + 1)]), ..m.clone() }.encode(),
+            Err(SegmentError::Corrupt(_))
+        ));
     }
 
     #[test]
@@ -467,7 +470,12 @@ mod tests {
                 // The next flush writes segment 2 and manifest slot 1.
                 let target = if file == "seg" { segment_path(dir(), 2) } else { slot_path(dir(), 1) };
                 fs.open(&target, FileKind::Segment, true).unwrap().arm(op, SimFault::Eio);
-                assert!(st.flush(&batch(100, 100), at(200), 2).is_err(), "{} {:?}", file, op);
+                assert!(
+                    matches!(st.flush(&batch(100, 100), at(200), 2), Err(SegmentError::Io(_))),
+                    "{} {:?}",
+                    file,
+                    op
+                );
                 assert_eq!(st.manifest().replay_from, at(100), "the store keeps the previous manifest");
                 let after = fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed));
                 let (_, st) = open(after);
@@ -688,7 +696,12 @@ mod tests {
                 fs.open(&target, FileKind::Segment, true).unwrap().arm(op, SimFault::Eio);
                 // Segments of five blocks: the 250 rows need several, so segment 5 is written.
                 let p = Policy { segment_bytes: 5 * 4096, ..small(3) };
-                assert!(st.compact(&p, 4).is_err(), "{} {:?}", file, op);
+                assert!(
+                    matches!(st.compact(&p, 4), Err(SegmentError::Io(_))),
+                    "{} {:?}",
+                    file,
+                    op
+                );
                 assert_eq!(seqs(st.manifest()), vec![1, 2, 3], "{} {:?}: the store keeps the previous manifest", file, op);
                 assert_eq!(all_rows(&st), model, "{} {:?}: and answers as before", file, op);
                 let (fs2, mut st) = open(fs.crashed(CrashMode::SeededPrefix, &mut SimRng::new(seed)));
@@ -721,7 +734,7 @@ mod tests {
         for seed in 0..64u64 {
             let (fs, mut st) = open(SimFs::new());
             fs.arm_on_open(&slot_path(dir(), 0), SimOp::Sync, SimFault::NoSpace);
-            assert!(st.flush(&batch(0, 5), at(10), 1).is_err());
+            assert!(matches!(st.flush(&batch(0, 5), at(10), 1), Err(SegmentError::Io(_))));
 
             fs.arm_on_open(&segment_path(dir(), 1), SimOp::Sync, SimFault::NoSpace);
             fs.arm_on_open(&segment_path(dir(), 2), SimOp::Sync, SimFault::NoSpace);
@@ -755,7 +768,7 @@ mod tests {
 
             let p = Policy { segment_bytes: 5 * 4096, ..small(3) };
             fs.arm_on_open(&slot_path(dir(), 1), SimOp::Sync, SimFault::NoSpace);
-            assert!(st.compact(&p, 4).is_err());
+            assert!(matches!(st.compact(&p, 4), Err(SegmentError::Io(_))));
 
             fs.arm_on_open(&segment_path(dir(), 4), SimOp::Sync, SimFault::NoSpace);
             fs.arm_on_open(&segment_path(dir(), 6), SimOp::Sync, SimFault::NoSpace);

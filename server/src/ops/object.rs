@@ -1078,6 +1078,13 @@ fn version_get_response(
         PreconditionOutcome::Proceed => {}
         outcome => return precondition_failure_response(outcome, Some(&facts), key, head),
     }
+    // RFC 9110 §13.1.5: If-Range mismatch suppresses Range so clients get 200 OK full current
+    // bytes instead of silently splicing bytes from a newer generation.
+    let range = if crate::precondition::if_range_matches(headers, &facts) {
+        range
+    } else {
+        None
+    };
     let is_current = id.is_none() || state.versions.read().current(b_id, key).is_some_and(|c| c.id() == v.id());
     let exp_hdr = if is_current {
         crate::lifecycle::expiration_header_for_attrs(state, b_id, key, v.size, &view.attrs, v.modified)
@@ -1415,16 +1422,21 @@ fn version_get_response(
                     .or_500();
             }
             Err(()) => {
-                return Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header(CONTENT_TYPE, "application/xml")
-                    .header(CONTENT_RANGE, format!("bytes */{}", v.size))
-                    .body(full_body(Bytes::from(s3_error_xml(
+                let body = if head {
+                    empty_body()
+                } else {
+                    full_body(Bytes::from(s3_error_xml(
                         "InvalidRange",
                         "The requested range cannot be satisfied.",
                         key,
                         "req-range-err",
-                    ))))
+                    )))
+                };
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .header(CONTENT_RANGE, format!("bytes */{}", v.size))
+                    .body(body)
                     .or_500();
             }
             Ok(None) => {}
@@ -3278,14 +3290,21 @@ pub async fn get_or_head_object(
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
     };
 
-    if has_precondition {
-        let facts = ObjectFacts {
+    let has_if_range = headers.contains_key("if-range");
+    let facts_opt = if has_precondition || has_if_range {
+        Some(ObjectFacts {
             etag: format_object_etag(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags)),
             last_modified_secs: last_modified_secs_from_ms(meta.created_at),
-        };
-        match precondition(headers, Some(&facts), false) {
-            PreconditionOutcome::Proceed => {}
-            outcome => return Ok(precondition_failure_response(outcome, Some(&facts), key, is_head)),
+        })
+    } else {
+        None
+    };
+    if has_precondition {
+        if let Some(facts) = facts_opt.as_ref() {
+            match precondition(headers, Some(facts), false) {
+                PreconditionOutcome::Proceed => {}
+                outcome => return Ok(precondition_failure_response(outcome, Some(facts), key, is_head)),
+            }
         }
     }
     let etag_val = etag_header_value(meta.etag_hi, meta.etag_lo, is_multipart, unpack_part_count(meta.bucket_flags));
@@ -3347,7 +3366,15 @@ pub async fn get_or_head_object(
         .or_500());
     }
 
-    let range_hdr = headers.get("Range").and_then(|v| v.to_str().ok());
+    let range_hdr = if has_if_range
+        && facts_opt
+            .as_ref()
+            .is_some_and(|f| !crate::precondition::if_range_matches(headers, f))
+    {
+        None
+    } else {
+        headers.get("Range").and_then(|v| v.to_str().ok())
+    };
     let range_res = range_hdr.map(|h| parse_range_header(h, meta.size));
 
     if let Some(range_opt) = range_res {
@@ -3698,24 +3725,50 @@ pub async fn get_or_head_object(
         } else {
             let single_flight_key = format!("{}/{}/{}", bucket, key, meta.vol_offset);
             let state_for_read = Arc::clone(&state);
-            state
+            match state
                 .single_flight
-                .execute_or_join(&single_flight_key, || async move {
+                .try_execute_or_join(&single_flight_key, || async move {
                     state_for_read
                         .load_payload_for_bucket_key(b_id, bucket, key, meta.vol_offset, meta.size as usize)
-                        .unwrap_or_default()
+                        .ok()
                 })
                 .await
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    let mut resp = internal_error_response(
+                        key,
+                        "the object's bytes could not be read or failed verification",
+                    );
+                    if is_head {
+                        *resp.body_mut() = empty_body();
+                    }
+                    return Ok(resp);
+                }
+            }
         }
     } else {
         let single_flight_key = format!("{}/{}/{}", bucket, key, meta.vol_offset);
         let state_for_read = Arc::clone(&state);
-        state
+        match state
             .single_flight
-            .execute_or_join(&single_flight_key, || async move {
-                state_for_read.load_compressed(b_id, meta.vol_offset, meta.size).unwrap_or_default()
+            .try_execute_or_join(&single_flight_key, || async move {
+                state_for_read.load_compressed(b_id, meta.vol_offset, meta.size).ok()
             })
             .await
+        {
+            Ok(b) => b,
+            Err(_) => {
+                let mut resp = internal_error_response(
+                    key,
+                    "the object's bytes could not be read or failed verification",
+                );
+                if is_head {
+                    *resp.body_mut() = empty_body();
+                }
+                return Ok(resp);
+            }
+        }
     };
 
     if !is_head && payload.len() as u64 != meta.size {

@@ -29,6 +29,12 @@ pub struct PartExtent {
     pub checksum: Option<(crate::checksum::ChecksumAlgorithm, String)>,
 }
 
+impl crate::pool::PartExtentRef for PartExtent {
+    fn part_size(&self) -> u64 {
+        self.part_size
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StagedPart {
     pub part_number: u32,

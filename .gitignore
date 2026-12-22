@@ -12,6 +12,7 @@ dist/*.exe
 bench_smoke.md
 book/
 site-dist/
+prototypes/
 
 # TLC trace dumps
 verification/tla/*_TTrace_*

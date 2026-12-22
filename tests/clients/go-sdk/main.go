@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -142,7 +143,7 @@ func main() {
 			return nil
 		}},
 		{"get_range", func() error {
-			_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			putOut, err := client.PutObject(ctx, &s3.PutObjectInput{
 				Bucket: aws.String(bucket),
 				Key:    aws.String("range.txt"),
 				Body:   bytes.NewReader(rangePayload),
@@ -151,9 +152,10 @@ func main() {
 				return err
 			}
 			out, err := client.GetObject(ctx, &s3.GetObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("range.txt"),
-				Range:  aws.String("bytes=10-19"),
+				Bucket:  aws.String(bucket),
+				Key:     aws.String("range.txt"),
+				Range:   aws.String("bytes=10-19"),
+				IfRange: putOut.ETag,
 			})
 			if err != nil {
 				return err
@@ -165,6 +167,23 @@ func main() {
 			}
 			if !bytes.Equal(got, rangeExpected) {
 				return fmt.Errorf("range mismatch: %q", got)
+			}
+			fullOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket:  aws.String(bucket),
+				Key:     aws.String("range.txt"),
+				Range:   aws.String("bytes=10-19"),
+				IfRange: aws.String("\"00000000000000000000000000000000\""),
+			})
+			if err != nil {
+				return err
+			}
+			fullGot, err := io.ReadAll(fullOut.Body)
+			fullOut.Body.Close()
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(fullGot, rangePayload) {
+				return fmt.Errorf("stale If-Range must return full object, got len %d", len(fullGot))
 			}
 			return nil
 		}},
@@ -310,6 +329,8 @@ func main() {
 			}
 			if _, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("ver.txt")}); err == nil {
 				return fmt.Errorf("plain GET after delete marker unexpectedly succeeded")
+			} else if !strings.Contains(err.Error(), "NoSuchKey") && !strings.Contains(err.Error(), "404") {
+				return fmt.Errorf("expected NoSuchKey/404 after delete marker, got: %v", err)
 			}
 			g2, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("ver.txt"), VersionId: p2.VersionId})
 			if err != nil {

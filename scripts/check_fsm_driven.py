@@ -590,7 +590,17 @@ def find_discarded_calls(src: str, step_fns: Set[str]) -> List[int]:
                         break
 
                 frame_kind = str(stack[frame_idx][0])
-                if frame_kind in ("ROOT", "{"):
+                # Also flag `debug_assert*!(..._step(...))` (compiled out in release builds)
+                # and `drop(..._step(...))` (explicitly discards the transition result).
+                if frame_kind == "(":
+                    open_p = int(stack[frame_idx][1])
+                    if open_p >= 2 and tokens[open_p - 1].text == "!" and tokens[open_p - 2].text.startswith("debug_assert"):
+                        flagged_lines.append(tok.line)
+                    elif open_p >= 1 and tokens[open_p - 1].text == "drop" and (
+                        open_p < 2 or tokens[open_p - 2].text != "."
+                    ):
+                        flagged_lines.append(tok.line)
+                elif frame_kind in ("ROOT", "{"):
                     stmt_start = int(stack[frame_idx][2])
                     prefix = _strip_leading_attrs(tokens[stmt_start:expr_start])
                     after_tok = tokens[expr_end].text if expr_end < n else "EOF"

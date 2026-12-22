@@ -1614,9 +1614,17 @@ fn negative_control_lifecycle_ignoring_lock_violates_invariant() {
         harness.clock.advance(10 * DAY_SECONDS * 1_000_000_000);
         harness.run_lifecycle_sweep();
     });
+    let panic_payload = result.expect_err(
+        "negative control: lifecycle sweep ignoring Object Lock MUST trip the DST invariant",
+    );
+    let panic_msg = panic_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
     assert!(
-        result.is_err(),
-        "negative control: lifecycle sweep ignoring Object Lock MUST trip the DST invariant"
+        panic_msg.contains("OBJECT LOCK VIOLATION"),
+        "expected OBJECT LOCK VIOLATION panic, got: {panic_msg}"
     );
 }
 

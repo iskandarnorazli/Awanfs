@@ -187,7 +187,15 @@ impl ClusterState {
                             lease_expires_ms: prev.lease_expires_ms,
                         };
                         let next_lease = if prev.leader.is_some_and(|l| !a.replicas.contains(&l)) {
-                            partition_lease_step(cur, PartitionLeaseEvent::DropLeader).unwrap_or(cur)
+                            match partition_lease_step(cur, PartitionLeaseEvent::DropLeader) {
+                                Ok(next) => next,
+                                Err(refusal) => {
+                                    return ControlResponse::Rejected(ControlError {
+                                        code: refusal.code.to_string(),
+                                        message: refusal.why.to_string(),
+                                    });
+                                }
+                            }
                         } else {
                             cur
                         };
@@ -346,10 +354,18 @@ impl ClusterState {
                         epoch: entry.epoch,
                         lease_expires_ms: entry.lease_expires_ms,
                     };
-                    if let Ok(next) = partition_lease_step(cur, PartitionLeaseEvent::DropLeader) {
-                        entry.leader = next.leader;
-                        entry.epoch = next.epoch;
-                        entry.lease_expires_ms = next.lease_expires_ms;
+                    match partition_lease_step(cur, PartitionLeaseEvent::DropLeader) {
+                        Ok(next) => {
+                            entry.leader = next.leader;
+                            entry.epoch = next.epoch;
+                            entry.lease_expires_ms = next.lease_expires_ms;
+                        }
+                        Err(refusal) => {
+                            return ControlResponse::Rejected(ControlError {
+                                code: refusal.code.to_string(),
+                                message: refusal.why.to_string(),
+                            });
+                        }
                     }
                 }
                 ControlResponse::PartitionUpdated(entry.clone())

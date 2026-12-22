@@ -183,9 +183,9 @@ mod tests {
             let allowed = m.allowed();
             assert_eq!(allowed.get(&1), Some(&set([Some((64, 42))])), "mode {mode:?}");
             assert!(m.check(&BTreeMap::from([(1, Some((64, 42)))])).is_ok(), "mode {mode:?}");
-            assert!(m.check(&BTreeMap::new()).is_err(), "absent key must fail check");
-            assert!(m.check(&BTreeMap::from([(1, None)])).is_err(), "None must fail check");
-            assert!(m.check(&BTreeMap::from([(1, Some((64, 99)))])).is_err(), "wrong value must fail check");
+            assert!(m.check(&BTreeMap::new()).unwrap_err().contains("key 1"), "absent key must fail check");
+            assert!(m.check(&BTreeMap::from([(1, None)])).unwrap_err().contains("key 1"), "None must fail check");
+            assert!(m.check(&BTreeMap::from([(1, Some((64, 99)))])).unwrap_err().contains("key 1"), "wrong value must fail check");
         }
     }
 
@@ -202,8 +202,8 @@ mod tests {
         assert!(!allowed[&2].contains(&None));
         assert!(m.check(&BTreeMap::from([(2, Some((100, 1)))])).is_ok());
         assert!(m.check(&BTreeMap::from([(2, Some((200, 2)))])).is_ok());
-        assert!(m.check(&BTreeMap::new()).is_err());
-        assert!(m.check(&BTreeMap::from([(2, None)])).is_err());
+        assert!(m.check(&BTreeMap::new()).unwrap_err().contains("key 2"));
+        assert!(m.check(&BTreeMap::from([(2, None)])).unwrap_err().contains("key 2"));
     }
 
     #[test]
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(synced.allowed().get(&3), Some(&set([None])));
         assert!(synced.check(&BTreeMap::new()).is_ok());
         assert!(synced.check(&BTreeMap::from([(3, None)])).is_ok());
-        assert!(synced.check(&BTreeMap::from([(3, Some((50, 7)))])).is_err());
+        assert!(synced.check(&BTreeMap::from([(3, Some((50, 7)))])).unwrap_err().contains("key 3"));
 
         let mut unsynced = SimModel::new();
         unsynced.record(&SimOperation::Put { key: 4, len: 50, fill: 8 }, Outcome::Ok);
@@ -245,7 +245,7 @@ mod tests {
         from_synced.record(&SimOperation::Put { key: 6, len: 32, fill: 4 }, Outcome::Failed);
         from_synced.record(&SimOperation::Crash { mode: CrashMode::SeededPrefix }, Outcome::Ok);
         assert_eq!(from_synced.allowed().get(&6), Some(&set([Some((16, 3)), Some((32, 4))])));
-        assert!(from_synced.check(&BTreeMap::from([(6, None)])).is_err());
+        assert!(from_synced.check(&BTreeMap::from([(6, None)])).unwrap_err().contains("key 6"));
 
         from_synced.record(&SimOperation::Sync, Outcome::Ok);
         from_synced.record(&SimOperation::Crash { mode: CrashMode::DropUnsynced }, Outcome::Ok);

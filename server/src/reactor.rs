@@ -485,12 +485,12 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                         let Ok(Ok(tls_stream)) = handshake.await else { return };
                                         let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
                                         let service = make_service(client_cert);
-                                        let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), service).into_owned();
+                                        let conn = builder.serve_connection(TokioIo::new(tls_stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }
                                     None => {
                                         let service = make_service(None);
-                                        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service).into_owned();
+                                        let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }
                                 }
@@ -580,7 +580,7 @@ mod tests {
         // A request in flight: no EOF even after five idle timeouts.
         let busy = activity.begin();
         let r = tokio::time::timeout(Duration::from_millis(500), io.read(&mut buf)).await;
-        assert!(r.is_err(), "read must stay pending while a request is in flight");
+        let _elapsed: tokio::time::error::Elapsed = r.expect_err("read must stay pending while a request is in flight");
         drop(busy);
 
         // No request: the read ends with EOF once the timeout passes.

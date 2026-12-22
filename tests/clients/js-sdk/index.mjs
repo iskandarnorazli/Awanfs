@@ -81,10 +81,13 @@ const tasks = [
     }
   }],
   ["get_range", async () => {
-    await client.send(new PutObjectCommand({ Bucket: bucket, Key: "range.txt", Body: rangePayload }));
-    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: "range.txt", Range: "bytes=10-19" }));
+    const put = await client.send(new PutObjectCommand({ Bucket: bucket, Key: "range.txt", Body: rangePayload }));
+    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: "range.txt", Range: "bytes=10-19", IfRange: put.ETag }));
     const got = Buffer.from(await res.Body.transformToByteArray());
     if (!got.equals(rangeExpected)) throw new Error(`range mismatch: ${got.toString()}`);
+    const fullRes = await client.send(new GetObjectCommand({ Bucket: bucket, Key: "range.txt", Range: "bytes=10-19", IfRange: "\"00000000000000000000000000000000\"" }));
+    const fullGot = Buffer.from(await fullRes.Body.transformToByteArray());
+    if (!fullGot.equals(rangePayload)) throw new Error(`stale If-Range must return full payload, got ${fullGot.length}`);
   }],
   ["head", async () => {
     const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: "range.txt" }));
@@ -148,7 +151,11 @@ const tasks = [
     try {
       await client.send(new GetObjectCommand({ Bucket: bucket, Key: "ver.txt" }));
       gotDeleted = true;
-    } catch {
+    } catch (err) {
+      const code = err?.name || err?.Code;
+      if (code !== "NoSuchKey" && err?.$metadata?.httpStatusCode !== 404) {
+        throw new Error(`expected NoSuchKey/404 after delete marker, got ${code}/${err?.$metadata?.httpStatusCode}`);
+      }
       gotDeleted = false;
     }
     if (gotDeleted) throw new Error("plain GET after delete marker unexpectedly succeeded");

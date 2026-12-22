@@ -1046,12 +1046,13 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
         if let Some((k, v)) = pair.split_once('=') {
             let dec_k = percent_decode(k);
             let dec_v = percent_decode(v);
-            query_map.insert(dec_k.to_lowercase(), dec_v.clone());
-            query_map.insert(dec_k, dec_v);
+            // First-wins matches auth.rs::query_pairs so verifier and handlers read identical values.
+            query_map.entry(dec_k.to_lowercase()).or_insert_with(|| dec_v.clone());
+            query_map.entry(dec_k).or_insert(dec_v);
         } else if !pair.is_empty() {
             let dec_k = percent_decode(pair);
-            query_map.insert(dec_k.to_lowercase(), String::new());
-            query_map.insert(dec_k, String::new());
+            query_map.entry(dec_k.to_lowercase()).or_insert_with(String::new);
+            query_map.entry(dec_k).or_insert_with(String::new);
         }
     }
 

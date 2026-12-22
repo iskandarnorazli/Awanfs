@@ -1352,11 +1352,9 @@ mod tests {
         assert_eq!(normalize_version_tag("V1.2.3").unwrap(), "v1.2.3");
         assert!(SemVer::parse("v0.2.0").unwrap() > SemVer::parse("0.1.0").unwrap());
         assert!(SemVer::parse("v0.1.0-rc.1").unwrap() < SemVer::parse("v0.1.0").unwrap());
-        assert!(SemVer::parse("bad").is_err());
-        assert!(SemVer::parse("v1.2").is_err());
-        assert!(SemVer::parse("v0.2.0-rc/..").is_err());
-        assert!(SemVer::parse("v0.2.0-").is_err());
-        assert!(SemVer::parse("v0.2.0-rc..1").is_err());
+        for bad in ["bad", "v1.2", "v0.2.0-rc/..", "v0.2.0-", "v0.2.0-rc..1"] {
+            assert!(!SemVer::parse(bad).expect_err(bad).is_empty());
+        }
     }
 
     #[test]
@@ -1390,7 +1388,7 @@ mod tests {
             release_asset_name("aarch64-apple-darwin").unwrap(),
             "awanfs-aarch64-apple-darwin"
         );
-        assert!(release_asset_name("riscv64-unknown-linux-gnu").is_err());
+        assert!(release_asset_name("riscv64-unknown-linux-gnu").unwrap_err().contains("riscv64"));
     }
 
     #[test]
@@ -1398,8 +1396,8 @@ mod tests {
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let line = format!("{}  awanfs-x86_64-unknown-linux-musl\n", digest.to_ascii_uppercase());
         assert_eq!(parse_sha256_file(line.as_bytes()).unwrap(), digest);
-        assert!(parse_sha256_file(b"short  awanfs\n").is_err());
-        assert!(parse_sha256_file(b"").is_err());
+        assert!(!parse_sha256_file(b"short  awanfs\n").unwrap_err().is_empty());
+        assert!(!parse_sha256_file(b"").unwrap_err().is_empty());
     }
 
     #[test]
@@ -1429,7 +1427,7 @@ mod tests {
             resolve_redirect_url("https://github.com/a/b", "https://objects.githubusercontent.com/x").unwrap(),
             "https://objects.githubusercontent.com/x"
         );
-        assert!(resolve_redirect_url("https://github.com/a/b", "http://insecure.example/x").is_err());
+        assert!(resolve_redirect_url("https://github.com/a/b", "http://insecure.example/x").unwrap_err().contains("insecure"));
     }
 
     #[test]

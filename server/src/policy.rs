@@ -1093,7 +1093,12 @@ mod tests {
         let p = logging_policy(LOGGING_SERVICE);
         assert!(!p.evaluate(&tricky, &["s3:PutObject"], "arn:aws:s3:::logs/log/", &PolicyRequestContext::default()).allow);
         // Other providers are still refused.
-        assert!(parse_bucket_policy(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"x"},"Action":"s3:GetObject","Resource":"*"}]}"#).is_err());
+        assert_eq!(
+            parse_bucket_policy(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"x"},"Action":"s3:GetObject","Resource":"*"}]}"#)
+                .unwrap_err()
+                .code,
+            "MalformedPolicy"
+        );
     }
 
     /// #153: the logging service is allowed only with the right action, resource, source ARN and

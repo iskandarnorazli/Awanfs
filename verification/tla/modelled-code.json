@@ -1,0 +1,722 @@
+{
+  "model_extensions": [
+    ".tla"
+  ],
+  "unmodelled_helpers": {
+    "ClusterReplicationTrace.tla": "TLC post-commit trace replay driver wrapping ClusterReplication.tla",
+    "ClusterReplicationTraceData.tla": "Generated trace sequence fixture verified by cluster_dst_test.rs",
+    "GroupCommitTrace.tla": "TLC post-commit trace replay driver wrapping GroupCommit.tla",
+    "GroupCommitTraceData.tla": "Generated trace sequence fixture verified by sim_joint_storage_test.rs",
+    "LevelsTrace.tla": "TLC post-commit trace replay driver wrapping Levels.tla",
+    "LevelsTraceData.tla": "Generated trace sequence fixture verified by sim_joint_storage_test.rs",
+    "ManifestTrace.tla": "TLC post-commit trace replay driver wrapping Manifest.tla",
+    "ManifestTraceData.tla": "Generated trace sequence fixture verified by sim_joint_storage_test.rs",
+    "ObjectVersionsTrace.tla": "TLC post-commit trace replay driver wrapping ObjectVersions.tla",
+    "ObjectVersionsTraceData.tla": "Generated trace sequence fixture verified by sim_s3_stateful_test.rs"
+  },
+  "files": {
+    "server/src/fsm.rs": {
+      "PartitionLeaseState": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "d6bc6bcb57ba44a17fad24dc1ec1c03f371ba2aa9d4e7c3275fff13155b842d2"
+      },
+      "PartitionLeaseEvent": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "80975ddffd0d4ba78a63a39ea9dc8b5b2d6a3008670ed2bc5a15bb316bca5763"
+      },
+      "partition_lease_step": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "901482ea639214d92232a4453bfc2bb7fe287eb9abf9a9c8985283dbec8b6bc7"
+      },
+      "ReplicaLogState": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "3ee0b709adc3254af5e4f9e87ebc31b02e3053d42023f8be89019f7012b1f751"
+      },
+      "ReplicaLogEvent": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "810f84f6678fac81b14be9d7c19825467423b7e5736429e3ee762ce142d1c16f"
+      },
+      "ReplicaLogDecision": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "136c7fac44ce4b0d9451f1f0509f36c77c6572ce0b66063560fd403daf21e6ac"
+      },
+      "replica_log_step": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "e32c690fb1cc507277b48fa875640eb53930da7ac30b33d40a72de1a381f7225"
+      },
+      "DurabilityRoute": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "7f5b29b08ac3bf8cf17dc9e75c00622de2fd54776e89dffd191f6b8f617a4ad8"
+      },
+      "durability_route": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "de078f34fd6fc0dba14ec93e8dbb2368352d9bcc408a6b6e6e7d3e3b10b55439"
+      },
+      "SyncState": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "65cfd3dfaf7b1c0cc168e8d4e7c3e559875a0d414eba980ce057f0165173bb02"
+      },
+      "SyncEvent": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "038659080772b6fb0929617c6f541484b7b7b78549f10347eb6001913b548f55"
+      },
+      "SyncAction": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "385937c259e9558793e4b1c79a51598a7ae75821ad49adcd2b403474259f4255"
+      },
+      "group_commit_step": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "84680de6469f71bfa44e4a20fd7f31c0858b31a7eaeee5ed6dd60623d050516c"
+      },
+      "WaiterSet": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "9e19dc5132c23e8ffd3ef7e501052c5f0147a1cb55979cfa16fe6df5a0567aca"
+      },
+      "PollOutcome": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "dce4c35220654289a56de45c1dbb1af6fc2d5c48f52f0e414c1e0ccfb0332878"
+      },
+      "WaiterEvent": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "4fe26ea77a3b0068e63ee60e053280aef6e706ba865469fc3d5f3d0b3e98362f"
+      },
+      "WaiterPlan": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "9fe613c78188a670299a328293683774c0d52d19531bfe882739bd4a9f9f96d4"
+      },
+      "waiter_step": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "c96e8e9b342920ea18fee6362f32a1460043dcc4b02318e1e8f299f5c787f3a3"
+      },
+      "VolumePhase": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "09b926732e4388bb22fb1ff1e0c44912acad5e8601efbbee9c1c4497df3138ed"
+      },
+      "VolumeState": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "8d487e861a4a30a699467c15b9cdd6be56f42dd67394fe8094e3d0f000062428"
+      },
+      "VolumeEvent": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "ce430ae58a3fb384d126fa7a7d39216680468da393f450c6a5a953a4f9567b54"
+      },
+      "VolumeAction": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "7a8a70738ec4022d4143f76db33f2d281a89ee840a72d731bd8ff3e0a456172b"
+      },
+      "volume_step": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "7d514c5dcb54c3344c682922e98a9fdb29bbd57d37ce21dfe8f39db4d813bf6c"
+      },
+      "KeyState": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "41854f00ee1fa3b29b7cc7023c89b1aae477b2f56280c722395f9122685229d7"
+      },
+      "KeyRecord": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "48e0323f9fefdab35e93cb0d60b087f95d29c3a26dd39ba395851e1fb5a1c0a1"
+      },
+      "key_step": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "23c8a7d8679aac6ae4b904d95a5381828b5f36145f380c652e9205213c6480e2"
+      },
+      "Lock": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "45bd70c5ea0ab6ef6cd185049b1bb97b75c38787785a4e32be7036cfd7e25903"
+      },
+      "LockEvent": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "89d41c9bb5872c884c9d4a5b8f0a438ed2de53624ad75904f0b7de529805e613"
+      },
+      "Lock::may_delete_with_clock": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "cc3b372f8cc141c1c567d01eac023052609ce0a3769e9d262c162b8e8c6e9ae6"
+      },
+      "lock_step_with_clock": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "501a3a4d92bd7202d9a46d29a7452b197ce7de9a3751b04aee5a04fe163a2e23"
+      },
+      "NeedleState": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "aa08815c3594a6c3cab4d8de442c7e65cf3a2b1e08893418e1b447653ed96ac4"
+      },
+      "NeedleEvent": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "15acd3cafcd2e990b569e3747a274f0098a7898619afbad0f609d07a11b3e69a"
+      },
+      "needle_step": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "dfa96a9bf66154a2ccd27dd08d6671b7a5fd5d89ef2ea136ed44efb18cece6d7"
+      },
+      "versioning_step": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "9db83efc63f529aafb33f56877d4438ab3a4de9ea5de4896c4766d84ee65a196"
+      },
+      "version_list_step": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "464e739f031802d9ffefa83287c878b1771bc9d0e2a289ba001404ba0cf41242"
+      },
+      "expiry_step": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "b224cebca910ef69414b9991251b5991779749d5918866726b5a27b44eacf33d"
+      }
+    },
+    "server/src/cluster/state.rs": {
+      "ClusterState::apply": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "6184d7df0fca1b4394ad3fea330de22bc64a2f05498f1937cc3d6332d157b07a"
+      },
+      "assign_partitions": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "eb5d91d6adfaa2922cca771bc1d73596b3ecc5bd9ac173c12030be1000c13578"
+      }
+    },
+    "server/src/cluster/replication.rs": {
+      "ReplicationOp": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "2745e0d5a7cfab0ef317a450ac2955066460d74f3925e438fc5050faf291c105"
+      },
+      "ReplicationFrame": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "83be3e5cb604e1e4690df935e58026288cb49df5e5a91c3fac0c3dbb15397337"
+      },
+      "quorum_required_followers": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "bdea2ebc00e11f7f2eb3a85a5b42f3a09ef7f8480e5c0a46b23b79d67d2ceb10"
+      },
+      "check_precondition": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "b223cdacacafe4606d3e120b7fa36e258351091383e37b52aad21ac7d9ece908"
+      },
+      "apply_op_to_objects": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "8112a75ae9967e5526d10ad94f4871bfb044b60f8023afa4d5df3cca2cae3480"
+      },
+      "ReplicaStore::fence_epoch": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "f15e91738b7ec1ea086c69a753547e6f23ea6c1ac5646f4d7abf21ee341d1c24"
+      },
+      "ReplicaStore::apply_frame": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "dea7acf65198a6c268ab3d2b7cab29e0c8fb39ac4146f49b2114cca39d660b7d"
+      },
+      "ReplicaStore::rollback_uncommitted_frame": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "8e6c39ff355c30510c1aee1d422eb8ed6673f620af8b31efd06eeccc7ee2f113"
+      },
+      "ReplicaStore::prepare_and_apply_leader_write_opts": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "a5c6ea86e14d8d0acd7234b8d2685a9cde1542eecb54d34ede9298dcd55ec1ea"
+      },
+      "replicate_with_assignment_opts": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "ef28d730ad9a6217944f8f55b0d2e9883b8b86ea089b5492b72eb3b551d85976"
+      }
+    },
+    "server/src/cluster/router.rs": {
+      "ClusterRouter::failover_partition": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "5ab3816e2764af57fa56bd11739b0fed7fc83174645665952853b21df89d793d"
+      },
+      "ClusterRouter::execute_local_write_with_assignment": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "81f78c023e243e2c769fc935e8f686f8af37bb7562eaa01f19491178cd8ae086"
+      },
+      "ClusterRouter::handle_forwarded": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "20b2248b4430529b22f465da0b29e2bf04381a9269b22f928547a63cf20637ff"
+      },
+      "ClusterRouter::handle_read_index": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "a27a7ff8f9b258c647587a2a9cb60764e124614c76b043e904ff2208578ab8ca"
+      }
+    },
+    "server/src/volume.rs": {
+      "Durability": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "5a24c4bd2fd1326f84fc5b1213b4bedde2bfec9c2f0fcaff1529cdcdb272fb4a"
+      },
+      "VolumeManager::sync_files": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "34048072ef709fb9fbd4ab7e4339fe1acb6b8d31a48f13dd6192baeb8be5b884"
+      },
+      "VolumeManager::sync_files_once": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "83ff5efcd109ec4ec7279f8ec25447a450e03b35a844cc1868eb4b18461f4b1e"
+      },
+      "VolumeManager::sync_event": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "be7ef5223304f548d95f8628b0f618b39fab042f8126e6ec6504378ebb3a8d70"
+      },
+      "VolumeManager::make_durable_with_mode": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "88adb9c51b06debc53d6baeecd074193adbc1cb4afe842c7137f7c3d3165306f"
+      },
+      "VolumeManager::make_durable_async_with_mode": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "ccd23b22bdf767ff06220a6e04389e099869bf5e05a384f9c65fca4054930291"
+      },
+      "SyncInner::waiter_event": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "ce3e4766bd2de19d09ff135d0c5caf15eeecb26eaabe84ab2611a432a61035c1"
+      },
+      "Future::DurableWait::poll": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "89c3d7a0e9de230baddeddc777a17bc110760c9af9ef798ab3152becd97c6696"
+      },
+      "Drop::DurableWait::drop": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "87685a2b2ff412f816412b833ab8321e981565b436f2404bba2725a1b6367dd2"
+      },
+      "VolumeManager::write_needle_with_attrs": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "74b09f849fdde7e61770d501ccaa65b1fcee80dad29975c31d8f401871a3f713"
+      },
+      "VolumeManager::enter_write": {
+        "models": [
+          "GroupCommit.tla",
+          "ObjectVersions.tla"
+        ],
+        "sha256": "1e501566f8cf0567dac1c5659dc312635f8c9423277ec1c2cb7a3edf936176e2"
+      },
+      "VolumeManager::seal": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "fc12c954be0f29403181303d0ba4fd680b0d4d875f0dee59562f543d9b34c7f2"
+      },
+      "VolumeManager::recover_needles": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "2aea7dfbd2caeab967beb3b944b6305a79053fb5a5f3ac1c3bf2c3fec32b1b4a"
+      },
+      "VolumeManager::scan_needles": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "6285c71d90e49911865e4902108379795658fbd2352e67b175b9f905a1ccadc1"
+      },
+      "NeedleWriter::finish": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "06a9c9f60d2a39297d46ae602b32ecbdc0d97ad93dab14b609344d3f4bab7c2f"
+      }
+    },
+    "server/src/segment_set.rs": {
+      "SegmentSet::add": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "d355a4f9aeca967b48af9c8132bb2ad5d9638cdc5060b99377f7d4c7bd67fb4a"
+      },
+      "SegmentSet::remove": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "ffc3328b2ea6f58c12bc7d01ad0c19076245f162af73b3448bccf02e7fcee795"
+      },
+      "SegmentSet::get": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "2a85dba656502932577a039e37cef7937ce55493f052ef4ec3be4c986cdf7ea2"
+      },
+      "SegmentSet::merge_of": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "289b0e7f13472f2e89c44fe6f50a094ff31700c838e3113d78addff625ee3d08"
+      },
+      "Merge::next_entry": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "ac9fef92681d8b037f9106c76816416f4b4428f511f02406d1b04b5d4e47c6c5"
+      }
+    },
+    "server/src/meta_compaction.rs": {
+      "overlaps": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "ac88c84ecbc21b05d1513c269fd49634a11d98cb99cdf7c5c162693e078c5875"
+      },
+      "span": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "de3abbbcaed533b2138ee4b6c71e7d612db4b7a20653034c54db58dddac55eb1"
+      },
+      "job": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "496ba04726de77d12523fae0502260414ba6d4a8f65b735f587551808f40532e"
+      },
+      "pick": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "b7050bef3542faadf1ce30cc45e9190e7170090e25552a0121790e247ef49848"
+      }
+    },
+    "server/src/manifest.rs": {
+      "Manifest::encode": {
+        "models": [
+          "Manifest.tla"
+        ],
+        "sha256": "897c2cdaf42a826d268b0c460814930f24bcbfd9ab91c4492e9ff03f4057619a"
+      },
+      "Manifest::decode": {
+        "models": [
+          "Manifest.tla"
+        ],
+        "sha256": "2974e8614f0ea867fcbc95ae1310e6278297d8d5b6890dc2a3bf6229d924bd07"
+      },
+      "read_manifest": {
+        "models": [
+          "Manifest.tla"
+        ],
+        "sha256": "7b400417e8019e586a3cc67db8a297b8660ab6b6200e7cd4d4c7c636cd34bc6c"
+      },
+      "write_slot": {
+        "models": [
+          "Manifest.tla"
+        ],
+        "sha256": "4516684ecb970c293b2df3b68ad3757690d8550764ee6e59cb82c573220c0431"
+      },
+      "MetaStore::open": {
+        "models": [
+          "Manifest.tla"
+        ],
+        "sha256": "76b10786d3b1ab32fdb26baf400729a2fad6292193766e3c2e9e9fca8af968ba"
+      },
+      "MetaStore::switch": {
+        "models": [
+          "Manifest.tla"
+        ],
+        "sha256": "83079848d206ddf33ac904f88de134b0fe76eba1962a7c8715d27815f91ebab2"
+      },
+      "MetaStore::flush_from": {
+        "models": [
+          "Levels.tla",
+          "Manifest.tla"
+        ],
+        "sha256": "8720b51733ed4caa329763217ecb558bdd81028aaedf119da98607cf7a6adef4"
+      },
+      "MetaStore::compact": {
+        "models": [
+          "Levels.tla",
+          "Manifest.tla"
+        ],
+        "sha256": "2af11971d820e0292448196dd1e8dd1c3d99167524c49e05ef9d3e7a12eb2007"
+      }
+    },
+    "server/src/segment.rs": {
+      "SegmentWriter::finish": {
+        "models": [
+          "Levels.tla",
+          "Manifest.tla"
+        ],
+        "sha256": "5bafd843917df982fb576486ddc97f551677eb0b3c619f5c5465ab3d0d5468ae"
+      },
+      "write_segment": {
+        "models": [
+          "Levels.tla",
+          "Manifest.tla"
+        ],
+        "sha256": "c577432b4d1613e555195b86789d3e7259781167729426ec9c3bea1ef8977472"
+      },
+      "Segment::get": {
+        "models": [
+          "Levels.tla"
+        ],
+        "sha256": "10ad9bd3f888e6a0faa126dcdc5a47ca891e90082452733937909d39f3b256d6"
+      }
+    },
+    "server/src/versions.rs": {
+      "VersionStore::next_ts": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "17f3ff8cb8d933a507a2d4511c98d60ead9adb22c1da2a4bf9923861e79deb59"
+      },
+      "VersionStore::apply": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "bd0a9213753e72d46791410074b68b919f01e027c90c36c8f3f2f2fa93315092"
+      },
+      "VersionStore::move_offset": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "c137138d5cd78928768ae5c02bb240a20c80560cc837af8901f8d73ef2e0a810"
+      },
+      "VersionStore::tidy": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "845873b4381f0f7dc02b24b4c0ac96fcadf77aa663dc560143b19635e66ccfe8"
+      }
+    },
+    "server/src/attrs.rs": {
+      "encode_attr_update": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "808d503b42c505ce563b16c7e0108e8bceac5ffba30e46b8b0de1b0facc49d47"
+      },
+      "decode_attr_update": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "bfeea5557745308b1bcb00ec78dd64711f344ca09aa12ce2258b3a01f980e48c"
+      }
+    },
+    "server/src/compaction.rs": {
+      "compact_volume": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "ff692c3b20c337ba10eff23042bda4da7466f9807596f0d7d3572e97d16a9584"
+      }
+    },
+    "server/src/events.rs": {
+      "CommitEventBus::emit_with": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "458e9b19f8d15e014444e3ae35bb6f6244242ad21e0e264b0f0a7e33875b730f"
+      }
+    },
+    "server/src/lifecycle.rs": {
+      "sweep_versioned_key_locked": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "6b618844d7887d3d9531b8d665e42d2f81cbb082101dfa38d4f17d33a70d2a06"
+      },
+      "sweep_unversioned_or_null_key_locked": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "40ab34ac590832aedd0a7dcbc407c8b26ad20bb0be317c2d79b55f8ad3d54711"
+      }
+    },
+    "server/src/ops/object.rs": {
+      "finish_put": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "d17c78b98838b3aaf197ab7666f5920a7c63ff2684e06b839756942b1e96f36c"
+      },
+      "after_late_failure": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "0e3c517cc64adfe44fa6caafc7475049b5c6c91aad12b51ed737fd934344381b"
+      },
+      "finish_version_put": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "635344a4bed3a132a25cf5a114766f4d5e07124bf212b553798a39bc2eca1db6"
+      },
+      "check_write_precondition": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "a595afb0fdd226c290f754fc81628a73eb5c643883a930e06e584faaf15a39a9"
+      }
+    },
+    "server/src/s3_api.rs": {
+      "S3ServiceState::make_durable": {
+        "models": [
+          "GroupCommit.tla"
+        ],
+        "sha256": "ba2d3f346b6bbc218a3cf823d0ead3b95257200eb5b98c9894b38167078530b9"
+      },
+      "S3ServiceState::record_version_commit": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "fdfeac3490972ca2520056773a705cfaf298b5b8b61935a4e70831e2c47deac2"
+      },
+      "S3ServiceState::commit_unversioned_put": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "5e02e9cd67658c17e026337bed3d0510b6e39e80ed08f887ad22650943c76170"
+      },
+      "S3ServiceState::delete_key_conditional": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "400bb77cc54bf40c8bad28a354f2784e9761b05746ec4be70f7632a89e428077"
+      },
+      "S3ServiceState::remove_version_commit_locked": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "7e6c9fe89e5530db463f013012eb2f8dfc1c191b3202870d2b0f00826d66f533"
+      },
+      "S3ServiceState::compact_oldest_volume": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "028d877e482f5173c3e0c515df16b6c36555b6ff03466a3606a0fd3b5f9c22de"
+      },
+      "S3ServiceState::relocate_needle": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "3f283432467e6256781e462f9bfe41e971602b35ab6accaa2ee4d73235506794"
+      },
+      "S3ServiceState::set_attribute_group_locked": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "d3503ba53f4ea6e1b9c80fae5bf0e97a7bdaa84a8fa5dfd2407da36986cab75a"
+      },
+      "S3ServiceState::emit_commit_event_for": {
+        "models": [
+          "ObjectVersions.tla"
+        ],
+        "sha256": "2e446a973bda4ea8058f18509a023a7b9a19d6c004d2d8fbc2a7ebd84d1f37c4"
+      }
+    }
+  }
+}

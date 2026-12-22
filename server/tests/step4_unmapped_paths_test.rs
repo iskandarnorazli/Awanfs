@@ -48,7 +48,7 @@ fn crc32_b64(data: &[u8]) -> String {
 
 mod base64_like {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    pub fn encode_b64(bytes: &[u8]) -> String {
+    pub(super) fn encode_b64(bytes: &[u8]) -> String {
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
             let b0 = chunk[0] as u32;

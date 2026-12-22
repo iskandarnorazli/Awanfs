@@ -413,7 +413,7 @@ mod tests {
         write_segment(&fs, &path(5), 5, 0, &[]).unwrap();
         let mut s = SegmentSet::new(Arc::new(WorkCounters::default()));
         s.add(Segment::open(&fs, &path(5)).unwrap(), 0).unwrap();
-        assert!(s.add(Segment::open(&fs, &path(5)).unwrap(), 0).is_err());
+        assert!(matches!(s.add(Segment::open(&fs, &path(5)).unwrap(), 0), Err(SegmentError::Corrupt(_))));
         assert_eq!(s.len(), 1);
     }
 
@@ -427,8 +427,8 @@ mod tests {
         f.read_at(4096 + 50, &mut b).unwrap();
         f.write_at(4096 + 50, &[b[0] ^ 0x5A]).unwrap();
         let first_key = maps[1].keys().next().unwrap().clone();
-        assert!(s.get(&first_key).is_err(), "never a wrong or missing row");
-        assert!(s.range(&sort_key(0, b""), None, usize::MAX).is_err());
+        assert!(matches!(s.get(&first_key), Err(SegmentError::Corrupt(_))), "never a wrong or missing row");
+        assert!(matches!(s.range(&sort_key(0, b""), None, usize::MAX), Err(SegmentError::Corrupt(_))));
     }
 
     #[test]
@@ -443,10 +443,10 @@ mod tests {
         let mut s = SegmentSet::new(Arc::clone(&work));
         s.add(seg(1, &["a", "c"]), 1).unwrap();
         s.add(seg(2, &["m", "p"]), 1).unwrap();
-        assert!(s.add(seg(3, &["b", "d"]), 1).is_err(), "overlaps segment 1");
-        assert!(s.add(seg(4, &["p", "q"]), 1).is_err(), "shares a key with segment 2");
-        assert!(s.add(seg(5, &[]), 2).is_err(), "an empty segment below level 0");
-        assert!(s.add(seg(6, &["x"]), MAX_LEVEL + 1).is_err());
+        assert!(matches!(s.add(seg(3, &["b", "d"]), 1), Err(SegmentError::Corrupt(_))), "overlaps segment 1");
+        assert!(matches!(s.add(seg(4, &["p", "q"]), 1), Err(SegmentError::Corrupt(_))), "shares a key with segment 2");
+        assert!(matches!(s.add(seg(5, &[]), 2), Err(SegmentError::Corrupt(_))), "an empty segment below level 0");
+        assert!(matches!(s.add(seg(6, &["x"]), MAX_LEVEL + 1), Err(SegmentError::Corrupt(_))));
         s.add(seg(7, &["d", "k"]), 1).unwrap();
         s.add(seg(8, &["c"]), 0).unwrap();
         // Level 0 wins over level 1; in level 1 one segment is read per key.

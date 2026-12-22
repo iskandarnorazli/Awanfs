@@ -1,0 +1,176 @@
+[
+  {
+    "code": "SlowDown",
+    "message": "Please reduce your request rate.",
+    "trailer": "retry-after: 1",
+    "want": { "kind": "rate_limited", "code": 503, "retryable": true }
+  },
+  {
+    "code": "ServiceUnavailable",
+    "message": "Please reduce your request rate or retry once storage drives are online.",
+    "trailer": "",
+    "want": { "kind": "unavailable", "code": 503, "retryable": true }
+  },
+  {
+    "code": "InternalError",
+    "message": "We encountered an internal error. Please try again.",
+    "trailer": "",
+    "want": { "kind": "internal", "code": 500, "retryable": true }
+  },
+  {
+    "code": "RequestTimeout",
+    "message": "Your socket connection to the server was not read from or written to within the timeout period.",
+    "trailer": "",
+    "want": { "kind": "timeout", "code": 408, "retryable": true }
+  },
+  {
+    "code": "InvalidRange",
+    "message": "The requested range cannot be satisfied.",
+    "trailer": "",
+    "want": { "kind": "invalid_range", "code": 416, "retryable": false }
+  },
+  {
+    "code": "PreconditionFailed",
+    "message": "At least one of the pre-conditions you specified did not hold.",
+    "trailer": "",
+    "want": { "kind": "precondition_failed", "code": 412, "retryable": false }
+  },
+  {
+    "code": "MissingContentLength",
+    "message": "You must provide the Content-Length HTTP header.",
+    "trailer": "",
+    "want": { "kind": "missing_content_length", "code": 411, "retryable": false }
+  },
+  {
+    "code": "BadDigest",
+    "message": "The Content-MD5 or checksum you specified did not match what we received.",
+    "trailer": "",
+    "want": { "kind": "bad_digest", "code": 400, "retryable": false }
+  },
+  {
+    "code": "XAmzContentSHA256Mismatch",
+    "message": "The provided 'x-amz-content-sha256' header does not match what was computed.",
+    "trailer": "",
+    "want": { "kind": "payload_hash_mismatch", "code": 400, "retryable": false }
+  },
+  {
+    "code": "IncompleteBody",
+    "message": "You did not provide the number of bytes specified by the Content-Length HTTP header.",
+    "trailer": "",
+    "want": { "kind": "incomplete_body", "code": 400, "retryable": false }
+  },
+  {
+    "code": "EntityTooLarge",
+    "message": "Your proposed upload exceeds the maximum allowed object size.",
+    "trailer": "",
+    "want": { "kind": "entity_too_large", "code": 400, "retryable": false }
+  },
+  {
+    "code": "MalformedXML",
+    "message": "The XML you provided was not well-formed or did not validate against our published schema.",
+    "trailer": "",
+    "want": { "kind": "malformed_xml", "code": 400, "retryable": false }
+  },
+  {
+    "code": "InvalidArgument",
+    "message": "Invalid Argument.",
+    "trailer": "",
+    "want": { "kind": "invalid_argument", "code": 400, "retryable": false }
+  },
+  {
+    "code": "AuthorizationHeaderMalformed",
+    "message": "The authorization header you provided is invalid.",
+    "trailer": "",
+    "want": { "kind": "auth_malformed", "code": 400, "retryable": false }
+  },
+  {
+    "code": "AuthorizationQueryParametersError",
+    "message": "Error parsing the X-Amz-Credential or presigned query parameters.",
+    "trailer": "",
+    "want": { "kind": "auth_query_malformed", "code": 400, "retryable": false }
+  },
+  {
+    "code": "AccessDenied",
+    "message": "Access Denied.",
+    "trailer": "",
+    "want": { "kind": "access_denied", "code": 403, "retryable": false }
+  },
+  {
+    "code": "InvalidAccessKeyId",
+    "message": "The AWS Access Key Id you provided does not exist in our records.",
+    "trailer": "",
+    "want": { "kind": "invalid_access_key", "code": 403, "retryable": false }
+  },
+  {
+    "code": "SignatureDoesNotMatch",
+    "message": "The request signature we calculated does not match the signature you provided.",
+    "trailer": "",
+    "want": { "kind": "signature_mismatch", "code": 403, "retryable": false }
+  },
+  {
+    "code": "RequestTimeTooSkewed",
+    "message": "The difference between the request time and the server's time is too large.",
+    "trailer": "",
+    "want": { "kind": "clock_skew", "code": 403, "retryable": false }
+  },
+  {
+    "code": "NoSuchKey",
+    "message": "The specified key does not exist.",
+    "trailer": "",
+    "want": { "kind": "not_found", "code": 404, "retryable": false }
+  },
+  {
+    "code": "NoSuchBucket",
+    "message": "The specified bucket does not exist.",
+    "trailer": "",
+    "want": { "kind": "not_found", "code": 404, "retryable": false }
+  },
+  {
+    "code": "NoSuchUpload",
+    "message": "The specified multipart upload does not exist.",
+    "trailer": "",
+    "want": { "kind": "not_found", "code": 404, "retryable": false }
+  },
+  {
+    "code": "NoSuchVersion",
+    "message": "The specified version does not exist.",
+    "trailer": "",
+    "want": { "kind": "not_found", "code": 404, "retryable": false }
+  },
+  {
+    "code": "MethodNotAllowed",
+    "message": "The specified method is not allowed against this resource.",
+    "trailer": "",
+    "want": { "kind": "method_not_allowed", "code": 405, "retryable": false }
+  },
+  {
+    "code": "BucketNotEmpty",
+    "message": "The bucket you tried to delete is not empty.",
+    "trailer": "",
+    "want": { "kind": "conflict", "code": 409, "retryable": false }
+  },
+  {
+    "code": "BucketAlreadyExists",
+    "message": "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Please select a different name and try again.",
+    "trailer": "",
+    "want": { "kind": "conflict", "code": 409, "retryable": false }
+  },
+  {
+    "code": "BucketAlreadyOwnedByYou",
+    "message": "Your previous request to create the named bucket succeeded and you already own it.",
+    "trailer": "",
+    "want": { "kind": "conflict", "code": 409, "retryable": false }
+  },
+  {
+    "code": "InvalidBucketState",
+    "message": "The request is not valid with the current state of the bucket.",
+    "trailer": "",
+    "want": { "kind": "conflict", "code": 409, "retryable": false }
+  },
+  {
+    "code": "NotImplemented",
+    "message": "A header or sub-resource you provided implies functionality that is not implemented.",
+    "trailer": "",
+    "want": { "kind": "not_implemented", "code": 501, "retryable": false }
+  }
+]

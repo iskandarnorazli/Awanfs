@@ -129,6 +129,19 @@ impl Metrics {
     pub fn erasure_reconstructions(&self) -> u64 {
         self.erasure_reconstructions.load(Ordering::Relaxed)
     }
+}
+
+impl crate::pool::ErasureMetrics for Metrics {
+    fn record_erasure_reconstruction(&self) {
+        self.record_erasure_reconstruction();
+    }
+
+    fn record_erasure_degraded_read(&self) {
+        self.record_erasure_degraded_read();
+    }
+}
+
+impl Metrics {
 
     /// Requests of `op` answered so far, all status classes.
     pub fn requests(&self, op: &str) -> u64 {

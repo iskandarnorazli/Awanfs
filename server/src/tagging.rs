@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::fsm::{Refusal, MALFORMED_XML};
-use crate::s3_api::percent_decode;
+use crate::names::percent_decode;
 use crate::xml::xml_escape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

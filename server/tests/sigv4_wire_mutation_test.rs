@@ -455,6 +455,29 @@ async fn c3_control_plane_endpoints_reject_body_tampering() {
     create_bucket(&client, &host, "cp-bucket").await;
     put_object(&client, &host, "cp-bucket", "keep.txt", b"safe").await;
 
+    // Create an Object-Lock-enabled bucket so ?retention, ?legal-hold, and ?object-lock reach body verification.
+    let empty_hash = sha256_hex(b"");
+    let lock_bkt_resp = build_signed_request(
+        &client,
+        Method::PUT,
+        &host,
+        "/cp-lock-bucket",
+        "",
+        &[("x-amz-bucket-object-lock-enabled", "true")],
+        &[],
+        &empty_hash,
+        Vec::new(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(lock_bkt_resp.status(), StatusCode::OK);
+    put_object(&client, &host, "cp-lock-bucket", "keep.txt", b"safe").await;
+
     let wrong_hash = sha256_hex(b"signed-for-something-else");
 
     let cases: Vec<(Method, &str, &str, &[u8])> = vec![
@@ -494,6 +517,84 @@ async fn c3_control_plane_endpoints_reject_body_tampering() {
             "publicAccessBlock",
             br#"<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls></PublicAccessBlockConfiguration>"#,
         ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "website",
+            br#"<WebsiteConfiguration><IndexDocument><Suffix>index.html</Suffix></IndexDocument></WebsiteConfiguration>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "logging",
+            br#"<BucketLoggingStatus xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "encryption",
+            br#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "acl",
+            br#"<AccessControlPolicy><Owner><ID>root</ID></Owner><AccessControlList/></AccessControlPolicy>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket/keep.txt",
+            "acl",
+            br#"<AccessControlPolicy><Owner><ID>root</ID></Owner><AccessControlList/></AccessControlPolicy>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-lock-bucket/keep.txt",
+            "retention",
+            br#"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2099-01-01T00:00:00Z</RetainUntilDate></Retention>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-lock-bucket/keep.txt",
+            "legal-hold",
+            br#"<LegalHold><Status>ON</Status></LegalHold>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-lock-bucket",
+            "object-lock",
+            br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "lifecycle",
+            br#"<LifecycleConfiguration><Rule><ID>r1</ID><Filter/><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "cors",
+            br#"<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "ownershipControls",
+            br#"<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-bucket",
+            "durability",
+            br#"<DurabilityConfiguration><Mode>strict</Mode></DurabilityConfiguration>"#,
+        ),
+        (
+            Method::PUT,
+            "/cp-new-bucket",
+            "",
+            br#"<CreateBucketConfiguration><LocationConstraint>us-east-1</LocationConstraint></CreateBucketConfiguration>"#,
+        ),
     ];
 
     for (method, path, query, body_bytes) in cases {
@@ -527,6 +628,152 @@ async fn c3_control_plane_endpoints_reject_body_tampering() {
             "{method} {path}?{query} expected XAmzContentSHA256Mismatch, got: {resp_body}"
         );
     }
+
+    // CompleteMultipartUpload body tampering + unsigned CopyObject/CreateMultipartUpload header mutations.
+    let empty_hash = sha256_hex(b"");
+    let init = build_signed_request(
+        &client,
+        Method::POST,
+        &host,
+        "/cp-bucket/mpu-tamper.bin",
+        "uploads",
+        &[],
+        &[],
+        &empty_hash,
+        Vec::new(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let init_body = init.text().await.unwrap();
+    let upload_id = init_body
+        .split("<UploadId>")
+        .nth(1)
+        .unwrap()
+        .split("</UploadId>")
+        .next()
+        .unwrap()
+        .to_string();
+
+    let tampered_complete = build_signed_request(
+        &client,
+        Method::POST,
+        &host,
+        "/cp-bucket/mpu-tamper.bin",
+        &format!("uploadId={upload_id}"),
+        &[],
+        &[],
+        &wrong_hash,
+        b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"00\"</ETag></Part></CompleteMultipartUpload>".to_vec(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(tampered_complete.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        tampered_complete
+            .text()
+            .await
+            .unwrap()
+            .contains("<Code>XAmzContentSHA256Mismatch</Code>"),
+        "CompleteMultipartUpload with wrong payload digest must fail with XAmzContentSHA256Mismatch"
+    );
+
+    // Unsigned x-amz-metadata-directive on CopyObject must be rejected.
+    let unsigned_copy_dir = build_signed_request(
+        &client,
+        Method::PUT,
+        &host,
+        "/cp-bucket/copied.txt",
+        "",
+        &[("x-amz-copy-source", "/cp-bucket/keep.txt")],
+        &[("x-amz-metadata-directive", "REPLACE")],
+        &empty_hash,
+        Vec::new(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unsigned_copy_dir.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        unsigned_copy_dir
+            .text()
+            .await
+            .unwrap()
+            .contains("<Code>AuthorizationHeaderMalformed</Code>"),
+        "unsigned x-amz-metadata-directive must fail with AuthorizationHeaderMalformed"
+    );
+
+    // Unsigned x-amz-copy-source-range on UploadPartCopy must be rejected.
+    let unsigned_upc_range = build_signed_request(
+        &client,
+        Method::PUT,
+        &host,
+        "/cp-bucket/mpu-tamper.bin",
+        &format!("partNumber=1&uploadId={upload_id}"),
+        &[("x-amz-copy-source", "/cp-bucket/keep.txt")],
+        &[("x-amz-copy-source-range", "bytes=0-1")],
+        &empty_hash,
+        Vec::new(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unsigned_upc_range.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        unsigned_upc_range
+            .text()
+            .await
+            .unwrap()
+            .contains("<Code>AuthorizationHeaderMalformed</Code>"),
+        "unsigned x-amz-copy-source-range must fail with AuthorizationHeaderMalformed"
+    );
+
+    // Unsigned x-amz-server-side-encryption on CreateMultipartUpload must be rejected.
+    let unsigned_mpu_sse = build_signed_request(
+        &client,
+        Method::POST,
+        &host,
+        "/cp-bucket/mpu-sse.bin",
+        "uploads",
+        &[],
+        &[("x-amz-server-side-encryption", "AES256")],
+        &empty_hash,
+        Vec::new(),
+        "s3",
+        None,
+        true,
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unsigned_mpu_sse.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        unsigned_mpu_sse
+            .text()
+            .await
+            .unwrap()
+            .contains("<Code>AuthorizationHeaderMalformed</Code>"),
+        "unsigned x-amz-server-side-encryption on CreateMultipartUpload must fail"
+    );
 }
 
 #[tokio::test]

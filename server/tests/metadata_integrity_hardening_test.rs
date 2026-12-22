@@ -63,7 +63,7 @@ fn corrupt_spill_segment_returns_err_spill_never_not_found() {
 
     corrupt_all_meta_segments(&dir);
     assert!(
-        spill.get(b_id, b"k3").is_err(),
+        matches!(spill.get(b_id, b"k3"), Err(s3_server::segment::SegmentError::Corrupt(_))),
         "mechanism check: raw spill.get must observe block CRC corruption"
     );
 
@@ -135,7 +135,7 @@ async fn http_get_head_and_list_return_500_on_corrupt_spill_segment() {
     corrupt_all_meta_segments(&dir);
     let b_id = state.engine.read().lookup_bucket(bucket).unwrap();
     assert!(
-        spill.get(b_id, b"k3").is_err(),
+        matches!(spill.get(b_id, b"k3"), Err(s3_server::segment::SegmentError::Corrupt(_))),
         "mechanism check: raw spill.get must observe block CRC corruption"
     );
 

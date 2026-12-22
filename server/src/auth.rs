@@ -84,7 +84,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (crate::s3_api::hex_digit(bytes[i + 1]), crate::s3_api::hex_digit(bytes[i + 2])) {
+            if let (Some(h), Some(l)) = (crate::names::hex_digit(bytes[i + 1]), crate::names::hex_digit(bytes[i + 2])) {
                 out.push(h << 4 | l);
                 i += 3;
                 continue;
@@ -399,12 +399,23 @@ fn authenticate_inner(
         let mut sig = None;
         for part in rest.split(',') {
             let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
             if let Some(v) = part.strip_prefix("Credential=") {
-                cred = Some(v);
+                if cred.replace(v).is_some() {
+                    return Err("AuthorizationHeaderMalformed");
+                }
             } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
-                signed = Some(v);
+                if signed.replace(v).is_some() {
+                    return Err("AuthorizationHeaderMalformed");
+                }
             } else if let Some(v) = part.strip_prefix("Signature=") {
-                sig = Some(v);
+                if sig.replace(v).is_some() {
+                    return Err("AuthorizationHeaderMalformed");
+                }
+            } else {
+                return Err("AuthorizationHeaderMalformed");
             }
         }
         let (access_key, date8, region, service) = parse_credential(cred.ok_or("AuthorizationHeaderMalformed")?)?;
@@ -419,6 +430,9 @@ fn authenticate_inner(
         let payload_hash = match mode {
             SigV4Mode::S3 => {
                 if service != "s3" {
+                    return Err("AuthorizationHeaderMalformed");
+                }
+                if headers.get_all("x-amz-content-sha256").iter().count() > 1 {
                     return Err("AuthorizationHeaderMalformed");
                 }
                 let sha_val = headers
@@ -488,9 +502,12 @@ fn authenticate_inner(
             return Err("RequestTimeTooSkewed");
         }
         if mode == SigV4Mode::S3 {
+            if headers.get_all("x-amz-content-sha256").iter().count() > 1 {
+                return Err("AuthorizationQueryParametersError");
+            }
             if let Some(v) = headers.get("x-amz-content-sha256") {
                 let s = v.to_str().map_err(|_| "AuthorizationQueryParametersError")?;
-                if !is_valid_x_amz_content_sha256(s) || is_signed_streaming_payload(s) {
+                if !is_valid_x_amz_content_sha256(s) || s.starts_with("STREAMING-") {
                     return Err("AuthorizationQueryParametersError");
                 }
             }

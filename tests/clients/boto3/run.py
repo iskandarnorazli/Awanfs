@@ -49,10 +49,13 @@ def main() -> int:
             raise RuntimeError(f"unexpected ContentLength: {head_resp['ContentLength']}")
 
     def get_range() -> None:
-        s3.put_object(Bucket=bucket, Key="range.txt", Body=common.RANGE_PAYLOAD)
-        body = s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER)["Body"].read()
+        etag = s3.put_object(Bucket=bucket, Key="range.txt", Body=common.RANGE_PAYLOAD)["ETag"]
+        body = s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER, IfRange=etag)["Body"].read()
         if body != common.RANGE_EXPECTED:
             raise RuntimeError(f"range mismatch: {body!r}")
+        full_body = s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER, IfRange='"00000000000000000000000000000000"')["Body"].read()
+        if full_body != common.RANGE_PAYLOAD:
+            raise RuntimeError(f"stale If-Range must return full object, got {len(full_body)} bytes")
 
     def head() -> None:
         resp = s3.head_object(Bucket=bucket, Key="range.txt")
@@ -97,8 +100,10 @@ def main() -> int:
             s3.get_object(Bucket=bucket, Key="ver.txt")
             raise RuntimeError("plain GET after delete marker unexpectedly succeeded")
         except ClientError as exc:
-            if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 404:
-                raise
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            code = exc.response.get("Error", {}).get("Code")
+            if status != 404 or code != "NoSuchKey":
+                raise RuntimeError(f"expected 404 NoSuchKey after delete marker, got {status}/{code}") from exc
         if s3.get_object(Bucket=bucket, Key="ver.txt", VersionId=v2)["Body"].read() != b"v2":
             raise RuntimeError("versioned GET v2 mismatch")
         s3.delete_object(Bucket=bucket, Key="ver.txt", VersionId=v1)

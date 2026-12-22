@@ -6,6 +6,8 @@ on:
       - "tests/soak/**"
       - ".github/workflows/soak-24h.yml"
       - "docs/how-to/enospc-recovery.md"
+  schedule:
+    - cron: "11 1 * * 6"
   workflow_dispatch:
     inputs:
       stage:

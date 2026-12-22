@@ -212,14 +212,18 @@ mod tests {
     fn corrupt_layouts_are_errors_not_panics() {
         let enc = encode(&text(BLOCK * 2 + 5)).unwrap();
         for cut in [0, 3, PREFIX_LEN, PREFIX_LEN + 4, enc.len() - 1] {
-            assert!(decode(&enc[..cut]).is_err(), "cut at {}", cut);
+            assert!(
+                matches!(decode(&enc[..cut]), Err(CompressError::Malformed(_) | CompressError::BadBlock(_))),
+                "cut at {}",
+                cut
+            );
         }
         let mut bad = enc.clone();
         bad[16] = 9; // block count
-        assert!(decode(&bad).is_err());
+        assert!(matches!(decode(&bad), Err(CompressError::Malformed(_))));
         let mut bad = enc.clone();
         bad[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(decode(&bad).is_err());
+        assert!(matches!(decode(&bad), Err(CompressError::Malformed(_))));
         // A flipped byte inside a frame is the payload CRC's job (checked before decoding).
     }
 }

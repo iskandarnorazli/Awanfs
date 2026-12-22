@@ -181,7 +181,12 @@ const steps = [
         })
       );
       accepted = true;
-    } catch {
+    } catch (err) {
+      const code = err?.name || err?.Code;
+      const status = err?.$metadata?.httpStatusCode;
+      if (status !== 400 || !["BadDigest", "InvalidRequest", "InvalidDigest"].includes(code)) {
+        throw new Error(`expected 400 BadDigest for bad checksum, got ${status}/${code}`);
+      }
       accepted = false;
     }
     if (accepted) {

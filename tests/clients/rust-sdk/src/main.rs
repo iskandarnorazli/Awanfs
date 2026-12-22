@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
@@ -96,14 +97,23 @@ async fn main() {
             Ok(())
         })),
         ("get_range", Box::pin(async {
-            client.put_object().bucket(&bucket).key("range.txt")
+            let put = client.put_object().bucket(&bucket).key("range.txt")
                 .body(ByteStream::from_static(RANGE_PAYLOAD))
                 .send().await.map_err(|e| format!("{e:?}"))?;
-            let got = client.get_object().bucket(&bucket).key("range.txt").range("bytes=10-19")
+            let etag = put.e_tag().ok_or("missing etag on range.txt")?.to_string();
+            let got = client.get_object().bucket(&bucket).key("range.txt")
+                .range("bytes=10-19").if_range(&etag)
                 .send().await.map_err(|e| format!("{e:?}"))?
                 .body.collect().await.map_err(|e| format!("{e:?}"))?.into_bytes();
             if got.as_ref() != RANGE_EXPECTED {
-                return Err(format!("range mismatch: {:?}", got));
+                return Err(format!("range+if-range match mismatch: {:?}", got));
+            }
+            let full = client.get_object().bucket(&bucket).key("range.txt")
+                .range("bytes=10-19").if_range("\"00000000000000000000000000000000\"")
+                .send().await.map_err(|e| format!("{e:?}"))?
+                .body.collect().await.map_err(|e| format!("{e:?}"))?.into_bytes();
+            if full.as_ref() != RANGE_PAYLOAD {
+                return Err(format!("stale if-range must return full object, got len {}", full.len()));
             }
             Ok(())
         })),
@@ -197,8 +207,16 @@ async fn main() {
             if del.delete_marker() != Some(true) {
                 return Err(format!("expected delete_marker=true, got {:?}", del.delete_marker()));
             }
-            if client.get_object().bucket(&bucket).key("ver.txt").send().await.is_ok() {
-                return Err("plain GET after delete marker unexpectedly succeeded".into());
+            match client.get_object().bucket(&bucket).key("ver.txt").send().await {
+                Ok(_) => return Err("plain GET after delete marker unexpectedly succeeded".into()),
+                Err(err) => {
+                    let is_no_such_key = err
+                        .as_service_error()
+                        .is_some_and(|se| se.is_no_such_key() || se.code() == Some("NoSuchKey"));
+                    if !is_no_such_key {
+                        return Err(format!("expected NoSuchKey after delete marker, got: {err:?}"));
+                    }
+                }
             }
             let g2 = client.get_object().bucket(&bucket).key("ver.txt").version_id(&v2)
                 .send().await.map_err(|e| format!("{e:?}"))?

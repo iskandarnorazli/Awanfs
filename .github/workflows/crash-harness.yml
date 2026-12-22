@@ -13,6 +13,12 @@ on:
       - "server/src/compaction.rs"
       - "server/src/meta_index.rs"
       - "server/src/meta_compaction.rs"
+      - "server/src/clock.rs"
+      - "server/src/pool.rs"
+      - "server/src/erasure.rs"
+      - "server/src/multipart.rs"
+      - "server/src/fsm.rs"
+      - "server/src/cluster/**"
   workflow_dispatch:
     inputs:
       cycles:

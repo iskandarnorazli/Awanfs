@@ -40,6 +40,7 @@ use crate::cluster::router::{
 use crate::cluster::types::{ControlCommand, ControlResponse, NodeId};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const RPC_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum size in bytes accepted for any single internal cluster RPC request or response body (#873).
 pub const MAX_CLUSTER_RPC_BODY: usize = 64 * 1024 * 1024;
@@ -47,21 +48,44 @@ pub const MAX_CLUSTER_RPC_BODY: usize = 64 * 1024 * 1024;
 /// HTTP header carrying the shared cluster peer authentication secret (#873).
 pub const CLUSTER_TOKEN_HEADER: &str = "x-awanfs-cluster-token";
 
+/// Authoritative route + authz reflection table for all internal cluster RPC endpoints (CA-8).
+/// Tuple: `(path, method, requires_peer_auth)`.
+pub const CLUSTER_RPC_ROUTES: &[(&str, &str, bool)] = &[
+    ("/cluster/health", "GET", false),
+    ("/cluster/raft/vote", "POST", true),
+    ("/cluster/raft/append", "POST", true),
+    ("/cluster/raft/snapshot", "POST", true),
+    ("/cluster/raft/write", "POST", true),
+    ("/cluster/replication/append", "POST", true),
+    ("/cluster/replication/fence", "POST", true),
+    ("/cluster/replication/status", "POST", true),
+    ("/cluster/replication/snapshot", "POST", true),
+    ("/cluster/router/forward", "POST", true),
+    ("/cluster/router/read-index", "POST", true),
+];
+
 /// Peer authentication policy for internal cluster RPC endpoints (#873).
+/// Fails closed by default (`DenyAll`).
 #[derive(Clone, Default)]
 pub enum ClusterRpcAuth {
-    /// Localhost in-process test clusters without a shared token.
+    /// Fail-closed default: denies all authenticated cluster RPCs until explicitly configured.
     #[default]
+    DenyAll,
+    /// Localhost in-process test clusters without a shared token (explicit opt-in only).
     Disabled,
-    /// Require matching `x-awanfs-cluster-token` verified in constant time.
+    /// Require matching `x-awanfs-cluster-token` verified in constant time (unstacked).
     SharedSecret(String),
+    /// Require canonical single-form bounded-TTL capability token (`v1.<unix_exp>.<lower_hex_hmac>`).
+    ScopedCapability(crate::hostcheck::ScopedCapability),
 }
 
 impl std::fmt::Debug for ClusterRpcAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::DenyAll => f.write_str("DenyAll"),
             Self::Disabled => f.write_str("Disabled"),
             Self::SharedSecret(_) => f.write_str("SharedSecret(\"[REDACTED]\")"),
+            Self::ScopedCapability(cap) => f.debug_tuple("ScopedCapability").field(cap).finish(),
         }
     }
 }
@@ -79,24 +103,54 @@ impl ClusterRpcAuth {
         Self::SharedSecret(token.into())
     }
 
+    pub fn scoped_capability(secret: impl Into<String>, scope: impl Into<String>, max_ttl_secs: u64) -> Self {
+        Self::ScopedCapability(crate::hostcheck::ScopedCapability::new(secret, scope, max_ttl_secs))
+    }
+
     pub fn verify(&self, headers: &hyper::HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.verify_at(headers, now_sec)
+    }
+
+    pub fn verify_at(
+        &self,
+        headers: &hyper::HeaderMap,
+        now_sec: u64,
+    ) -> Result<(), (StatusCode, &'static str)> {
         match self {
+            Self::DenyAll => Err((StatusCode::FORBIDDEN, "cluster RPC authentication not configured")),
             Self::Disabled => Ok(()),
             Self::SharedSecret(expected) => {
                 if expected.is_empty() {
                     return Err((StatusCode::FORBIDDEN, "empty cluster authentication secret is invalid"));
                 }
-                let Some(raw) = headers.get(CLUSTER_TOKEN_HEADER) else {
+                let mut iter = headers.get_all(CLUSTER_TOKEN_HEADER).iter();
+                let Some(raw) = iter.next() else {
                     return Err((StatusCode::UNAUTHORIZED, "missing cluster authentication token"));
                 };
+                // Reject stacked duplicate token headers or comma-separated ambiguous values.
+                if iter.next().is_some() {
+                    return Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"));
+                }
                 let Ok(provided) = raw.to_str() else {
                     return Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"));
                 };
+                if provided.contains(',') {
+                    return Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"));
+                }
                 if crate::sse::ct_eq(provided.as_bytes(), expected.as_bytes()) {
                     Ok(())
                 } else {
                     Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"))
                 }
+            }
+            Self::ScopedCapability(cap) => {
+                let hdr = hyper::header::HeaderName::from_static(CLUSTER_TOKEN_HEADER);
+                cap.verify_headers(headers, &hdr, now_sec)
+                    .map_err(|msg| (StatusCode::UNAUTHORIZED, msg))
             }
         }
     }
@@ -175,10 +229,20 @@ where
         .uri(path)
         .header("host", addr)
         .header("content-type", "application/json");
-    if let ClusterRpcAuth::SharedSecret(ref tok) = auth {
-        if !tok.is_empty() {
+    match auth {
+        ClusterRpcAuth::SharedSecret(ref tok) if !tok.is_empty() => {
             req_builder = req_builder.header(CLUSTER_TOKEN_HEADER, tok.as_str());
         }
+        ClusterRpcAuth::ScopedCapability(ref cap) => {
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(tok) = cap.mint(now_sec, 30) {
+                req_builder = req_builder.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+        }
+        _ => {}
     }
     let req = req_builder
         .body(Full::new(Bytes::from(body_bytes)))
@@ -229,12 +293,30 @@ pub async fn send_replicate_frame(
     post_json(addr, "/cluster/replication/append", req).await
 }
 
+/// Authenticated variant of [`send_replicate_frame`].
+pub async fn send_replicate_frame_with_auth(
+    addr: &str,
+    req: &ReplicateRequest,
+    auth: &ClusterRpcAuth,
+) -> Result<ReplicateResponse, String> {
+    post_json_with_auth(addr, "/cluster/replication/append", req, auth).await
+}
+
 /// Send an explicit epoch fence RPC to a follower over HTTP/JSON (#799 Step 3).
 pub async fn send_fence_epoch(
     addr: &str,
     req: &FenceEpochRequest,
 ) -> Result<FenceEpochResponse, String> {
     post_json(addr, "/cluster/replication/fence", req).await
+}
+
+/// Authenticated variant of [`send_fence_epoch`].
+pub async fn send_fence_epoch_with_auth(
+    addr: &str,
+    req: &FenceEpochRequest,
+    auth: &ClusterRpcAuth,
+) -> Result<FenceEpochResponse, String> {
+    post_json_with_auth(addr, "/cluster/replication/fence", req, auth).await
 }
 
 /// Query a replica's partition watermark and missing frames over HTTP/JSON (#799 Step 4).
@@ -245,12 +327,30 @@ pub async fn send_replica_status(
     post_json(addr, "/cluster/replication/status", req).await
 }
 
+/// Authenticated variant of [`send_replica_status`].
+pub async fn send_replica_status_with_auth(
+    addr: &str,
+    req: &ReplicaStatusRequest,
+    auth: &ClusterRpcAuth,
+) -> Result<ReplicaStatusResponse, String> {
+    post_json_with_auth(addr, "/cluster/replication/status", req, auth).await
+}
+
 /// Install a full partition state snapshot on a follower/incoming replica over HTTP/JSON (#799 Step 5).
 pub async fn send_install_replica_snapshot(
     addr: &str,
     req: &InstallReplicaSnapshotRequest,
 ) -> Result<InstallReplicaSnapshotResponse, String> {
     post_json(addr, "/cluster/replication/snapshot", req).await
+}
+
+/// Authenticated variant of [`send_install_replica_snapshot`].
+pub async fn send_install_replica_snapshot_with_auth(
+    addr: &str,
+    req: &InstallReplicaSnapshotRequest,
+    auth: &ClusterRpcAuth,
+) -> Result<InstallReplicaSnapshotResponse, String> {
+    post_json_with_auth(addr, "/cluster/replication/snapshot", req, auth).await
 }
 
 /// Forward a client S3 operation to a partition leader over HTTP/JSON (#799 Step 4).
@@ -261,12 +361,30 @@ pub async fn send_forward_request(
     post_json(addr, "/cluster/router/forward", req).await
 }
 
+/// Authenticated variant of [`send_forward_request`].
+pub async fn send_forward_request_with_auth(
+    addr: &str,
+    req: &ForwardRequest,
+    auth: &ClusterRpcAuth,
+) -> Result<Result<ClusterResponse, RouterError>, String> {
+    post_json_with_auth(addr, "/cluster/router/forward", req, auth).await
+}
+
 /// Query a partition leader's read-index (`epoch`, `applied_seq`) for follower reads (#799 Step 4).
 pub async fn send_read_index(
     addr: &str,
     req: &ReadIndexRequest,
 ) -> Result<Result<ReadIndexResponse, RouterError>, String> {
     post_json(addr, "/cluster/router/read-index", req).await
+}
+
+/// Authenticated variant of [`send_read_index`].
+pub async fn send_read_index_with_auth(
+    addr: &str,
+    req: &ReadIndexRequest,
+    auth: &ClusterRpcAuth,
+) -> Result<Result<ReadIndexResponse, RouterError>, String> {
+    post_json_with_auth(addr, "/cluster/router/read-index", req, auth).await
 }
 
 impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
@@ -311,7 +429,7 @@ impl RaftNetwork<ControlTypeConfig> for HttpNetwork {
 }
 
 fn json_response<T: Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
-    match serde_json::to_vec(val) {
+    let resp = match serde_json::to_vec(val) {
         Ok(bytes) => Response::builder()
             .status(status)
             .header("content-type", "application/json")
@@ -321,14 +439,16 @@ fn json_response<T: Serialize>(status: StatusCode, val: &T) -> Response<Full<Byt
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .body(Full::new(Bytes::from(e.to_string())))
             .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-    }
+    };
+    crate::hostcheck::with_no_store(resp)
 }
 
 fn text_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    Response::builder()
+    let resp = Response::builder()
         .status(status)
         .body(Full::new(Bytes::from(msg.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+    crate::hostcheck::with_no_store(resp)
 }
 
 async fn handle_rpc(
@@ -337,15 +457,26 @@ async fn handle_rpc(
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
     auth: Arc<ClusterRpcAuth>,
+    hostcheck: Arc<crate::hostcheck::HostCheck>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    if crate::hostcheck::reject_upgrade_headers(req.headers()).is_err() {
+        return Ok(text_response(StatusCode::BAD_REQUEST, "HTTP upgrades are not supported"));
+    }
+    if let Err(refusal) = hostcheck.check_request(req.headers(), req.uri().authority().map(|a| a.as_str())) {
+        return Ok(text_response(StatusCode::FORBIDDEN, refusal.label()));
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    if method == Method::GET && path == "/cluster/health" {
-        return Ok(text_response(StatusCode::OK, "ok"));
+    // Bidirectional CA-8 route-to-authz lookup: unlisted routes fail closed before handler invocation.
+    let Some(&(_, allowed_method, requires_auth)) = CLUSTER_RPC_ROUTES.iter().find(|(p, _, _)| *p == path) else {
+        return Ok(text_response(StatusCode::FORBIDDEN, "unlisted cluster rpc route"));
+    };
+    if method.as_str() != allowed_method {
+        return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
     }
-    if method != Method::POST {
-        return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "POST required"));
+    if !requires_auth {
+        return Ok(text_response(StatusCode::OK, "ok"));
     }
     if let Err((status, msg)) = auth.verify(req.headers()) {
         return Ok(text_response(status, msg));
@@ -506,6 +637,7 @@ pub async fn serve_rpc_with_auth(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let auth = Arc::new(auth);
+    let hostcheck = Arc::new(crate::hostcheck::HostCheck::new());
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -522,6 +654,7 @@ pub async fn serve_rpc_with_auth(
                 let store_clone = replica_store.clone();
                 let router_clone = router.clone();
                 let auth_clone = Arc::clone(&auth);
+                let hc_clone = Arc::clone(&hostcheck);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
@@ -531,9 +664,14 @@ pub async fn serve_rpc_with_auth(
                             store_clone.clone(),
                             router_clone.clone(),
                             Arc::clone(&auth_clone),
+                            Arc::clone(&hc_clone),
                         )
                     });
-                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                    let _ = server_http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(RPC_HEADER_READ_TIMEOUT)
+                        .serve_connection(io, svc)
+                        .await;
                 });
             }
         }
@@ -551,6 +689,7 @@ pub async fn serve_rpc_tls(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let auth = Arc::new(auth);
+    let hostcheck = Arc::new(crate::hostcheck::HostCheck::new());
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -568,6 +707,7 @@ pub async fn serve_rpc_tls(
                 let store_clone = replica_store.clone();
                 let router_clone = router.clone();
                 let auth_clone = Arc::clone(&auth);
+                let hc_clone = Arc::clone(&hostcheck);
                 tokio::spawn(async move {
                     let Ok(tls_stream) = acceptor_clone.accept(stream).await else {
                         return;
@@ -580,9 +720,14 @@ pub async fn serve_rpc_tls(
                             store_clone.clone(),
                             router_clone.clone(),
                             Arc::clone(&auth_clone),
+                            Arc::clone(&hc_clone),
                         )
                     });
-                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                    let _ = server_http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(RPC_HEADER_READ_TIMEOUT)
+                        .serve_connection(io, svc)
+                        .await;
                 });
             }
         }

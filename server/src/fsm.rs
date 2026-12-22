@@ -3998,6 +3998,56 @@ pub fn drive_health_step(state: DriveHealth, event: DriveHealthEvent) -> DriveHe
     }
 }
 
+/// Lifecycle phase of one single-flight read-coalescing entry (`server/src/coalesce.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleFlightPhase {
+    Absent,
+    InFlight,
+}
+
+/// Event driving a single-flight coalescing slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleFlightEvent {
+    Enter,
+    LeaderFinished,
+    LeaderCancelled,
+}
+
+/// Action taken by the coalescing coordinator on a [`SingleFlightEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleFlightAction {
+    BecomeLeader,
+    SubscribeFollower,
+    CompleteAndBroadcast,
+    CleanupOnCancel,
+    NoOp,
+}
+
+/// Pure transition function for single-flight read coalescing (`server/src/coalesce.rs`).
+pub fn single_flight_step(
+    state: SingleFlightPhase,
+    event: SingleFlightEvent,
+) -> (SingleFlightPhase, SingleFlightAction) {
+    match (state, event) {
+        (SingleFlightPhase::Absent, SingleFlightEvent::Enter) => {
+            (SingleFlightPhase::InFlight, SingleFlightAction::BecomeLeader)
+        }
+        (SingleFlightPhase::InFlight, SingleFlightEvent::Enter) => {
+            (SingleFlightPhase::InFlight, SingleFlightAction::SubscribeFollower)
+        }
+        (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished) => {
+            (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+        }
+        (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderCancelled) => {
+            (SingleFlightPhase::Absent, SingleFlightAction::CleanupOnCancel)
+        }
+        (SingleFlightPhase::Absent, SingleFlightEvent::LeaderFinished)
+        | (SingleFlightPhase::Absent, SingleFlightEvent::LeaderCancelled) => {
+            (SingleFlightPhase::Absent, SingleFlightAction::NoOp)
+        }
+    }
+}
+
 #[cfg(test)]
 mod extra_fsm_tests {
     use super::*;
@@ -4186,6 +4236,43 @@ mod extra_fsm_tests {
                     (_, DriveHealthEvent::MarkOnline) => DriveHealth::Online,
                     (DriveHealth::Online, DriveHealthEvent::ProbeDirPresent) => DriveHealth::Online,
                     _ => DriveHealth::Offline,
+                };
+                assert_eq!(got, want);
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn single_flight_every_pair_is_decided() {
+        let states = [SingleFlightPhase::Absent, SingleFlightPhase::InFlight];
+        let events = [
+            SingleFlightEvent::Enter,
+            SingleFlightEvent::LeaderFinished,
+            SingleFlightEvent::LeaderCancelled,
+        ];
+        let mut count = 0;
+        for &s in &states {
+            for &e in &events {
+                let got = single_flight_step(s, e);
+                let want = match (s, e) {
+                    (SingleFlightPhase::Absent, SingleFlightEvent::Enter) => {
+                        (SingleFlightPhase::InFlight, SingleFlightAction::BecomeLeader)
+                    }
+                    (SingleFlightPhase::InFlight, SingleFlightEvent::Enter) => {
+                        (SingleFlightPhase::InFlight, SingleFlightAction::SubscribeFollower)
+                    }
+                    (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished) => {
+                        (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+                    }
+                    (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderCancelled) => {
+                        (SingleFlightPhase::Absent, SingleFlightAction::CleanupOnCancel)
+                    }
+                    (SingleFlightPhase::Absent, SingleFlightEvent::LeaderFinished)
+                    | (SingleFlightPhase::Absent, SingleFlightEvent::LeaderCancelled) => {
+                        (SingleFlightPhase::Absent, SingleFlightAction::NoOp)
+                    }
                 };
                 assert_eq!(got, want);
                 count += 1;

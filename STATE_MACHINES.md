@@ -44,6 +44,7 @@ or a test that is not in the file.
 | Intra-cluster gossip peer liveness | `Healthy`, `Degraded`, `Dead` | wired | `server/src/fsm.rs::gossip_health_step`, called by `ClusterMembership` (`tick`) in `server/src/cluster/gossip.rs` | `gossip_health_every_pair_is_decided`, `server/tests/fsm_parity_test.rs` | none: local heartbeat watchdog | #868 |
 | Per-key version list transition | `Empty`, `HasSameTsNull`, `HasNewerNull`, `HasOlderOrEqualNull`, `HasNonNullOnly` | wired | `server/src/fsm.rs::version_list_step`, called by `VersionStore` (`apply`) in `server/src/versions.rs` | `version_list_every_pair_is_decided`, `server/tests/fsm_parity_test.rs` | `verification/tla/ObjectVersions.tla` | #868 |
 | Pool drive slot health | `Online`, `Offline` | wired | `server/src/fsm.rs::drive_health_step`, called by `DriveSlot` (`is_available`) and `VolumePool` (`set_drive_offline`) in `server/src/pool.rs` | `drive_health_every_pair_is_decided`, `server/tests/fsm_parity_test.rs` | none: per-drive availability bit | #868 |
+| Single-flight read coalescing | `Absent`, `InFlight` | wired | `server/src/fsm.rs::single_flight_step`, called by `SingleFlight` (`try_execute_or_join`) in `server/src/coalesce.rs` | `single_flight_every_pair_is_decided`, `server/tests/v060_security_gates_test.rs` | none: per-key in-memory coalescer | v0.6.0 hardening |
 
 Not state machines, and tested as tables instead: request classification (#148) and the
 authorization decision (#151).

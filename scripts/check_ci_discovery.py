@@ -145,6 +145,16 @@ def check_workflow_yaml(root=ROOT):
     return problems
 
 
+def parse_tsan_tests(yaml_text):
+    """Extract `--test <name>` targets invoked in `.github/workflows/security.yml`."""
+    return set(re.findall(r"--test\s+([A-Za-z0-9_]+)", yaml_text))
+
+
+def parse_security_test_paths(yaml_text):
+    """Extract `server/tests/<name>.rs` path filters listed in `security.yml`."""
+    return set(re.findall(r"server/tests/([A-Za-z0-9_]+)\.rs", yaml_text))
+
+
 def check_all(root=ROOT):
     problems = []
     problems.extend(check_workflow_yaml(root))
@@ -186,6 +196,37 @@ def check_all(root=ROOT):
             problems.append(f"verification/run_tlc.sh: missing TLA+ module '{missing}.tla'")
         for extra in sorted(sh_tla - disk_tla):
             problems.append(f"verification/run_tlc.sh: references missing TLA+ module '{extra}.tla'")
+
+    # 4. v0.6.0 governance verifiers & verify_drive self-test wired into ci.yml when present.
+    ci_wf = os.path.join(root, ".github", "workflows", "ci.yml")
+    if os.path.isfile(ci_wf):
+        ci_text = _read(ci_wf)
+        required_wiring = [
+            ("verification/tla/modelled-code.json", "verify_model_drift.py"),
+            ("layers.json", "verify_layers.py"),
+            ("contracts/client-parity/rpc_coverage.json", "verify_coop_gates.py"),
+            ("scripts/test_verify_drive.sh", "scripts/test_verify_drive.sh"),
+        ]
+        for artifact, needle in required_wiring:
+            if os.path.isfile(os.path.join(root, artifact)) and needle not in ci_text:
+                problems.append(
+                    f".github/workflows/ci.yml: '{artifact}' exists on disk but '{needle}' is not wired into CI"
+                )
+
+    # 5. security.yml paths <-> tsan test targets parity when security.yml exists.
+    sec_wf = os.path.join(root, ".github", "workflows", "security.yml")
+    if os.path.isfile(sec_wf):
+        sec_text = _read(sec_wf)
+        tsan_tests = parse_tsan_tests(sec_text)
+        sec_paths = parse_security_test_paths(sec_text)
+        for missing in sorted(tsan_tests - sec_paths):
+            problems.append(
+                f".github/workflows/security.yml: tsan runs '--test {missing}' but 'server/tests/{missing}.rs' is missing from paths"
+            )
+        for extra in sorted(sec_paths - tsan_tests):
+            problems.append(
+                f".github/workflows/security.yml: paths lists 'server/tests/{extra}.rs' which is not run by tsan"
+            )
 
     return problems
 
