@@ -12,6 +12,18 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Security
+- Enforce DNS-rebinding `Host`/`:authority` and `Origin` allowlists (`403 Forbidden`, bounded distinct-host refusal log) and `Cache-Control: no-store, no-cache, must-revalidate, max-age=0` on `/_awanfs/*` admin endpoints (`server/src/hostcheck.rs`), disable HTTP/1.1 connection upgrades and reject non-ASCII or stacked `Upgrade` headers, and add bounded-TTL `ScopedCapability` tokens.
+- Harden auth-before-hold and dormant probes: keep `/_awanfs/*` probes strictly non-waking, fail `/_awanfs/health/ready` closed (`503`) on poisoned volumes or `0` online pool drives while surfacing `x-awanfs-clock-frozen: true` when `ClockGuard` is frozen, add cancel-safe `SingleFlight` (`fsm::single_flight_step`) and `30s` bounded wait caps on `SingleFlight` and `DurableWait`, enforce `s3`-only scope + duplicate conflicting field rejection + zero-wait pre-auth budget (`10s` deadline) on `PostObject`, reject duplicate `Authorization` parameters / stacked `x-amz-content-sha256` / presigned `STREAMING-*`, and default `ClusterRpcAuth` to `DenyAll` with fail-closed `403` on unlisted routes (`CLUSTER_RPC_ROUTES`).
+- Fix two `ClockGuard` compliance-bypass bugs in `server/src/clock.rs` uncovered by `ClockGuard.tla` and `ClockGuardTrace`: cap `last_trusted_wall_ns` against monotonic anchor drift so slow-boil + cold-reboot cannot clear a freeze, and preserve the same-boot anchor across freeze recovery so freeze-bounce cannot ratchet the anchor forward.
+
+### Added
+- Implement RFC 9110 `If-Range` support on `GetObject` (strong ETag or exact HTTP-date serves `206`, weak `W/` ETags and mismatches fall back to `200`), return empty bodies on `HEAD` `416`/`500`, enforce `UploadPart` `411 MissingContentLength` and `UploadPartCopy` `Content-Range: bytes */<size>`, and expand `S3ErrorCode` to 42 explicit variants.
+- Add machine-checked cross-client parity contracts (`contracts/client-parity/{rpc_coverage,error_mapping,output_resume}.json`), AST model-to-code drift pinning (`verification/tla/modelled-code.json`, 143 Rust symbols), 12-layer architectural import fencing (`layers.json`, 248 files), 4 new TLA+ specs with live post-commit trace replays (`ClockGuard`, `PoolErasure`, `RebalanceMove`, `ResumableStream`; 86 TLC configs total), 9 additional Kani FSM proofs (22 total), and `clock_checkpoint` + `bucket_logging_xml` libFuzzer targets (42 targets total, all `>= 3` seeds).
+
+### Fixed
+- Commit rebalance cutover (`CommitCutover`) only after Phase 2a/2b cluster RPCs succeed (`server/src/cluster/repair.rs`), handle `DropLeader` refusals cleanly in `ClusterState`, and align `README.md`, `site/index.html`, `docs/admin-openapi.yaml`, `docs/reference/metrics.md`, `features.toml`, and root specs with the live v0.2.2 codebase (#902).
+
 ## [0.2.2] - 2026-12-16
 
 ### Fixed

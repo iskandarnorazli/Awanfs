@@ -1517,7 +1517,7 @@
           </div>
           <div class="fact-cell">
             <div class="fact-value mono"><span class="accent-num">688</span> tests</div>
-            <div class="fact-label">Ceph s3-tests passing on PRs plus 50 TLA+ model configs</div>
+            <div class="fact-label">Ceph s3-tests passing on PRs plus 86 TLA+ model configs</div>
           </div>
         </div>
       </div>
@@ -1577,20 +1577,20 @@
               </div>
               <div class="byte-strip mono">
                 <div class="byte-cell accent-cell">
-                  <strong>Key Hash</strong>
-                  <span>16 B</span>
+                  <strong>key_hash + bucket_flags</strong>
+                  <span>8 + 8 B</span>
                 </div>
                 <div class="byte-cell">
-                  <strong>Vol + Offset</strong>
-                  <span>16 B</span>
+                  <strong>vol_offset + size</strong>
+                  <span>8 + 8 B</span>
                 </div>
                 <div class="byte-cell proof-cell">
-                  <strong>Size + CRC</strong>
-                  <span>16 B</span>
+                  <strong>etag_hi + etag_lo</strong>
+                  <span>8 + 8 B</span>
                 </div>
                 <div class="byte-cell">
-                  <strong>Ver + Flags</strong>
-                  <span>16 B</span>
+                  <strong>created_at + key_slice</strong>
+                  <span>8 + 8 B</span>
                 </div>
               </div>
             </div>
@@ -1612,7 +1612,7 @@
             Storage benchmarks are easy to flatter by turning off <code>fsync</code> and letting the kernel page cache absorb writes in RAM. That trick looks impressive on a chart until a power supply drops and acknowledged objects vanish. AwanFS ships with <code>--durability group</code> as its default: concurrent PUT payloads append sequentially into 4096-byte sector-aligned WORM needles and share one group-commit <code>fsync</code> before any client receives HTTP 200.
           </p>
           <p>
-            Because every disk write is sequential and aligned, AwanFS achieves durable throughput ahead of MinIO while burning a fraction of the CPU (<strong>0.16x to 0.42x</strong> CPU across the 4-CPU Linux ratio suite). When specific workloads need stricter isolation or ephemeral scratch speed, operators configure per-bucket durability overrides (<code>#359</code>) in <code>awanfs.toml</code> without relaxing the global default.
+            Because every disk write is sequential and aligned, AwanFS achieves durable throughput ahead of MinIO while burning a fraction of the CPU (<strong>0.16x to 0.42x</strong> CPU across the 4-CPU Linux ratio suite). When specific workloads need stricter isolation or ephemeral scratch speed, operators configure per-bucket durability overrides (<code>#359</code>) via S3 <code>PUT /&lt;bucket&gt;?durability</code> or <code>x-awanfs-durability</code> without relaxing the global default.
           </p>
         </div>
 
@@ -1645,16 +1645,15 @@
           </div>
           <div class="code-block">
             <div class="code-bar mono">
-              <span>awanfs.toml (per-bucket policy)</span>
+              <span>S3 Per-Bucket Durability API</span>
               <span>#359</span>
             </div>
-            <pre class="mono"><code>[[buckets]]
-name = "audit-trail"
-durability = "strict"
+            <pre class="mono"><code># Set at CreateBucket via header:
+curl -X PUT -H "x-awanfs-durability: strict" http://127.0.0.1:9000/audit-trail
 
-[[buckets]]
-name = "build-cache"
-durability = "group"</code></pre>
+# Or update an existing bucket via ?durability XML:
+curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
+  -d '&lt;DurabilityConfiguration&gt;&lt;Mode&gt;strict&lt;/Mode&gt;&lt;/DurabilityConfiguration&gt;'</code></pre>
           </div>
         </div>
       </div>
@@ -1670,7 +1669,7 @@ durability = "group"</code></pre>
 
         <div class="prose">
           <p>
-            Scaling an object store should not require migrating to a separate storage engine every time reliability requirements rise. AwanFS keeps one binary and one append-only needle format across three operational topologies: a single-disk daemon, a multi-drive JBOD pool with SIMD Reed-Solomon erasure coding (<code>#27</code>), and a three-node linearizable quorum cluster with epoch-fenced failover compare-and-swap (<code>#799</code>).
+            Scaling an object store should not require migrating to a separate storage engine every time reliability requirements rise. AwanFS keeps one binary and one append-only needle format across single-disk deployments, 4-drive JBOD pools with SIMD Reed-Solomon erasure coding (<code>#27</code>), and a feature-gated (<code>--features cluster</code>) three-node linearizable quorum replication core with epoch-fenced failover compare-and-swap (<code>#799</code>, pending CLI wiring).
           </p>
         </div>
 
@@ -1720,27 +1719,27 @@ durability = "group"</code></pre>
         <div class="proof-layout">
           <div class="proof-grid" aria-label="Verification Pyramid Ledger">
             <article class="proof-card">
-              <div class="proof-num mono">50</div>
+              <div class="proof-num mono">86</div>
               <div class="proof-label">TLA+ Model Configs</div>
-              <p class="proof-desc">Exhaustive state-space checks covering MVCC versions, crash recovery, and replication epoch fencing.</p>
+              <p class="proof-desc">9 core specs and 9 live post-commit trace replays verifying versions, recovery, clock guard, erasure coding, and replication fencing (143 AST-pinned Rust symbols).</p>
             </article>
 
             <article class="proof-card">
-              <div class="proof-num mono">10/10</div>
+              <div class="proof-num mono">22/22</div>
               <div class="proof-label">Kani Proofs</div>
-              <p class="proof-desc">Bounded model checking directly on Rust storage primitives, arithmetic bounds, and header parsing.</p>
+              <p class="proof-desc">Bounded model checking directly on Rust FSM invariants, storage primitives, arithmetic bounds, and header parsing.</p>
             </article>
 
             <article class="proof-card">
-              <div class="proof-num mono">20</div>
+              <div class="proof-num mono">27</div>
               <div class="proof-label">Pure Wired FSMs</div>
               <p class="proof-desc">Every protocol and lifecycle transition lives as a pure function in <code>fsm.rs</code> tested across all state/event pairs.</p>
             </article>
 
             <article class="proof-card">
-              <div class="proof-num mono">38</div>
+              <div class="proof-num mono">42</div>
               <div class="proof-label">libFuzzer Targets</div>
-              <p class="proof-desc">Continuous fuzzing across SigV4 parsers, XML payloads, needle headers, and manifest readers.</p>
+              <p class="proof-desc">Continuous fuzzing across SigV4 parsers, XML payloads, clock checkpoints, needle headers, and manifest readers.</p>
             </article>
 
             <article class="proof-card">
@@ -2225,36 +2224,36 @@ durability = "group"</code></pre>
           cmdLabel: '4-Drive Pool Flags',
           cmd: 'awanfs --port 9000 \\\n  --pool-dirs /mnt/d1,/mnt/d2,/mnt/d3,/mnt/d4 \\\n  --durability group --scrub-mib-per-sec 20',
           svg: [
-            '<svg viewBox="0 0 420 220" role="img" aria-label="4-Drive JBOD and Reed-Solomon Erasure Coding Diagram">',
+            '<svg viewBox="0 0 420 220" role="img" aria-label="4-Drive JBOD and 3+1 Reed-Solomon Erasure Coding Diagram">',
             '<rect x="105" y="14" width="210" height="44" rx="4" fill="var(--surface-raised)" stroke="var(--ink)" stroke-width="1.6"/>',
-            '<text x="210" y="34" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="700">SIMD Reed-Solomon Codec (#27)</text>',
-            '<text x="210" y="49" text-anchor="middle" fill="var(--accent)" font-size="10">Cauchy Stripes + Per-Shard CRC32C</text>',
+            '<text x="210" y="34" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="700">SIMD Reed-Solomon 3+1 (#27)</text>',
+            '<text x="210" y="49" text-anchor="middle" fill="var(--accent)" font-size="10">3 Data + 1 Parity Shard &middot; Per-Shard CRC32C</text>',
             '<line x1="145" y1="58" x2="62" y2="112" stroke="var(--ink-muted)" stroke-width="1.6"/>',
             '<line x1="185" y1="58" x2="160" y2="112" stroke="var(--ink-muted)" stroke-width="1.6"/>',
-            '<line x1="235" y1="58" x2="260" y2="112" stroke="var(--proof)" stroke-width="1.6"/>',
+            '<line x1="235" y1="58" x2="260" y2="112" stroke="var(--ink-muted)" stroke-width="1.6"/>',
             '<line x1="275" y1="58" x2="358" y2="112" stroke="var(--accent)" stroke-width="1.6"/>',
             '<rect x="18" y="112" width="88" height="86" rx="4" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.4"/>',
             '<text x="62" y="140" text-anchor="middle" fill="var(--ink)" font-size="11" font-weight="700">/mnt/d1</text>',
-            '<text x="62" y="158" text-anchor="middle" fill="var(--ink-muted)" font-size="10">Data Shard</text>',
+            '<text x="62" y="158" text-anchor="middle" fill="var(--ink-muted)" font-size="10">Data Shard 0</text>',
             '<text x="62" y="176" text-anchor="middle" fill="var(--proof)" font-size="9">CRC32C OK</text>',
             '<rect x="116" y="112" width="88" height="86" rx="4" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.4"/>',
             '<text x="160" y="140" text-anchor="middle" fill="var(--ink)" font-size="11" font-weight="700">/mnt/d2</text>',
-            '<text x="160" y="158" text-anchor="middle" fill="var(--ink-muted)" font-size="10">Data Shard</text>',
+            '<text x="160" y="158" text-anchor="middle" fill="var(--ink-muted)" font-size="10">Data Shard 1</text>',
             '<text x="160" y="176" text-anchor="middle" fill="var(--proof)" font-size="9">CRC32C OK</text>',
-            '<rect x="216" y="112" width="88" height="86" rx="4" fill="var(--proof-soft)" stroke="var(--proof)" stroke-width="1.4"/>',
+            '<rect x="216" y="112" width="88" height="86" rx="4" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.4"/>',
             '<text x="260" y="140" text-anchor="middle" fill="var(--ink)" font-size="11" font-weight="700">/mnt/d3</text>',
-            '<text x="260" y="158" text-anchor="middle" fill="var(--proof)" font-size="10">Parity Shard</text>',
-            '<text x="260" y="176" text-anchor="middle" fill="var(--proof)" font-size="9">SIMD XOR/GF</text>',
+            '<text x="260" y="158" text-anchor="middle" fill="var(--ink-muted)" font-size="10">Data Shard 2</text>',
+            '<text x="260" y="176" text-anchor="middle" fill="var(--proof)" font-size="9">CRC32C OK</text>',
             '<rect x="314" y="112" width="88" height="86" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/>',
             '<text x="358" y="140" text-anchor="middle" fill="var(--ink)" font-size="11" font-weight="700">/mnt/d4</text>',
-            '<text x="358" y="158" text-anchor="middle" fill="var(--accent)" font-size="10">Parity Shard</text>',
+            '<text x="358" y="158" text-anchor="middle" fill="var(--accent)" font-size="10">Parity Shard 0</text>',
             '<text x="358" y="176" text-anchor="middle" fill="var(--accent)" font-size="9">Auto Rebuild</text>',
             '</svg>'
           ].join('')
         },
         quorum: {
-          title: '3-Node Linearizable Quorum & Failover CAS (#799)',
-          summary: 'Replication reuses the recovery log directly. An embedded Raft control plane grants partition leaders time-bounded leases and monotonic fencing epochs, shipping sequential frames to followers before acknowledging quorum writes.',
+          title: '3-Node Linearizable Quorum & Failover CAS (#799, --features cluster)',
+          summary: 'Implemented behind the non-default --features cluster Cargo feature pending CLI integration. Replication reuses the recovery log directly: an embedded Raft control plane grants partition leaders time-bounded leases and monotonic fencing epochs, shipping sequential frames to followers before acknowledging quorum writes.',
           guarantees: [
             'Linearizable writes and ReadIndex reads per partition with monotonic epoch fencing.',
             'Failover compare-and-swap promotes the follower holding the longest synced log.',
@@ -2361,6 +2360,7 @@ durability = "group"</code></pre>
             'awanfs check-config --config awanfs.toml --profile production',
             '',
             'awanfs --listen 0.0.0.0 --port 9443 \\',
+            '  --admin-listen 127.0.0.1:9090 \\',
             '  --pool-dirs /mnt/d1,/mnt/d2,/mnt/d3,/mnt/d4 \\',
             '  --config awanfs.toml --profile production \\',
             '  --cert /etc/awanfs/tls.crt --key /etc/awanfs/tls.key \\',
@@ -2368,11 +2368,11 @@ durability = "group"</code></pre>
           ].join('\n')
         },
         quorum: {
-          desc: 'Harden three consensus nodes with mTLS SPIFFE identity (#360), strict production profile validation, and JSON readiness checks (#799).',
+          desc: 'Harden production nodes with mTLS SPIFFE identity (#360), strict production profile validation, loopback --admin-listen, and JSON readiness checks (multi-node Raft quorum #799 lives behind --features cluster).',
           lang: 'bash',
-          badge: 'mTLS + Quorum CAS',
+          badge: 'mTLS + Production',
           code: [
-            '# Run on each quorum node with shared cluster CA and distinct data directory:',
+            '# Run hardened TLS/mTLS node with dedicated loopback admin listener:',
             'awanfs --listen 0.0.0.0 --port 9443 \\',
             '  --admin-listen 127.0.0.1:9090 \\',
             '  --data-dir /var/lib/awanfs/node-1 \\',

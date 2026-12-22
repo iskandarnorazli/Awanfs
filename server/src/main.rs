@@ -98,8 +98,11 @@ Options:
                                    directories read-only) and a seccomp denylist (exec, ptrace, bpf, mount,
                                    namespaces); needs --data-dir; refused with --otlp-endpoint (or AWANFS_SANDBOX=1)
       --profile <NAME>             default, or production: refuse to start with anonymous access, no TLS,
-                                   plain HTTP next to TLS, a published or short secret key, or
-                                   --durability fast (or AWANFS_PROFILE)
+                                   plain HTTP next to TLS, a published or short secret key (< 32 B),
+                                   --durability fast, volatile RAM mode (no --data-dir/--pool-dirs),
+                                   non-loopback --listen without loopback --admin-listen, test-only flags
+                                   (--lifecycle-day-seconds / --allow-small-parts), or --allow-ssec-over-http
+                                   (or AWANFS_PROFILE)
       --verify-payloads-at-boot    Check every stored payload's CRC at startup, not only those the journal does
                                    not record (or AWANFS_VERIFY_PAYLOADS_AT_BOOT=1); use it for the first start
                                    after upgrading from a build before #412, and after disk trouble

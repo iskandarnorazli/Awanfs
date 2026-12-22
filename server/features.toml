@@ -198,7 +198,8 @@ area = "bucket-logging"
 design_section = "8.4"
 operations = ["PutBucketLogging", "GetBucketLogging"]
 drive = ["logging"]
-gaps = { ceph = "not needed: plain S3 bucket logging and delivery are verified by bucket_logging_test.rs and verify_drive.sh; ceph's bucket_logging suite tests RGW extensions (bucket-logging-rgw)", fuzz = "not needed: BucketLoggingStatus XML is parsed by bounded quick-xml and access log delivery writes fixed-format lines" }
+fuzz = ["bucket_logging_xml"]
+gaps = { ceph = "not needed: plain S3 bucket logging and delivery are verified by bucket_logging_test.rs and verify_drive.sh; ceph's bucket_logging suite tests RGW extensions (bucket-logging-rgw)" }
 server_tests = [
   "server/tests/bucket_logging_test.rs::logging_is_set_checked_read_back_and_removed",
   "server/tests/bucket_logging_test.rs::every_wrong_part_of_the_target_policy_is_access_denied",
@@ -2202,7 +2203,8 @@ name = "Forward wall-clock jump freeze (> 15 min) protecting Object Lock COMPLIA
 status = "done"
 issue = "#800"
 user_visible = false
-gaps = { ceph = "not needed: operator clock-skew guard is internal durability hardening outside ceph s3-tests", fuzz = "not needed: clock.checkpoint is bounded JSON verified fail-closed on parse errors" }
+fuzz = ["clock_checkpoint"]
+gaps = { ceph = "not needed: operator clock-skew guard is internal durability hardening outside ceph s3-tests" }
 server_tests = [
   "server/tests/sandbox_clock_creds_security_test.rs::clock_guard_triggers_independently_on_each_wired_surface",
   "server/tests/sandbox_clock_creds_security_test.rs::lifecycle_mpu_abort_respects_lock_key_and_clock_freeze",
@@ -2215,6 +2217,7 @@ name = "Multi-node Raft control plane, 3-replica quorum log shipping, and linear
 status = "planned"
 issue = "#799"
 tracking_issue = "#799"
+notes = "Core Raft control plane, log shipping, failover CAS, and repair modules are built behind --features cluster (not enabled in default release binaries yet)"
 user_visible = false
 server_tests = [
   "server/tests/erasure_coding_test.rs::test_cluster_heartbeat_protocol_and_failure_detection",
@@ -2309,11 +2312,11 @@ mint = [
 
 [[feature]]
 id = "static-website"
-name = "Static website hosting (bucket ?website configuration)"
+name = "Static website hosting configuration (bucket ?website CRUD)"
 status = "done"
 gaps = { ceph = "not needed: the pinned ceph s3-tests (5b39871) and Mint (12559d50) have 0 website tests" }
 issue = "#801"
-notes = "Bucket `?website` configuration (`PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite`): validates `<WebsiteConfiguration>` (`IndexDocument/Suffix`, optional `ErrorDocument/Key`, optional `RedirectAllRequestsTo`, optional `RoutingRules`), persists per-bucket configuration in `buckets.manifest` (`ConfigKind::Website`) across restart and manifest compaction, returns `404 NoSuchWebsiteConfiguration` on GET when unset and `204 No Content` on DELETE. The pinned ceph s3-tests (5b39871) have 0 website tests; Mint (pinned 12559d50) has none either."
+notes = "Bucket `?website` configuration CRUD (`PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite`): validates `<WebsiteConfiguration>` (`IndexDocument/Suffix`, optional `ErrorDocument/Key`, optional `RedirectAllRequestsTo`, optional `RoutingRules`), persists per-bucket configuration in `buckets.manifest` (`ConfigKind::Website`) across restart and manifest compaction, returns `404 NoSuchWebsiteConfiguration` on GET when unset and `204 No Content` on DELETE. Public HTTP static website endpoint serving (`<bucket>.s3-website.*` index/error rendering) is tracked separately in #904. The pinned ceph s3-tests (5b39871) have 0 website tests; Mint (pinned 12559d50) has none either."
 operations = ["GetBucketWebsite", "PutBucketWebsite", "DeleteBucketWebsite"]
 drive = ["website"]
 fuzz = ["classify"]
@@ -2378,7 +2381,7 @@ id = "pool-dirs"
 flags = ["--pool-dirs"]
 env = ["AWANFS_POOL_DIRS"]
 default = "none: single --data-dir or in-memory"
-feature = "restart"
+feature = "erasure-coding"
 what = "comma-separated drive directories for a multi-drive JBOD volume pool with hybrid Reed-Solomon erasure coding (#27); repeating --data-dir also enables pool mode"
 test = ["server/tests/multidrive_erasure_test.rs::jbod_small_objects_balanced_distribution_and_restart", "server/tests/multidrive_erasure_test.rs::multipart_large_object_reed_solomon_degraded_read_negative_control_and_restart"]
 
@@ -2587,7 +2590,7 @@ env = []
 default = "86400"
 feature = "lifecycle"
 what = "seconds in a lifecycle day (test use only; the server warns when it is set)"
-derives = ["lifecycle sweep period: 1/24 of a day, 500 ms to 1 h (#486)", "age at which stale multipart uploads are aborted: 7 days"]
+derives = ["lifecycle sweep period: 1/24 of a day, 500 ms to 1 h (#486)", "age at which stale multipart uploads are aborted: 7 days", "--profile production refuses it"]
 test = ["server/tests/lifecycle_sweep_interval_test.rs::the_period_follows_the_lifecycle_day", "server/tests/lifecycle_conformance_test.rs::lifecycle_filters_date_disabled_header_and_tags"]
 
 [[setting]]
@@ -2614,7 +2617,7 @@ flags = ["--profile"]
 env = ["AWANFS_PROFILE"]
 default = "default"
 feature = "server"
-what = "production refuses to start with anonymous access, no TLS, plain HTTP next to TLS, a published or short secret key, or --durability fast"
+what = "production refuses to start with anonymous access, no TLS, plain HTTP next to TLS, a published or short secret key (< 32 bytes), --durability fast, volatile RAM mode (no --data-dir/--pool-dirs), non-loopback --listen without loopback --admin-listen, test-only flags (--lifecycle-day-seconds / --allow-small-parts), or --allow-ssec-over-http"
 test = ["server/tests/profile_test.rs::production_refuses_anonymous_access_and_names_why", "server/tests/profile_test.rs::an_unknown_profile_stops_the_binary"]
 
 [[setting]]
@@ -2633,6 +2636,7 @@ env = []
 default = "off: non-final multipart parts must be at least 5 MiB"
 feature = "multipart"
 what = "accept smaller non-final parts (benchmarks)"
+derives = ["--profile production refuses it"]
 test = ["server/tests/multipart_conformance_test.rs::cli_default_rejects_small_parts_and_flag_allows_them"]
 
 [[setting]]
@@ -2669,7 +2673,7 @@ env = ["AWAN_DIRECT_IO"]
 default = "off"
 feature = "volume-format"
 what = "1 forces O_DIRECT / FILE_FLAG_NO_BUFFERING on volume files"
-untested = "no test sets it; volume tests run with buffered files"
+untested = "no test sets it yet (#903); volume tests run with buffered files"
 internal = "a measurement switch, not an operator setting"
 
 [[setting]]
@@ -2716,9 +2720,9 @@ internal = "a measurement switch, not an operator setting"
 id = "direct-read-min"
 flags = []
 env = ["AWAN_DIRECT_READ_MIN"]
-default = "never: GETs read through the mapping"
+default = "off (u64::MAX): streamed large GETs read through the OS page cache"
 feature = "ranges"
-what = "objects at least this size are read with positioned reads, not the mapping"
+what = "streamed GET objects at least this size read with direct I/O (O_DIRECT / FILE_FLAG_NO_BUFFERING) instead of the OS page cache"
 test = ["server/tests/stream_read_test.rs::a_full_get_and_ranges_of_a_large_object_do_not_use_the_mapping"]
 internal = "a measurement switch, not an operator setting"
 
@@ -2761,6 +2765,7 @@ env = ["AWANFS_ALLOW_SSEC_OVER_HTTP"]
 default = "off"
 feature = "encryption"
 what = "allow SSE-C customer-provided key headers over plain HTTP (for a TLS-terminating proxy or conformance suites)"
+derives = ["--profile production refuses it"]
 test = [
   "server/tests/sse_c_test.rs::ssec_over_plain_http_is_refused_by_default",
   "server/tests/sse_c_test.rs::ssec_over_plain_http_works_when_explicitly_allowed",
@@ -2785,7 +2790,8 @@ flags = ["--sse-kms-keys-file"]
 env = ["AWANFS_SSE_KMS_KEYS_FILE"]
 default = "none"
 feature = "encryption"
-what = "path to a TOML [keys] file mapping KMS key IDs to 256-bit keys (64 hex chars or 32-byte base64) for SSE-KMS DEK wrapping; without it SSE-KMS returns 501 NotImplemented"
+what = "path to a TOML [keys] file mapping KMS key IDs to 256-bit keys or rotation arrays (64 hex chars or 32-byte base64; first wraps new writes) for SSE-KMS DEK wrapping; without it SSE-KMS returns 501 NotImplemented"
+derives = ["hot-reload within 60 s of a file change, or on SIGHUP (#860)"]
 test = [
   "server/tests/sse_kms_test.rs::sse_kms_keys_file_cli_parsing",
   "server/tests/sse_kms_test.rs::sse_kms_without_keys_file_returns_501_and_missing_or_unknown_key_returns_400",

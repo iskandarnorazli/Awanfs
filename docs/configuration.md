@@ -35,8 +35,11 @@ For SSE-S3 and SSE-KMS key files, rotation, health/metrics endpoints, and loggin
   - anonymous access is on;
   - TLS is off, or `--http-port` serves plain HTTP next to it;
   - the root secret or a user's secret is a published default or shorter than 32 bytes;
-  - the server binds every interface without TLS;
-  - `--durability` is `fast`.
+  - `--durability` is `fast`;
+  - durable storage is off (neither `--data-dir` nor `--pool-dirs` is set — volatile RAM mode is forbidden);
+  - `--listen` is non-loopback without a loopback `--admin-listen` (or `--admin-listen` binds a non-loopback address);
+  - test-only flags (`--lifecycle-day-seconds` or `--allow-small-parts`) are set;
+  - `--allow-ssec-over-http` is set.
 
   The health endpoints answer `x-awanfs-profile`, and `/_awanfs/metrics` exports `awanfs_profile{profile="..."}` (#358).
 - For SSE-S3 (`--sse-master-key-file`) and SSE-KMS (`--sse-kms-keys-file`), see [Encryption Keys and Rotation](operations.md#encryption-keys-and-rotation).

@@ -3,60 +3,158 @@
   "info": {
     "title": "AwanFS admin endpoints",
     "version": "1",
-    "description": "The server's own endpoints under /_awanfs/ (#661). They answer GET and HEAD (anything else: 405 \"GET or HEAD\"), need no authentication, and are served on the S3 ports, or only on --admin-listen when it is set (#631). An unknown path under /_awanfs/ answers 404 \"no such endpoint\". server/tests/admin_openapi_test.rs checks this file against the router's table and the JSON it returns. Written in JSON, which is valid YAML, so the test reads it without a YAML parser."
+    "description": "The server's own endpoints under /_awanfs/ (#661). They answer GET and HEAD (anything else: 405 \"GET or HEAD\"), need no S3 authentication, are strictly non-waking (read-only memory probes that never trigger volume I/O, hydration, or disk wakeups), set Cache-Control: no-store, no-cache, must-revalidate, max-age=0, enforce DNS-rebinding Host/Origin allowlists (403 on non-loopback Host or cross-site Origin), and are served on the S3 ports, or only on --admin-listen when it is set (#631). An unknown path under /_awanfs/ answers 404 \"no such endpoint\". server/tests/admin_openapi_test.rs checks this file against the router's table and the JSON it returns. Written in JSON, which is valid YAML, so the test reads it without a YAML parser."
   },
   "paths": {
     "/_awanfs/health/live": {
       "get": {
-        "summary": "Liveness: 200 while the process serves requests.",
+        "summary": "Liveness: 200 while the process serves requests (non-waking probe).",
         "security": [],
         "responses": {
           "200": {
             "description": "The text \"live\". The header x-awanfs-profile names the startup profile.",
-            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
-            "content": {"text/plain": {"schema": {"type": "string", "const": "live\n"}}}
+            "headers": {
+              "x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}},
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            },
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string", "const": "live\n"}}}
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard.",
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string"}}}
+          }
+        }
+      },
+      "head": {
+        "summary": "Liveness headers only (empty body).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Live (empty body).",
+            "headers": {
+              "x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}},
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            }
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard."
           }
         }
       }
     },
     "/_awanfs/health/ready": {
       "get": {
-        "summary": "Readiness: 200 when the server can take writes, else 503 with the reason.",
+        "summary": "Readiness: 200 when the server can take writes, else 503 with the reason (non-waking probe).",
         "security": [],
         "responses": {
           "200": {
-            "description": "The text \"ready\".",
-            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
-            "content": {"text/plain": {"schema": {"type": "string", "const": "ready\n"}}}
+            "description": "The text \"ready\". Emits x-awanfs-clock-frozen: true when the forward wall-clock jump guard is frozen.",
+            "headers": {
+              "x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}},
+              "x-awanfs-clock-frozen": {"schema": {"type": "string", "enum": ["true"]}},
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            },
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string", "const": "ready\n"}}}
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard.",
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string"}}}
           },
           "503": {
-            "description": "\"not ready: <reason>\", for example while recovering or when no volume is open.",
-            "headers": {"x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}}},
-            "content": {"text/plain": {"schema": {"type": "string", "pattern": "^not ready: "}}}
+            "description": "\"not ready: <reason>\", for example while recovering, when a volume is poisoned, when 0 pool drives are online, or when no volume is open.",
+            "headers": {
+              "x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}},
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            },
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string", "pattern": "^not ready: "}}}
+          }
+        }
+      },
+      "head": {
+        "summary": "Readiness headers only (empty body).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready (empty body).",
+            "headers": {
+              "x-awanfs-profile": {"schema": {"type": "string", "enum": ["default", "production"]}},
+              "x-awanfs-clock-frozen": {"schema": {"type": "string", "enum": ["true"]}},
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            }
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard."
+          },
+          "503": {
+            "description": "Not ready (empty body)."
           }
         }
       }
     },
     "/_awanfs/metrics": {
       "get": {
-        "summary": "Prometheus metrics in the text exposition format 0.0.4.",
+        "summary": "Prometheus metrics in the text exposition format 0.0.4 (non-waking probe).",
         "security": [],
         "responses": {
           "200": {
             "description": "Every awanfs_* metric, with # HELP and # TYPE lines.",
+            "headers": {
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            },
             "content": {"text/plain; version=0.0.4; charset=utf-8": {"schema": {"type": "string"}}}
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard.",
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string"}}}
+          }
+        }
+      },
+      "head": {
+        "summary": "Prometheus metrics headers only (empty body).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Metrics headers (empty body).",
+            "headers": {
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            }
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard."
           }
         }
       }
     },
     "/_awanfs/scrub": {
       "get": {
-        "summary": "The latest background scrub pass (#155).",
+        "summary": "The latest background scrub pass (#155, non-waking probe).",
         "security": [],
         "responses": {
           "200": {
             "description": "Counts of the last finished pass and the needles found bad.",
+            "headers": {
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            },
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScrubReport"}}}
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard.",
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string"}}}
+          }
+        }
+      },
+      "head": {
+        "summary": "Scrub report headers only (empty body).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Scrub report headers (empty body).",
+            "headers": {
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            }
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard."
           }
         }
       }

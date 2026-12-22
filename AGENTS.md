@@ -48,6 +48,8 @@ decisions are numbered in [`ARCHITECTURE.md`](ARCHITECTURE.md); stored bytes are
 | Server tests, both platforms (CI runs both) | `cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml` |
 | State machines | `python3 scripts/test_check_state_machines.py && python3 scripts/check_state_machines.py` |
 | Model | `bash verification/run_tlc.sh` (Java; CI's `Model check (TLA+)` job runs it) |
+| Model AST drift & layer fences | `python3 scripts/vendor/verify_model_drift.py --root . --manifest verification/tla/modelled-code.json && python3 scripts/vendor/verify_layers.py --root . --config layers.json` |
+| Client parity & negative controls | `python3 scripts/vendor/verify_coop_gates.py verify-parity-vectors --vectors-dir contracts/client-parity --sdks rust,ts,go,python --require-resumable && python3 scripts/check_negative_controls.py` |
 | Driven end to end | `bash scripts/verify_drive.sh` (CI's `Drive the server (aws CLI)` job) |
 | Conformance map | `python3 tests/s3tests/test_conformance_map.py` |
 | Benchmark tooling | `python3 benchmarks/test_run_warp_benchmark.py` and the other `benchmarks/test_*.py` |

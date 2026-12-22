@@ -24,7 +24,7 @@ METRICS_PAGE = Path("docs/reference/metrics.md")
 ERROR_CODES_PAGE = Path("docs/reference/error-codes.md")
 
 HELP_TYPE_RE = re.compile(
-    r'# HELP\s+(awanfs_[A-Za-z0-9_]+)\s+([^\r\n\\"]+?)(?:\\n|\r?\n)\s*# TYPE\s+\1\s+(gauge|counter|histogram|summary)'
+    r'# HELP\s+(awanfs_[A-Za-z0-9_]+)\s+([^\r\n\\"]+?)(?:\\n(?:\\\r?\n)?|\r?\n)\s*# TYPE\s+\1\s+(gauge|counter|histogram|summary)'
 )
 GAUGE_TUPLE_RE = re.compile(
     r'\(\s*"(awanfs_[A-Za-z0-9_]+)"\s*,\s*"(gauge|counter|histogram|summary)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,',
