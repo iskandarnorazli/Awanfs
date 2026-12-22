@@ -108,10 +108,7 @@ impl ClusterRpcAuth {
     }
 
     pub fn verify(&self, headers: &hyper::HeaderMap) -> Result<(), (StatusCode, &'static str)> {
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_sec = crate::clock::Clock::now_ns(&crate::clock::SystemClock) / 1_000_000_000;
         self.verify_at(headers, now_sec)
     }
 
@@ -238,10 +235,7 @@ where
             req_builder = req_builder.header(CLUSTER_TOKEN_HEADER, tok.as_str());
         }
         ClusterRpcAuth::ScopedCapability(ref cap) => {
-            let now_sec = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now_sec = crate::clock::Clock::now_ns(&crate::clock::SystemClock) / 1_000_000_000;
             let ttl = cap.max_ttl_secs().min(30);
             let tok = cap
                 .mint(now_sec, ttl)
