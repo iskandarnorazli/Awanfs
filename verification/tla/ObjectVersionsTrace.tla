@@ -12,7 +12,7 @@ CONSTANTS
   Streamers, Relocate, Compactor, CompactWaitsForWriters,
   FailLeavesRecord, IndexAfterLateFail, Versioning, ClockStepsBack, NullReplay,
   CondWriters, CheckCondUnderLock, ReplayAppliesAttrUpdates, AttrReplayByTime,
-  EmitOnCommit, Locking, EnforceLock,
+  EmitOnCommit, Locking, EnforceLock, UpdateRespectsPresence,
   UseIllegalTrace
 
 VARIABLES

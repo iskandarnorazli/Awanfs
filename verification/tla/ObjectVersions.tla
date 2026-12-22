@@ -95,7 +95,7 @@ CONSTANTS Writers, Deleters, Updaters, Sweepers, UseKeyLock, SweepUsesKeyLock, W
           Streamers, Relocate, Compactor, CompactWaitsForWriters,
           FailLeavesRecord, IndexAfterLateFail, Versioning, ClockStepsBack, NullReplay,
           CondWriters, CheckCondUnderLock, ReplayAppliesAttrUpdates, AttrReplayByTime,
-          EmitOnCommit, Locking, EnforceLock
+          EmitOnCommit, Locking, EnforceLock, UpdateRespectsPresence
 
 ASSUME Streamers \subseteq Writers
 ASSUME CondWriters \subseteq Writers
@@ -108,6 +108,7 @@ ASSUME AttrReplayByTime \in BOOLEAN
 ASSUME EmitOnCommit \in BOOLEAN
 ASSUME Locking \in BOOLEAN
 ASSUME EnforceLock \in BOOLEAN
+ASSUME UpdateRespectsPresence \in BOOLEAN
 
 Procs == Writers \cup Deleters \cup Updaters \cup Sweepers
 Gone == [present |-> FALSE, val |-> "none", attr |-> "none"]
@@ -136,10 +137,12 @@ Visible(k) ==
 \* unversioned updates even if a subsequent PUT happened at the same clock tick.
 ApplyAttr(k, u, tombs) ==
     IF u.target = 0 THEN
-        IF \E t \in tombs : t.o > u.o THEN k
+        IF UpdateRespectsPresence /\ \E t \in tombs : t.o > u.o THEN k
         ELSE IF ~k.hist THEN
             IF k.row.present /\ u.ts > k.row.ts /\ u.ts > k.row.uts
             THEN [k EXCEPT !.row = [k.row EXCEPT !.attr = u.val, !.uts = u.ts]]
+            ELSE IF ~UpdateRespectsPresence /\ ~k.row.present
+            THEN [k EXCEPT !.row = [present |-> TRUE, val |-> u.val, ts |-> u.ts, attr |-> u.val, uts |-> u.ts]]
             ELSE k
         ELSE IF \E v \in k.store : v.null /\ ~v.marker /\ u.ts > v.ts /\ u.ts > v.uts
         THEN LET nv == CHOOSE v \in k.store : v.null IN

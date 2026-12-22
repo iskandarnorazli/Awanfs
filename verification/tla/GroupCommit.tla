@@ -28,7 +28,10 @@ CONSTANTS
   SyncCanFail,      \* a sync may fail and lose what it was syncing
   Poison,           \* TRUE: a failed sync poisons the volume (#542); FALSE: retry, as before
   ElectNextSyncer,  \* TRUE: SyncFinished/Polled::Durable elects oldest remaining waiter (#557, #601); FALSE: wakes covered only
-  DropHandoff       \* TRUE: Cancel of elected waiter hands off to next waiter (#601); FALSE: strands remaining waiters
+  DropHandoff,      \* TRUE: Cancel of elected waiter hands off to next waiter (#601); FALSE: strands remaining waiters
+  EnforceSingleSyncer, \* TRUE: only one writer runs sync at a time; FALSE: allows concurrent syncers (negative control for OneSyncer)
+  StrictElection,   \* TRUE: elected waiter must remain waiting and woken; FALSE: leaves stale election (negative control for AtMostOneElected)
+  AllowAckAboveSynced \* FALSE: Group/Strict writer completes only when seq <= synced; TRUE: negative control for DurableAckedSynced
 
 VARIABLES
   written,  \* number of writes so far
@@ -86,7 +89,7 @@ Ask(w) ==
   /\ (pc[w] = "ask" \/ (pc[w] = "wait" /\ woken[w]))
   /\ LET wasElected == (elected = w)
          remaining == {u \in Writers \ {w} : pc[u] = "wait" /\ ~woken[u]}
-     IN IF seq[w] <= synced THEN
+     IN IF seq[w] <= synced \/ AllowAckAboveSynced THEN
            \* group_commit_step: SyncEvent::Request { seq } if seq <= state.synced => SyncAction::Durable
            \* waiter_step: WaiterEvent::Polled { outcome: PollOutcome::Durable, .. }
            /\ pc' = [pc EXCEPT ![w] = "done"]
@@ -96,21 +99,21 @@ Ask(w) ==
                  IN /\ elected' = e
                     /\ woken' = [woken EXCEPT ![w] = FALSE, ![e] = TRUE]
               ELSE
-                 /\ elected' = IF wasElected THEN "none" ELSE elected
+                 /\ elected' = IF wasElected /\ StrictElection THEN "none" ELSE elected
                  /\ woken' = [woken EXCEPT ![w] = FALSE]
         ELSE IF poisoned THEN
            \* group_commit_step: SyncEvent::Request { .. } if state.poisoned => SyncAction::Failed
            \* waiter_step: WaiterEvent::Polled { outcome: PollOutcome::Failed, .. }
            /\ pc' = [pc EXCEPT ![w] = "failed"]
            /\ woken' = [woken EXCEPT ![w] = FALSE]
-           /\ elected' = IF wasElected THEN "none" ELSE elected
+           /\ elected' = IF wasElected /\ StrictElection THEN "none" ELSE elected
            /\ UNCHANGED syncing
-        ELSE IF syncing THEN
-           \* group_commit_step: SyncEvent::Request { .. } if state.syncing => SyncAction::Wait
+        ELSE IF syncing /\ EnforceSingleSyncer THEN
+           \* group_commit_step: SyncEvent::Request { seq } if state.syncing => SyncAction::Wait
            \* waiter_step: WaiterEvent::Polled { outcome: PollOutcome::Wait, .. }
            /\ pc' = [pc EXCEPT ![w] = "wait"]
            /\ woken' = [woken EXCEPT ![w] = FALSE]
-           /\ elected' = IF wasElected THEN "none" ELSE elected
+           /\ elected' = IF wasElected /\ StrictElection THEN "none" ELSE elected
            /\ UNCHANGED syncing
         ELSE
            \* group_commit_step: SyncEvent::Request { .. } => SyncAction::StartSync
@@ -118,7 +121,7 @@ Ask(w) ==
            /\ syncing' = TRUE
            /\ pc' = [pc EXCEPT ![w] = "read"]
            /\ woken' = [woken EXCEPT ![w] = FALSE]
-           /\ elected' = IF wasElected THEN "none" ELSE elected
+           /\ elected' = IF wasElected /\ StrictElection THEN "none" ELSE elected
   /\ UNCHANGED <<written, disk, lost, synced, poisoned, seq, target>>
 
 \* DurableWait::drop -> fsm::waiter_step(WaiterEvent::Cancelled { id, syncing, poisoned }).

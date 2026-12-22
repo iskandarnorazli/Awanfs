@@ -4475,4 +4475,183 @@ mod kani_proofs {
             assert!(next.syncing);
         }
     }
+
+    #[kani::proof]
+    fn proof_key_step_attr_update_never_resurrects_absent_key() {
+        let target_version_id: u64 = kani::any();
+        let created_at_ns: u64 = kani::any();
+        let vol_offset: u64 = kani::any();
+        let total_len: u64 = kani::any();
+        let res = key_step(
+            KeyState::Absent,
+            KeyRecord::AttrUpdate {
+                target_version_id,
+                group: crate::attrs::AttrGroup::Tagging,
+                created_at_ns,
+                vol_offset,
+                total_len,
+            },
+        );
+        assert!(matches!(res, Err(r) if r.status == 404));
+    }
+
+    #[kani::proof]
+    fn proof_volume_step_poison_and_removed_never_accept_reserves() {
+        let code: u8 = kani::any();
+        kani::assume(code < 6);
+        let phase = VolumePhase::from_code(code);
+        let in_flight: usize = kani::any();
+        let state = VolumeState { phase, in_flight };
+
+        if matches!(phase, VolumePhase::Sealed | VolumePhase::Compacting | VolumePhase::Removed | VolumePhase::Poisoned) {
+            assert_eq!(volume_step(state, VolumeEvent::Reserve), Err(VOLUME_SEALED));
+        }
+        if phase == VolumePhase::Removed {
+            assert_eq!(volume_step(state, VolumeEvent::CompactStart), Err(VOLUME_COMPACT_NOT_SEALED));
+            assert_eq!(volume_step(state, VolumeEvent::Roll), Err(VOLUME_ROLL_NOT_ACTIVE));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_waiter_step_poison_wakes_all_and_clears_election() {
+        let s1: u64 = kani::any();
+        let s2: u64 = kani::any();
+        let synced: u64 = kani::any();
+        let mut set = WaiterSet::default();
+        set.waiting.push(Waiter { id: 1, seq: s1 });
+        set.waiting.push(Waiter { id: 2, seq: s2 });
+        set.elected = Some(1);
+
+        let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced, poisoned: true });
+        assert_eq!(plan.next.elected, None);
+        assert!(plan.next.waiting.is_empty());
+        assert_eq!(plan.wake.len(), 2);
+    }
+
+    #[kani::proof]
+    fn proof_replica_log_step_enforces_epoch_fence_and_contiguous_seq() {
+        let max_seen_epoch: u64 = kani::any();
+        let applied_seq: u64 = kani::any();
+        let epoch: u64 = kani::any();
+        let seq: u64 = kani::any();
+        let state = ReplicaLogState { max_seen_epoch, applied_seq };
+
+        let res = replica_log_step(state, ReplicaLogEvent::ApplyFrame { epoch, seq });
+        if epoch == 0 || epoch < max_seen_epoch {
+            assert_eq!(res, Err(STALE_EPOCH));
+        } else if seq == 0 || seq > applied_seq.saturating_add(1) {
+            assert_eq!(res, Err(OUT_OF_ORDER_SEQ));
+        } else if let Ok(dec) = res {
+            let next = match dec {
+                ReplicaLogDecision::Applied(n)
+                | ReplicaLogDecision::IdempotentDuplicate(n)
+                | ReplicaLogDecision::EpochAdvanced(n) => n,
+            };
+            assert!(next.max_seen_epoch >= state.max_seen_epoch);
+            assert!(next.applied_seq >= state.applied_seq);
+            assert!(next.applied_seq <= state.applied_seq.saturating_add(1));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_partition_lease_step_unexpired_lease_blocks_other_candidate() {
+        let leader: u64 = kani::any();
+        let candidate: u64 = kani::any();
+        let epoch: u64 = kani::any();
+        let lease_expires_ms: u64 = kani::any();
+        let now_ms: u64 = kani::any();
+        let lease_duration_ms: u64 = kani::any();
+        kani::assume(leader != 0 && candidate != 0 && candidate != leader);
+        kani::assume(epoch > 0 && now_ms < lease_expires_ms && lease_duration_ms > 0);
+
+        let state = PartitionLeaseState {
+            epoch,
+            leader: Some(leader),
+            lease_expires_ms,
+        };
+        let res = partition_lease_step(
+            state,
+            PartitionLeaseEvent::Acquire {
+                candidate,
+                is_replica: true,
+                now_ms,
+                lease_duration_ms,
+            },
+        );
+        assert_eq!(res, Err(LEASE_ACTIVE));
+    }
+
+    #[kani::proof]
+    fn proof_rebalance_move_step_commit_requires_caught_up_and_terminals_sticky() {
+        let p_tag: u8 = kani::any();
+        kani::assume(p_tag < 5);
+        let phase = match p_tag {
+            0 => RebalanceMovePhase::Planned,
+            1 => RebalanceMovePhase::CatchingUp,
+            2 => RebalanceMovePhase::CaughtUp,
+            3 => RebalanceMovePhase::Committed,
+            _ => RebalanceMovePhase::Aborted,
+        };
+        let commit = rebalance_move_step(phase, RebalanceMoveEvent::CommitCutover);
+        match phase {
+            RebalanceMovePhase::CaughtUp => assert_eq!(commit, Ok(RebalanceMovePhase::Committed)),
+            RebalanceMovePhase::Planned | RebalanceMovePhase::CatchingUp => {
+                assert_eq!(commit, Err(REBALANCE_NOT_CAUGHT_UP));
+            }
+            RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted => {
+                assert_eq!(commit, Err(REBALANCE_TERMINAL));
+            }
+        }
+        if matches!(phase, RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted) {
+            assert_eq!(rebalance_move_step(phase, RebalanceMoveEvent::StartCatchUp), Err(REBALANCE_TERMINAL));
+            assert_eq!(rebalance_move_step(phase, RebalanceMoveEvent::CatchUpVerified), Err(REBALANCE_TERMINAL));
+            assert_eq!(rebalance_move_step(phase, RebalanceMoveEvent::Abort), Err(REBALANCE_TERMINAL));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_upload_step_terminal_states_refuse_all_events() {
+        let terminal = if kani::any() { UploadState::Completed } else { UploadState::Aborted };
+        assert_eq!(upload_step(terminal, UploadEvent::UploadPart { sse_c: PartSseC::Absent }), Err(NO_SUCH_UPLOAD));
+        assert_eq!(upload_step(terminal, UploadEvent::ListParts), Err(NO_SUCH_UPLOAD));
+        assert_eq!(upload_step(terminal, UploadEvent::Complete { sse_c: PartSseC::Absent }), Err(NO_SUCH_UPLOAD));
+        assert_eq!(upload_step(terminal, UploadEvent::Abort), Err(NO_SUCH_UPLOAD));
+    }
+
+    #[kani::proof]
+    fn proof_expiry_step_clock_frozen_always_keeps() {
+        let now_sec: u64 = kani::any();
+        let created_sec: u64 = kani::any();
+        let day_seconds: u64 = kani::any();
+        kani::assume(day_seconds > 0);
+        let facts = ExpiryFacts {
+            target: LifecycleTarget::CurrentVersion { created_sec },
+            lock: Lock::default(),
+            now_sec,
+            day_seconds,
+            clock_frozen: true,
+        };
+        let rules = [ExpiryRuleAction::ExpireDays(1), ExpiryRuleAction::ExpireDate(0)];
+        assert_eq!(expiry_step(facts, &rules), ExpiryAction::Keep);
+    }
+
+    #[kani::proof]
+    fn proof_single_flight_step_cancel_cleans_up_and_never_strands() {
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::Absent, SingleFlightEvent::Enter),
+            (SingleFlightPhase::InFlight, SingleFlightAction::BecomeLeader)
+        );
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::Enter),
+            (SingleFlightPhase::InFlight, SingleFlightAction::SubscribeFollower)
+        );
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::LeaderCancelled),
+            (SingleFlightPhase::Absent, SingleFlightAction::CleanupOnCancel)
+        );
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished),
+            (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+        );
+    }
 }

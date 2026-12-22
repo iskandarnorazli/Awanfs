@@ -12,7 +12,15 @@
     "ManifestTrace.tla": "TLC post-commit trace replay driver wrapping Manifest.tla",
     "ManifestTraceData.tla": "Generated trace sequence fixture verified by sim_joint_storage_test.rs",
     "ObjectVersionsTrace.tla": "TLC post-commit trace replay driver wrapping ObjectVersions.tla",
-    "ObjectVersionsTraceData.tla": "Generated trace sequence fixture verified by sim_s3_stateful_test.rs"
+    "ObjectVersionsTraceData.tla": "Generated trace sequence fixture verified by sim_s3_stateful_test.rs",
+    "ClockGuardTrace.tla": "TLC post-commit trace replay driver wrapping ClockGuard.tla",
+    "ClockGuardTraceData.tla": "Generated trace sequence fixture verified by v060_tla_trace_parity_test.rs",
+    "PoolErasureTrace.tla": "TLC post-commit trace replay driver wrapping PoolErasure.tla",
+    "PoolErasureTraceData.tla": "Generated trace sequence fixture verified by v060_tla_trace_parity_test.rs",
+    "RebalanceMoveTrace.tla": "TLC post-commit trace replay driver wrapping RebalanceMove.tla",
+    "RebalanceMoveTraceData.tla": "Generated trace sequence fixture verified by v060_tla_trace_parity_test.rs",
+    "ResumableStreamTrace.tla": "TLC post-commit trace replay driver wrapping ResumableStream.tla",
+    "ResumableStreamTraceData.tla": "Generated trace sequence fixture verified by v060_tla_trace_parity_test.rs"
   },
   "files": {
     "server/src/fsm.rs": {
@@ -191,13 +199,15 @@
       },
       "Lock::may_delete_with_clock": {
         "models": [
-          "ObjectVersions.tla"
+          "ObjectVersions.tla",
+          "ClockGuard.tla"
         ],
         "sha256": "cc3b372f8cc141c1c567d01eac023052609ce0a3769e9d262c162b8e8c6e9ae6"
       },
       "lock_step_with_clock": {
         "models": [
-          "ObjectVersions.tla"
+          "ObjectVersions.tla",
+          "ClockGuard.tla"
         ],
         "sha256": "501a3a4d92bd7202d9a46d29a7452b197ce7de9a3751b04aee5a04fe163a2e23"
       },
@@ -233,9 +243,88 @@
       },
       "expiry_step": {
         "models": [
-          "ObjectVersions.tla"
+          "ObjectVersions.tla",
+          "ClockGuard.tla"
         ],
         "sha256": "b224cebca910ef69414b9991251b5991779749d5918866726b5a27b44eacf33d"
+      },
+      "ClockGuardState": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "9b69c9812ec4c4bf573c09d36858cdde1b11db49846a45c1df75e99fee7d4ba1"
+      },
+      "ClockGuardEvent": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "248cd8d310960d13085e566a6be2568d642ba3fac230a0ff94b02d77c4f87a6a"
+      },
+      "clock_guard_step": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "c65b7f9d2c42335ed09649272509fa341d01e014901476fbf19273eb5c7bc888"
+      },
+      "DriveHealth": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "5923aa76443b2c6ef74a6fb0a0378575d4a4500dacfa46dc813e9b05f3f201b2"
+      },
+      "DriveHealthEvent": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "c65882b0b870c000e1442e62a93a649caefc6a2a34157121c6e57bf55fb72fd9"
+      },
+      "drive_health_step": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "c9dccc86ef0721de1634f5940b48b157df4b90b3f9b7fb25104b4718dc6832da"
+      },
+      "RebalanceMovePhase": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "359a7fbf7f332fa478a90dba2f4fafd146a9ac490d95e4459a17f6b2d513dfed"
+      },
+      "RebalanceMoveEvent": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "7193a30c10db7c376e2cdc2e79a22c110ac4e3f98926186c1c92894ac51bac5d"
+      },
+      "rebalance_move_step": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "ba431b57951254fb302bdfe80392f957d05752d59e3e94c53c30aab5e76140f5"
+      },
+      "SingleFlightPhase": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "44a4a813bde9e6b7654859944782d9341bb323b61347f14f4b4fc5acf9e7884b"
+      },
+      "SingleFlightEvent": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "8f931e4605b425d1e4406f9885baef451f5cabc20396a8702767336b94349b93"
+      },
+      "SingleFlightAction": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "c86647c581352b2f46d0da6a53272b238b533cd7333e7849a41c060eb88b06ba"
+      },
+      "single_flight_step": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "55774f8a1bcc8b33d471ed45549b8173458634b818d409cae6bb5f82e110fdcd"
       }
     },
     "server/src/cluster/state.rs": {
@@ -716,6 +805,138 @@
           "ObjectVersions.tla"
         ],
         "sha256": "2e446a973bda4ea8058f18509a023a7b9a19d6c004d2d8fbc2a7ebd84d1f37c4"
+      },
+      "S3ServiceState::readiness": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "f624f1b22130346c9ee6c5ff8f43360deb7444e8de1007c73f46d3a0932b7519"
+      }
+    },
+    "server/src/clock.rs": {
+      "ClockGuard::open": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "f24257b8dc1fbcb2ea7550d3f849496faa0ddd07cc8eb8787c86878d567ade0f"
+      },
+      "ClockGuard::sample": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "f03caffc3793cdf63020ea81d7c2d45a67ad2448c5cfa4f0d1da8dd674094b6a"
+      },
+      "ClockGuard::persist_checkpoint": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "260207da73de746b409c355b86909a8b871d960ed91165cf316e14328aad7fa7"
+      },
+      "ClockGuard::reset": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "8e74887e62e56877264ef786492a15a4534e628279707f6545c62df7f5befa6c"
+      },
+      "ClockGuard::build_checkpoint": {
+        "models": [
+          "ClockGuard.tla"
+        ],
+        "sha256": "4b631c2e21bec3d4b719c2e3e93f10d918fbfd61a1e678ff73944c02726856a3"
+      }
+    },
+    "server/src/pool.rs": {
+      "VolumePool::set_drive_offline": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "2322e1e70c2306222a96ea48b896bf32f190eb3de5a0038caed28f22031174e2"
+      },
+      "VolumePool::drives_online": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "c6ccda22813de2ac863030fe895ffd9b709c6458a3871bb7857bad5b1258f81d"
+      },
+      "VolumePool::write_ec_object_from_reader_version": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "1da54c4163ea4b498683b9e075dac228ffe3ce9d6b682c76e7dfc09f090667c0"
+      },
+      "VolumePool::read_ec_object_version": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "602b3d9548691232b0c304931f9a10f57eaa7dd68e645fb99e743f913a336867"
+      },
+      "VolumePool::read_ec_range_version": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "1361809f8957d53e309ba1ef545103a62c1d38a6cd9a2e84cbfc61fd7f6e22ee"
+      }
+    },
+    "server/src/erasure.rs": {
+      "encode_stripe": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "17425a4cc9cd8ce9e404c0822dd060c2be711db47371a4ffb8610e50b8311e31"
+      },
+      "reconstruct_stripe": {
+        "models": [
+          "PoolErasure.tla"
+        ],
+        "sha256": "055487d424444718a7d377909001d354f7eb9e09e29d2254da70bc7027c6be9a"
+      }
+    },
+    "server/src/cluster/repair.rs": {
+      "compute_rebalance_plan": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "6bba6d5fc66f93af5004c33bf6f3df4c8821272defecc4632be4dd672adaa27c"
+      },
+      "RepairCoordinator::execute_partition_move": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "157a73ccacfc60a2d2289370791e2875156daef5fb66edd0d969902c3dfd6d2d"
+      },
+      "RepairCoordinator::handover_partition_lease": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "2a904997d30cd5001bf63842df80b694204a2ce610dacb0de289d7341e774c4b"
+      },
+      "RepairCoordinator::rebalance_cluster": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "b6fa99a8b77be8b912b7a37f0a0436fca35b49d8caf285b230e58fc237127211"
+      },
+      "RepairCoordinator::drain_node": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "f6508fb93f95a6dc2840d0c722b1e0f611557361b3274f18f0f8f8c0f6200748"
+      }
+    },
+    "server/src/coalesce.rs": {
+      "SingleFlight::try_execute_or_join": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "2b324b7fe05e82780e1322d2d4dcac3a8a68a749dd0761f3977f3e82ba7bac6b"
+      }
+    },
+    "server/src/precondition.rs": {
+      "if_range_matches": {
+        "models": [
+          "ResumableStream.tla"
+        ],
+        "sha256": "2d1b364e7c3003ed4398935edf3d6d79013f49141cdf76e9844d3a6d3758b090"
       }
     }
   }
