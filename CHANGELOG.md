@@ -12,6 +12,8 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Security
 - Enforce Unix `0o077` permission checks on TLS `--key` files (`server/src/tls.rs`), close stat-then-read TOCTOU windows and zeroize loaded secret buffers in `Iam::load`, `SseMasterKey::from_file`, and `tls::load_certified_key_with_stamps`, and upgrade `ReloadingIam`, `ReloadingCert`, and `ReloadingClientCa` change detection from `mtime`-only to full `(mtime, len, ino, ctime)` `FileStamp` (#884).
 - Fail closed (`500 InternalError`, empty body on `HEAD`, deny on `DeleteObjects`) when `object_view_for` fails on an offline-drive erasure-coded object during `resolve_object_meta`, `version_get_response`, `get_object_acl`, or `put_object_acl`, and require caller identity-policy `Allow` for cross-account IAM users on Step 5 ACL evaluation (`server/src/authz.rs`) (#884).

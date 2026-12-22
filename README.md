@@ -31,13 +31,13 @@
   <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
-> **Latest release ([`v0.2.2`](https://github.com/iskandarnorazli/Awanfs/releases/tag/v0.2.2)):** Ships single-node Format-3 WORM storage, 4-drive JBOD with hybrid SIMD Reed-Solomon EC (`#27`), strict SigV4 scope and protocol security hardening (`#882`, `#886`), and a feature-gated (`--features cluster`) 3-node linearizable quorum replication core (`#799`, pending end-to-end CLI wiring).
+> **Latest release ([`v0.3.0`](https://github.com/iskandarnorazli/Awanfs/releases/tag/v0.3.0)):** Ships single-node Format-3 WORM storage, 4-drive JBOD with hybrid SIMD Reed-Solomon EC (`#27`), strict SigV4/admin/probe/deployment security hardening (`#882`, `#884`, `#905`), RFC 9110 `If-Range` & streaming EC/SSE/zstd paths, 87 TLA+ configs with 144 AST-pinned symbols, and a feature-gated (`--features cluster`) 3-node linearizable quorum replication core (`#799`, pending end-to-end CLI wiring).
 
 ---
 
 ## What AwanFS Ships Today
 
-| Layer | Implementation (`v0.2.2`) | Key Details |
+| Layer | Implementation (`v0.3.0`) | Key Details |
 | :--- | :--- | :--- |
 | **Single-Node Core** | Format-3 WORM volumes + 64-byte SoA index | 4096-byte aligned needles (`32 GiB` rollover, auto-compaction, `--reclaim-within`, background scrub), leveled metadata spill segments, group-commit fsync (`group` default, `fast`, `strict`), and per-bucket durability (`#359`: `x-awanfs-durability` and `?durability`). |
 | **4-Drive JBOD & Hybrid SIMD RS EC (`#27`)** | `--pool-dirs` / repeatable `--data-dir` | Small objects write whole needles across least-loaded drives with zero chunk-splitting write amplification. Objects `>= 5 MiB` stripe into per-drive CRC32C-verified `.ec` shards (`K+M`), transparently reconstruct on `GET`/`Range GET` across up to `M` drive dropouts, and return clean `503 ServiceUnavailable` on `M+1` failures. |
@@ -156,8 +156,8 @@ AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret awanfs --port 9000 --pool-d
 - **Debian / Ubuntu / Fedora packages (`.deb` / `.rpm`, `#655`):** installs `/usr/bin/awanfs`, systemd unit, `awanfs` user, `/var/lib/awanfs`, and commented `/etc/awanfs/awanfs.toml` (edit credentials before starting):
 
 ```bash norun: requires published .deb/.rpm packages, root, interactive editor, and systemd
-sudo apt install ./awanfs_0.2.2_amd64.deb        # or ..._arm64.deb
-sudo dnf install ./awanfs-0.2.2.x86_64.rpm       # or ...aarch64.rpm
+sudo apt install ./awanfs_0.3.0_amd64.deb        # or ..._arm64.deb
+sudo dnf install ./awanfs-0.3.0.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 ```
 
