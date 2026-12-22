@@ -49,13 +49,34 @@ def main() -> int:
             raise RuntimeError(f"unexpected ContentLength: {head_resp['ContentLength']}")
 
     def get_range() -> None:
+        import urllib.request
+
         etag = s3.put_object(Bucket=bucket, Key="range.txt", Body=common.RANGE_PAYLOAD)["ETag"]
-        body = s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER, IfRange=etag)["Body"].read()
+        body = s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER, IfMatch=etag)["Body"].read()
         if body != common.RANGE_EXPECTED:
             raise RuntimeError(f"range mismatch: {body!r}")
-        full_body = s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER, IfRange='"00000000000000000000000000000000"')["Body"].read()
-        if full_body != common.RANGE_PAYLOAD:
-            raise RuntimeError(f"stale If-Range must return full object, got {len(full_body)} bytes")
+        try:
+            s3.get_object(Bucket=bucket, Key="range.txt", Range=common.RANGE_SLICE_HEADER, IfMatch='"00000000000000000000000000000000"')
+            raise RuntimeError("stale IfMatch unexpectedly succeeded")
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            code = exc.response.get("Error", {}).get("Code")
+            if status != 412 or code != "PreconditionFailed":
+                raise RuntimeError(f"expected 412 PreconditionFailed on stale IfMatch, got {status}/{code}") from exc
+        pre_url = s3.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": "range.txt"}, ExpiresIn=300)
+        req_match = urllib.request.Request(pre_url, headers={"Range": common.RANGE_SLICE_HEADER, "If-Range": etag})
+        with urllib.request.urlopen(req_match, timeout=30) as resp:
+            got = resp.read()
+            if resp.status != 206 or got != common.RANGE_EXPECTED:
+                raise RuntimeError(f"matching If-Range expected 206 + range slice, got {resp.status} {got!r}")
+        req_stale = urllib.request.Request(
+            pre_url,
+            headers={"Range": common.RANGE_SLICE_HEADER, "If-Range": '"00000000000000000000000000000000"'},
+        )
+        with urllib.request.urlopen(req_stale, timeout=30) as resp:
+            full_body = resp.read()
+            if resp.status != 200 or full_body != common.RANGE_PAYLOAD:
+                raise RuntimeError(f"stale If-Range expected 200 + full payload, got {resp.status} len={len(full_body)}")
 
     def head() -> None:
         resp = s3.head_object(Bucket=bucket, Key="range.txt")

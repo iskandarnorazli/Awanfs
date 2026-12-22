@@ -102,18 +102,48 @@ async fn main() {
                 .send().await.map_err(|e| format!("{e:?}"))?;
             let etag = put.e_tag().ok_or("missing etag on range.txt")?.to_string();
             let got = client.get_object().bucket(&bucket).key("range.txt")
-                .range("bytes=10-19").if_range(&etag)
+                .range("bytes=10-19").if_match(&etag)
                 .send().await.map_err(|e| format!("{e:?}"))?
                 .body.collect().await.map_err(|e| format!("{e:?}"))?.into_bytes();
             if got.as_ref() != RANGE_EXPECTED {
-                return Err(format!("range+if-range match mismatch: {:?}", got));
+                return Err(format!("range+if-match mismatch: {:?}", got));
             }
-            let full = client.get_object().bucket(&bucket).key("range.txt")
-                .range("bytes=10-19").if_range("\"00000000000000000000000000000000\"")
-                .send().await.map_err(|e| format!("{e:?}"))?
-                .body.collect().await.map_err(|e| format!("{e:?}"))?.into_bytes();
-            if full.as_ref() != RANGE_PAYLOAD {
-                return Err(format!("stale if-range must return full object, got len {}", full.len()));
+            match client.get_object().bucket(&bucket).key("range.txt")
+                .range("bytes=10-19").if_match("\"00000000000000000000000000000000\"")
+                .send().await
+            {
+                Ok(_) => return Err("stale if-match unexpectedly succeeded".into()),
+                Err(err) => {
+                    let is_precond = err
+                        .as_service_error()
+                        .is_some_and(|se| se.code() == Some("PreconditionFailed"));
+                    if !is_precond {
+                        return Err(format!("expected PreconditionFailed on stale if-match, got: {err:?}"));
+                    }
+                }
+            }
+            let presign = PresigningConfig::expires_in(Duration::from_secs(300))
+                .map_err(|e| format!("{e:?}"))?;
+            let pre_req = client.get_object().bucket(&bucket).key("range.txt")
+                .presigned(presign).await.map_err(|e| format!("{e:?}"))?;
+            let http = reqwest::Client::new();
+            let match_resp = http.get(pre_req.uri())
+                .header("range", "bytes=10-19")
+                .header("if-range", &etag)
+                .send().await.map_err(|e| format!("{e:?}"))?;
+            let match_status = match_resp.status();
+            let match_body = match_resp.bytes().await.map_err(|e| format!("{e:?}"))?;
+            if match_status != reqwest::StatusCode::PARTIAL_CONTENT || match_body.as_ref() != RANGE_EXPECTED {
+                return Err(format!("matching if-range expected 206 + range slice, got {match_status} {:?}", match_body));
+            }
+            let stale_resp = http.get(pre_req.uri())
+                .header("range", "bytes=10-19")
+                .header("if-range", "\"00000000000000000000000000000000\"")
+                .send().await.map_err(|e| format!("{e:?}"))?;
+            let stale_status = stale_resp.status();
+            let stale_body = stale_resp.bytes().await.map_err(|e| format!("{e:?}"))?;
+            if stale_status != reqwest::StatusCode::OK || stale_body.as_ref() != RANGE_PAYLOAD {
+                return Err(format!("stale if-range expected 200 + full payload, got {stale_status} len={}", stale_body.len()));
             }
             Ok(())
         })),

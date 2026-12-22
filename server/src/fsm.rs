@@ -4496,6 +4496,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(128)]
     fn proof_volume_step_poison_and_removed_never_accept_reserves() {
         let code: u8 = kani::any();
         kani::assume(code < 6);
@@ -4529,6 +4530,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(128)]
     fn proof_replica_log_step_enforces_epoch_fence_and_contiguous_seq() {
         let max_seen_epoch: u64 = kani::any();
         let applied_seq: u64 = kani::any();
@@ -4556,6 +4558,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(128)]
     fn proof_partition_lease_step_unexpired_lease_blocks_other_candidate() {
         let leader: u64 = kani::any();
         let candidate: u64 = kani::any();
@@ -4584,6 +4587,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(128)]
     fn proof_rebalance_move_step_commit_requires_caught_up_and_terminals_sticky() {
         let p_tag: u8 = kani::any();
         kani::assume(p_tag < 5);
@@ -4612,6 +4616,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(128)]
     fn proof_upload_step_terminal_states_refuse_all_events() {
         let is_completed: bool = kani::any();
         let terminal = if is_completed { UploadState::Completed } else { UploadState::Aborted };

@@ -138,6 +138,18 @@ impl HostCheck {
         }
     }
 
+    /// Build a [`HostCheck`] reading optional comma-separated allowlist entries from
+    /// `AWANFS_ADMIN_ALLOWED_HOSTS` (for example `awanfs` in Docker Compose or
+    /// `*.awanfs.svc.cluster.local` in Kubernetes). Defaults to loopback/IP/`localhost` only.
+    pub fn from_env() -> Self {
+        match std::env::var("AWANFS_ADMIN_ALLOWED_HOSTS") {
+            Ok(val) if !val.trim().is_empty() => Self::with_allowed_hosts(
+                val.split(',').map(str::trim).filter(|s| !s.is_empty()),
+            ),
+            _ => Self::new(),
+        }
+    }
+
     /// Number of distinct refused host/origin strings currently retained (capped at [`MAX_LOGGED_REFUSED_HOSTS`]).
     pub fn logged_refused_count(&self) -> usize {
         self.refusal_log.lock().seen.len()
@@ -883,5 +895,29 @@ mod tests {
         ScopedCapability::strip_upstream_credentials(&mut h, &hdr);
         assert!(!h.contains_key(AUTHORIZATION));
         assert!(!h.contains_key(&hdr));
+    }
+
+    #[test]
+    fn compose_service_host_allowlist_permits_configured_service_only() {
+        let hc = HostCheck::with_allowed_hosts(["awanfs"]);
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_static("awanfs:9000"));
+        assert_eq!(hc.check_request(&h, None), Ok(()));
+
+        h.insert(ORIGIN, HeaderValue::from_static("http://awanfs:9000"));
+        assert_eq!(hc.check_request(&h, None), Ok(()));
+
+        h.insert(ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert_eq!(
+            hc.check_request(&h, None),
+            Err(HostRefusal::DisallowedOrigin("http://evil.example".to_string()))
+        );
+
+        let mut h_evil = HeaderMap::new();
+        h_evil.insert(HOST, HeaderValue::from_static("evil.example:9000"));
+        assert_eq!(
+            hc.check_request(&h_evil, None),
+            Err(HostRefusal::DisallowedHost("evil.example:9000".to_string()))
+        );
     }
 }

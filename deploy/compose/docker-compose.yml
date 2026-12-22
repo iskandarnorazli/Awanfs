@@ -10,6 +10,7 @@ services:
     environment:
       AWANFS_ACCESS_KEY: ${AWANFS_ACCESS_KEY:?set AWANFS_ACCESS_KEY in .env}
       AWANFS_SECRET_KEY: ${AWANFS_SECRET_KEY:?set AWANFS_SECRET_KEY in .env}
+      AWANFS_ADMIN_ALLOWED_HOSTS: ${AWANFS_ADMIN_ALLOWED_HOSTS:-awanfs}
     ports:
       - "127.0.0.1:${AWANFS_PORT:-9000}:9000"
     volumes:

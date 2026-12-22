@@ -1136,7 +1136,7 @@ impl S3ServiceState {
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
-            admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::new()),
+            admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
         }
     }
 
@@ -1875,7 +1875,7 @@ impl S3ServiceState {
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
-            admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::new()),
+            admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
         })
     }
 
