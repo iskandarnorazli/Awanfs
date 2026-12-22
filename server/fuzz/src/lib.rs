@@ -2235,6 +2235,70 @@ pub fn check_cluster_rpc(data: &[u8]) {
     }
 }
 
+/// Oracle for `clock_checkpoint` (ClockGuard JSON checkpoint + clock_guard_step FSM):
+/// - Arbitrary JSON never panics `serde_json::from_slice::<ClockCheckpoint>` or `clock_guard_step`.
+/// - Valid checkpoints round-trip through JSON serialization identically.
+pub fn check_clock_checkpoint(data: &[u8]) {
+    use s3_server::clock::{ClockCheckpoint, CLOCK_CHECKPOINT_VERSION};
+    use s3_server::fsm::{clock_guard_step, ClockGuardEvent, ClockGuardState, CLOCK_JUMP_THRESHOLD_NS};
+
+    if let Ok(cp) = serde_json::from_slice::<ClockCheckpoint>(data) {
+        if let Ok(re) = serde_json::to_vec(&cp) {
+            let decoded: ClockCheckpoint =
+                serde_json::from_slice(&re).expect("serialized ClockCheckpoint must decode back");
+            assert_eq!(decoded, cp);
+        }
+        let _ = cp.version == CLOCK_CHECKPOINT_VERSION;
+    }
+
+    let mut state = ClockGuardState::Normal;
+    for chunk in data.chunks_exact(16) {
+        let wall_delta_ns = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let mono_delta_ns = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let next = clock_guard_step(
+            state,
+            ClockGuardEvent::Sample {
+                wall_delta_ns,
+                mono_delta_ns,
+            },
+        );
+        let exceeds = wall_delta_ns.saturating_sub(mono_delta_ns) > CLOCK_JUMP_THRESHOLD_NS;
+        assert_eq!(
+            next,
+            if exceeds {
+                ClockGuardState::Frozen
+            } else {
+                ClockGuardState::Normal
+            }
+        );
+        state = next;
+    }
+    assert_eq!(clock_guard_step(state, ClockGuardEvent::Reset), ClockGuardState::Normal);
+}
+
+pub fn fuzz_clock_checkpoint(data: &[u8]) {
+    check_clock_checkpoint(data);
+}
+
+/// Oracle for `bucket_logging_xml` (BucketLoggingStatus XML parser & canonical formatter):
+/// - Arbitrary bytes never panic `parse_bucket_logging_status`.
+/// - Every valid parsed `LoggingEnabled` round-trips identically through `bucket_logging_status_xml`.
+pub fn check_bucket_logging_xml(data: &[u8]) {
+    use s3_server::bucket_logging::{bucket_logging_status_xml, parse_bucket_logging_status};
+
+    let text = String::from_utf8_lossy(data);
+    if let Ok(parsed) = parse_bucket_logging_status(&text) {
+        let canonical = bucket_logging_status_xml(parsed.as_ref());
+        let reparsed = parse_bucket_logging_status(&canonical)
+            .expect("canonical BucketLoggingStatus XML must re-parse");
+        assert_eq!(reparsed, parsed);
+    }
+}
+
+pub fn fuzz_bucket_logging_xml(data: &[u8]) {
+    check_bucket_logging_xml(data);
+}
+
 fn format_iso8601_epoch_check(epoch: u64) -> Option<String> {
     let days = (epoch / 86_400) as i64;
     let rem = epoch % 86_400;
@@ -4409,6 +4473,8 @@ mod tests {
             ("server_config", super::check_server_config, super::fuzz_server_config),
             ("tls_load", super::check_tls_load, super::fuzz_tls_load),
             ("cluster_rpc", super::check_cluster_rpc, super::fuzz_cluster_rpc),
+            ("clock_checkpoint", super::check_clock_checkpoint, super::fuzz_clock_checkpoint),
+            ("bucket_logging_xml", super::check_bucket_logging_xml, super::fuzz_bucket_logging_xml),
         ];
         for &(name, check_fn, fuzz_fn) in targets {
             let corpus_dir = format!("{}/corpus/{}", env!("CARGO_MANIFEST_DIR"), name);

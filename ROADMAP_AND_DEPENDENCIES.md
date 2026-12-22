@@ -19,13 +19,13 @@ take which issue is in [`AGENTS.md`](AGENTS.md).
 
 Phase 5 was added on 2026-12-04 (owner): distribution work was filed under Phase 2 and moved to its own milestone. It runs before Phase 4.
 
-## Status (2026-12-15)
+## Status (2026-12-22)
 
-- **Phase 1:** done (including `#29` durability modes, `#35` auth, `#36` streaming, `#37` volume rollover, `#38` recovery, `#14` safe compaction, and `#846`/`#848`/`#851` forensic hardening).
-- **Phase 2:** done (`688` Ceph `s3-tests` passing on every PR; `54` tracked features in `features.toml`: `39` supported, `4` partial, `1` not supported, `10` out of scope; MinIO Mint, `#30` TLS + `#360` mTLS/SPIFFE IAM, `#53` IAM, `#800` clock-jump freeze, `#801` static website, `#802` buffered bucket access logging, `#359` per-bucket durability).
-- **Phase 3:** done (`#13`, `#26` leveled metadata segments, `#28` compaction throttle, `#31` versioning, `#50` format version 3, `#51` compression, `#322` partitioned metadata store, and `#27` single-node multi-drive JBOD + hybrid Reed-Solomon erasure coding via `--pool-dirs`).
-- **Phase 5 (Distribution & DX):** done (`v0.1.0`/`v0.1.1` releases, `install.sh`/`install.ps1`, `crates.io`, `ghcr.io` multi-arch distroless containers, `.deb`/`.rpm`, Helm, Compose, Windows Service, docs site, client & ecosystem matrices).
-- **Phase 4 (Multi-Node Clustering, `#799`):** design approved ([`CLUSTERING.md`](CLUSTERING.md), Decision 64); Raft control plane, log shipping, failover CAS router, repair/rebalance, DST, and TLA+ model are implemented behind the non-default `--features cluster` Cargo feature (`#873`) pending end-to-end `main.rs` + `VolumeManager` integration.
+- **Phase 1:** done (including `#29` durability modes, `#35` auth, `#36` streaming, `#37` volume rollover, `#38` recovery, `#14` safe compaction, `#846`/`#848`/`#851` forensic hardening, `#882`/`#886` SigV4/protocol hardening, and v0.6.0 governance/security gates).
+- **Phase 2:** done (`688` Ceph `s3-tests` passing on every PR; `54` tracked features in `features.toml`: `39` supported, `4` partial, `1` not supported, `10` out of scope; `522 / 656` MinIO Mint, `#30` TLS + `#360` mTLS/SPIFFE IAM, `#53` IAM, `#800` clock-jump freeze, `#801` `?website` configuration CRUD, `#802` buffered bucket access logging, `#359` per-bucket durability).
+- **Phase 3:** done for single-node scale (`#13`, `#26` leveled metadata segments, `#28` compaction throttle, `#31` versioning, `#50` format version 3, `#51` compression, `#27` single-node multi-drive JBOD + hybrid Reed-Solomon erasure coding via `--pool-dirs`); `#322` partition plan is closed while per-partition checkpoint boot remains deferred pending multi-node Phase 4 wiring.
+- **Phase 5 (Distribution & DX):** done (`v0.1.0` through `v0.2.2` releases, `install.sh`/`install.ps1`, `crates.io`, `ghcr.io` multi-arch distroless containers, `.deb`/`.rpm`, Helm, Compose, Windows Service, docs site, client & ecosystem matrices, and cross-client parity contracts in `contracts/client-parity/`).
+- **Phase 4 (Multi-Node Clustering, `#799`):** design approved ([`CLUSTERING.md`](CLUSTERING.md), Decision 64); Raft control plane, log shipping, failover CAS router, repair/rebalance, DST, and TLA+ models (`ClusterReplication.tla`, `RebalanceMove.tla`) are implemented behind the non-default `--features cluster` Cargo feature (`#873`) pending end-to-end `main.rs` + `VolumeManager` integration and downstream cluster-mode alignment (`#897`, `needs-decision`).
 
 ## Order inside and across phases
 

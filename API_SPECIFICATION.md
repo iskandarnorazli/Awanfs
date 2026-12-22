@@ -6,7 +6,7 @@
 
 ## 1. Scope & Client Compatibility
 
-AwanFS (`awanfs`) implements the subset of the **Amazon S3 REST API (`2006-03-01`)** routed in [`server/src/ops/mod.rs`](server/src/ops/mod.rs) and tracked in [`features.toml`](features.toml) ([`operation-table`](features.toml#L1153)).
+AwanFS (`awanfs`) implements the subset of the **Amazon S3 REST API (`2006-03-01`)** routed in [`server/src/ops/mod.rs`](server/src/ops/mod.rs) and tracked in [`features.toml`](features.toml) ([`operation-table`](features.toml#L2170)).
 
 - **Tested S3 clients:** AWS CLI (`scripts/verify_drive.sh`, `server/tests/test_aws_cli.py`), Python `boto3` (`server/tests/test_boto3_compat.py` and the `ceph/s3-tests` suite in `tests/s3tests/`), Rust `reqwest` (`server/tests/`), and MinIO `warp put` (`.github/workflows/ci.yml`).
 - **Unimplemented / out-of-scope sub-resources and verbs:** Requests carrying an out-of-scope sub-resource (such as `?notification`, `?replication`, `?select`, `?accelerate`, `?analytics`, `?metrics`, `?inventory`, `?intelligent-tiering`, `?requestPayment`, `?torrent`) answer `501 NotImplemented` per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 61 (`server/src/ops/mod.rs`). Unsupported HTTP verbs on a known resource answer `405 MethodNotAllowed`.
@@ -34,7 +34,7 @@ For `Expect: 100-continue` (`server/tests/s3_details_test.rs`), request classifi
 
 ## 2. Implemented S3 & Operator Endpoint Surface
 
-### A. Service & Bucket Operations ([`buckets`](features.toml#L847), [`listing`](features.toml#L743))
+### A. Service & Bucket Operations ([`buckets`](features.toml#L1502), [`listing`](features.toml#L1363))
 
 | HTTP Verb | Path & Query | S3 Operation | Wire Contract & Status Codes |
 | :--- | :--- | :--- | :--- |
@@ -43,23 +43,23 @@ For `Expect: 100-continue` (`server/tests/s3_details_test.rs`), request classifi
 | **`HEAD`** | `/{bucket}` | `HeadBucket` | Returns `200 OK` (empty body) if bucket exists, `404 Not Found` (empty body) otherwise. |
 | **`DELETE`** | `/{bucket}` | `DeleteBucket` | If bucket has 0 live objects, removes bucket from index and `buckets.manifest` and returns `204 No Content`. If live objects remain, returns `409 Conflict` (`BucketNotEmpty`). |
 | **`GET`** | `/{bucket}?location` | `GetBucketLocation` | Returns `200 OK` `<LocationConstraint xmlns="...">` XML: empty `<LocationConstraint></LocationConstraint>` when `--region` is `us-east-1`, or `<LocationConstraint>{region}</LocationConstraint>` otherwise. |
-| **`GET`** | `/{bucket}?list-type=2` | `ListObjectsV2` | Lexicographical UTF-8 key scan from the in-memory `BTreeMap` merged with leveled `SpillIndex` disk segments ([`metadata-index`](features.toml#L1130)). Supports `prefix`, `delimiter`, `max-keys` (`0..=2147483647` parsed, capped at `1000` per page, default `1000`), `start-after`, `continuation-token`, `encoding-type=url`, and `fetch-owner`. Returns `200 OK` XML. |
+| **`GET`** | `/{bucket}?list-type=2` | `ListObjectsV2` | Lexicographical UTF-8 key scan from the in-memory `BTreeMap` merged with leveled `SpillIndex` disk segments ([`metadata-index`](features.toml#L2110)). Supports `prefix`, `delimiter`, `max-keys` (`0..=2147483647` parsed, capped at `1000` per page, default `1000`), `start-after`, `continuation-token`, `encoding-type=url`, and `fetch-owner`. Returns `200 OK` XML. |
 | **`GET`** | `/{bucket}` | `ListObjects` (V1) | Legacy V1 listing (`marker`, `prefix`, `delimiter`, `max-keys`, `encoding-type=url`). Returns `200 OK` XML. |
-| **`GET`** | `/{bucket}?versions` | `ListObjectVersions` | Lists object versions and delete markers (`prefix`, `delimiter`, `key-marker`, `version-id-marker`, `max-keys`, `encoding-type=url`). Returns `200 OK` `<ListVersionsResult>` XML ([`versioning`](features.toml#L692)). |
+| **`GET`** | `/{bucket}?versions` | `ListObjectVersions` | Lists object versions and delete markers (`prefix`, `delimiter`, `key-marker`, `version-id-marker`, `max-keys`, `encoding-type=url`). Returns `200 OK` `<ListVersionsResult>` XML ([`versioning`](features.toml#L1271)). |
 | **`POST`** | `/{bucket}?delete` | `DeleteObjects` | Batch delete of `1..=1000` `<Object>` items per `<Delete>` XML request (`Quiet`, optional `<VersionId>`). Tombstones or records delete markers and returns `200 OK` `<DeleteResult>` XML. Does not evaluate `Content-MD5`. |
 
-### B. Object Operations ([`objects`](features.toml#L930), [`copy`](features.toml#L663), [`ranges`](features.toml#L909), [`object-metadata`](features.toml#L599), [`checksums`](features.toml#L220), [`object-attributes-api`](features.toml#L251))
+### B. Object Operations ([`objects`](features.toml#L1643), [`copy`](features.toml#L1229), [`ranges`](features.toml#L1603), [`object-metadata`](features.toml#L1103), [`checksums`](features.toml#L584), [`object-attributes-api`](features.toml#L633))
 
 | HTTP Verb | Path & Query | S3 Operation | Wire Characteristics & Response Headers |
 | :--- | :--- | :--- | :--- |
-| **`PUT`** | `/{bucket}/{key}` | `PutObject` | Maximum object body `5 GiB` (`400 EntityTooLarge` if exceeded); requires `Content-Length`, `Transfer-Encoding: chunked`, or `aws-chunked` (`411 MissingContentLength` otherwise). Bodies `<= 4 MiB` are admitted against `--memory-budget` (`503 SlowDown` with `Retry-After: 1` if exhausted); bodies `> 4 MiB` stream directly to 4096B-aligned format-3 needles in growing volumes ([`volume-format`](features.toml#L1138)), optionally compressed with `zstd` per bucket config ([`compression`](features.toml#L1037)). Verifies `Content-MD5` (`400 InvalidDigest` / `BadDigest`), `x-amz-content-sha256` (`400 XAmzContentSHA256Mismatch`), and `x-amz-checksum-*` (`CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256`; `400 BadDigest`). Stores standard metadata headers, `x-amz-meta-*` (`<= 2048` bytes total -> `400 MetadataTooLarge`), and `x-amz-tagging`. Supports `If-None-Match: *` (`412 PreconditionFailed`). Returns `200 OK` with `ETag: "<32-hex-md5>"`, optional `x-amz-version-id`, and requested `x-amz-checksum-*`. |
+| **`PUT`** | `/{bucket}/{key}` | `PutObject` | Maximum object body `5 GiB` (`400 EntityTooLarge` if exceeded); requires `Content-Length`, `Transfer-Encoding: chunked`, or `aws-chunked` (`411 MissingContentLength` otherwise). Bodies `<= 4 MiB` are admitted against `--memory-budget` (`503 SlowDown` with `Retry-After: 1` if exhausted); bodies `> 4 MiB` stream directly to 4096B-aligned format-3 needles in growing volumes ([`volume-format`](features.toml#L2136)), optionally compressed with `zstd` per bucket config ([`compression`](features.toml#L1921)). Verifies `Content-MD5` (`400 InvalidDigest` / `BadDigest`), `x-amz-content-sha256` (`400 XAmzContentSHA256Mismatch`), and `x-amz-checksum-*` (`CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256`; `400 BadDigest`). Stores standard metadata headers, `x-amz-meta-*` (`<= 2048` bytes total -> `400 MetadataTooLarge`), and `x-amz-tagging`. Supports `If-None-Match: *` and `If-Match` (`412 PreconditionFailed`). Returns `200 OK` with `ETag: "<32-hex-md5>"`, optional `x-amz-version-id`, and requested `x-amz-checksum-*`. |
 | **`PUT`** | `/{bucket}/{key}` (+ `x-amz-copy-source`) | `CopyObject` | Copies source object (or specific `?versionId`) bytes into a new needle; supports `x-amz-metadata-directive` (`COPY` / `REPLACE`), `x-amz-tagging-directive` (`COPY` / `REPLACE`), and `x-amz-copy-source-if-*` preconditions (`412 PreconditionFailed`). Returns `200 OK` `<CopyObjectResult>` XML, `ETag`, and optional `x-amz-version-id` / `x-amz-copy-source-version-id`. |
-| **`GET`** | `/{bucket}/{key}` | `GetObject` | Objects `<= 4 MiB` use `PayloadCache` + `SingleFlight` (and mmap for small multipart); single objects and multipart objects `> 4 MiB` stream via positioned page-cache reads (`PreadBody`). Supports `Range: bytes=...` (`206 Partial Content`), `?partNumber=N` (`1..=10000`), `?versionId=ID`, conditional headers (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`), `x-amz-checksum-mode: ENABLED` (whole GET/HEAD only), and `response-*` query overrides. Returns `ETag`, `Content-Length`, `Content-Type`, `Last-Modified`, `Accept-Ranges: bytes`, standard/user metadata, `x-amz-tagging-count`, and optional `x-amz-version-id`. |
-| **`HEAD`** | `/{bucket}/{key}` | `HeadObject` | Shares the `get_or_head_object` metadata, version, precondition, `?partNumber`, and `Range` evaluation path (reading needle attributes if present), returning the same headers with a 0-byte body (and empty body on `304`/`400`/`404`/`412`/`416`). |
-| **`GET`** | `/{bucket}/{key}?attributes` (+ `?versionId`) | `GetObjectAttributes` | Requires `x-amz-object-attributes` (`ETag`, `Checksum`, `ObjectParts`, `StorageClass`, `ObjectSize`), supports `x-amz-max-parts` and `x-amz-part-number-marker`. Returns `200 OK` `<GetObjectAttributesResponse>` XML ([`object-attributes-api`](features.toml#L251)). |
+| **`GET`** | `/{bucket}/{key}` | `GetObject` | Objects `<= 4 MiB` use `PayloadCache` + `SingleFlight` (and positioned reads); single objects and multipart objects `> 4 MiB` stream via positioned page-cache reads (`PreadBody`). Supports `Range: bytes=...` (`206 Partial Content`), RFC 9110 `If-Range` (strong ETag or HTTP-date; weak `W/` ETags and mismatches fall back to `200 OK` full object), `?partNumber=N` (`1..=10000`), `?versionId=ID`, conditional headers (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`), `x-amz-checksum-mode: ENABLED` (whole GET/HEAD only), and `response-*` query overrides. Returns `ETag`, `Content-Length`, `Content-Type`, `Last-Modified`, `Accept-Ranges: bytes`, standard/user metadata, `x-amz-tagging-count`, and optional `x-amz-version-id`. |
+| **`HEAD`** | `/{bucket}/{key}` | `HeadObject` | Shares the `get_or_head_object` metadata, version, precondition, `?partNumber`, and `Range` evaluation path (reading needle attributes if present), returning the same headers with a 0-byte body (and empty body on `304`/`400`/`404`/`412`/`416`/`500`). |
+| **`GET`** | `/{bucket}/{key}?attributes` (+ `?versionId`) | `GetObjectAttributes` | Requires `x-amz-object-attributes` (`ETag`, `Checksum`, `ObjectParts`, `StorageClass`, `ObjectSize`), supports `x-amz-max-parts` and `x-amz-part-number-marker`. Returns `200 OK` `<GetObjectAttributesResponse>` XML ([`object-attributes-api`](features.toml#L633)). |
 | **`DELETE`** | `/{bucket}/{key}` (+ `?versionId`) | `DeleteObject` | In unversioned buckets, appends a tombstone needle and removes the key from the live index, returning `204 No Content` (idempotent if absent). In versioned/suspended buckets without `?versionId`, writes a delete marker and returns `204` with `x-amz-delete-marker: true` and `x-amz-version-id`. With `?versionId`, permanently deletes that version (`x-amz-delete-marker: true` when removing a marker). |
 
-### C. Multipart Upload Operations ([`multipart`](features.toml#L536))
+### C. Multipart Upload Operations ([`multipart`](features.toml#L1009))
 
 | HTTP Verb | Path & Query Parameters | S3 Operation | Execution & Validation Contract |
 | :--- | :--- | :--- | :--- |
@@ -71,7 +71,7 @@ For `Expect: 100-continue` (`server/tests/s3_details_test.rs`), request classifi
 | **`GET`** | `/{bucket}/{key}?uploadId={ID}` | `ListParts` | Paginates uploaded parts (`part-number-marker`, `max-parts`, `encoding-type=url`). Returns `200 OK` `<ListPartsResult>` XML. |
 | **`GET`** | `/{bucket}?uploads` | `ListMultipartUploads` | Lists in-progress uploads in `{bucket}` (`prefix`, `delimiter`, `key-marker`, `upload-id-marker`, `max-uploads`, `encoding-type=url`). Returns `200 OK` `<ListMultipartUploadsResult>` XML. |
 
-### D. Bucket Versioning, Tagging, CORS & Lifecycle Configuration ([`versioning`](features.toml#L692), [`tagging`](features.toml#L269), [`cors`](features.toml#L191), [`lifecycle`](features.toml#L150))
+### D. Bucket Versioning, Tagging, CORS & Lifecycle Configuration ([`versioning`](features.toml#L1271), [`tagging`](features.toml#L661), [`cors`](features.toml#L540), [`lifecycle`](features.toml#L342))
 
 | HTTP Verb | Path & Query | S3 Operation | Behavior |
 | :--- | :--- | :--- | :--- |
@@ -82,17 +82,18 @@ For `Expect: 100-continue` (`server/tests/s3_details_test.rs`), request classifi
 | **`PUT`/`GET`/`DELETE`** | `/{bucket}?lifecycle` | `PutBucketLifecycleConfiguration` / `GetBucketLifecycleConfiguration` / `DeleteBucketLifecycle` | Parses `<LifecycleConfiguration>` XML (`<= 1000` rules), persists rules in `buckets.manifest` (`ConfigKind::Lifecycle`), runs periodic expiration and incomplete-MPU abort sweeps on the background `Scheduler` (respecting `#800` forward wall-clock jump freeze), and returns `200 OK` / `404 NoSuchLifecycleConfiguration` / `204 No Content`. |
 | **`PUT`/`GET`/`DELETE`** | `/{bucket}?policy`, `?publicAccessBlock`, `?acl`, `?ownershipControls`, `?encryption`, `?object-lock`, `?logging`, `?website`, `?durability` | Bucket security, compliance, logging, website, and durability APIs | Persisted in `buckets.manifest` (`FORMAT.md`, all 14 `ConfigKind` variants) and enforced live across single-node and `--pool-dirs` deployments (`#118`, `#120`, `#121`, `#122`, `#359`, `#801`, `#802`). |
 
-### E. Operator Health & Metrics Endpoints ([`health`](features.toml#L1060), [`metrics`](features.toml#L1069))
+### E. Operator Health, Metrics & Scrub Endpoints ([`health`](features.toml#L1968), [`metrics`](features.toml#L1982))
 
-Paths under `/_awanfs/` are answered without S3 authentication (`_` is invalid in bucket names, so no bucket is shadowed; [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 9):
+Paths under `/_awanfs/` are answered without S3 authentication (`_` is invalid in bucket names, so no bucket is shadowed; [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 9), enforce DNS-rebinding `Host`/`Origin` validation (`403` on non-loopback `Host` or cross-site `Origin`), return `Cache-Control: no-store, no-cache, must-revalidate, max-age=0`, and remain strictly non-waking (zero disk/hydration I/O; see [`docs/admin-openapi.yaml`](docs/admin-openapi.yaml)):
 
-- **`GET`/`HEAD /_awanfs/health/live`** -> `200 OK` (`live\n`).
-- **`GET`/`HEAD /_awanfs/health/ready`** -> `200 OK` (`ready\n`), or `503 Service Unavailable` (`not ready: ...`) when shutting down, no volume is open, or volume span cannot fit a needle.
-- **`GET`/`HEAD /_awanfs/metrics`** -> `200 OK` (`text/plain; version=0.0.4; charset=utf-8`) Prometheus metrics (request counts/latencies, cache hits/misses/bytes, `--memory-budget` split & rejections, dropped log lines, compaction, volume usage). Non-`GET`/`HEAD` returns `405`; unknown `/_awanfs/*` path returns `404`.
+- **`GET`/`HEAD /_awanfs/health/live`** -> `200 OK` (`live\n`, `x-awanfs-profile`).
+- **`GET`/`HEAD /_awanfs/health/ready`** -> `200 OK` (`ready\n`, `x-awanfs-profile`, plus `x-awanfs-clock-frozen: true` when the `#800` clock-jump guard is frozen), or `503 Service Unavailable` (`not ready: ...`) when shutting down, a volume is poisoned, 0 pool drives are online, no volume is open, or volume span cannot fit a needle.
+- **`GET`/`HEAD /_awanfs/metrics`** -> `200 OK` (`text/plain; version=0.0.4; charset=utf-8`) Prometheus metrics (request counts/latencies, cache hits/misses/bytes, `--memory-budget` split & rejections, dropped log lines, compaction, clock-jump freeze counters, volume/pool usage).
+- **`GET`/`HEAD /_awanfs/scrub`** -> `200 OK` (`application/json`) latest background needle and `.ec` shard scrub report (`ScrubReport`). Non-`GET`/`HEAD` returns `405`; unknown `/_awanfs/*` path returns `404`.
 
 ---
 
-## 3. AWS Signature Version 4 & Payload Integrity ([`sigv4-auth`](features.toml#L1014), [`anonymous-and-presigned`](features.toml#L631))
+## 3. AWS Signature Version 4 & Payload Integrity ([`sigv4-auth`](features.toml#L1858), [`anonymous-and-presigned`](features.toml#L1161))
 
 When credentials (`AWANFS_ACCESS_KEY`/`AWANFS_SECRET_KEY` or `--config`) are configured, requests (except `OPTIONS` CORS preflight and `/_awanfs/*`) must authenticate using **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** via `Authorization` header or Query String Pre-Signed parameters (`X-Amz-Algorithm=AWS4-HMAC-SHA256`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires` `<= 604800`, `X-Amz-SignedHeaders`, `X-Amz-Signature`), or the server is started with `--allow-anonymous`.
 
@@ -112,17 +113,18 @@ When credentials (`AWANFS_ACCESS_KEY`/`AWANFS_SECRET_KEY` or `--config`) are con
 
 ---
 
-## 4. Conditional Headers & Optimistic Concurrency ([`conditional`](features.toml#L470))
+## 4. Conditional Headers & Optimistic Concurrency ([`conditional`](features.toml#L917))
 
 | Header | Supported Operations | Behavior on Match / Hold | Behavior on Mismatch |
 | :--- | :--- | :--- | :--- |
-| **`If-None-Match: "*"`** | `PutObject` | Succeeds only if no active object exists for `(bucket, key)` under the key lock. | `412 PreconditionFailed` (`PreconditionFailed`). |
+| **`If-None-Match: "*"` / `If-Match`** | `PutObject`, `CompleteMultipartUpload`, `CopyObject`, `DeleteObject`, `DeleteObjects` | Succeeds only when the precondition holds under the per-key lock. | `412 PreconditionFailed` (`PreconditionFailed`). |
 | **`If-Match` / `If-None-Match` / `If-Modified-Since` / `If-Unmodified-Since`** | `GetObject`, `HeadObject` | Proceeds when preconditions hold (missing key + `If-Match` -> `412`). | `304 NotModified` (`If-None-Match` / `If-Modified-Since`, 0-byte body) or `412 PreconditionFailed` (`If-Match` / `If-Unmodified-Since`). |
+| **`If-Range`** | `GetObject` (with `Range`) | Strong ETag or exact HTTP-date match serves `206 Partial Content`. | Mismatch, unparseable value, or weak `W/` ETag serves `200 OK` with the full object. |
 | **`x-amz-copy-source-if-match` / `-none-match` / `-modified-since` / `-unmodified-since`** | `CopyObject`, `UploadPartCopy` | Proceeds with copy when source preconditions hold. | `412 PreconditionFailed` (including for `NotModified`). |
 
 ---
 
-## 5. RFC 9110 / S3 Byte-Range Semantics (`Range: bytes=...`) ([`ranges`](features.toml#L909))
+## 5. RFC 9110 / S3 Byte-Range Semantics (`Range: bytes=...`) ([`ranges`](features.toml#L1603))
 
 `parse_range_header` (`server/src/s3_api.rs:387-444`) evaluates single-span byte ranges on non-empty objects (multi-range comma-separated specs and `?partNumber` combined with `Range` are rejected with `416 InvalidRange` / `400 InvalidRequest`):
 
@@ -144,6 +146,8 @@ A `503 SlowDown` means nothing was written to object storage and no upload or ve
 - **`DeleteObject` and `DeleteObjects`:** Deletes are idempotent and do not allocate new index rows; a `503` on `POST ?delete` body admission rejects before parsing or mutating any key.
 - **`UploadPart` and `UploadPartCopy`:** Body admission rejects before writing `.staging/` part files or recording part metadata.
 - **`CompleteMultipartUpload`:** Capacity is reserved before writing the manifest needle or consuming `uploadId`, so the upload stays open and retrying the same `CompleteMultipartUpload` succeeds once capacity or body budget clears.
+
+Shared machine-checked operation, error-mapping/retryability, and resumable byte-range parity vectors live in [`contracts/client-parity/`](contracts/client-parity/rpc_coverage.json) and are verified in CI against the live server (`client_parity_contract_test.rs`).
 
 ---
 

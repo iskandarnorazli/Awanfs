@@ -1,0 +1,149 @@
+[
+  {
+    "name": "resumed_nonzero_offset_success",
+    "attempts": [
+      {
+        "messages": [
+          { "stdout": "chunk-01" }
+        ],
+        "end": { "close": true }
+      },
+      {
+        "messages": [
+          { "stdout": "-chunk-02" },
+          { "exit_code": 0 }
+        ],
+        "end": { "eof": true }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0], [8, 0]],
+      "stdout": "chunk-01-chunk-02",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "zero_progress_budget_exhaustion",
+    "attempts": [
+      {
+        "repeat": 3,
+        "messages": [],
+        "end": { "code": "RequestTimeout" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0], [0, 0], [0, 0]],
+      "error": {
+        "kind": "transport_exhausted",
+        "code": 503,
+        "retryable": true,
+        "received": 0
+      }
+    }
+  },
+  {
+    "name": "progress_resets_retry_budget",
+    "attempts": [
+      {
+        "messages": [],
+        "end": { "code": "SlowDown" }
+      },
+      {
+        "messages": [
+          { "stdout": "aaaa" }
+        ],
+        "end": { "close": true }
+      },
+      {
+        "messages": [],
+        "end": { "code": "SlowDown" }
+      },
+      {
+        "messages": [
+          { "stdout": "bbbb" },
+          { "exit_code": 0 }
+        ],
+        "end": { "eof": true }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0], [0, 0], [4, 0], [4, 0]],
+      "stdout": "aaaabbbb",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "permanent_non_retryable_range_error",
+    "attempts": [
+      {
+        "messages": [
+          { "stdout": "abcd" }
+        ],
+        "end": { "close": true }
+      },
+      {
+        "messages": [],
+        "end": { "code": "InvalidRange" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0], [4, 0]],
+      "error": {
+        "kind": "invalid_range",
+        "code": 416,
+        "retryable": false,
+        "received": 4
+      }
+    }
+  },
+  {
+    "name": "object_mutated_mid_resume_precondition_failed",
+    "attempts": [
+      {
+        "messages": [
+          { "stdout": "v1-part" }
+        ],
+        "end": { "close": true }
+      },
+      {
+        "messages": [],
+        "end": { "code": "PreconditionFailed" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0], [7, 0]],
+      "error": {
+        "kind": "precondition_failed",
+        "code": 412,
+        "retryable": false,
+        "received": 7
+      }
+    }
+  },
+  {
+    "name": "object_deleted_mid_resume_not_found",
+    "attempts": [
+      {
+        "messages": [
+          { "stdout": "lost" }
+        ],
+        "end": { "close": true }
+      },
+      {
+        "messages": [],
+        "end": { "code": "NoSuchKey" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0], [4, 0]],
+      "error": {
+        "kind": "object_lost",
+        "code": 404,
+        "retryable": false,
+        "received": 4
+      }
+    }
+  }
+]

@@ -25,7 +25,7 @@
 
 ## 2. Deep Dive: Edge Cases & Operational Contracts
 
-### Edge Case 1: Client Network Disconnect Mid-Upload & Idle Timeout ([`objects`](features.toml#L930), [`memory-budget`](features.toml#L1111))
+### Edge Case 1: Client Network Disconnect Mid-Upload & Idle Timeout ([`objects`](features.toml#L1643), [`memory-budget`](features.toml#L2067))
 - **Scenario:** A client declares a large `PUT` or `UploadPart`, sends fewer or more bytes than `Content-Length` (or `x-amz-decoded-content-length`), stalls mid-upload, or drops the TCP socket.
 - **Contract:**
   1. Buffered requests (`<= 4 MiB`) and XML requests are bounded by `--memory-budget`'s bodies half (`read_body_admitted`, returning `503 SlowDown` after 100 ms wait if exhausted, [`server/src/memory.rs`](server/src/memory.rs)). Requests above `4 MiB` (`STREAM_PUT_MIN`) stream directly to disk (`NeedleWriter` / `PartWriter`).
@@ -33,20 +33,20 @@
   3. If no header or body frame arrives within the idle deadline (`DEFAULT_HEADER_IDLE_TIMEOUT = 20s`, `--body-idle-timeout` default `20s`, [`server/src/body_timeout.rs`](server/src/body_timeout.rs)), the server closes the connection with `Connection: close` and `408 RequestTimeout` XML (for body stalls; header stalls close the socket), dropping any uncommitted writer and key lock (`server/tests/body_timeout_test.rs`).
   4. If the client drops the TCP connection mid-stream after an offset was reserved on disk, the server drops the writer (`volume_gap_test.rs`); index recovery steps over uncommitted gaps via `.idx` and live index rows are updated only after payload + digest complete (with late failures *after* the needle header is on disk indexed identically to recovery per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 62, [`server/tests/late_failure_test.rs`](server/tests/late_failure_test.rs)).
 
-### Edge Case 2: Zero-Byte Objects & Directory Markers (`Content-Length: 0`) ([`objects`](features.toml#L930))
+### Edge Case 2: Zero-Byte Objects & Directory Markers (`Content-Length: 0`) ([`objects`](features.toml#L1643))
 - **Scenario:** Clients upload `0`-byte objects or folder markers ending in `/` (e.g., `PUT /bucket/logs/2026/`).
 - **Contract:**
   1. Buffered `PutObject` with empty body or key ending in `/` sets `FLAG_ZERO_BYTE` (`0x0010`), writes a persistent `0`-payload needle to the active volume (so empty objects, keys ending in `/`, and their attributes survive restart; `PayloadCache` skips 0-byte payloads).
   2. Records `size = 0` and MD5 of `""` (`d41d8cd98f00b204e9800998ecf8427e`).
   3. A subsequent `GET` returns `200 OK` with `Content-Length: 0`; any `Range:` header on a 0-byte object returns `416 Range Not Satisfiable` with `Content-Range: bytes */0` (`server/tests/edge_cases_test.rs::test_zero_byte_object_and_folder_marker`).
 
-### Edge Case 3: Concurrent Reads, Single-Flight & Positioned Streaming ([`memory-budget`](features.toml#L1111), [`ranges`](features.toml#L909))
+### Edge Case 3: Concurrent Reads, Single-Flight & Positioned Streaming ([`memory-budget`](features.toml#L2067), [`ranges`](features.toml#L1603))
 - **Scenario:** Many concurrent clients request the same object or range.
 - **Contract:**
   1. For full `GetObject` requests `<= 4 MiB` (`VERIFY_WHILE_SENDING_MIN`), [`PayloadCache`](server/src/cache.rs) serves hot bytes from RAM (capped by `--memory-budget`'s cache half minus up to `64 MiB` spill cache), and misses coalesce on [`SingleFlight`](server/src/coalesce.rs) keyed by `"{bucket}/{key}/{vol_offset}"` (`server/tests/edge_cases_test.rs::test_single_flight_coalescing_barrier`, `server/src/ops/object.rs:2019-2031`).
   2. Per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decisions 46, 53, and 58, objects and multipart reads `> 4 MiB` bypass `PayloadCache` and `SingleFlight` and stream per-request via positioned page-cache reads (`PreadBody`, [`server/src/stream_read.rs`](server/src/stream_read.rs), `server/tests/large_get_test.rs`, `server/tests/stream_read_test.rs`, `server/tests/multipart_get_reads_test.rs`), keeping RSS bounded independently of object size (`AWAN_DIRECT_READ_MIN` direct-I/O read threshold is off by default).
 
-### Edge Case 4: Key Path Traversal, URI Encoding & XML Escaping ([`objects`](features.toml#L930), [`request-headers`](features.toml#L34))
+### Edge Case 4: Key Path Traversal, URI Encoding & XML Escaping ([`objects`](features.toml#L1643), [`request-headers`](features.toml#L103))
 - **Scenario:** A client sends `PUT /bucket/../../etc/passwd`, null bytes `%00`, control chars, invalid UTF-8 percent-escapes, keys `> 1,024` UTF-8 bytes, or XML characters (`&`, `<`, `>`).
 - **Unified Two-Layer Contract:**
   1. **Layer 1 — Input Validation (`400 Bad Request`):**
@@ -58,33 +58,33 @@
      - Object keys are never passed to OS filesystem path APIs (`open()`, `CreateFile()`); objects live inside numbered volume files (`volume_NNNN.dat`) or staged multipart ID directories (`.staging/upload-<hex>/part_NNNNN.dat`).
      - Keys, prefixes, upload IDs, tags, and error fields serialized into XML are escaped by `xml_escape` (`server/src/xml.rs:32-45`, `server/tests/delete_objects_test.rs`).
 
-### Edge Case 5: Hash Collisions & Key Equality ([`metadata-index`](features.toml#L1130))
+### Edge Case 5: Hash Collisions & Key Equality ([`metadata-index`](features.toml#L2110))
 - **Scenario:** Two distinct keys produce the same 64-bit `XXH3` hash.
 - **Contract:**
   1. `meta_index.rs` computes `xxh3_64_with_seed(key, bucket_id as u64)` (deterministic per `bucket_id`, not a per-cluster random secret or SipHash).
   2. `hash_slots` (`HashMap<(u32, u64), Vec<usize>>`) and ordered `BTreeMap` / leveled [`SpillIndex`](server/src/spill.rs) segments resolve collisions by comparing the full key byte slice stored in `key_arena` (`key_slice`), preventing false-positive lookups (`server/tests/meta_index_test.rs::test_hash_collision_full_key_check`).
 
-### Edge Case 6: Concurrent Overwrite vs In-Flight Readers ([`objects`](features.toml#L930), [`compaction`](features.toml#L1045))
+### Edge Case 6: Concurrent Overwrite vs In-Flight Readers ([`objects`](features.toml#L1643), [`compaction`](features.toml#L1936))
 - **Scenario:** Client A downloads `GET /bucket/weights.bin` while Client B issues `PUT /bucket/weights.bin` or `DELETE /bucket/weights.bin`.
 - **Contract:**
   1. Overwrites and deletes never mutate an existing volume needle in place; every `PUT` appends a new needle to the active volume and updates the metadata index under a striped per-key async mutex (`key_locks`, 256 stripes, only acquired at commit for streamed PUTs per [`ARCHITECTURE.md`](ARCHITECTURE.md) Decision 51).
   2. Buffered `GET`s (`<= 4 MiB`) load or cache immutable `Bytes` before responding; streamed `GET`s (`> 4 MiB`) read from the snapshotted needle offset/staged part files via `PreadBody`, while volume lifetime safety during compaction is governed by the `VolumeEvent` FSM (`server/src/fsm.rs`, `server/src/volume.rs`).
   3. Online compaction only compacts sealed non-active older volumes when `writers_in_flight() == 0`, syncs copied live needles before removing the old volume (`server/tests/compaction_safety_test.rs`, `server/tests/compaction_inflight_test.rs`). On Windows, if a reader mapping keeps an old `.dat` file open, `remove_file` is skipped safely and replay still converges to the newer copies.
 
-### Edge Case 7: `Expect: 100-continue` Early Gate ([`objects`](features.toml#L930))
+### Edge Case 7: `Expect: 100-continue` Early Gate ([`objects`](features.toml#L1643))
 - **Scenario:** Clients send `PUT /{bucket}/{key}` with `Expect: 100-continue` and invalid auth, missing bucket, invalid key, failing `If-None-Match: *`, oversized declaration (`> 5 GiB`), or invalid `Content-MD5`.
 - **Contract:**
   - All header/auth/bucket/key/precondition/length/Content-MD5 checks run before polling the HTTP body (`server/tests/s3_details_test.rs::expect_100_continue_valid_and_rejected_before_body`).
   - Failed pre-checks return the error response (`400`, `403`, `404`, `411`, `412`) without `HTTP/1.1 100 Continue`; passing requests emit `100 Continue` once body reading begins.
   - Other `Expect` values (such as `200` or empty) are accepted (`server/tests/s3_details_test.rs::other_expect_values_are_not_refused`). There is no `507 InsufficientStorage` disk headroom check.
 
-### Edge Case 8: `aws-chunked` Streaming Payload Framing ([`sigv4-auth`](features.toml#L1014))
+### Edge Case 8: `aws-chunked` Streaming Payload Framing ([`sigv4-auth`](features.toml#L1858))
 - **Scenario:** Clients upload using `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (or `-TRAILER`) / `Content-Encoding: aws-chunked`.
 - **Contract:**
   - [`ChunkedDecoder`](server/src/aws_chunked.rs) incrementally strips `<hex-len>[;chunk-signature=<sig>]\r\n<payload>\r\n` frames, verifies each chunk's chained `HMAC-SHA256` signature via `ChunkVerifier`, and verifies declared trailing `x-amz-checksum-*` values (`403 SignatureDoesNotMatch` on bad chunk signature, `400 BadDigest` on bad trailing checksum, `400 MalformedChunkHeader` / `400 IncompleteBody` on bad framing or truncation; `#851`).
   - Decoded payload bytes only are hashed for MD5 `ETag`, `CRC32C`, and `ObjectMeta.size` (`server/tests/chunk_signature_test.rs`, `server/tests/multipart_sigv4_test.rs`).
 
-### Edge Case 9: Multipart Upload Anomalies (`EntityTooSmall`, Out-of-Order, Resent Parts) ([`multipart`](features.toml#L536))
+### Edge Case 9: Multipart Upload Anomalies (`EntityTooSmall`, Out-of-Order, Resent Parts) ([`multipart`](features.toml#L1009))
 - **Scenario:** Clients upload parts concurrently/out of order, re-upload a `partNumber`, list non-decreasing duplicate parts, or send `< 5 MiB` parts.
 - **Contract:**
   1. Parts may arrive in any order and concurrently; each part writes via atomic `.partial-*` rename to `.staging/upload-<hex>/part_{NNNNN}.dat` (`server/tests/staged_mpu_test.rs`, `server/tests/streaming_part_test.rs`). Re-uploading the same `(uploadId, partNumber)` atomically replaces `part_{NNNNN}.dat` once the new upload completes (a failed re-upload preserves the earlier part).
@@ -94,29 +94,30 @@
      - Every part except the last must be `>= 5,242,880` bytes (5 MiB) unless `--allow-small-parts` was passed (`400 EntityTooSmall`, tested in `cli_default_rejects_small_parts_and_flag_allows_them`).
      - Only the listed parts become `PartExtent` rows in the `AWNMPU1` manifest needle; unlisted staged files in `.staging/<uploadId>/` are not included in the completed object.
 
-### Edge Case 10: RFC 9110 Byte-Range Corner Cases ([`ranges`](features.toml#L909))
-- **Scenario:** `Range: bytes=0-99999999` on a `1,000`-byte object, `Range: bytes=-500`, `Range: bytes=1000-2000`, or range on a `0`-byte object.
+### Edge Case 10: RFC 9110 Byte-Range & `If-Range` Corner Cases ([`ranges`](features.toml#L1603))
+- **Scenario:** `Range: bytes=0-99999999` on a `1,000`-byte object, `Range: bytes=-500`, `Range: bytes=1000-2000`, `If-Range` with strong/weak ETag or HTTP-date, or range on a `0`-byte object.
 - **Contract:**
   1. `start < size` and `end >= size`: clamps `end = size - 1` (`206 Partial Content`, `Content-Range: bytes start-(size-1)/size`).
   2. `bytes=-N` (`N > 0`, `size > 0`): returns the last `min(N, size)` bytes as `206 Partial Content`.
-  3. `start >= size`, `start > end`, `N == 0`, multi-range `,`, or any range on a `0`-byte object: returns `416 Range Not Satisfiable` with `Content-Range: bytes */{size}` and `<Code>InvalidRange</Code>` (`server/tests/wire_test.rs::test_rfc9110_range_requests_and_clamping`).
+  3. `If-Range`: strong ETag or exact `Last-Modified` HTTP-date match honors `Range` (`206`); mismatch, unparseable header, or weak `W/` ETag falls back to `200 OK` full-object transfer (`server/tests/client_parity_contract_test.rs`).
+  4. `start >= size`, `start > end`, `N == 0`, multi-range `,`, or any range on a `0`-byte object: returns `416 Range Not Satisfiable` with `Content-Range: bytes */{size}` and `<Code>InvalidRange</Code>` (`server/tests/wire_test.rs::test_rfc9110_range_requests_and_clamping`).
 
-### Edge Case 11: Crash Recovery & Torn Needle Truncation ([`restart`](features.toml#L988), [`volume-format`](features.toml#L1138))
+### Edge Case 11: Crash Recovery & Torn Needle Truncation ([`restart`](features.toml#L1787), [`volume-format`](features.toml#L2136))
 - **Scenario:** Process crashes or loses power while appending a needle to `volume_NNNN.dat`.
 - **Contract:**
-  1. On startup (`S3ServiceState::try_with_data_dir_limits`, `server/src/s3_api.rs:833-1025`), AwanFS opens `buckets.manifest`, clears and rebuilds `meta/` segments ([`metadata-index`](features.toml#L1130)) by scanning every `volume_NNNN.dat` from `volume_0001` upward (checkpoint boot moved to `#322`; `.idx` journals are written for tooling/future `#38`).
-  2. Each needle header's `magic` (`0x41574E33`), `header_crc32c`, and `payload_crc32c` (Castagnoli CRC32C) are verified on scan ([`server/src/volume.rs`](server/src/volume.rs)).
+  1. On startup (`S3ServiceState::try_with_data_dir_limits`, `server/src/s3_api.rs`), AwanFS opens `buckets.manifest`, clears and rebuilds `meta/` segments ([`metadata-index`](features.toml#L2110)) by scanning every `volume_NNNN.dat` from `volume_0001` upward alongside its `.idx` journal (`#412`: journaled needles verify header/key/attrs CRCs and skip redundant full-payload reads unless `--verify-payloads-at-boot` is set, while unjournaled tail entries always verify payload CRC32C; checkpoint boot remains tracked under `#322`).
+  2. Each needle header's `magic` (`0x41574E33`), `header_crc32c`, and (for unjournaled tails or `--verify-payloads-at-boot`) `payload_crc32c` (Castagnoli CRC32C) are verified on scan ([`server/src/volume.rs`](server/src/volume.rs)).
   3. If a torn or invalid needle is encountered at the volume tail on a growing volume, the file is truncated back to the last verified 4096-byte boundary (sparse volumes halt recovery at the unwritten boundary); committed needles before the tear and after `.idx` gaps survive (`server/tests/volume_packing_test.rs`, `server/tests/sparse_mmap_test.rs`, `server/tests/volume_gap_test.rs`).
 
-### Edge Case 12: Volume Rollover & Auto-Compaction ([`compaction`](features.toml#L1045), [`restart`](features.toml#L988))
+### Edge Case 12: Volume Rollover & Auto-Compaction ([`compaction`](features.toml#L1936), [`restart`](features.toml#L1787))
 - **Scenario:** Active volume reaches 32 GiB (`MAX_VOLUME_SPAN`), or deletions/overwrites leave dead needles in sealed volumes.
 - **Contract:**
-  1. When a write would exceed `MAX_VOLUME_SPAN` (32 GiB), the active volume is sealed and a new `volume_{N+1:04}.dat` opens automatically (`server/tests/volume_rollover_test.rs`). No `507 InsufficientStorage` disk-headroom gate exists (`ARCHITECTURE.md` Decision 13); `/_awanfs/health/ready` returns `503` only while shutting down, when no volume is open, or when configured volume span cannot hold a needle (`server/tests/health_test.rs`). OS `ENOSPC` / `EIO` fails the write with `500 InternalError`.
-  2. Unless `--auto-compaction off` is set, background compaction checks every `600s` (`server/src/main.rs:295`, `server/src/s3_api.rs:1383-1404`) and compacts the oldest volume once dead bytes reach `>= 20%` (for a lone active volume, only once it holds `>= 1 GiB`), rate-limited by `--compaction-rate` (`50 MB/s` default, `0` unlimited; `server/tests/auto_compaction_test.rs`, `server/tests/throttle_test.rs`).
+  1. When a write would exceed `MAX_VOLUME_SPAN` (32 GiB), the active volume is sealed and a new `volume_{N+1:04}.dat` opens automatically (`server/tests/volume_rollover_test.rs`). No `507 InsufficientStorage` disk-headroom gate exists (`ARCHITECTURE.md` Decision 13); `/_awanfs/health/ready` returns `503` while shutting down, when a volume is poisoned, when 0 pool drives are online, when no volume is open, or when configured volume span cannot hold a needle (`server/tests/health_test.rs`). OS `ENOSPC` / `EIO` fails the write with `500 InternalError`.
+  2. Unless `--auto-compaction off` is set, background compaction checks every `600s` (`server/src/main.rs`, `server/src/s3_api.rs`) and compacts the oldest volume once dead bytes reach `>= 20%` (for a lone active volume, only once it holds `>= 1 GiB`), rate-limited by `--compaction-rate` (`50 MB/s` default, `0` unlimited; `server/tests/auto_compaction_test.rs`, `server/tests/throttle_test.rs`).
 
 ---
 
-## 3. S3 XML Error Matrix ([`operation-table`](features.toml#L1153))
+## 3. S3 XML Error Matrix ([`operation-table`](features.toml#L2170))
 
 All XML error bodies carry `Content-Type: application/xml`, HTTP header `x-amz-request-id: <24-hex-id>`, and the schema emitted by `s3_error_xml` ([`server/src/xml.rs:48-65`](server/src/xml.rs#L48-L65), [`server/tests/request_id_test.rs`](server/tests/request_id_test.rs)):
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -276,6 +277,8 @@ func main() {
 				ChecksumSHA256:    aws.String(badCk),
 			}); err == nil {
 				return fmt.Errorf("negative control failed: AwanFS accepted a corrupted ChecksumSHA256")
+			} else if !strings.Contains(err.Error(), "BadDigest") && !strings.Contains(err.Error(), "InvalidRequest") && !strings.Contains(err.Error(), "400") {
+				return fmt.Errorf("expected 400 BadDigest for corrupted ChecksumSHA256, got: %v", err)
 			}
 			return nil
 		}},

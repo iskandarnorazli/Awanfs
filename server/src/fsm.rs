@@ -3998,6 +3998,56 @@ pub fn drive_health_step(state: DriveHealth, event: DriveHealthEvent) -> DriveHe
     }
 }
 
+/// Lifecycle phase of one single-flight read-coalescing entry (`server/src/coalesce.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleFlightPhase {
+    Absent,
+    InFlight,
+}
+
+/// Event driving a single-flight coalescing slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleFlightEvent {
+    Enter,
+    LeaderFinished,
+    LeaderCancelled,
+}
+
+/// Action taken by the coalescing coordinator on a [`SingleFlightEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleFlightAction {
+    BecomeLeader,
+    SubscribeFollower,
+    CompleteAndBroadcast,
+    CleanupOnCancel,
+    NoOp,
+}
+
+/// Pure transition function for single-flight read coalescing (`server/src/coalesce.rs`).
+pub fn single_flight_step(
+    state: SingleFlightPhase,
+    event: SingleFlightEvent,
+) -> (SingleFlightPhase, SingleFlightAction) {
+    match (state, event) {
+        (SingleFlightPhase::Absent, SingleFlightEvent::Enter) => {
+            (SingleFlightPhase::InFlight, SingleFlightAction::BecomeLeader)
+        }
+        (SingleFlightPhase::InFlight, SingleFlightEvent::Enter) => {
+            (SingleFlightPhase::InFlight, SingleFlightAction::SubscribeFollower)
+        }
+        (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished) => {
+            (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+        }
+        (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderCancelled) => {
+            (SingleFlightPhase::Absent, SingleFlightAction::CleanupOnCancel)
+        }
+        (SingleFlightPhase::Absent, SingleFlightEvent::LeaderFinished)
+        | (SingleFlightPhase::Absent, SingleFlightEvent::LeaderCancelled) => {
+            (SingleFlightPhase::Absent, SingleFlightAction::NoOp)
+        }
+    }
+}
+
 #[cfg(test)]
 mod extra_fsm_tests {
     use super::*;
@@ -4186,6 +4236,43 @@ mod extra_fsm_tests {
                     (_, DriveHealthEvent::MarkOnline) => DriveHealth::Online,
                     (DriveHealth::Online, DriveHealthEvent::ProbeDirPresent) => DriveHealth::Online,
                     _ => DriveHealth::Offline,
+                };
+                assert_eq!(got, want);
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn single_flight_every_pair_is_decided() {
+        let states = [SingleFlightPhase::Absent, SingleFlightPhase::InFlight];
+        let events = [
+            SingleFlightEvent::Enter,
+            SingleFlightEvent::LeaderFinished,
+            SingleFlightEvent::LeaderCancelled,
+        ];
+        let mut count = 0;
+        for &s in &states {
+            for &e in &events {
+                let got = single_flight_step(s, e);
+                let want = match (s, e) {
+                    (SingleFlightPhase::Absent, SingleFlightEvent::Enter) => {
+                        (SingleFlightPhase::InFlight, SingleFlightAction::BecomeLeader)
+                    }
+                    (SingleFlightPhase::InFlight, SingleFlightEvent::Enter) => {
+                        (SingleFlightPhase::InFlight, SingleFlightAction::SubscribeFollower)
+                    }
+                    (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished) => {
+                        (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+                    }
+                    (SingleFlightPhase::InFlight, SingleFlightEvent::LeaderCancelled) => {
+                        (SingleFlightPhase::Absent, SingleFlightAction::CleanupOnCancel)
+                    }
+                    (SingleFlightPhase::Absent, SingleFlightEvent::LeaderFinished)
+                    | (SingleFlightPhase::Absent, SingleFlightEvent::LeaderCancelled) => {
+                        (SingleFlightPhase::Absent, SingleFlightAction::NoOp)
+                    }
                 };
                 assert_eq!(got, want);
                 count += 1;
@@ -4387,5 +4474,243 @@ mod kani_proofs {
             assert!(!state.syncing && !state.poisoned);
             assert!(next.syncing);
         }
+    }
+
+    #[kani::proof]
+    fn proof_key_step_attr_update_never_resurrects_absent_key() {
+        let target_version_id: u64 = kani::any();
+        let created_at_ns: u64 = kani::any();
+        let vol_offset: u64 = kani::any();
+        let total_len: u64 = kani::any();
+        let res = key_step(
+            KeyState::Absent,
+            KeyRecord::AttrUpdate {
+                target_version_id,
+                group: crate::attrs::AttrGroup::Tagging,
+                created_at_ns,
+                vol_offset,
+                total_len,
+            },
+        );
+        assert!(matches!(res, Err(r) if r.status == 404));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(128)]
+    fn proof_volume_step_poison_and_removed_never_accept_reserves() {
+        let code: u8 = kani::any();
+        kani::assume(code < 6);
+        let phase = VolumePhase::from_code(code);
+        let in_flight: usize = kani::any();
+        let state = VolumeState { phase, in_flight };
+
+        if matches!(phase, VolumePhase::Sealed | VolumePhase::Compacting | VolumePhase::Removed | VolumePhase::Poisoned) {
+            assert_eq!(volume_step(state, VolumeEvent::Reserve), Err(VOLUME_SEALED));
+        }
+        if phase == VolumePhase::Removed {
+            assert_eq!(volume_step(state, VolumeEvent::CompactStart), Err(VOLUME_COMPACT_NOT_SEALED));
+            assert_eq!(volume_step(state, VolumeEvent::Roll), Err(VOLUME_ROLL_NOT_ACTIVE));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_waiter_step_poison_wakes_all_and_clears_election() {
+        let s1: u64 = kani::any();
+        let s2: u64 = kani::any();
+        let synced: u64 = kani::any();
+        let mut set = WaiterSet::default();
+        set.waiting.push((s1, 1));
+        set.waiting.push((s2, 2));
+        set.elected = Some(1);
+
+        let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced, poisoned: true });
+        assert_eq!(plan.waiters.elected, None);
+        assert!(plan.waiters.waiting.is_empty());
+        assert_eq!(plan.wake.len(), 2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(128)]
+    fn proof_replica_log_step_enforces_epoch_fence_and_contiguous_seq() {
+        let max_seen_epoch: u64 = kani::any();
+        let applied_seq: u64 = kani::any();
+        let epoch: u64 = kani::any();
+        let seq: u64 = kani::any();
+        let state = ReplicaLogState { max_seen_epoch, applied_seq };
+
+        let res = replica_log_step(state, ReplicaLogEvent::ApplyFrame { epoch, seq });
+        if epoch == 0 || epoch < max_seen_epoch {
+            assert_eq!(res, Err(STALE_EPOCH));
+        } else if seq == 0 {
+            assert_eq!(res, Err(INVALID_ARGUMENT));
+        } else if seq > applied_seq.saturating_add(1) {
+            assert_eq!(res, Err(REPLICATION_SEQ_GAP));
+        } else if let Ok(dec) = res {
+            let next = match dec {
+                ReplicaLogDecision::Applied(n)
+                | ReplicaLogDecision::IdempotentDuplicate(n)
+                | ReplicaLogDecision::EpochAdvanced(n) => n,
+            };
+            assert!(next.max_seen_epoch >= state.max_seen_epoch);
+            assert!(next.applied_seq >= state.applied_seq);
+            assert!(next.applied_seq <= state.applied_seq.saturating_add(1));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(128)]
+    fn proof_partition_lease_step_unexpired_lease_blocks_other_candidate() {
+        let leader: u64 = kani::any();
+        let candidate: u64 = kani::any();
+        let epoch: u64 = kani::any();
+        let lease_expires_ms: u64 = kani::any();
+        let now_ms: u64 = kani::any();
+        let lease_duration_ms: u64 = kani::any();
+        kani::assume(leader != 0 && candidate != 0 && candidate != leader);
+        kani::assume(epoch > 0 && now_ms < lease_expires_ms && lease_duration_ms > 0);
+
+        let state = PartitionLeaseState {
+            epoch,
+            leader: Some(leader),
+            lease_expires_ms,
+        };
+        let res = partition_lease_step(
+            state,
+            PartitionLeaseEvent::Acquire {
+                candidate,
+                is_replica: true,
+                now_ms,
+                lease_duration_ms,
+            },
+        );
+        assert_eq!(res, Err(LEASE_ACTIVE));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(128)]
+    fn proof_rebalance_move_step_commit_requires_caught_up_and_terminals_sticky() {
+        let p_tag: u8 = kani::any();
+        kani::assume(p_tag < 5);
+        let phase = match p_tag {
+            0 => RebalanceMovePhase::Planned,
+            1 => RebalanceMovePhase::CatchingUp,
+            2 => RebalanceMovePhase::CaughtUp,
+            3 => RebalanceMovePhase::Committed,
+            _ => RebalanceMovePhase::Aborted,
+        };
+        let commit = rebalance_move_step(phase, RebalanceMoveEvent::CommitCutover);
+        match phase {
+            RebalanceMovePhase::CaughtUp => assert_eq!(commit, Ok(RebalanceMovePhase::Committed)),
+            RebalanceMovePhase::Planned | RebalanceMovePhase::CatchingUp => {
+                assert_eq!(commit, Err(REBALANCE_NOT_CAUGHT_UP));
+            }
+            RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted => {
+                assert_eq!(commit, Err(REBALANCE_TERMINAL));
+            }
+        }
+        if matches!(phase, RebalanceMovePhase::Committed | RebalanceMovePhase::Aborted) {
+            assert_eq!(rebalance_move_step(phase, RebalanceMoveEvent::StartCatchUp), Err(REBALANCE_TERMINAL));
+            assert_eq!(rebalance_move_step(phase, RebalanceMoveEvent::CatchUpVerified), Err(REBALANCE_TERMINAL));
+            assert_eq!(rebalance_move_step(phase, RebalanceMoveEvent::Abort), Err(REBALANCE_TERMINAL));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(128)]
+    fn proof_upload_step_terminal_states_refuse_all_events() {
+        let is_completed: bool = kani::any();
+        let terminal = if is_completed { UploadState::Completed } else { UploadState::Aborted };
+        assert_eq!(upload_step(terminal, UploadEvent::UploadPart { sse_c: PartSseC::Absent }), Err(NO_SUCH_UPLOAD));
+        assert_eq!(upload_step(terminal, UploadEvent::ListParts), Err(NO_SUCH_UPLOAD));
+        assert_eq!(upload_step(terminal, UploadEvent::Abort), Err(NO_SUCH_UPLOAD));
+        if is_completed {
+            // Complete on an already-Completed upload is idempotent (fsm.rs:582).
+            assert_eq!(
+                upload_step(terminal, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+                Ok(UploadState::Completed)
+            );
+        } else {
+            assert_eq!(
+                upload_step(terminal, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+                Err(NO_SUCH_UPLOAD)
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn proof_expiry_step_clock_frozen_always_keeps() {
+        let now_sec: u64 = kani::any();
+        let created_sec: u64 = kani::any();
+        let day_seconds: u64 = kani::any();
+        kani::assume(day_seconds > 0);
+        let facts = ExpiryFacts {
+            target: LifecycleTarget::CurrentVersion { created_sec },
+            lock: Lock::default(),
+            now_sec,
+            day_seconds,
+            clock_frozen: true,
+        };
+        let rules = [ExpiryRuleAction::ExpireDays(1), ExpiryRuleAction::ExpireDate(0)];
+        assert_eq!(expiry_step(facts, &rules), ExpiryAction::Keep);
+    }
+
+    #[kani::proof]
+    fn proof_single_flight_step_cancel_cleans_up_and_never_strands() {
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::Absent, SingleFlightEvent::Enter),
+            (SingleFlightPhase::InFlight, SingleFlightAction::BecomeLeader)
+        );
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::Enter),
+            (SingleFlightPhase::InFlight, SingleFlightAction::SubscribeFollower)
+        );
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::LeaderCancelled),
+            (SingleFlightPhase::Absent, SingleFlightAction::CleanupOnCancel)
+        );
+        assert_eq!(
+            single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished),
+            (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+        );
+    }
+}
+
+#[cfg(test)]
+mod kani_proof_mirror_tests {
+    use super::*;
+
+    #[test]
+    fn kani_fsm_proof_invariants_hold_on_boundary_cases() {
+        // Mirror of proof_waiter_step_poison_wakes_all_and_clears_election
+        let mut set = WaiterSet::default();
+        set.waiting.push((10, 1));
+        set.waiting.push((20, 2));
+        set.elected = Some(1);
+        let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced: 5, poisoned: true });
+        assert_eq!(plan.waiters.elected, None);
+        assert!(plan.waiters.waiting.is_empty());
+        assert_eq!(plan.wake.len(), 2);
+
+        // Mirror of proof_replica_log_step_enforces_epoch_fence_and_contiguous_seq
+        let st = ReplicaLogState { max_seen_epoch: 3, applied_seq: 5 };
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 0, seq: 6 }), Err(STALE_EPOCH));
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 6 }), Err(STALE_EPOCH));
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 0 }), Err(INVALID_ARGUMENT));
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 7 }), Err(REPLICATION_SEQ_GAP));
+        assert_eq!(
+            replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 6 }),
+            Ok(ReplicaLogDecision::Applied(ReplicaLogState { max_seen_epoch: 3, applied_seq: 6 }))
+        );
+
+        // Mirror of proof_upload_step_terminal_states_refuse_all_events
+        assert_eq!(
+            upload_step(UploadState::Completed, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+            Ok(UploadState::Completed)
+        );
+        assert_eq!(upload_step(UploadState::Completed, UploadEvent::Abort), Err(NO_SUCH_UPLOAD));
+        assert_eq!(
+            upload_step(UploadState::Aborted, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+            Err(NO_SUCH_UPLOAD)
+        );
     }
 }

@@ -232,11 +232,21 @@ pub fn check_policy(policy: &Policy, form: &FormFields, bucket: &str, key: &str,
     if !covered.contains(&"bucket") {
         return Err(NO_BUCKET_CONDITION);
     }
-    for (name, _) in &form.fields {
+    let mut seen_values: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for (name, val) in &form.fields {
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("x-ignore-") {
+            if let Some(&prev) = seen_values.get(&lower) {
+                if prev != val.as_str() {
+                    return Err(CONDITION_FAILED);
+                }
+            } else {
+                seen_values.insert(lower.clone(), val.as_str());
+            }
+        }
         if exempt_from_conditions(name) {
             continue;
         }
-        let lower = name.to_ascii_lowercase();
         if !covered.contains(&lower.as_str()) {
             return Err(EXTRA_FIELD);
         }
@@ -309,7 +319,11 @@ pub fn read_signature(form: &FormFields) -> Result<Option<FormSignature>, Refusa
         return Err(BAD_ALGORITHM);
     }
     let parts: Vec<&str> = cred.split('/').collect();
-    if parts.len() != 5 || parts[4] != "aws4_request" || parts.iter().take(4).any(|p| p.is_empty()) {
+    if parts.len() != 5
+        || parts[3] != "s3"
+        || parts[4] != "aws4_request"
+        || parts.iter().take(4).any(|p| p.is_empty())
+    {
         return Err(BAD_CREDENTIAL);
     }
     if parse_iso8601_epoch(date).is_none() || !date.starts_with(parts[1]) || parts[1].len() != 8 {
@@ -609,6 +623,6 @@ mod tests {
     fn tagging_xml_becomes_the_put_header() {
         let xml = "<Tagging><TagSet><Tag><Key>0</Key><Value>0</Value></Tag><Tag><Key>a b</Key><Value>1</Value></Tag></TagSet></Tagging>";
         assert_eq!(tagging_header(xml).as_deref(), Ok("0=0&a%20b=1"));
-        assert!(tagging_header("<Tagging>").is_err());
+        assert_eq!(tagging_header("<Tagging>").unwrap_err().code, "MalformedXML");
     }
 }

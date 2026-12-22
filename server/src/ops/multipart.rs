@@ -1,6 +1,6 @@
 use super::OrInternalError;
 use bytes::Bytes;
-use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG};
+use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG};
 use hyper::{HeaderMap, Response, StatusCode};
 use md5::{Digest, Md5};
 use std::collections::HashMap;
@@ -340,6 +340,24 @@ pub async fn upload_part(
         .get(if is_chunked { "x-amz-decoded-content-length" } else { "content-length" })
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
+    let has_te_chunked = signed_headers
+        .get_all(hyper::header::TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")));
+    if declared_len.is_none() && !is_chunked && !has_te_chunked {
+        let xml = s3_error_xml(
+            "MissingContentLength",
+            "You must provide the Content-Length HTTP header.",
+            key,
+            "req-up-part-len",
+        );
+        return Ok(Response::builder()
+            .status(StatusCode::LENGTH_REQUIRED)
+            .header(CONTENT_TYPE, "application/xml")
+            .body(full_body(Bytes::from(xml)))
+            .or_500());
+    }
     if let Some(len) = declared_len.filter(|&n| n > STREAM_PUT_MIN) {
         if upload_info.is_none() {
             let xml = s3_error_xml("NoSuchUpload", "The specified upload does not exist.", key, "req-up-part");
@@ -349,6 +367,32 @@ pub async fn upload_part(
                 .body(full_body(Bytes::from(xml)))
                 .or_500());
         }
+        let declared_sha = match signed_headers.get("x-amz-content-sha256") {
+            Some(raw) => match raw.to_str() {
+                Ok("UNSIGNED-PAYLOAD")
+                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+                | Ok("STREAMING-UNSIGNED-PAYLOAD-TRAILER") => None,
+                Ok(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(h.to_ascii_lowercase())
+                }
+                _ => {
+                    return Ok(bad_request(
+                        "XAmzContentSHA256Mismatch",
+                        "The provided 'x-amz-content-sha256' header is invalid.",
+                        key,
+                    ));
+                }
+            },
+            None if signed_headers.contains_key("authorization") => {
+                return Ok(bad_request(
+                    "XAmzContentSHA256Mismatch",
+                    "Missing x-amz-content-sha256 header on signed streaming upload.",
+                    key,
+                ));
+            }
+            None => None,
+        };
         enum PartMsg {
             Data(crate::work::InflightBuf),
             Finish,
@@ -423,32 +467,6 @@ pub async fn upload_part(
                 Ok(None)
             },
         ));
-        let declared_sha = match signed_headers.get("x-amz-content-sha256") {
-            Some(raw) => match raw.to_str() {
-                Ok("UNSIGNED-PAYLOAD")
-                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
-                | Ok("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
-                | Ok("STREAMING-UNSIGNED-PAYLOAD-TRAILER") => None,
-                Ok(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                    Some(h.to_ascii_lowercase())
-                }
-                _ => {
-                    return Ok(bad_request(
-                        "XAmzContentSHA256Mismatch",
-                        "The provided 'x-amz-content-sha256' header is invalid.",
-                        key,
-                    ));
-                }
-            },
-            None if signed_headers.contains_key("authorization") => {
-                return Ok(bad_request(
-                    "XAmzContentSHA256Mismatch",
-                    "Missing x-amz-content-sha256 header on signed streaming upload.",
-                    key,
-                ));
-            }
-            None => None,
-        };
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
         let mut md5 = Some(Md5::new());
         let mut sse_etag = upload_sse
@@ -627,6 +645,14 @@ pub async fn upload_part(
                             }
                         }
                         let trailer_cksum = trailer_cksum_slot.lock().take();
+                        let trailer_promised = signed_headers.contains_key("x-amz-trailer");
+                        if trailer_promised && trailer_cksum.is_none() {
+                            failure = Some(PipelineFailure::BadRequest(
+                                "BadDigest",
+                                "The declared x-amz-trailer checksum was not provided in the chunked body.".to_string(),
+                            ));
+                            break 'drain crate::fsm::PartPipelineEvent::HashError;
+                        }
                         if let (Some((alg, expected_opt)), Some(h)) = (req_checksum.as_ref(), cksum_hasher.take()) {
                             let got = h.finish_base64();
                             if let Some(expected) = expected_opt {
@@ -648,6 +674,12 @@ pub async fn upload_part(
                                 }
                             }
                             stream_cksum_out = Some((*alg, got));
+                        } else if trailer_cksum.is_some() {
+                            failure = Some(PipelineFailure::BadRequest(
+                                "InvalidRequest",
+                                "A trailing checksum was provided without declaring x-amz-trailer / checksum algorithm.".to_string(),
+                            ));
+                            break 'drain crate::fsm::PartPipelineEvent::HashError;
                         }
                         if let Some(ref want_md5) = content_md5_hdr {
                             if let Some(m) = md5.as_ref() {
@@ -1663,6 +1695,7 @@ pub async fn upload_part_copy(
             return Ok(Response::builder()
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(CONTENT_TYPE, "application/xml")
+                .header(CONTENT_RANGE, format!("bytes */{}", src_size))
                 .body(full_body(Bytes::from(xml)))
                 .or_500());
         }

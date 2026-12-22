@@ -124,6 +124,46 @@ pub fn precondition(
     PreconditionOutcome::Proceed
 }
 
+/// Evaluate RFC 9110 §13.1.5 `If-Range` against `current`.
+///
+/// Returns `true` when `Range` may be honored (`If-Range` is absent, or matches `current` by
+/// strong ETag equality or exact HTTP-date equality). Returns `false` when `If-Range` does not
+/// match, is a weak ETag (`W/`), is malformed, or appears multiple times — instructing the server
+/// to ignore `Range` and return `200 OK` with the full current object rather than splicing bytes
+/// from a different generation.
+pub fn if_range_matches(headers: &HeaderMap, current: &ObjectFacts) -> bool {
+    let mut vals = headers.get_all("if-range").iter();
+    let Some(first) = vals.next() else {
+        return true;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    // Entity-tag form: RFC 9110 §13.1.5 forbids weak validators (`W/`).
+    if s.starts_with("W/") || s.starts_with("w/") {
+        return false;
+    }
+    if s.starts_with('"') {
+        let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
+            return false;
+        };
+        let cur = current.etag.trim().trim_matches('"');
+        return !inner.is_empty() && inner == cur;
+    }
+    // HTTP-date form: exact match on whole-second Last-Modified timestamp.
+    match parse_http_date(s) {
+        Some(secs) => secs == current.last_modified_secs,
+        None => false,
+    }
+}
+
 /// Evaluate S3 write preconditions (`If-Match`, `If-None-Match`, `If-Unmodified-Since`,
 /// `If-Modified-Since`) against the current live object at commit time.
 ///
@@ -865,11 +905,11 @@ mod tests {
 
         let mut bad = HeaderMap::new();
         bad.insert("x-amz-if-match-size", HeaderValue::from_static("not-a-number"));
-        assert!(parse_delete_conditions(&bad).is_err());
+        assert_eq!(parse_delete_conditions(&bad).unwrap_err().0, "InvalidArgument");
 
         let mut bad_dt = HeaderMap::new();
         bad_dt.insert("x-amz-if-match-last-modified-time", HeaderValue::from_static("bad-date"));
-        assert!(parse_delete_conditions(&bad_dt).is_err());
+        assert_eq!(parse_delete_conditions(&bad_dt).unwrap_err().0, "InvalidArgument");
     }
 
     #[test]

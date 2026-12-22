@@ -59,9 +59,9 @@ mod tests {
         assert_eq!(parse_timeout_duration("20"), Ok(Duration::from_secs(20)));
         assert_eq!(parse_timeout_duration("20s"), Ok(Duration::from_secs(20)));
         assert_eq!(parse_timeout_duration("500ms"), Ok(Duration::from_millis(500)));
-        assert!(parse_timeout_duration("0").is_err());
-        assert!(parse_timeout_duration("0s").is_err());
-        assert!(parse_timeout_duration("").is_err());
-        assert!(parse_timeout_duration("abc").is_err());
+        assert!(parse_timeout_duration("0").unwrap_err().contains("greater than zero"));
+        assert!(parse_timeout_duration("0s").unwrap_err().contains("greater than zero"));
+        assert!(!parse_timeout_duration("").unwrap_err().is_empty());
+        assert!(!parse_timeout_duration("abc").unwrap_err().is_empty());
     }
 }

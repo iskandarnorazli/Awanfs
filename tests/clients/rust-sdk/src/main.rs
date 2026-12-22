@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
@@ -96,14 +97,53 @@ async fn main() {
             Ok(())
         })),
         ("get_range", Box::pin(async {
-            client.put_object().bucket(&bucket).key("range.txt")
+            let put = client.put_object().bucket(&bucket).key("range.txt")
                 .body(ByteStream::from_static(RANGE_PAYLOAD))
                 .send().await.map_err(|e| format!("{e:?}"))?;
-            let got = client.get_object().bucket(&bucket).key("range.txt").range("bytes=10-19")
+            let etag = put.e_tag().ok_or("missing etag on range.txt")?.to_string();
+            let got = client.get_object().bucket(&bucket).key("range.txt")
+                .range("bytes=10-19").if_match(&etag)
                 .send().await.map_err(|e| format!("{e:?}"))?
                 .body.collect().await.map_err(|e| format!("{e:?}"))?.into_bytes();
             if got.as_ref() != RANGE_EXPECTED {
-                return Err(format!("range mismatch: {:?}", got));
+                return Err(format!("range+if-match mismatch: {:?}", got));
+            }
+            match client.get_object().bucket(&bucket).key("range.txt")
+                .range("bytes=10-19").if_match("\"00000000000000000000000000000000\"")
+                .send().await
+            {
+                Ok(_) => return Err("stale if-match unexpectedly succeeded".into()),
+                Err(err) => {
+                    let is_precond = err
+                        .as_service_error()
+                        .is_some_and(|se| se.code() == Some("PreconditionFailed"));
+                    if !is_precond {
+                        return Err(format!("expected PreconditionFailed on stale if-match, got: {err:?}"));
+                    }
+                }
+            }
+            let presign = PresigningConfig::expires_in(Duration::from_secs(300))
+                .map_err(|e| format!("{e:?}"))?;
+            let pre_req = client.get_object().bucket(&bucket).key("range.txt")
+                .presigned(presign).await.map_err(|e| format!("{e:?}"))?;
+            let http = reqwest::Client::new();
+            let match_resp = http.get(pre_req.uri())
+                .header("range", "bytes=10-19")
+                .header("if-range", &etag)
+                .send().await.map_err(|e| format!("{e:?}"))?;
+            let match_status = match_resp.status();
+            let match_body = match_resp.bytes().await.map_err(|e| format!("{e:?}"))?;
+            if match_status != reqwest::StatusCode::PARTIAL_CONTENT || match_body.as_ref() != RANGE_EXPECTED {
+                return Err(format!("matching if-range expected 206 + range slice, got {match_status} {:?}", match_body));
+            }
+            let stale_resp = http.get(pre_req.uri())
+                .header("range", "bytes=10-19")
+                .header("if-range", "\"00000000000000000000000000000000\"")
+                .send().await.map_err(|e| format!("{e:?}"))?;
+            let stale_status = stale_resp.status();
+            let stale_body = stale_resp.bytes().await.map_err(|e| format!("{e:?}"))?;
+            if stale_status != reqwest::StatusCode::OK || stale_body.as_ref() != RANGE_PAYLOAD {
+                return Err(format!("stale if-range expected 200 + full payload, got {stale_status} len={}", stale_body.len()));
             }
             Ok(())
         })),
@@ -197,8 +237,16 @@ async fn main() {
             if del.delete_marker() != Some(true) {
                 return Err(format!("expected delete_marker=true, got {:?}", del.delete_marker()));
             }
-            if client.get_object().bucket(&bucket).key("ver.txt").send().await.is_ok() {
-                return Err("plain GET after delete marker unexpectedly succeeded".into());
+            match client.get_object().bucket(&bucket).key("ver.txt").send().await {
+                Ok(_) => return Err("plain GET after delete marker unexpectedly succeeded".into()),
+                Err(err) => {
+                    let is_no_such_key = err
+                        .as_service_error()
+                        .is_some_and(|se| se.is_no_such_key() || se.code() == Some("NoSuchKey"));
+                    if !is_no_such_key {
+                        return Err(format!("expected NoSuchKey after delete marker, got: {err:?}"));
+                    }
+                }
             }
             let g2 = client.get_object().bucket(&bucket).key("ver.txt").version_id(&v2)
                 .send().await.map_err(|e| format!("{e:?}"))?

@@ -14,13 +14,14 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cluster::raft::{ControlRaft, FileStateMachine};
 use crate::cluster::replication::{
-    replicate_with_assignment_opts, FenceEpochRequest, FenceEpochResponse, ReplicaStatusRequest,
-    ReplicaStore, ReplicateRequest, ReplicateResponse, ReplicationError, ReplicationFrame,
-    ReplicationOp,
+    replicate_with_assignment_opts_with_auth, FenceEpochRequest, FenceEpochResponse,
+    ReplicaStatusRequest, ReplicaStore, ReplicateRequest, ReplicateResponse, ReplicationError,
+    ReplicationFrame, ReplicationOp,
 };
 use crate::cluster::rpc::{
-    send_client_write, send_fence_epoch, send_forward_request, send_read_index,
-    send_replica_status, send_replicate_frame,
+    send_client_write_with_auth, send_fence_epoch_with_auth, send_forward_request_with_auth,
+    send_read_index_with_auth, send_replica_status_with_auth, send_replicate_frame_with_auth,
+    ClusterRpcAuth,
 };
 use crate::cluster::types::{
     ControlCommand, ControlResponse, Epoch, NodeId, PartitionAssignment, PartitionId,
@@ -343,6 +344,7 @@ pub struct ClusterRouter {
     #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     faults: StdMutex<RouterFaults>,
     clock_guard: Option<(Arc<dyn crate::clock::Clock>, Arc<crate::clock::ClockGuard>)>,
+    rpc_auth: ClusterRpcAuth,
 }
 
 impl ClusterRouter {
@@ -361,7 +363,20 @@ impl ClusterRouter {
             #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
             faults: StdMutex::new(RouterFaults::default()),
             clock_guard: None,
+            rpc_auth: ClusterRpcAuth::Disabled,
         }
+    }
+
+    /// Attach explicit peer RPC authentication used for forwarding, read-index,
+    /// replication, and failover RPCs.
+    pub fn with_rpc_auth(mut self, rpc_auth: ClusterRpcAuth) -> Self {
+        self.rpc_auth = rpc_auth;
+        self
+    }
+
+    /// Configured peer RPC authentication policy for outbound cluster RPCs.
+    pub fn rpc_auth(&self) -> &ClusterRpcAuth {
+        &self.rpc_auth
     }
 
     /// Attach a local [`Clock`] and [`ClockGuard`] so lease checks never trust
@@ -492,9 +507,10 @@ impl ClusterRouter {
             if req.read_consistency() == Some(ReadConsistency::Follower)
                 && assignment.replicas.contains(&self.node_id)
             {
-                if let Ok(Ok(read_idx)) = send_read_index(
+                if let Ok(Ok(read_idx)) = send_read_index_with_auth(
                     &leader_addr,
                     &ReadIndexRequest { partition, now_ms },
+                    &self.rpc_auth,
                 )
                 .await
                 {
@@ -518,7 +534,7 @@ impl ClusterRouter {
                 now_ms,
                 hop: 1,
             };
-            match send_forward_request(&leader_addr, &fwd).await {
+            match send_forward_request_with_auth(&leader_addr, &fwd, &self.rpc_auth).await {
                 Ok(Ok(resp)) => return Ok(resp),
                 Ok(Err(err @ RouterError::PreconditionFailed { .. })) => return Err(err),
                 Ok(Err(err @ RouterError::LeaseExpired { .. })) => return Err(err),
@@ -793,7 +809,7 @@ impl ClusterRouter {
             }
         };
 
-        let receipt = replicate_with_assignment_opts(
+        let receipt = replicate_with_assignment_opts_with_auth(
             self.node_id,
             &self.replica_store,
             assignment,
@@ -803,6 +819,7 @@ impl ClusterRouter {
             now_ms,
             faults.disable_lease_check,
             faults.disable_cas_check,
+            &self.rpc_auth,
         )
         .await
         .map_err(map_replication_error)?;
@@ -860,7 +877,7 @@ impl ClusterRouter {
                         .map(|n| n.addr.clone()),
                 };
                 if let Some(a) = addr {
-                    match send_client_write(&a, &cmd).await {
+                    match send_client_write_with_auth(&a, &cmd, &self.rpc_auth).await {
                         Ok(resp) => return Ok(resp),
                         Err(e) => last_err = e,
                     }
@@ -917,12 +934,13 @@ impl ClusterRouter {
             let Some(peer_addr) = snap.nodes.get(&peer_id).map(|n| n.addr.clone()) else {
                 continue;
             };
-            if let Ok(status) = send_replica_status(
+            if let Ok(status) = send_replica_status_with_auth(
                 &peer_addr,
                 &ReplicaStatusRequest {
                     partition,
                     since_seq: local_before.applied_seq,
                 },
+                &self.rpc_auth,
             )
             .await
             {
@@ -1023,7 +1041,7 @@ impl ClusterRouter {
         let mut fenced_followers: Vec<(NodeId, String, u64)> = Vec::new();
         for (peer_id, peer_addr, peer_seq, _, _) in &reachable_peers {
             if let Ok(FenceEpochResponse::Fenced { .. }) =
-                send_fence_epoch(peer_addr, &fence_req).await
+                send_fence_epoch_with_auth(peer_addr, &fence_req, &self.rpc_auth).await
             {
                 fenced_count += 1;
                 fenced_followers.push((*peer_id, peer_addr.clone(), *peer_seq));
@@ -1051,7 +1069,7 @@ impl ClusterRouter {
                         frame: restamped,
                         durability: Durability::Group,
                     };
-                    let _ = send_replicate_frame(&peer_addr, &req).await.map(|r| match r {
+                    let _ = send_replicate_frame_with_auth(&peer_addr, &req, &self.rpc_auth).await.map(|r| match r {
                         ReplicateResponse::Ack { .. } => Ok(()),
                         ReplicateResponse::Rejected(e) => Err(e),
                     });

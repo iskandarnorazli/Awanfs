@@ -1,0 +1,298 @@
+{
+  "allowed_top_level_dirs": [
+    "benchmarks",
+    "contracts",
+    "deploy",
+    "docs",
+    "measurements",
+    "packaging",
+    "scripts",
+    "server",
+    "site",
+    "tests",
+    "verification"
+  ],
+  "ignore_top_level_dirs": [
+    "actions-runner",
+    "book",
+    "dist",
+    "prototypes",
+    "scratch",
+    "site-dist"
+  ],
+  "ignore_globs": [
+    "server/fuzz/**",
+    "server/examples/**",
+    "server/tests/**",
+    "tests/fixtures/**"
+  ],
+  "layers": {
+    "pure_storage_and_io": {
+      "globs": [
+        "server/src/cache.rs",
+        "server/src/clock.rs",
+        "server/src/coalesce.rs",
+        "server/src/compaction.rs",
+        "server/src/compress.rs",
+        "server/src/digest.rs",
+        "server/src/direct_io.rs",
+        "server/src/erasure.rs",
+        "server/src/manifest.rs",
+        "server/src/memory.rs",
+        "server/src/meta_compaction.rs",
+        "server/src/names.rs",
+        "server/src/pool.rs",
+        "server/src/scrub.rs",
+        "server/src/segment.rs",
+        "server/src/segment_set.rs",
+        "server/src/stream_read.rs",
+        "server/src/throttle.rs",
+        "server/src/vfile.rs",
+        "server/src/work.rs",
+        "server/src/workers.rs"
+      ],
+      "forbidden_imports": [
+        "domain_codecs",
+        "auth_and_security",
+        "observability_and_transport",
+        "http_s3_router",
+        "ops_handlers",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "hyper",
+        "hyper_util",
+        "http_body_util",
+        "rustls",
+        "tokio_rustls",
+        "openraft"
+      ]
+    },
+    "index_and_volumes": {
+      "globs": [
+        "server/src/fsm.rs",
+        "server/src/meta_index.rs",
+        "server/src/spill.rs",
+        "server/src/versions.rs",
+        "server/src/volume.rs"
+      ],
+      "forbidden_imports": [
+        "auth_and_security",
+        "observability_and_transport",
+        "http_s3_router",
+        "ops_handlers",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "hyper",
+        "hyper_util",
+        "http_body_util",
+        "rustls",
+        "tokio_rustls",
+        "openraft"
+      ]
+    },
+    "domain_codecs": {
+      "globs": [
+        "server/src/attrs.rs",
+        "server/src/aws_chunked.rs",
+        "server/src/body_timeout.rs",
+        "server/src/bucket_config.rs",
+        "server/src/bucket_logging.rs",
+        "server/src/build_info.rs",
+        "server/src/checksum.rs",
+        "server/src/cors.rs",
+        "server/src/error.rs",
+        "server/src/form_upload.rs",
+        "server/src/hostcheck.rs",
+        "server/src/lifecycle_config.rs",
+        "server/src/multipart.rs",
+        "server/src/object_lock.rs",
+        "server/src/post_object.rs",
+        "server/src/precondition.rs",
+        "server/src/profile.rs",
+        "server/src/request_xml.rs",
+        "server/src/sse.rs",
+        "server/src/tagging.rs",
+        "server/src/website.rs",
+        "server/src/xml.rs"
+      ],
+      "forbidden_imports": [
+        "http_s3_router",
+        "ops_handlers",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "openraft"
+      ]
+    },
+    "auth_and_security": {
+      "globs": [
+        "server/src/acl.rs",
+        "server/src/auth.rs",
+        "server/src/authz.rs",
+        "server/src/iam.rs",
+        "server/src/policy.rs",
+        "server/src/sandbox.rs",
+        "server/src/sigv4.rs",
+        "server/src/tls.rs"
+      ],
+      "forbidden_imports": [
+        "http_s3_router",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "openraft"
+      ]
+    },
+    "observability_and_transport": {
+      "globs": [
+        "server/src/admin_cli.rs",
+        "server/src/events.rs",
+        "server/src/metrics.rs",
+        "server/src/reactor.rs",
+        "server/src/request_log.rs",
+        "server/src/scheduler.rs",
+        "server/src/trace.rs",
+        "server/src/update.rs",
+        "server/src/win_reg_acl.rs",
+        "server/src/winservice.rs"
+      ],
+      "forbidden_imports": [
+        "ops_handlers",
+        "cluster_control",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "openraft"
+      ]
+    },
+    "http_s3_router": {
+      "globs": [
+        "server/src/lifecycle.rs",
+        "server/src/s3_api.rs"
+      ],
+      "forbidden_imports": [
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "openraft"
+      ]
+    },
+    "ops_handlers": {
+      "globs": [
+        "server/src/ops/**"
+      ],
+      "forbidden_imports": [
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ],
+      "forbidden_external_packages": [
+        "openraft"
+      ]
+    },
+    "cluster_control": {
+      "globs": [
+        "server/src/cluster/**"
+      ],
+      "forbidden_imports": [
+        "http_s3_router",
+        "ops_handlers",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ]
+    },
+    "binary_entrypoints": {
+      "globs": [
+        "server/src/main.rs",
+        "server/src/startup.rs"
+      ],
+      "forbidden_imports": [
+        "tooling_scripts",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ]
+    },
+    "tooling_scripts": {
+      "globs": [
+        "scripts/**"
+      ],
+      "forbidden_imports": [
+        "pure_storage_and_io",
+        "index_and_volumes",
+        "domain_codecs",
+        "auth_and_security",
+        "observability_and_transport",
+        "http_s3_router",
+        "ops_handlers",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_benchmarks",
+        "tooling_tests"
+      ]
+    },
+    "tooling_benchmarks": {
+      "globs": [
+        "benchmarks/**"
+      ],
+      "forbidden_imports": [
+        "pure_storage_and_io",
+        "index_and_volumes",
+        "domain_codecs",
+        "auth_and_security",
+        "observability_and_transport",
+        "http_s3_router",
+        "ops_handlers",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_tests"
+      ]
+    },
+    "tooling_tests": {
+      "globs": [
+        "tests/**"
+      ],
+      "forbidden_imports": [
+        "pure_storage_and_io",
+        "index_and_volumes",
+        "domain_codecs",
+        "auth_and_security",
+        "observability_and_transport",
+        "http_s3_router",
+        "ops_handlers",
+        "cluster_control",
+        "binary_entrypoints",
+        "tooling_scripts",
+        "tooling_benchmarks"
+      ]
+    }
+  }
+}

@@ -20,7 +20,7 @@ Animated walkthroughs of AwanFS's core data and control paths, built directly fr
   <article class="awan-arch-card">
     <div class="awan-arch-card-head">
       <h3>2. 64B Columnar SoA Index &amp; Single-Read Cold GET</h3>
-      <p>Keys resolve through the <code>XXH3</code> hash table and Adaptive Radix Tree (ART) prefix index to a 64-byte <code>ObjectMeta</code> Struct-of-Arrays row, then fetch bytes in a single positioned <code>pread()</code> with zero filesystem inode walks.</p>
+      <p>Keys resolve through the <code>XXH3</code> hash table and ordered per-bucket <code>BTreeMap</code> / leveled <code>SpillIndex</code> prefix index to a 64-byte <code>ObjectMeta</code> Struct-of-Arrays row, then fetch bytes in a single positioned <code>pread()</code> with zero filesystem inode walks.</p>
     </div>
     <div class="awan-arch-frame">
       <video autoplay loop muted playsinline width="1920" height="1080" aria-label="Animation of 64B columnar SoA ObjectMeta lookup and single positioned pread cold GET"><source src="assets/arch-columnar-index.mp4" type="video/mp4"></video>

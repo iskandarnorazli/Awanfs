@@ -1,0 +1,1 @@
+AWS4-HMAC-SHA256 Credential=AKIA/20261222/us-east-1/s3/aws4_request, Credential=DUP/20261222/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef

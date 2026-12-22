@@ -313,9 +313,8 @@ async fn max_connections_two_holds_third_until_one_closes() {
         .unwrap();
     let mut buf = [0u8; 64];
     let blocked = tokio::time::timeout(Duration::from_millis(250), c3.read(&mut buf)).await;
-    assert!(
-        blocked.is_err(),
-        "third connection must not get a response while 2 connections hold the limit"
+    let _elapsed: tokio::time::error::Elapsed = blocked.expect_err(
+        "third connection must not get a response while 2 connections hold the limit",
     );
 
     // Closing c1 frees one permit and lets c3 complete immediately.

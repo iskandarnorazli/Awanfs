@@ -431,9 +431,8 @@ On `--pool-dirs` / repeated `--data-dir` pools, objects at or above the erasure 
 | `14..18` | `stripe_count` (`u32`) |
 | `18..26` | `original_size` (`u64`) |
 | `26..30` | `stripe_data_size` (`u32`) |
-| `30..32` | Reserved (`0`) |
 
-Immediately following the 32-byte header are `stripe_count` sequential stripe records, each encoded as `len (u32) | crc32c (u32) | shard_bytes[len]`. Background scrubbing (`VolumePool::scrub_ec_shards`) verifies the `AWEC` header and every stripe's Castagnoli CRC32C across all online drives.
+Immediately following the 30-byte header are `stripe_count` sequential stripe records, each encoded as `len (u32) | crc32c (u32) | shard_bytes[len]`. Background scrubbing (`VolumePool::scrub_ec_shards`) verifies the `AWEC` header and every stripe's Castagnoli CRC32C across all online drives.
 
 ## Data-directory lock (`.awanfs.lock`) and feature-gated cluster state (`cluster/`)
 

@@ -660,10 +660,18 @@ mod tests {
         for i in 0..block.len() {
             let mut bad = block.clone();
             bad[i] ^= 0x40;
-            assert!(Attrs::decode(&bad).is_err(), "a flipped bit at byte {} is caught", i);
+            assert!(
+                matches!(Attrs::decode(&bad), Err(AttrsError::Corrupt(_))),
+                "a flipped bit at byte {} is caught",
+                i
+            );
         }
         for n in 1..block.len() {
-            assert!(Attrs::decode(&block[..n]).is_err(), "a block cut to {} bytes is caught", n);
+            assert!(
+                matches!(Attrs::decode(&block[..n]), Err(AttrsError::Corrupt(_))),
+                "a block cut to {} bytes is caught",
+                n
+            );
         }
     }
 
@@ -701,7 +709,7 @@ mod tests {
         let encoded = encode_tags(&set);
         for n in 0..encoded.len() {
             assert!(
-                decode_tags(&encoded[..n]).is_err(),
+                matches!(decode_tags(&encoded[..n]), Err(AttrsError::Corrupt(_))),
                 "tag set truncated to {} bytes should fail",
                 n
             );

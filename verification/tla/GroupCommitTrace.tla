@@ -16,6 +16,9 @@ CONSTANTS
   Poison,
   ElectNextSyncer,
   DropHandoff,
+  EnforceSingleSyncer,
+  StrictElection,
+  AllowAckAboveSynced,
   UseIllegalTrace
 
 VARIABLES

@@ -16,12 +16,12 @@ mod tempfile_helper {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    pub struct TempDir {
+    pub(super) struct TempDir {
         path: PathBuf,
     }
 
     impl TempDir {
-        pub fn new(prefix: &str) -> Self {
+        pub(super) fn new(prefix: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), n));
             let _ = std::fs::remove_dir_all(&path);
@@ -29,7 +29,7 @@ mod tempfile_helper {
             Self { path }
         }
 
-        pub fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.path
         }
     }

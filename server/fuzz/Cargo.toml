@@ -256,3 +256,15 @@ name = "cluster_rpc"
 path = "fuzz_targets/cluster_rpc.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "clock_checkpoint"
+path = "fuzz_targets/clock_checkpoint.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "bucket_logging_xml"
+path = "fuzz_targets/bucket_logging_xml.rs"
+test = false
+doc = false

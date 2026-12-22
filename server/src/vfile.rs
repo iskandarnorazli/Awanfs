@@ -220,7 +220,10 @@ mod tests {
     fn a_disk_file_reads_back_what_each_handle_wrote() {
         let d = dir("disk");
         let p = d.join("volume_0001.dat");
-        assert!(DiskFs.open(&p, FileKind::Data, false).is_err(), "no file, no create");
+        assert!(
+            matches!(DiskFs.open(&p, FileKind::Data, false), Err(ref e) if e.kind() == io::ErrorKind::NotFound),
+            "no file, no create"
+        );
         let f = DiskFs.open(&p, FileKind::Data, true).unwrap();
         let sector = vec![7u8; 4096];
         f.write_aligned_at(0, &sector).unwrap();

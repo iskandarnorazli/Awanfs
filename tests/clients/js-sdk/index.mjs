@@ -81,10 +81,32 @@ const tasks = [
     }
   }],
   ["get_range", async () => {
-    await client.send(new PutObjectCommand({ Bucket: bucket, Key: "range.txt", Body: rangePayload }));
-    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: "range.txt", Range: "bytes=10-19" }));
+    const put = await client.send(new PutObjectCommand({ Bucket: bucket, Key: "range.txt", Body: rangePayload }));
+    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: "range.txt", Range: "bytes=10-19", IfMatch: put.ETag }));
     const got = Buffer.from(await res.Body.transformToByteArray());
     if (!got.equals(rangeExpected)) throw new Error(`range mismatch: ${got.toString()}`);
+    let staleOk = false;
+    try {
+      await client.send(new GetObjectCommand({ Bucket: bucket, Key: "range.txt", Range: "bytes=10-19", IfMatch: "\"00000000000000000000000000000000\"" }));
+      staleOk = true;
+    } catch (err) {
+      const code = err?.name || err?.Code;
+      if (code !== "PreconditionFailed" && err?.$metadata?.httpStatusCode !== 412) {
+        throw new Error(`expected 412 PreconditionFailed on stale IfMatch, got ${code}/${err?.$metadata?.httpStatusCode}`);
+      }
+    }
+    if (staleOk) throw new Error("stale IfMatch unexpectedly succeeded");
+    const preUrl = await getSignedUrl(client, new GetObjectCommand({ Bucket: bucket, Key: "range.txt" }), { expiresIn: 300 });
+    const matchResp = await fetch(preUrl, { headers: { Range: "bytes=10-19", "If-Range": put.ETag } });
+    const matchBuf = Buffer.from(await matchResp.arrayBuffer());
+    if (matchResp.status !== 206 || !matchBuf.equals(rangeExpected)) {
+      throw new Error(`matching If-Range expected 206 + range slice, got ${matchResp.status} (${matchBuf.toString()})`);
+    }
+    const staleResp = await fetch(preUrl, { headers: { Range: "bytes=10-19", "If-Range": "\"00000000000000000000000000000000\"" } });
+    const staleBuf = Buffer.from(await staleResp.arrayBuffer());
+    if (staleResp.status !== 200 || !staleBuf.equals(rangePayload)) {
+      throw new Error(`stale If-Range expected 200 + full payload, got ${staleResp.status} len=${staleBuf.length}`);
+    }
   }],
   ["head", async () => {
     const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: "range.txt" }));
@@ -148,7 +170,11 @@ const tasks = [
     try {
       await client.send(new GetObjectCommand({ Bucket: bucket, Key: "ver.txt" }));
       gotDeleted = true;
-    } catch {
+    } catch (err) {
+      const code = err?.name || err?.Code;
+      if (code !== "NoSuchKey" && err?.$metadata?.httpStatusCode !== 404) {
+        throw new Error(`expected NoSuchKey/404 after delete marker, got ${code}/${err?.$metadata?.httpStatusCode}`);
+      }
       gotDeleted = false;
     }
     if (gotDeleted) throw new Error("plain GET after delete marker unexpectedly succeeded");

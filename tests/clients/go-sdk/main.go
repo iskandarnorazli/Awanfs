@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -142,7 +143,7 @@ func main() {
 			return nil
 		}},
 		{"get_range", func() error {
-			_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			putOut, err := client.PutObject(ctx, &s3.PutObjectInput{
 				Bucket: aws.String(bucket),
 				Key:    aws.String("range.txt"),
 				Body:   bytes.NewReader(rangePayload),
@@ -151,9 +152,10 @@ func main() {
 				return err
 			}
 			out, err := client.GetObject(ctx, &s3.GetObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("range.txt"),
-				Range:  aws.String("bytes=10-19"),
+				Bucket:  aws.String(bucket),
+				Key:     aws.String("range.txt"),
+				Range:   aws.String("bytes=10-19"),
+				IfMatch: putOut.ETag,
 			})
 			if err != nil {
 				return err
@@ -165,6 +167,59 @@ func main() {
 			}
 			if !bytes.Equal(got, rangeExpected) {
 				return fmt.Errorf("range mismatch: %q", got)
+			}
+			_, err = client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket:  aws.String(bucket),
+				Key:     aws.String("range.txt"),
+				Range:   aws.String("bytes=10-19"),
+				IfMatch: aws.String("\"00000000000000000000000000000000\""),
+			})
+			if err == nil || (!strings.Contains(err.Error(), "PreconditionFailed") && !strings.Contains(err.Error(), "412")) {
+				return fmt.Errorf("expected 412 PreconditionFailed on stale IfMatch, got %v", err)
+			}
+			preReq, err := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String("range.txt"),
+			}, s3.WithPresignExpires(5*time.Minute))
+			if err != nil {
+				return err
+			}
+			httpClient := &http.Client{Timeout: 30 * time.Second}
+			reqMatch, err := http.NewRequestWithContext(ctx, http.MethodGet, preReq.URL, nil)
+			if err != nil {
+				return err
+			}
+			reqMatch.Header.Set("Range", "bytes=10-19")
+			reqMatch.Header.Set("If-Range", aws.ToString(putOut.ETag))
+			respMatch, err := httpClient.Do(reqMatch)
+			if err != nil {
+				return err
+			}
+			matchGot, err := io.ReadAll(respMatch.Body)
+			respMatch.Body.Close()
+			if err != nil {
+				return err
+			}
+			if respMatch.StatusCode != http.StatusPartialContent || !bytes.Equal(matchGot, rangeExpected) {
+				return fmt.Errorf("matching If-Range expected 206 + range slice, got %d (%q)", respMatch.StatusCode, matchGot)
+			}
+			reqStale, err := http.NewRequestWithContext(ctx, http.MethodGet, preReq.URL, nil)
+			if err != nil {
+				return err
+			}
+			reqStale.Header.Set("Range", "bytes=10-19")
+			reqStale.Header.Set("If-Range", "\"00000000000000000000000000000000\"")
+			respStale, err := httpClient.Do(reqStale)
+			if err != nil {
+				return err
+			}
+			fullGot, err := io.ReadAll(respStale.Body)
+			respStale.Body.Close()
+			if err != nil {
+				return err
+			}
+			if respStale.StatusCode != http.StatusOK || !bytes.Equal(fullGot, rangePayload) {
+				return fmt.Errorf("stale If-Range expected 200 + full object, got %d (len %d)", respStale.StatusCode, len(fullGot))
 			}
 			return nil
 		}},
@@ -310,6 +365,8 @@ func main() {
 			}
 			if _, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("ver.txt")}); err == nil {
 				return fmt.Errorf("plain GET after delete marker unexpectedly succeeded")
+			} else if !strings.Contains(err.Error(), "NoSuchKey") && !strings.Contains(err.Error(), "404") {
+				return fmt.Errorf("expected NoSuchKey/404 after delete marker, got: %v", err)
 			}
 			g2, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("ver.txt"), VersionId: p2.VersionId})
 			if err != nil {

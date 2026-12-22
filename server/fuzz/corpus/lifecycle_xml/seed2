@@ -1,0 +1,1 @@
+<LifecycleConfiguration><Rule><ID>date-exp</ID><Filter><Tag><Key>env</Key><Value>tmp</Value></Tag></Filter><Status>Enabled</Status><Expiration><Date>2030-01-01T00:00:00.000Z</Date></Expiration></Rule></LifecycleConfiguration>

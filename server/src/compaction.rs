@@ -101,7 +101,8 @@ mod reclaim_tests {
         assert_eq!(parse_reclaim_within("15m").unwrap(), Duration::from_secs(900));
         assert_eq!(parse_reclaim_within("90s").unwrap(), Duration::from_secs(90));
         for bad in ["", "30", "d", "0d", "3w", "-1d", "1.5d"] {
-            assert!(parse_reclaim_within(bad).is_err(), "{:?}", bad);
+            let err = parse_reclaim_within(bad).expect_err(bad);
+            assert!(!err.is_empty(), "empty error for {:?}", bad);
         }
     }
 

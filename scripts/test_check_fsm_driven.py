@@ -245,6 +245,23 @@ class CheckFsmDriven(unittest.TestCase):
         code, out = self.run_cli_repo()
         self.assertEqual(code, 0, out)
 
+    def test_debug_assert_and_drop_wrapping_step_are_flagged(self):
+        self.write(
+            "server/src/handler.rs",
+            (
+                "fn f(s: S, e: E) {\n"
+                "    debug_assert!(crate::fsm::x_step(s, e).is_ok());\n"
+                "    debug_assert_eq!(x_step(s, e).is_ok(), true);\n"
+                "    drop(crate::fsm::x_step(s, e));\n"
+                "}\n"
+            ),
+        )
+        code, out = self.run_cli()
+        self.assertEqual(code, 1, out)
+        self.assertIn("server/src/handler.rs:2", out)
+        self.assertIn("server/src/handler.rs:3", out)
+        self.assertIn("server/src/handler.rs:4", out)
+
     def run_cli_repo(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

@@ -1,2 +1,13 @@
 # Data-directory fixtures are stored bytes: never convert line endings (#653).
 tests/fixtures/data-dirs/** -text
+
+# Pin LF for shell scripts, Python verifiers, TLA+ models, and contract manifests
+# so Windows/Linux checkouts produce identical digests and executable scripts.
+*.sh text eol=lf
+*.py text eol=lf
+*.tla text eol=lf
+*.cfg text eol=lf
+layers.json text eol=lf
+contracts/** text eol=lf
+scripts/vendor/** text eol=lf
+verification/tla/modelled-code.json text eol=lf

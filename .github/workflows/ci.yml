@@ -96,6 +96,13 @@ jobs:
         run: python3 scripts/check_ci_discovery.py
       - name: Exact-reason negative controls in Rust tests (#866)
         run: python3 scripts/check_negative_controls.py
+      - name: Formal-model AST drift, architectural layer fences, and client parity vectors
+        run: |
+          python3 scripts/vendor/verify_model_drift.py --root . --manifest verification/tla/modelled-code.json
+          python3 scripts/vendor/verify_layers.py --root . --config layers.json
+          python3 scripts/vendor/verify_coop_gates.py verify-parity-vectors --vectors-dir contracts/client-parity --sdks rust,ts,go,python --require-resumable
+      - name: verify_drive.sh self-tests
+        run: bash scripts/test_verify_drive.sh
       - name: No duplicate prose paragraphs across docs and benchmark data in sync (#866)
         run: |
           python3 scripts/check_doc_duplicates.py
@@ -131,6 +138,7 @@ jobs:
         run: |
           v=3.5.0
           curl -fsSL --retry 5 --retry-all-errors -o /tmp/prom.tgz "https://github.com/prometheus/prometheus/releases/download/v$v/prometheus-$v.linux-amd64.tar.gz"
+          echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  /tmp/prom.tgz" | sha256sum -c -
           tar -xzf /tmp/prom.tgz -C /tmp
           /tmp/prometheus-$v.linux-amd64/promtool check rules deploy/prometheus/alerts.yml
 

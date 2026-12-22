@@ -205,6 +205,17 @@ pub fn render_metrics() {
 }
 """
 
+SAMPLE_CLOCK_RS = """
+pub fn render_metrics(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "# HELP awanfs_clock_jump_frozen Clock guard freeze flag.\\n\\
+         # TYPE awanfs_clock_jump_frozen gauge\\n\\
+         awanfs_clock_jump_frozen 0"
+    );
+}
+"""
+
 
 def _build_mock_tree(root: Path) -> None:
     (root / "docs" / "reference").mkdir(parents=True, exist_ok=True)
@@ -217,6 +228,7 @@ def _build_mock_tree(root: Path) -> None:
     (root / "server" / "src" / "bucket_config.rs").write_text(SAMPLE_BUCKET_CONFIG_RS, encoding="utf-8")
     (root / "server" / "src" / "build_info.rs").write_text(SAMPLE_BUILD_INFO_RS, encoding="utf-8")
     (root / "server" / "src" / "events.rs").write_text(SAMPLE_EVENTS_RS, encoding="utf-8")
+    (root / "server" / "src" / "clock.rs").write_text(SAMPLE_CLOCK_RS, encoding="utf-8")
 
 
 class GenerateReferenceDocsTest(unittest.TestCase):
@@ -263,6 +275,7 @@ class GenerateReferenceDocsTest(unittest.TestCase):
                 "awanfs_bucket_manifest_bytes",
                 "awanfs_build_info",
                 "awanfs_commit_events_dropped_total",
+                "awanfs_clock_jump_frozen",
             ):
                 self.assertIn(metric_name, metrics_md)
 
@@ -358,6 +371,8 @@ class GenerateReferenceDocsTest(unittest.TestCase):
             "awanfs_lifecycle_uploads_aborted_total",
             "awanfs_scrub_pass_duration_seconds",
             "awanfs_uptime_seconds",
+            "awanfs_clock_jump_frozen",
+            "awanfs_clock_jump_events_total",
         ):
             self.assertIn(expected_metric, metrics_md)
 

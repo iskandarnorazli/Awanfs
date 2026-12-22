@@ -1,0 +1,200 @@
+{
+  "CreateBucket": {
+    "rust": "create_bucket",
+    "ts": "CreateBucketCommand",
+    "go": "CreateBucket",
+    "python": "create_bucket"
+  },
+  "DeleteBucket": {
+    "rust": "delete_bucket",
+    "ts": "DeleteBucketCommand",
+    "go": "DeleteBucket",
+    "python": "delete_bucket"
+  },
+  "HeadBucket": {
+    "rust": "head_bucket",
+    "ts": "HeadBucketCommand",
+    "go": "HeadBucket",
+    "python": "head_bucket"
+  },
+  "ListBuckets": {
+    "rust": "list_buckets",
+    "ts": "ListBucketsCommand",
+    "go": "ListBuckets",
+    "python": "list_buckets"
+  },
+  "ListObjects": {
+    "rust": "list_objects",
+    "ts": "ListObjectsCommand",
+    "go": "ListObjects",
+    "python": "list_objects"
+  },
+  "ListObjectsV2": {
+    "rust": "list_objects_v2",
+    "ts": "ListObjectsV2Command",
+    "go": "ListObjectsV2",
+    "python": "list_objects_v2"
+  },
+  "ListObjectVersions": {
+    "rust": "list_object_versions",
+    "ts": "ListObjectVersionsCommand",
+    "go": "ListObjectVersions",
+    "python": "list_object_versions"
+  },
+  "PutObject": {
+    "rust": "put_object",
+    "ts": "PutObjectCommand",
+    "go": "PutObject",
+    "python": "put_object"
+  },
+  "GetObject": {
+    "rust": "get_object",
+    "ts": "GetObjectCommand",
+    "go": "GetObject",
+    "python": "get_object"
+  },
+  "HeadObject": {
+    "rust": "head_object",
+    "ts": "HeadObjectCommand",
+    "go": "HeadObject",
+    "python": "head_object"
+  },
+  "CopyObject": {
+    "rust": "copy_object",
+    "ts": "CopyObjectCommand",
+    "go": "CopyObject",
+    "python": "copy_object"
+  },
+  "DeleteObject": {
+    "rust": "delete_object",
+    "ts": "DeleteObjectCommand",
+    "go": "DeleteObject",
+    "python": "delete_object"
+  },
+  "DeleteObjects": {
+    "rust": "delete_objects",
+    "ts": "DeleteObjectsCommand",
+    "go": "DeleteObjects",
+    "python": "delete_objects"
+  },
+  "GetObjectAttributes": {
+    "rust": "get_object_attributes",
+    "ts": "GetObjectAttributesCommand",
+    "go": "GetObjectAttributes",
+    "python": "get_object_attributes"
+  },
+  "CreateMultipartUpload": {
+    "rust": "create_multipart_upload",
+    "ts": "CreateMultipartUploadCommand",
+    "go": "CreateMultipartUpload",
+    "python": "create_multipart_upload"
+  },
+  "UploadPart": {
+    "rust": "upload_part",
+    "ts": "UploadPartCommand",
+    "go": "UploadPart",
+    "python": "upload_part"
+  },
+  "UploadPartCopy": {
+    "rust": "upload_part_copy",
+    "ts": "UploadPartCopyCommand",
+    "go": "UploadPartCopy",
+    "python": "upload_part_copy"
+  },
+  "CompleteMultipartUpload": {
+    "rust": "complete_multipart_upload",
+    "ts": "CompleteMultipartUploadCommand",
+    "go": "CompleteMultipartUpload",
+    "python": "complete_multipart_upload"
+  },
+  "AbortMultipartUpload": {
+    "rust": "abort_multipart_upload",
+    "ts": "AbortMultipartUploadCommand",
+    "go": "AbortMultipartUpload",
+    "python": "abort_multipart_upload"
+  },
+  "ListParts": {
+    "rust": "list_parts",
+    "ts": "ListPartsCommand",
+    "go": "ListParts",
+    "python": "list_parts"
+  },
+  "ListMultipartUploads": {
+    "rust": "list_multipart_uploads",
+    "ts": "ListMultipartUploadsCommand",
+    "go": "ListMultipartUploads",
+    "python": "list_multipart_uploads"
+  },
+  "PutBucketVersioning": {
+    "rust": "put_bucket_versioning",
+    "ts": "PutBucketVersioningCommand",
+    "go": "PutBucketVersioning",
+    "python": "put_bucket_versioning"
+  },
+  "GetBucketVersioning": {
+    "rust": "get_bucket_versioning",
+    "ts": "GetBucketVersioningCommand",
+    "go": "GetBucketVersioning",
+    "python": "get_bucket_versioning"
+  },
+  "PutObjectTagging": {
+    "rust": "put_object_tagging",
+    "ts": "PutObjectTaggingCommand",
+    "go": "PutObjectTagging",
+    "python": "put_object_tagging"
+  },
+  "GetObjectTagging": {
+    "rust": "get_object_tagging",
+    "ts": "GetObjectTaggingCommand",
+    "go": "GetObjectTagging",
+    "python": "get_object_tagging"
+  },
+  "DeleteObjectTagging": {
+    "rust": "delete_object_tagging",
+    "ts": "DeleteObjectTaggingCommand",
+    "go": "DeleteObjectTagging",
+    "python": "delete_object_tagging"
+  },
+  "PutBucketPolicy": {
+    "rust": "put_bucket_policy",
+    "ts": "PutBucketPolicyCommand",
+    "go": "PutBucketPolicy",
+    "python": "put_bucket_policy"
+  },
+  "GetBucketPolicy": {
+    "rust": "get_bucket_policy",
+    "ts": "GetBucketPolicyCommand",
+    "go": "GetBucketPolicy",
+    "python": "get_bucket_policy"
+  },
+  "DeleteBucketPolicy": {
+    "rust": "delete_bucket_policy",
+    "ts": "DeleteBucketPolicyCommand",
+    "go": "DeleteBucketPolicy",
+    "python": "delete_bucket_policy"
+  },
+  "PutObjectRetention": {
+    "rust": "put_object_retention",
+    "ts": "PutObjectRetentionCommand",
+    "go": "PutObjectRetention",
+    "python": "put_object_retention"
+  },
+  "GetObjectRetention": {
+    "rust": "get_object_retention",
+    "ts": "GetObjectRetentionCommand",
+    "go": "GetObjectRetention",
+    "python": "get_object_retention"
+  },
+  "PutObjectLegalHold": {
+    "rust": "put_object_legal_hold",
+    "ts": "PutObjectLegalHoldCommand",
+    "go": "PutObjectLegalHold",
+    "python": "put_object_legal_hold"
+  },
+  "GetObjectLegalHold": {
+    "rust": "get_object_legal_hold",
+    "ts": "GetObjectLegalHoldCommand",
+    "go": "GetObjectLegalHold",
+    "python": "get_object_legal_hold"
+  }
+}

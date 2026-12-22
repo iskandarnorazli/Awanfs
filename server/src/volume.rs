@@ -1747,25 +1747,37 @@ impl<Fs: VolFs> VolumeManager<Fs> {
                 .await
                 .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
             }
-            crate::fsm::DurabilityRoute::Shared => match DurableWait::new(self, seq).await {
-                GroupWaitResult::Durable => Ok(()),
-                GroupWaitResult::Failed => Err(Self::poisoned_error()),
-                GroupWaitResult::StartSync => {
-                    let guard = OwnedSyncerGuard(Arc::clone(self));
-                    tokio::task::spawn_blocking(move || {
-                        let synced = guard.0.sync_files();
-                        let res = match (guard.0.sync_event(SyncEvent::Check { seq }), synced) {
-                            (SyncAction::Durable, _) => Ok(()),
-                            (_, Err(e)) => Err(e),
-                            (_, Ok(())) => Err(Self::poisoned_error()),
-                        };
-                        drop(guard);
-                        res
-                    })
-                    .await
-                    .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
+            crate::fsm::DurabilityRoute::Shared => {
+                const DURABLE_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+                let waited = match tokio::time::timeout(DURABLE_WAIT_CAP, DurableWait::new(self, seq)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(VolumeError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "group commit durability wait exceeded bounded hold cap",
+                        )));
+                    }
+                };
+                match waited {
+                    GroupWaitResult::Durable => Ok(()),
+                    GroupWaitResult::Failed => Err(Self::poisoned_error()),
+                    GroupWaitResult::StartSync => {
+                        let guard = OwnedSyncerGuard(Arc::clone(self));
+                        tokio::task::spawn_blocking(move || {
+                            let synced = guard.0.sync_files();
+                            let res = match (guard.0.sync_event(SyncEvent::Check { seq }), synced) {
+                                (SyncAction::Durable, _) => Ok(()),
+                                (_, Err(e)) => Err(e),
+                                (_, Ok(())) => Err(Self::poisoned_error()),
+                            };
+                            drop(guard);
+                            res
+                        })
+                        .await
+                        .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?
+                    }
                 }
-            },
+            }
         }
     }
 

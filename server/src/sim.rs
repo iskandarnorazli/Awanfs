@@ -1267,11 +1267,11 @@ mod tests {
     fn an_armed_fault_fails_its_call_once_and_changes_nothing() {
         let f = SimFile::new();
         f.arm(SimOp::Write, SimFault::NoSpace);
-        assert!(f.write_aligned_at(0, &sector(1)).is_err());
+        assert!(f.write_aligned_at(0, &sector(1)).unwrap_err().to_string().contains("ENOSPC"));
         assert_eq!(f.len().unwrap(), 0, "a failed write changes nothing");
         f.write_aligned_at(0, &sector(1)).unwrap();
         f.arm(SimOp::Sync, SimFault::Eio);
-        assert!(f.sync_data().is_err());
+        assert_eq!(f.sync_data().unwrap_err().kind(), io::ErrorKind::Other);
         assert!(f.crashed(CrashMode::DropUnsynced, &mut SimRng::new(0)).contents().is_empty(), "a failed sync made nothing durable");
         f.sync_data().unwrap();
         assert_eq!(f.calls(SimOp::Write), 2);
@@ -1285,7 +1285,7 @@ mod tests {
         let mut buf = vec![0u8; S];
         f.read_aligned_at(0, &mut buf).unwrap();
         assert_eq!(buf, sector(5));
-        assert!(f.read_aligned_at(S as u64, &mut buf).is_err());
+        assert_eq!(f.read_aligned_at(S as u64, &mut buf).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert!(f.map().unwrap().is_none());
     }
 
@@ -1300,7 +1300,7 @@ mod tests {
         a.sync_data().unwrap();
         let b = after.open(Path::new("v/volume_0001.dat"), FileKind::Data, false).unwrap();
         assert_eq!(b.contents(), sector(1), "writes to the old handle do not reach the crashed copy");
-        assert!(after.open(Path::new("v/missing"), FileKind::Data, false).is_err());
+        assert_eq!(after.open(Path::new("v/missing"), FileKind::Data, false).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(after.exists(Path::new("v/volume_0001.dat")));
     }
 
@@ -1311,8 +1311,8 @@ mod tests {
         let idx = fs.open(Path::new("v/volume_0001.idx"), FileKind::Journal, true).unwrap();
         data.arm(SimOp::Write, SimFault::NoSpace);
         idx.arm(SimOp::SetLen, SimFault::Eio);
-        assert!(data.write_aligned_at(0, &sector(1)).is_err());
-        assert!(idx.set_len(0).is_err());
+        assert!(data.write_aligned_at(0, &sector(1)).unwrap_err().to_string().contains("ENOSPC"));
+        assert_eq!(idx.set_len(0).unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(fs.fault_tracker().count(FaultPoint::DataWriteNoSpace), 1);
         assert_eq!(fs.fault_tracker().count(FaultPoint::JournalSetLenEio), 1);
 
@@ -1337,7 +1337,7 @@ mod tests {
         fs.arm_on_open(man, SimOp::Sync, SimFault::Eio);
 
         let sf = fs.open(seg, FileKind::Segment, true).unwrap();
-        assert!(sf.set_len(0).is_err());
+        assert!(sf.set_len(0).unwrap_err().to_string().contains("ENOSPC"));
         sf.write_at(0, &[1u8; 64]).unwrap();
         let mut buf = [0u8; 32];
         sf.read_at(0, &mut buf).unwrap();
@@ -1346,7 +1346,7 @@ mod tests {
 
         let mf = fs.open(man, FileKind::Segment, true).unwrap();
         mf.write_at(0, &[2u8; 44]).unwrap();
-        assert!(mf.sync_data().is_err());
+        assert_eq!(mf.sync_data().unwrap_err().kind(), io::ErrorKind::Other);
 
         let tracker = fs.fault_tracker();
         assert_eq!(tracker.count(FaultPoint::SegmentSetLenNoSpace), 1);
@@ -1445,7 +1445,7 @@ mod tests {
 
         // Armed EIO on sync_dir fails and leaves pending dir ops unpersisted.
         fs.arm_dir_sync(dir, SimFault::Eio);
-        assert!(fs.sync_dir(dir).is_err());
+        assert_eq!(fs.sync_dir(dir).unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(fs.fault_tracker().count(FaultPoint::DirSyncEio), 1);
 
         // SeededPrefix across seeds must observe all 3 valid POSIX crash outcomes:

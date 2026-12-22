@@ -359,10 +359,11 @@ async fn sse_kms_store_rotation_ring_reload_and_live_http_watch() {
     let v1_only =
         SseKmsStore::parse_toml(format!("[keys]\n\"rot-key\" = \"{}\"\n", k_v1).as_bytes())
             .unwrap();
-    assert!(
+    assert_eq!(
         v1_only
             .unwrap_dek("rot-key", nonce_v2, &wrapped_v2, "{}")
-            .is_err(),
+            .err(),
+        Some(s3_server::sse::SseKmsError::UnwrapFailed),
         "new writes after rotation must be wrapped with the new primary key v2, not v1"
     );
 

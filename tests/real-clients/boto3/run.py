@@ -138,8 +138,9 @@ def main() -> int:
             )
         except ClientError as exc:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if status != 400:
-                raise RuntimeError(f"expected HTTP 400 for bad checksum, got {status}: {exc}") from exc
+            code = exc.response.get("Error", {}).get("Code")
+            if status != 400 or code not in ("BadDigest", "InvalidRequest", "InvalidDigest"):
+                raise RuntimeError(f"expected HTTP 400 BadDigest for bad checksum, got {status}/{code}: {exc}") from exc
         else:
             raise RuntimeError("negative control failed: AwanFS accepted a corrupted ChecksumSHA256")
 

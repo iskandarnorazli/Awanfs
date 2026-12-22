@@ -68,6 +68,19 @@ class CiDiscoveryTest(unittest.TestCase):
             f"expected YAML error for broken.yml, got: {probs}",
         )
 
+    def test_detects_unwired_v060_gates_and_security_tsan_drift(self):
+        self._write("layers.json", "{}\n")
+        self._write(".github/workflows/ci.yml", "jobs:\n  deploy-check:\n    steps: []\n")
+        self._write(
+            ".github/workflows/security.yml",
+            "on:\n  pull_request:\n    paths:\n      - 'server/tests/stale_test.rs'\n"
+            "jobs:\n  tsan:\n    steps:\n      - run: cargo test --test real_race_test\n",
+        )
+        probs = c.check_all(self.root)
+        self.assertTrue(any("verify_layers.py" in p for p in probs), probs)
+        self.assertTrue(any("real_race_test" in p for p in probs), probs)
+        self.assertTrue(any("stale_test" in p for p in probs), probs)
+
     def test_real_repo_passes(self):
         self.assertEqual(c.check_all(c.ROOT), [])
 

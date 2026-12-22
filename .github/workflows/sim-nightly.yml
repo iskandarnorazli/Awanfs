@@ -47,3 +47,7 @@ jobs:
         env:
           AWAN_SIM_S3_SEEDS: ${{ inputs.s3_seeds || '1000' }}
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test sim_s3_stateful_test -- --nocapture
+      - name: Run volume, pool/multipart/clock, and cluster DST suites
+        run: |
+          cargo test --locked --release --manifest-path server/Cargo.toml --test sim_volume_test --test pool_multipart_clock_dst_test -- --nocapture
+          cargo test --locked --release --features cluster --manifest-path server/Cargo.toml --test cluster_dst_test -- --nocapture

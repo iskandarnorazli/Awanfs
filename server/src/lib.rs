@@ -23,6 +23,7 @@ pub mod erasure;
 pub mod error;
 pub mod events;
 pub mod form_upload;
+pub mod hostcheck;
 pub mod post_object;
 pub mod fsm;
 pub mod lifecycle;

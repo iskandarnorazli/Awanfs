@@ -68,6 +68,26 @@ class NegativeControlsTest(unittest.TestCase):
         )
         self.assertEqual(c.check_file(p, rel_root=self.root), [])
 
+    def test_flags_multiline_and_assert_eq_true_is_err(self):
+        p = self.write(
+            "multi.rs",
+            '#[test]\nfn t() {\n'
+            '    assert!(\n'
+            '        foo()\n'
+            '            .is_err(),\n'
+            '        "must fail"\n'
+            '    );\n'
+            '    assert_eq!(bar().is_err(), true);\n'
+            '    assert_ne!(baz().is_err(), false);\n'
+            '    assert!(!qux().is_err());\n'
+            '}\n',
+        )
+        probs = c.check_file(p, rel_root=self.root)
+        # Lines 3, 8, 9 are bare is_err() assertions; `!qux().is_err()` is checking Ok, though still prefer is_ok().
+        self.assertTrue(any("multi.rs:3:" in x for x in probs), probs)
+        self.assertTrue(any("multi.rs:8:" in x for x in probs), probs)
+        self.assertTrue(any("multi.rs:9:" in x for x in probs), probs)
+
 
 if __name__ == "__main__":
     unittest.main()

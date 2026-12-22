@@ -20,7 +20,8 @@ use crate::fsm::{
 
 /// File name of the atomic clock checkpoint inside `--data-dir` (#800).
 pub const CLOCK_CHECKPOINT_FILE: &str = "clock.checkpoint";
-const CLOCK_CHECKPOINT_VERSION: u32 = 1;
+/// Current schema version of [`ClockCheckpoint`].
+pub const CLOCK_CHECKPOINT_VERSION: u32 = 1;
 
 fn process_monotonic_ns() -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -438,7 +439,12 @@ impl ClockGuard {
                         cp.frozen,
                     );
                 } else if prev == ClockGuardState::Frozen {
-                    // Recovered on boot from Frozen -> Normal: establish fresh anchor.
+                    // Recovered on same-boot warm restart from Frozen -> Normal: preserve the
+                    // original same-boot anchor pair so freeze-bounce cannot ratchet the anchor
+                    // forward by +899s per bounce.
+                    anchor_wall_ns = saved_anchor_wall;
+                    anchor_os_mono_ns = Some(saved_os_mono);
+                    last_trusted_wall_ns = wall_now.min(saved_anchor_wall.saturating_add(mono_delta_ns));
                     eprintln!(
                         "{{\"level\":\"INFO\",\"event\":\"clock_jump_recovered_on_boot\",\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"message\":\"wall clock returned within 900s of monotonic anchor on boot; resuming normal operation\"}}",
                         wall_delta_ns / 1_000_000_000,
@@ -446,9 +452,12 @@ impl ClockGuard {
                     );
                 } else {
                     // Warm restart while Normal: preserve original same-boot anchor pair so
-                    // sub-threshold jumps (+600s -> restart -> +600s) accumulate and cannot bypass.
+                    // sub-threshold jumps (+600s -> restart -> +600s) accumulate and cannot bypass,
+                    // and cap last_trusted_wall_ns by anchor + elapsed monotonic time so a cold
+                    // reboot after slow-boil freeze cannot clear the freeze early.
                     anchor_wall_ns = saved_anchor_wall;
                     anchor_os_mono_ns = Some(saved_os_mono);
+                    last_trusted_wall_ns = wall_now.min(saved_anchor_wall.saturating_add(mono_delta_ns));
                 }
             } else if cp.frozen {
                 let wall_delta_ns = wall_now.saturating_sub(cp.last_persisted_wall_ns);
@@ -472,6 +481,10 @@ impl ClockGuard {
                         CLOCK_JUMP_THRESHOLD_NS / 1_000_000_000,
                     );
                 } else {
+                    // Recovered from persisted freeze after cold reboot: cap fresh anchor by
+                    // last_persisted_wall_ns so pulling back inside 900s cannot ratchet anchor forward.
+                    anchor_wall_ns = wall_now.min(cp.last_persisted_wall_ns);
+                    last_trusted_wall_ns = anchor_wall_ns;
                     eprintln!(
                         "{{\"level\":\"INFO\",\"event\":\"clock_jump_recovered_on_boot\",\"wall_delta_secs\":{},\"message\":\"wall clock returned within 900s of last trusted checkpoint; clearing persisted freeze\"}}",
                         wall_delta_ns / 1_000_000_000,
@@ -565,11 +578,20 @@ impl ClockGuard {
                 }
                 (ClockGuardState::Frozen, ClockGuardState::Normal) => {
                     self.frozen.store(false, Ordering::Release);
-                    inner.reboot_frozen = false;
-                    inner.anchor_wall_ns = wall_now;
-                    inner.anchor_mono_ns = mono_now;
-                    inner.anchor_os_mono_ns = os_mono_now;
-                    inner.last_trusted_wall_ns = wall_now;
+                    if inner.reboot_frozen {
+                        // Recovering from a persisted cold-reboot freeze: cap new boot anchor
+                        // by last_trusted_wall_ns so freeze-bounce cannot ratchet anchor forward.
+                        inner.reboot_frozen = false;
+                        inner.anchor_wall_ns = wall_now.min(inner.last_trusted_wall_ns);
+                        inner.anchor_mono_ns = mono_now;
+                        inner.anchor_os_mono_ns = os_mono_now;
+                        inner.last_trusted_wall_ns = inner.anchor_wall_ns;
+                    } else {
+                        // Same-boot recovery: preserve original (anchor_wall_ns, anchor_mono_ns)
+                        // so bouncing jump -> partial pullback -> jump cannot ratchet anchor forward.
+                        let mono_bounded_wall = inner.anchor_wall_ns.saturating_add(mono_delta_ns);
+                        inner.last_trusted_wall_ns = wall_now.min(mono_bounded_wall);
+                    }
                     eprintln!(
                         "{{\"level\":\"INFO\",\"event\":\"clock_jump_recovered\",\"wall_delta_secs\":{},\"monotonic_delta_secs\":{},\"message\":\"wall clock returned within 900s of monotonic anchor; resuming lifecycle expiration and Object Lock COMPLIANCE release\"}}",
                         wall_delta_ns / 1_000_000_000,
@@ -578,7 +600,11 @@ impl ClockGuard {
                     persist_now = true;
                 }
                 (ClockGuardState::Normal, ClockGuardState::Normal) => {
-                    inner.last_trusted_wall_ns = wall_now;
+                    // Cap last_trusted_wall_ns by anchor_wall_ns + mono_delta_ns so a sub-threshold
+                    // forward jump (+600s) cannot inflate the persisted baseline and clear a
+                    // subsequent freeze across a cold reboot.
+                    let mono_bounded_wall = inner.anchor_wall_ns.saturating_add(mono_delta_ns);
+                    inner.last_trusted_wall_ns = wall_now.min(mono_bounded_wall);
                 }
                 (ClockGuardState::Frozen, ClockGuardState::Frozen) => {}
             }
@@ -1063,6 +1089,42 @@ mod tests {
             .unwrap()
             .expect("checkpoint readable");
         assert!(cp.frozen, "persisted checkpoint must record frozen=true");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freeze_bounce_cannot_ratchet_anchor_forward() {
+        // Discovered by ClockGuard.tla: jumping past threshold (freezing), pulling back inside
+        // 900s to recover, and jumping again must NEVER ratchet anchor_wall_ns forward.
+        let sec = 1_000_000_000u64;
+        let t0 = 1_750_000_000 * sec;
+        let dir = test_temp_dir("freeze_bounce");
+        let clock = ManualClock::with_os_anchor(t0, 100 * sec, Some("boot-1".to_string()));
+        let guard = ClockGuard::open(&clock, Some(&dir)).unwrap();
+
+        // Jump +1200s -> freezes.
+        clock.jump_wall(1200 * sec);
+        assert!(guard.sample(&clock).1);
+
+        // Pull back to +600s -> recovers to Normal, MUST preserve original anchor t0.
+        clock.set_wall_only(t0 + 600 * sec);
+        assert!(!guard.sample(&clock).1);
+
+        // Jump again to +1200s (only +600s above pullback, but +1200s above t0!) -> MUST freeze!
+        clock.set_wall_only(t0 + 1200 * sec);
+        assert!(
+            guard.sample(&clock).1,
+            "freeze-bounce must not ratchet anchor_wall_ns forward"
+        );
+
+        // Cold reboot while frozen after slow-boil/bounce -> MUST stay frozen.
+        let cold = ManualClock::with_os_anchor(t0 + 1200 * sec, 0, Some("boot-2".to_string()));
+        let guard_cold = ClockGuard::open(&cold, Some(&dir)).unwrap();
+        assert!(
+            guard_cold.is_frozen(),
+            "cold reboot while wall remains +1200s above pre-jump baseline must stay frozen"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

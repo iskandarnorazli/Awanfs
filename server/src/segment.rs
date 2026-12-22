@@ -857,12 +857,12 @@ mod tests {
         let s = Segment::open(&fs, path()).unwrap();
         let first_block_key = &es[0].key;
         assert!(matches!(s.get(first_block_key), Err(SegmentError::Corrupt(_))), "a damaged block is not 'not found'");
-        assert!(s.entries().is_err());
+        assert!(matches!(s.entries(), Err(SegmentError::Corrupt(_))));
         assert_eq!(s.get(&es.last().unwrap().key).unwrap(), Some(es.last().unwrap().entry));
         // A truncated file.
         let fs = written(&es);
         fs.file(path()).unwrap().set_len(len - 1).unwrap();
-        assert!(Segment::open(&fs, path()).is_err());
+        assert!(matches!(Segment::open(&fs, path()), Err(SegmentError::Corrupt(_))));
     }
 
     #[test]

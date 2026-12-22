@@ -417,10 +417,12 @@ mod tests {
             "<LoggingEnabled><TargetBucket>b</TargetBucket><TargetObjectKeyFormat><PartitionedPrefix><PartitionDateSource>Noon</PartitionDateSource></PartitionedPrefix></TargetObjectKeyFormat></LoggingEnabled>",
         ] {
             let body = format!("<BucketLoggingStatus {}>{}</BucketLoggingStatus>", NS, inner);
-            assert!(parse_bucket_logging_status(&body).is_err(), "{}", inner);
+            let err = parse_bucket_logging_status(&body).expect_err(inner);
+            assert!(!err.is_empty(), "empty error for {}", inner);
         }
         for body in ["", "<LoggingStatus/>", "<BucketLoggingStatus>", "not xml", "<BucketLoggingStatus/><BucketLoggingStatus/>"] {
-            assert!(parse_bucket_logging_status(body).is_err(), "{:?}", body);
+            let err = parse_bucket_logging_status(body).expect_err(body);
+            assert!(!err.is_empty(), "empty error for {:?}", body);
         }
     }
 

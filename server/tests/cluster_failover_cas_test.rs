@@ -42,6 +42,7 @@ fn fast_config() -> ControlPlaneConfig {
         election_timeout_max_ms: 400,
         snapshot_policy_logs: 100,
         rpc_auth: Some(s3_server::cluster::rpc::ClusterRpcAuth::Disabled),
+        ..ControlPlaneConfig::default()
     }
 }
 

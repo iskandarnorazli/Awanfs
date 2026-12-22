@@ -528,7 +528,8 @@ mod tests {
         assert!(err.contains("256MiB"), "{}", err);
         let err = resolve(Some("4MiB"), None, None).unwrap_err();
         assert!(err.contains("16MiB"), "{}", err);
-        assert!(resolve(Some("0"), None, None).is_err());
+        let err_zero = resolve(Some("0"), None, None).unwrap_err();
+        assert!(err_zero.contains("16MiB") || err_zero.contains("0"), "{}", err_zero);
         assert!(resolve(Some("16MiB"), None, None).is_ok(), "the smallest budget is allowed");
     }
 

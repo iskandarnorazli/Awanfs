@@ -455,8 +455,9 @@ async fn create_and_delete_bucket_propagate_buckets_manifest_errors() {
         StatusCode::INTERNAL_SERVER_ERROR,
         "CreateBucket must return 500 when buckets.manifest write fails"
     );
-    assert!(
-        state.engine.read().lookup_bucket("fail-create-bkt").is_err(),
+    assert_eq!(
+        state.engine.read().lookup_bucket("fail-create-bkt").err(),
+        Some(s3_server::meta_index::ERR_BUCKET_NOT_FOUND),
         "CreateBucket failure must roll back in-memory engine bucket"
     );
 

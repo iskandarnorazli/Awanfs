@@ -2620,12 +2620,12 @@ mod tests {
         let store = SseKmsStore::from_map(m);
 
         assert!(check_bucket_default_servable(&aes, Some(&master), None).is_ok());
-        assert!(check_bucket_default_servable(&aes, None, Some(&store)).is_err());
+        assert!(check_bucket_default_servable(&aes, None, Some(&store)).unwrap_err().contains("--sse-master-key-file"));
         assert!(check_bucket_default_servable(&kms(Some("k1")), None, Some(&store)).is_ok());
-        assert!(check_bucket_default_servable(&kms(Some("k1")), Some(&master), None).is_err());
-        assert!(check_bucket_default_servable(&kms(Some("nope")), None, Some(&store)).is_err());
-        assert!(check_bucket_default_servable(&kms(None), None, Some(&store)).is_err());
-        assert!(check_bucket_default_servable(&kms(Some("")), None, Some(&store)).is_err());
+        assert!(check_bucket_default_servable(&kms(Some("k1")), Some(&master), None).unwrap_err().contains("--sse-kms-keys-file"));
+        assert!(check_bucket_default_servable(&kms(Some("nope")), None, Some(&store)).unwrap_err().contains("KMSMasterKeyID"));
+        assert!(check_bucket_default_servable(&kms(None), None, Some(&store)).unwrap_err().contains("KMSMasterKeyID"));
+        assert!(check_bucket_default_servable(&kms(Some("")), None, Some(&store)).unwrap_err().contains("KMSMasterKeyID"));
     }
     use super::*;
 
@@ -2729,8 +2729,8 @@ mod tests {
     fn header_parsing_conflicts_and_chunk_limit() {
         assert!(parse_write_sse_headers(&HeaderMap::new()).unwrap().is_none());
         assert!(parse_write_sse_headers(&ceph_headers("AES256", CEPH_KEY_B64, CEPH_MD5_B64)).is_ok());
-        assert!(parse_write_sse_headers(&ceph_headers("AES192", CEPH_KEY_B64, CEPH_MD5_B64)).is_err());
-        assert!(parse_write_sse_headers(&ceph_headers("AES256", CEPH_KEY_B64, "AAAAAAAAAAAAAAAAAAAAAA==")).is_err());
+        assert_eq!(parse_write_sse_headers(&ceph_headers("AES192", CEPH_KEY_B64, CEPH_MD5_B64)).unwrap_err().code, "InvalidArgument");
+        assert_eq!(parse_write_sse_headers(&ceph_headers("AES256", CEPH_KEY_B64, "AAAAAAAAAAAAAAAAAAAAAA==")).unwrap_err().code, "InvalidArgument");
 
         // Conflicts: SSE-C + SSE-S3
         let mut h = ceph_headers("AES256", CEPH_KEY_B64, CEPH_MD5_B64);
@@ -2808,7 +2808,7 @@ mod tests {
         // Fixed KAT wrapped DEK (32B ciphertext + 16B GCM tag)
         let unwrapped = master.unwrap_dek(wrap_nonce, &wrapped).unwrap();
         assert_eq!(unwrapped.raw, dek.raw);
-        assert!(wrong_master.unwrap_dek(wrap_nonce, &wrapped).is_err());
+        assert_eq!(wrong_master.unwrap_dek(wrap_nonce, &wrapped).err(), Some(SseError::CryptoFailed("DEK unwrap failed")));
 
         let attr = SseAttr::SseS3 {
             multipart: false,
@@ -2850,7 +2850,7 @@ mod tests {
         assert_eq!(SseMasterKey::parse(format!("  {} \r\n", hex).as_bytes()).unwrap().keys[0].raw, raw);
         assert_eq!(SseMasterKey::parse(format!("{}\n", b64).as_bytes()).unwrap().keys[0].raw, raw);
         assert!(!format!("{:?}", SseMasterKey::from_raw(raw)).contains("90"));
-        assert!(SseMasterKey::parse(b"short").is_err());
+        assert!(!SseMasterKey::parse(b"short").unwrap_err().is_empty());
 
         let cfg = parse_bucket_encryption_xml(
             r#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#,
@@ -2920,13 +2920,13 @@ mod tests {
         let store = SseKmsStore::parse_toml(toml_text.as_bytes()).unwrap();
         assert_eq!(store.len(), 2);
         assert!(!format!("{:?}", store).contains(&hex1));
-        assert!(SseKmsStore::parse_toml(b"[keys]\n").is_err());
+        assert!(!SseKmsStore::parse_toml(b"[keys]\n").unwrap_err().is_empty());
 
         // Non-canonical key order gets sorted canonically
         let ctx_raw = base64_encode(br#"{"z":"last","a":"first"}"#);
         assert_eq!(parse_kms_context(&ctx_raw).unwrap(), r#"{"a":"first","z":"last"}"#);
-        assert!(parse_kms_context("not-base64!").is_err());
-        assert!(parse_kms_context(&base64_encode(br#"{"k":42}"#)).is_err());
+        assert_eq!(parse_kms_context("not-base64!").unwrap_err().code, "InvalidArgument");
+        assert_eq!(parse_kms_context(&base64_encode(br#"{"k":42}"#)).unwrap_err().code, "InvalidArgument");
     }
 
     #[test]
@@ -2998,14 +2998,14 @@ mod tests {
 
         // Duplicate keys (hex + hex, and hex + base64) refused
         let dup_hex = format!("{}\n{}\n", k1_hex, k1_hex);
-        assert!(SseMasterKey::parse(dup_hex.as_bytes()).is_err());
+        assert!(SseMasterKey::parse(dup_hex.as_bytes()).unwrap_err().contains("duplicate"));
         let k1_b64 = base64_encode(&k1);
         let dup_mixed = format!("{}\n# same key\n{}\n", k1_hex, k1_b64);
-        assert!(SseMasterKey::parse(dup_mixed.as_bytes()).is_err());
+        assert!(SseMasterKey::parse(dup_mixed.as_bytes()).unwrap_err().contains("duplicate"));
 
         // Comments only / empty refused
-        assert!(SseMasterKey::parse(b"# comment only\n   \n").is_err());
-        assert!(SseMasterKey::parse(b"").is_err());
+        assert!(!SseMasterKey::parse(b"# comment only\n   \n").unwrap_err().is_empty());
+        assert!(!SseMasterKey::parse(b"").unwrap_err().is_empty());
     }
 
     #[test]
@@ -3024,7 +3024,7 @@ mod tests {
         assert_eq!(ring.lookup_key_index(&fp3), None);
 
         let before = test_gcm_unwrap_calls();
-        assert!(ring.unwrap_dek_v2(&fp3, wn3, &wrapped3).is_err());
+        assert!(matches!(ring.unwrap_dek_v2(&fp3, wn3, &wrapped3), Err(SseError::CryptoFailed(_))));
         let v2_unknown_attr = SseAttr::SseS3 {
             multipart: false,
             nonce_prefix: [1, 2, 3, 4],
@@ -3066,7 +3066,7 @@ mod tests {
         let mut swapped_fp = fp1;
         swapped_fp[0] ^= 0x01;
         assert!(
-            k1.unwrap_dek_v2_with_fp(wn, &wrapped, &swapped_fp).is_err(),
+            matches!(k1.unwrap_dek_v2_with_fp(wn, &wrapped, &swapped_fp), Err(SseError::CryptoFailed(_))),
             "unwrap with swapped key_fp must fail AAD authentication"
         );
     }

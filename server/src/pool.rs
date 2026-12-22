@@ -10,9 +10,28 @@
 //!   surviving up to `M` drive dropouts and returning a clean error on `M+1` failures.
 
 use crate::erasure::{encode_stripe, reconstruct_stripe, ChecksummedShard, ErasureConfig, ErasureError};
-use crate::metrics::Metrics;
-use crate::multipart::PartExtent;
 use bytes::Bytes;
+
+/// Narrow observability sink for erasure-coded reads so the storage pool stays independent
+/// of the HTTP/Prometheus metrics layer.
+pub trait ErasureMetrics {
+    fn record_erasure_reconstruction(&self);
+    fn record_erasure_degraded_read(&self);
+}
+
+impl<T: ErasureMetrics + ?Sized> ErasureMetrics for std::sync::Arc<T> {
+    fn record_erasure_reconstruction(&self) {
+        (**self).record_erasure_reconstruction();
+    }
+    fn record_erasure_degraded_read(&self) {
+        (**self).record_erasure_degraded_read();
+    }
+}
+
+/// Minimal part-extent view needed when streaming multipart parts into Reed-Solomon stripes.
+pub trait PartExtentRef {
+    fn part_size(&self) -> u64;
+}
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -463,11 +482,11 @@ impl VolumePool {
     /// Writes a large multipart object by streaming its staged part files stripe-by-stripe
     /// into Reed-Solomon (`K+M`) `.ec` shard files across drives.
     #[allow(clippy::too_many_arguments)]
-    pub fn write_ec_object_from_parts<F>(
+    pub fn write_ec_object_from_parts<E, F>(
         &self,
         bucket_id: u32,
         key: &str,
-        extents: &[PartExtent],
+        extents: &[E],
         total_size: u64,
         etag_hi: u64,
         etag_lo: u64,
@@ -478,7 +497,8 @@ impl VolumePool {
         read_part: F,
     ) -> Result<EcObjectRecord, PoolError>
     where
-        F: Fn(&PartExtent) -> io::Result<Bytes>,
+        E: PartExtentRef,
+        F: Fn(&E) -> io::Result<Bytes>,
     {
         self.write_ec_object_from_parts_version(
             bucket_id,
@@ -498,12 +518,12 @@ impl VolumePool {
 
     /// Version-aware variant of `write_ec_object_from_parts` (#862).
     #[allow(clippy::too_many_arguments)]
-    pub fn write_ec_object_from_parts_version<F>(
+    pub fn write_ec_object_from_parts_version<E, F>(
         &self,
         bucket_id: u32,
         key: &str,
         version_id: Option<String>,
-        extents: &[PartExtent],
+        extents: &[E],
         total_size: u64,
         etag_hi: u64,
         etag_lo: u64,
@@ -514,7 +534,8 @@ impl VolumePool {
         read_part: F,
     ) -> Result<EcObjectRecord, PoolError>
     where
-        F: Fn(&PartExtent) -> io::Result<Bytes>,
+        E: PartExtentRef,
+        F: Fn(&E) -> io::Result<Bytes>,
     {
         let mut reader = PartChainReader::new(extents, read_part);
         self.write_ec_object_from_reader_version(
@@ -765,22 +786,22 @@ impl VolumePool {
 
     /// Reads an entire erasure-coded object, transparently reconstructing up to `M` missing
     /// or corrupt shards via SIMD Reed-Solomon.
-    pub fn read_ec_object(
+    pub fn read_ec_object<M: ErasureMetrics>(
         &self,
         bucket_id: u32,
         key: &str,
-        metrics: &Metrics,
+        metrics: &M,
     ) -> Result<Option<Bytes>, PoolError> {
         self.read_ec_object_version(bucket_id, key, None, metrics)
     }
 
     /// Version-aware variant of `read_ec_object` (#862).
-    pub fn read_ec_object_version(
+    pub fn read_ec_object_version<M: ErasureMetrics>(
         &self,
         bucket_id: u32,
         key: &str,
         version_id: Option<&str>,
-        metrics: &Metrics,
+        metrics: &M,
     ) -> Result<Option<Bytes>, PoolError> {
         let record = match self.get_ec_record_version(bucket_id, key, version_id) {
             Some(r) => r,
@@ -792,26 +813,26 @@ impl VolumePool {
 
     /// Reads byte range `[start, start + len)` of an erasure-coded object, decoding only
     /// the stripes overlapping the requested range.
-    pub fn read_ec_range(
+    pub fn read_ec_range<M: ErasureMetrics>(
         &self,
         bucket_id: u32,
         key: &str,
         start: u64,
         len: u64,
-        metrics: &Metrics,
+        metrics: &M,
     ) -> Result<Option<Bytes>, PoolError> {
         self.read_ec_range_version(bucket_id, key, None, start, len, metrics)
     }
 
     /// Version-aware variant of `read_ec_range` (#862).
-    pub fn read_ec_range_version(
+    pub fn read_ec_range_version<M: ErasureMetrics>(
         &self,
         bucket_id: u32,
         key: &str,
         version_id: Option<&str>,
         start: u64,
         len: u64,
-        metrics: &Metrics,
+        metrics: &M,
     ) -> Result<Option<Bytes>, PoolError> {
         let record = match self.get_ec_record_version(bucket_id, key, version_id) {
             Some(r) => r,
@@ -823,12 +844,12 @@ impl VolumePool {
 
     /// Streams an erasure-coded object stripe-by-stripe into `sink`, transparently reconstructing
     /// up to `M` missing or corrupt shards without materializing the full object in RAM (#862).
-    pub fn stream_ec_object_version<F>(
+    pub fn stream_ec_object_version<M: ErasureMetrics, F>(
         &self,
         bucket_id: u32,
         key: &str,
         version_id: Option<&str>,
-        metrics: &Metrics,
+        metrics: &M,
         mut sink: F,
     ) -> Result<Option<u64>, PoolError>
     where
@@ -852,12 +873,12 @@ impl VolumePool {
         Ok(Some(record.size))
     }
 
-    fn read_ec_range_inner(
+    fn read_ec_range_inner<M: ErasureMetrics>(
         &self,
         record: &EcObjectRecord,
         start: u64,
         len: u64,
-        metrics: &Metrics,
+        metrics: &M,
     ) -> Result<Bytes, PoolError> {
         if len == 0 {
             return Ok(Bytes::new());
@@ -1250,16 +1271,16 @@ fn read_stripe_record(f: &mut File, expected_len: usize) -> io::Result<Checksumm
     Ok(ChecksummedShard { data, crc32c: crc })
 }
 
-struct PartChainReader<'a, F> {
-    extents: &'a [PartExtent],
+struct PartChainReader<'a, E, F> {
+    extents: &'a [E],
     read_part: F,
     idx: usize,
     cur: Bytes,
     pos: usize,
 }
 
-impl<'a, F> PartChainReader<'a, F> {
-    fn new(extents: &'a [PartExtent], read_part: F) -> Self {
+impl<'a, E, F> PartChainReader<'a, E, F> {
+    fn new(extents: &'a [E], read_part: F) -> Self {
         Self {
             extents,
             read_part,
@@ -1270,9 +1291,10 @@ impl<'a, F> PartChainReader<'a, F> {
     }
 }
 
-impl<F> Read for PartChainReader<'_, F>
+impl<E, F> Read for PartChainReader<'_, E, F>
 where
-    F: Fn(&PartExtent) -> io::Result<Bytes>,
+    E: PartExtentRef,
+    F: Fn(&E) -> io::Result<Bytes>,
 {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.cur.len() {
@@ -1282,7 +1304,7 @@ where
             let ext = &self.extents[self.idx];
             self.idx += 1;
             let bytes = (self.read_part)(ext)?;
-            let take = (ext.part_size as usize).min(bytes.len());
+            let take = (ext.part_size() as usize).min(bytes.len());
             self.cur = bytes.slice(..take);
             self.pos = 0;
         }
@@ -1297,6 +1319,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct TestErasureMetrics {
+        reconstructions: AtomicU64,
+        degraded_reads: AtomicU64,
+    }
+
+    impl ErasureMetrics for TestErasureMetrics {
+        fn record_erasure_reconstruction(&self) {
+            self.reconstructions.fetch_add(1, Ordering::Relaxed);
+        }
+        fn record_erasure_degraded_read(&self) {
+            self.degraded_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl TestErasureMetrics {
+        fn erasure_degraded_reads(&self) -> u64 {
+            self.degraded_reads.load(Ordering::Relaxed)
+        }
+        fn erasure_reconstructions(&self) -> u64 {
+            self.reconstructions.load(Ordering::Relaxed)
+        }
+    }
 
     fn temp_dirs(tag: &str, n: usize) -> Vec<PathBuf> {
         use crate::clock::{Clock, SystemClock};
@@ -1333,7 +1379,7 @@ mod tests {
             .with_erasure_threshold(1024)
             .with_stripe_data_size(64 * 1024);
         let pool = VolumePool::new(cfg).unwrap();
-        let metrics = Metrics::default();
+        let metrics = TestErasureMetrics::default();
 
         let payload: Vec<u8> = (0..200_000).map(|i| (i * 13 % 251) as u8).collect();
         pool.write_ec_object_from_slice(

@@ -811,14 +811,16 @@ fn verify_matches_oracle(
         let o = oracle.get(k).cloned().unwrap_or_default();
         match o.current() {
             None => {
-                assert!(
-                    state.engine.read().get_object(b_id, k.as_bytes()).is_err(),
+                assert_eq!(
+                    state.engine.read().get_object(b_id, k.as_bytes()).err(),
+                    Some(s3_server::ERR_NOT_FOUND),
                     "step {step} ({phase}): {k} should be absent in engine"
                 );
             }
             Some(v) if v.marker => {
-                assert!(
-                    state.engine.read().get_object(b_id, k.as_bytes()).is_err(),
+                assert_eq!(
+                    state.engine.read().get_object(b_id, k.as_bytes()).err(),
+                    Some(s3_server::ERR_NOT_FOUND),
                     "step {step} ({phase}): {k} current is delete marker so must be absent in engine"
                 );
             }

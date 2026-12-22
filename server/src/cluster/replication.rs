@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::cluster::rpc::send_replicate_frame;
+use crate::cluster::rpc::{send_replicate_frame_with_auth, ClusterRpcAuth};
 use crate::cluster::types::{Epoch, NodeId, PartitionAssignment, PartitionId};
 use crate::fsm::{
     replica_log_step, ReplicaLogDecision, ReplicaLogEvent, ReplicaLogState, REPLICATION_SEQ_GAP,
@@ -846,6 +846,62 @@ pub async fn replicate_with_assignment_opts(
     skip_lease_check: bool,
     skip_precondition: bool,
 ) -> Result<ReplicationReceipt, ReplicationError> {
+    replicate_with_assignment_opts_with_auth(
+        local_node_id,
+        local_store,
+        assignment,
+        peer_addrs,
+        op,
+        durability,
+        now_ms,
+        skip_lease_check,
+        skip_precondition,
+        &ClusterRpcAuth::Disabled,
+    )
+    .await
+}
+
+/// Authenticated leader log-shipping driver with explicit [`ClusterRpcAuth`].
+#[allow(clippy::too_many_arguments)]
+pub async fn replicate_with_assignment_with_auth(
+    local_node_id: NodeId,
+    local_store: &Arc<ReplicaStore>,
+    assignment: &PartitionAssignment,
+    peer_addrs: &BTreeMap<NodeId, String>,
+    op: ReplicationOp,
+    durability: Durability,
+    now_ms: u64,
+    rpc_auth: &ClusterRpcAuth,
+) -> Result<ReplicationReceipt, ReplicationError> {
+    replicate_with_assignment_opts_with_auth(
+        local_node_id,
+        local_store,
+        assignment,
+        peer_addrs,
+        op,
+        durability,
+        now_ms,
+        false,
+        false,
+        rpc_auth,
+    )
+    .await
+}
+
+/// Authenticated leader log-shipping driver with optional negative-control fault toggles.
+#[allow(clippy::too_many_arguments)]
+pub async fn replicate_with_assignment_opts_with_auth(
+    local_node_id: NodeId,
+    local_store: &Arc<ReplicaStore>,
+    assignment: &PartitionAssignment,
+    peer_addrs: &BTreeMap<NodeId, String>,
+    op: ReplicationOp,
+    durability: Durability,
+    now_ms: u64,
+    skip_lease_check: bool,
+    skip_precondition: bool,
+    rpc_auth: &ClusterRpcAuth,
+) -> Result<ReplicationReceipt, ReplicationError> {
     #[cfg(not(any(test, debug_assertions, feature = "fault-injection")))]
     let (skip_lease_check, skip_precondition) = {
         let _ = (skip_lease_check, skip_precondition);
@@ -925,9 +981,10 @@ pub async fn replicate_with_assignment_opts(
     for (follower_id, maybe_addr) in followers {
         let tx_clone = tx.clone();
         let req_clone = req.clone();
+        let auth_clone = rpc_auth.clone();
         tokio::spawn(async move {
             let outcome = match maybe_addr {
-                Some(addr) => send_replicate_frame(&addr, &req_clone).await,
+                Some(addr) => send_replicate_frame_with_auth(&addr, &req_clone, &auth_clone).await,
                 None => Err(format!("missing peer address for node {follower_id}")),
             };
             let _ = tx_clone.send((follower_id, outcome)).await;

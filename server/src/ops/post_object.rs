@@ -88,10 +88,13 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
     headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok())
 }
 
+/// Maximum time an unauthenticated POST form may spend streaming form fields before `file` (AE-24).
+const PRE_AUTH_FORM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Reads the form up to the start of the file and sets the request's key from it. This runs
-/// before authentication, so it is bounded three ways: the parser's limits on fields, a charge
-/// to the body budget for what it holds, and a total deadline of three idle timeouts for the
-/// whole field phase (a client trickling bytes cannot hold the connection forever).
+/// before authentication, so it is bounded three ways: the parser's limits on fields, a non-waiting
+/// (zero-hold) charge to the body budget for what it holds, and a capped pre-auth deadline
+/// (an unauthenticated client trickling bytes cannot hold a budget waiter or connection long).
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub async fn read_form(state: &S3ServiceState, mut c: Classified) -> Result<Classified, Response<ResponseBody>> {
     let path = c.parts.uri.path().to_string();
@@ -103,7 +106,11 @@ pub async fn read_form(state: &S3ServiceState, mut c: Classified) -> Result<Clas
     }
     let ct = c.parts.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let boundary = extract_boundary(ct).map_err(|r| refusal_response(r, &path))?;
-    let fields_guard = match state.body_budget.acquire_async(declared.min(FIELDS_CAP)).await {
+    let fields_guard = match state
+        .body_budget
+        .acquire_with_timeout(declared.min(FIELDS_CAP), std::time::Duration::ZERO)
+        .await
+    {
         Ok(g) => g,
         Err(_) => {
             return Err(crate::s3_api::slow_down_response(
@@ -119,7 +126,7 @@ pub async fn read_form(state: &S3ServiceState, mut c: Classified) -> Result<Clas
     let mut done = false;
     let mut started = false;
     let idle = state.body_idle_timeout();
-    let deadline = tokio::time::Instant::now() + idle * 3;
+    let deadline = tokio::time::Instant::now() + (idle * 3).min(PRE_AUTH_FORM_DEADLINE);
     while !started {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {

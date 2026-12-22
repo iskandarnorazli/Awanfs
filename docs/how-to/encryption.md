@@ -33,15 +33,18 @@ icacls C:\ProgramData\awanfs\master.key /inheritance:r /grant:r "$($env:USERNAME
 
 ### SSE-KMS keys file (`--sse-kms-keys-file`)
 
-`--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`) reads a TOML `[keys]` table mapping key IDs to 256-bit keys (`64` hex characters or `44`-character base64 for 256 bits):
+`--sse-kms-keys-file` (`AWANFS_SSE_KMS_KEYS_FILE`) reads a TOML `[keys]` table mapping key IDs to a 256-bit key string or a multi-key rotation array (`64` hex characters or `44`-character base64 for 256 bits; the first key in an array wraps new writes while older keys remain active for decryption):
 
-```toml norun: SSE-KMS local key store example
+```toml norun: SSE-KMS local key store example with rotation array
 [keys]
-"prod-data-key" = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+"prod-data-key" = [
+  "1111111111111111111111111111111111111111111111111111111111111111",
+  "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+]
 "analytics-key" = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 ```
 
-Lock permissions on Linux/macOS with `chmod 600 /etc/awanfs/kms-keys.toml` (or `icacls` on Windows).
+The KMS keys file reloads automatically within 60 s of a change, or immediately on `SIGHUP` (`#860`). Lock permissions on Linux/macOS with `chmod 600 /etc/awanfs/kms-keys.toml` (or `icacls` on Windows).
 
 ## 2. Start `awanfs` with Key Files
 

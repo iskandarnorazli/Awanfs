@@ -1,6 +1,6 @@
 # Awan Storage Erasure Coding Specification ($8+4$ Cauchy Reed-Solomon)
 
-> **Mathematical reference; live single-node multi-drive EC implemented in `#27`.** Written 2026-11-10 as the Cauchy Reed-Solomon / SIMD GF(2^8) background reference (`failover.awan` below is historical pseudocode). The live implementation (`--pool-dirs` / repeated `--data-dir`, `#27`, `server/src/pool.rs`, `server/src/erasure.rs`) stores small objects as whole `FORMAT_VERSION = 3` needles across least-loaded JBOD drives and stripes large objects (`>= 5 MiB`) into `AWEC` Reed-Solomon (`K+M`) sidecar shards (`FORMAT.md`) with CPU SIMD reconstruction and background scrub (`#862`, `#864`).
+> **Mathematical reference; live single-node multi-drive EC implemented in `#27`.** Written 2026-11-10 as the Cauchy Reed-Solomon / SIMD GF(2^8) background reference (`failover.awan` below is historical pseudocode). The live implementation (`--pool-dirs` / repeated `--data-dir`, `#27`, `server/src/pool.rs`, `server/src/erasure.rs`) stores small objects as whole `FORMAT_VERSION = 3` needles across least-loaded JBOD drives and stripes large objects (`>= 5 MiB`) via `reed-solomon-erasure` using dynamic `(K, M)` schemes (`for_drive_count`: `3+1` on 4 drives, `4+2` on 6 drives, `6+2` on 8 drives, `8+4` on 12 drives) into `AWEC` sidecar shards (`FORMAT.md`) with CPU SIMD reconstruction, background scrub (`#862`, `#864`), and formal verification in `verification/tla/PoolErasure.tla`.
 
 > **Mathematical Formulation, Matrix Layouts, and SIMD Vectorized Reconstruction**
 

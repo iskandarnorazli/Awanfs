@@ -1046,12 +1046,13 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
         if let Some((k, v)) = pair.split_once('=') {
             let dec_k = percent_decode(k);
             let dec_v = percent_decode(v);
-            query_map.insert(dec_k.to_lowercase(), dec_v.clone());
-            query_map.insert(dec_k, dec_v);
+            // First-wins matches auth.rs::query_pairs so verifier and handlers read identical values.
+            query_map.entry(dec_k.to_lowercase()).or_insert_with(|| dec_v.clone());
+            query_map.entry(dec_k).or_insert(dec_v);
         } else if !pair.is_empty() {
             let dec_k = percent_decode(pair);
-            query_map.insert(dec_k.to_lowercase(), String::new());
-            query_map.insert(dec_k, String::new());
+            query_map.entry(dec_k.to_lowercase()).or_insert_with(String::new);
+            query_map.entry(dec_k).or_insert_with(String::new);
         }
     }
 
@@ -1162,6 +1163,26 @@ fn with_client_cert(
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
     let path = c.parts.uri.path().to_string();
+    // Reject stacked/ambiguous credentials: PostObject authenticates via multipart form fields,
+    // never alongside an Authorization header or presigned query parameters.
+    let has_auth_header = c.parts.headers.contains_key(hyper::header::AUTHORIZATION);
+    let has_presigned_query = c.parts.uri.query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            let k = pair.split('=').next().unwrap_or("");
+            k.eq_ignore_ascii_case("x-amz-signature")
+                || k.eq_ignore_ascii_case("x-amz-algorithm")
+                || k.eq_ignore_ascii_case("x-amz-credential")
+                || k.eq_ignore_ascii_case("signature")
+                || k.eq_ignore_ascii_case("awsaccesskeyid")
+        })
+    });
+    if has_auth_header || has_presigned_query {
+        return Err(crate::bad_request(
+            "InvalidArgument",
+            "Only one auth mechanism allowed; only the X-Amz-Algorithm query parameter, Signature query string parameter or the Authorization header should be specified",
+            &path,
+        ));
+    }
     let iam = state.iam.read().as_ref().map(|r| {
         state.sigv4_cache.sync_iam_generation(r.generation());
         r.current()

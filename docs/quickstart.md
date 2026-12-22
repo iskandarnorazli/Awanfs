@@ -18,7 +18,7 @@ python scripts/build_release_matrix.py
 
 ## Start `awanfs` and Verify with AWS CLI
 
-Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`), then create a bucket, upload `hello.txt`, and download it back in `4` commands with [`aws`](clients.md). Running `awanfs` without credentials, `--config`, or `--allow-anonymous` exits with status code `2` ([`sigv4-auth`](../features.toml#L1014), [`server/tests/auth_test.rs`](../server/tests/auth_test.rs)).
+Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`), then create a bucket, upload `hello.txt`, and download it back in `4` commands with [`aws`](clients.md). Running `awanfs` without credentials, `--config`, or `--allow-anonymous` exits with status code `2` ([`sigv4-auth`](../features.toml#L1858), [`server/tests/auth_test.rs`](../server/tests/auth_test.rs)).
 
 ### Linux (bash)
 
@@ -28,7 +28,7 @@ In terminal 1, start the server:
 AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret ./server/target/release/awanfs --port 9000 --data-dir ./s3-data
 ```
 
-In terminal 2, create a [`buckets`](../features.toml#L847) target, write `hello.txt`, and round-trip an [`objects`](../features.toml#L930) payload:
+In terminal 2, create a [`buckets`](../features.toml#L1502) target, write `hello.txt`, and round-trip an [`objects`](../features.toml#L1643) payload:
 
 ```bash run id=quickstart-linux-cli needs=server os=linux
 export AWS_ACCESS_KEY_ID=s3admin AWS_SECRET_ACCESS_KEY=s3secret AWS_DEFAULT_REGION=us-east-1 && aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://quickstart-bkt
@@ -54,7 +54,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp s3://quickstart-bkt/hello.txt hel
 
 ### Health Check, Verification, and Cleanup (Optional)
 
-If you want to check [`health`](../features.toml#L1060) readiness, list the uploaded object, or verify and clean up after the quickstart (also exercised by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
+If you want to check [`health`](../features.toml#L1968) readiness, list the uploaded object, or verify and clean up after the quickstart (also exercised by `j_quickstart` in [`scripts/verify_drive.sh`](../scripts/verify_drive.sh)):
 
 ```bash run id=quickstart-linux-verify needs=server os=linux
 curl -sf http://127.0.0.1:9000/_awanfs/health/ready
@@ -80,20 +80,20 @@ See [`FEATURES.md`](../FEATURES.md) for live suite coverage and [`API_SPECIFICAT
 
 | Feature ([`features.toml`](../features.toml)) | Implemented Surface Today |
 | :--- | :--- |
-| [`buckets`](../features.toml#L847) | `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets` (`prefix`, `max-buckets`, `continuation-token`), `GetBucketLocation`. |
-| [`objects`](../features.toml#L930), [`object-metadata`](../features.toml#L599) | `PutObject` (`<= 5 GiB`, streaming `> 4 MiB`), `GetObject`, `HeadObject`, `DeleteObject`, `DeleteObjects` (`1..=1000` keys), `x-amz-meta-*` (`<= 2048 B`), standard HTTP metadata, `response-*` query overrides. |
-| [`copy`](../features.toml#L663) | `CopyObject` (`x-amz-copy-source`, `?versionId`, `COPY`/`REPLACE` metadata & tags directives, `x-amz-copy-source-if-*`; copies payload into a new needle). |
-| [`listing`](../features.toml#L743) | `ListObjectsV2` (`?list-type=2`), `ListObjects` (V1), `prefix`, `delimiter`, `max-keys`, `start-after`, `marker`, `continuation-token`, `encoding-type=url`, `fetch-owner`. |
-| [`ranges`](../features.toml#L909) | Single-span `Range: bytes=start-end`, `bytes=start-`, `bytes=-suffix` (`206` clamped / `416 InvalidRange`). `<= 4 MiB` objects/parts may use cache/mmap; `> 4 MiB` objects & multipart objects stream via `PreadBody`. |
-| [`multipart`](../features.toml#L536) | `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload` (`--allow-small-parts` optional), `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads`, `GET`/`HEAD ?partNumber=N`. |
-| [`conditional`](../features.toml#L470) | `If-None-Match: *` on `PutObject`; full RFC 7232 preconditions on `GetObject`, `HeadObject`, `CopyObject`, `UploadPartCopy` (`PUT If-Match` / `DELETE` conditionals `#112`). |
-| [`versioning`](../features.toml#L692) | `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`, `?versionId` on `Get`/`Head`/`Delete`/`Copy`/`Tagging`/`Attributes`, null versions for suspended buckets. |
-| [`tagging`](../features.toml#L269) | Bucket & object `Put/Get/Delete*Tagging`, `PutObject`/`CreateMultipartUpload` `x-amz-tagging`, `x-amz-tagging-count`. |
-| [`cors`](../features.toml#L191) | `Put/Get/DeleteBucketCors`, `OPTIONS` preflight, actual CORS response headers. |
-| [`checksums`](../features.toml#L220), [`object-attributes-api`](../features.toml#L251) | `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256` on PUT/Multipart, `x-amz-checksum-mode: ENABLED`, `GetObjectAttributes` (`?attributes`). |
-| [`sigv4-auth`](../features.toml#L1014), [`anonymous-and-presigned`](../features.toml#L631), [`iam`](../features.toml#L1029) | `AWS4-HMAC-SHA256` header & presigned query URLs, `aws-chunked` chunk signature verification, `--allow-anonymous`, TOML `--config` IAM users & identity policies (`SigV4KeyCache` shared `RwLock<HashMap>`). |
-| [`compression`](../features.toml#L1037), [`compaction`](../features.toml#L1045), [`restart`](../features.toml#L988), [`memory-budget`](../features.toml#L1111) | Per-bucket `zstd` level 1 in 64 KiB blocks, `group`/`fast`/`strict` durability, automatic 32 GiB rollover, `>= 20%` dead-space auto-compaction, `--memory-budget` cache/body enforcement (`503 SlowDown`). |
-| [`health`](../features.toml#L1060), [`metrics`](../features.toml#L1069), [`tls`](../features.toml#L1078), [`request-log`](../features.toml#L1094), [`access-log`](../features.toml#L1086), [`otlp-tracing`](../features.toml#L1102) | `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `--cert`/`--key`/`--http-port`, stderr JSON request log, `--access-log`, `--otlp-endpoint`. |
+| [`buckets`](../features.toml#L1502) | `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets` (`prefix`, `max-buckets`, `continuation-token`), `GetBucketLocation`. |
+| [`objects`](../features.toml#L1643), [`object-metadata`](../features.toml#L1103) | `PutObject` (`<= 5 GiB`, streaming `> 4 MiB`), `GetObject`, `HeadObject`, `DeleteObject`, `DeleteObjects` (`1..=1000` keys), `x-amz-meta-*` (`<= 2048 B`), standard HTTP metadata, `response-*` query overrides. |
+| [`copy`](../features.toml#L1229) | `CopyObject` (`x-amz-copy-source`, `?versionId`, `COPY`/`REPLACE` metadata & tags directives, `x-amz-copy-source-if-*`; copies payload into a new needle). |
+| [`listing`](../features.toml#L1363) | `ListObjectsV2` (`?list-type=2`), `ListObjects` (V1), `prefix`, `delimiter`, `max-keys`, `start-after`, `marker`, `continuation-token`, `encoding-type=url`, `fetch-owner`. |
+| [`ranges`](../features.toml#L1603) | Single-span `Range: bytes=start-end`, `bytes=start-`, `bytes=-suffix` (`206` clamped / `416 InvalidRange`), RFC 9110 `If-Range`. `<= 4 MiB` objects may use `PayloadCache`; `> 4 MiB` objects & multipart objects stream via `PreadBody`. |
+| [`multipart`](../features.toml#L1009) | `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload` (`--allow-small-parts` optional), `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads`, `GET`/`HEAD ?partNumber=N`. |
+| [`conditional`](../features.toml#L917) | Full RFC 7232 preconditions on `GetObject`, `HeadObject`, `CopyObject`, `UploadPartCopy`, `PutObject`, `CompleteMultipartUpload`, `DeleteObject`, and `DeleteObjects` (`If-None-Match`, `If-Match`, dates, size). |
+| [`versioning`](../features.toml#L1271) | `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`, `?versionId` on `Get`/`Head`/`Delete`/`Copy`/`Tagging`/`Attributes`, null versions for suspended buckets. |
+| [`tagging`](../features.toml#L661) | Bucket & object `Put/Get/Delete*Tagging`, `PutObject`/`CreateMultipartUpload` `x-amz-tagging`, `x-amz-tagging-count`. |
+| [`cors`](../features.toml#L540) | `Put/Get/DeleteBucketCors`, `OPTIONS` preflight, actual CORS response headers. |
+| [`checksums`](../features.toml#L584), [`object-attributes-api`](../features.toml#L633) | `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256` on PUT/Multipart, `x-amz-checksum-mode: ENABLED`, `GetObjectAttributes` (`?attributes`). |
+| [`sigv4-auth`](../features.toml#L1858), [`anonymous-and-presigned`](../features.toml#L1161), [`iam`](../features.toml#L1898) | `AWS4-HMAC-SHA256` header & presigned query URLs, `aws-chunked` chunk signature verification, `--allow-anonymous`, TOML `--config` IAM users & identity policies (`SigV4KeyCache` salted HMAC key cache). |
+| [`compression`](../features.toml#L1921), [`compaction`](../features.toml#L1936), [`restart`](../features.toml#L1787), [`memory-budget`](../features.toml#L2067) | Per-bucket `zstd` level 1 in 64 KiB blocks, `group`/`fast`/`strict` durability (plus per-bucket `?durability`), automatic 32 GiB rollover, `>= 20%` dead-space auto-compaction, `--memory-budget` cache/body enforcement (`503 SlowDown`). |
+| [`health`](../features.toml#L1968), [`metrics`](../features.toml#L1982), [`tls`](../features.toml#L1995), [`request-log`](../features.toml#L2041), [`access-log`](../features.toml#L2029), [`otlp-tracing`](../features.toml#L2054) | `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`, `--cert`/`--key`/`--http-port`, stderr JSON request log, `--access-log`, `--otlp-endpoint`. |
 
 ## Running the Test and Verification Suites
 

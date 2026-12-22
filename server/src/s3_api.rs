@@ -588,38 +588,7 @@ pub fn raw_s3_key<'a>(uri_path: &'a str, host_header: Option<&str>) -> Option<&'
     split_path_style(trimmed_path).1
 }
 
-/// Decodes `%XX` in a URL path into raw bytes. Unlike query decoding, `+` stays `+`.
-pub fn percent_decode_path_bytes(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (hex_digit(b[i + 1]), hex_digit(b[i + 2])) {
-                out.push(h << 4 | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    out
-}
-
-pub fn percent_decode_path(s: &str) -> String {
-    let out = percent_decode_path_bytes(s);
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-pub fn hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+pub use crate::names::{hex_digit, percent_decode, percent_decode_path, percent_decode_path_bytes};
 
 /// RFC 9110 `1*DIGIT`: digits only, saturating at u64::MAX (a last-pos past the end of any
 /// object is still a valid range).
@@ -636,29 +605,6 @@ fn range_number_bytes(bytes: &[u8]) -> Option<u64> {
 
 fn range_number(s: &str) -> Option<u64> {
     range_number_bytes(s.as_bytes())
-}
-
-pub fn percent_decode(s: &str) -> String {
-    let mut out = Vec::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            // Bytes, not a str slice: a slice inside a multi-byte character would panic.
-            if let (Some(h), Some(l)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
-                out.push(h << 4 | l);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 pub fn md5_to_etag_hex_buf(hi: u64, lo: u64) -> [u8; 32] {
@@ -839,6 +785,8 @@ pub struct S3ServiceState {
     /// Monotonic nanosecond watermark for unversioned writes/tombstones in JBOD pool mode so
     /// two writes to the same key within one clock tick never tie on cross-drive replay (#862).
     pool_write_ts: Arc<AtomicU64>,
+    /// Centralized DNS-rebinding `Host`/`:authority` + `Origin` guard for `/_awanfs/*` admin routes.
+    pub admin_hostcheck: Arc<crate::hostcheck::HostCheck>,
 }
 
 #[inline]
@@ -1188,6 +1136,7 @@ impl S3ServiceState {
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
+            admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
         }
     }
 
@@ -1926,6 +1875,7 @@ impl S3ServiceState {
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
+            admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
         })
     }
 
@@ -6078,14 +6028,23 @@ fn plain(status: StatusCode, text: &str) -> Response<ResponseBody> {
 
 impl S3ServiceState {
     /// `None` when the server can take writes, else the reason it cannot.
+    /// Strictly non-waking: reads only atomic/in-memory flags without disk or spill I/O (AE-24).
     pub fn readiness(&self) -> Option<String> {
         if let Some(r) = *self.not_ready.read() {
             return Some(r.to_string());
+        }
+        if let Some(ref pool) = self.pool {
+            if pool.drives_online() == 0 {
+                return Some("all storage pool drives are offline".to_string());
+            }
         }
         let vm = match self.volume_manager.read().clone() {
             Some(vm) => vm,
             None => return Some("no volume is open".to_string()),
         };
+        if vm.phase() == crate::fsm::VolumePhase::Poisoned {
+            return Some("active volume is poisoned after a failed sync".to_string());
+        }
         // A full volume rolls over on the next write (#37); it is only "not ready" when even
         // the smallest needle cannot fit in a fresh volume of this span.
         if vm.max_span() < 2 * crate::direct_io::SECTOR_SIZE as u64 {
@@ -6136,20 +6095,39 @@ pub const ADMIN_ROUTES: &[(&str, AdminRoute)] = &[
     ("/_awanfs/scrub", AdminRoute::Scrub),
 ];
 
-/// `/_awanfs/health/live` and `/_awanfs/health/ready`, answered without authentication.
-fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Response<ResponseBody> {
+/// `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, and `/_awanfs/scrub`.
+/// Protected against DNS-rebinding (`Host`/`Origin` `403` allowlist) and caching (`no-store`).
+fn admin_response(
+    state: &S3ServiceState,
+    method: &Method,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    authority: Option<&str>,
+) -> Response<ResponseBody> {
+    if let Err(refusal) = state.admin_hostcheck.check_request(headers, authority) {
+        return crate::hostcheck::with_no_store(plain(StatusCode::FORBIDDEN, refusal.label()));
+    }
     if method != Method::GET && method != Method::HEAD {
-        return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD");
+        return crate::hostcheck::with_no_store(plain(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD"));
     }
     let Some(&(_, route)) = ADMIN_ROUTES.iter().find(|(p, _)| *p == path) else {
-        return plain(StatusCode::NOT_FOUND, "no such endpoint");
+        return crate::hostcheck::with_no_store(plain(StatusCode::NOT_FOUND, "no such endpoint"));
     };
-    match route {
+    let resp = match route {
         AdminRoute::Live => with_profile(plain(StatusCode::OK, "live")),
-        AdminRoute::Ready => with_profile(match state.readiness() {
-            None => plain(StatusCode::OK, "ready"),
-            Some(reason) => plain(StatusCode::SERVICE_UNAVAILABLE, &format!("not ready: {}", reason)),
-        }),
+        AdminRoute::Ready => {
+            let mut r = with_profile(match state.readiness() {
+                None => plain(StatusCode::OK, "ready"),
+                Some(reason) => plain(StatusCode::SERVICE_UNAVAILABLE, &format!("not ready: {}", reason)),
+            });
+            if state.clock_guard.is_frozen() {
+                r.headers_mut().insert(
+                    "x-awanfs-clock-frozen",
+                    hyper::header::HeaderValue::from_static("true"),
+                );
+            }
+            r
+        }
         AdminRoute::Metrics => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
@@ -6163,7 +6141,8 @@ fn admin_response(state: &S3ServiceState, method: &Method, path: &str) -> Respon
                 .body(full_body(Bytes::from(body)))
                 .unwrap()
         }
-    }
+    };
+    crate::hostcheck::with_no_store(resp)
 }
 
 /// Everything `/_awanfs/metrics` reports, in Prometheus text format.
@@ -6389,6 +6368,20 @@ pub async fn handle_s3_request(
     state: Arc<S3ServiceState>,
     mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
+    if crate::hostcheck::reject_upgrade_headers(req.headers()).is_err() {
+        return Ok(bad_request(
+            "InvalidRequest",
+            "HTTP protocol upgrades are not supported.",
+            req.uri().path(),
+        ));
+    }
+    if req.headers().get_all(HOST).iter().count() > 1 {
+        return Ok(bad_request(
+            "InvalidRequest",
+            "Multiple Host headers are not permitted.",
+            req.uri().path(),
+        ));
+    }
     if let Some(auth) = req.uri().authority().cloned() {
         let auth_str = auth.as_str();
         match req.headers().get(HOST) {
@@ -6416,10 +6409,30 @@ pub async fn handle_s3_request(
         // through to S3 so vhost keys starting with `_awanfs/` work), and the admin listener
         // serves nothing else.
         (crate::reactor::ListenerRole::AdminOnly, false) => {
-            return Ok(plain(StatusCode::NOT_FOUND, "no such endpoint"));
+            if let Err(refusal) = state
+                .admin_hostcheck
+                .check_request(req.headers(), req.uri().authority().map(|a| a.as_str()))
+            {
+                return Ok(crate::hostcheck::with_no_store(plain(
+                    StatusCode::FORBIDDEN,
+                    refusal.label(),
+                )));
+            }
+            return Ok(crate::hostcheck::with_no_store(plain(
+                StatusCode::NOT_FOUND,
+                "no such endpoint",
+            )));
         }
         (crate::reactor::ListenerRole::S3Only, _) => {}
-        (_, true) => return Ok(admin_response(&state, req.method(), req.uri().path())),
+        (_, true) => {
+            return Ok(admin_response(
+                &state,
+                req.method(),
+                req.uri().path(),
+                req.headers(),
+                req.uri().authority().map(|a| a.as_str()),
+            ));
+        }
         (_, false) => {}
     }
     let started = std::time::Instant::now();
@@ -6691,9 +6704,9 @@ mod kani_proofs {
         // for every possible u64 object_size; direct concrete &str calls let CBMC
         // constant-fold contains(',') without symbolic-index range_number fallthrough (#868).
         let object_size: u64 = kani::any();
-        assert!(parse_range_header("bytes=0-1,2-3", object_size).is_err());
-        assert!(parse_range_header("bytes=0-0,1-1", object_size).is_err());
-        assert!(parse_range_header("bytes=-5,0-1", object_size).is_err());
+        assert_eq!(parse_range_header("bytes=0-1,2-3", object_size), Err(()));
+        assert_eq!(parse_range_header("bytes=0-0,1-1", object_size), Err(()));
+        assert_eq!(parse_range_header("bytes=-5,0-1", object_size), Err(()));
     }
 
     #[kani::proof]
