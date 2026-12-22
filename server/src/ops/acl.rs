@@ -195,19 +195,25 @@ pub async fn get_object_acl(
         .as_deref()
         .map_or(state.default_bucket_ownership, |c| c.ownership_or(state.default_bucket_ownership));
     let b_owner_acct = cfg.as_deref().map_or(ROOT_ACCOUNT, |c| c.effective_owner());
-    let view = state
-        .object_view_for(b_id, key, target_vid, vol_offset, flags)
-        .ok();
+    let view = match state.object_view_for(b_id, key, target_vid, vol_offset, flags) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(internal_error_response(
+                key,
+                &format!("could not read object attributes for ACL: {:?}", e),
+            ));
+        }
+    };
     let eff_obj_acct = if ownership == BucketOwnership::BucketOwnerEnforced {
         b_owner_acct
     } else {
-        view.as_ref().and_then(|v| v.attrs.owner()).unwrap_or(b_owner_acct)
+        view.attrs.owner().unwrap_or(b_owner_acct)
     };
     let obj_owner = owner_for_account(eff_obj_acct, iam);
 
     let acp = if ownership == BucketOwnership::BucketOwnerEnforced {
         CannedAcl::Private.expand(&obj_owner, None)
-    } else if let Some(xml) = view.as_ref().and_then(|v| v.attrs.acl_xml()) {
+    } else if let Some(xml) = view.attrs.acl_xml() {
         match crate::acl::parse_acl_xml_structural(xml) {
             Ok(mut a) => {
                 a.owner = obj_owner;
@@ -309,13 +315,16 @@ pub async fn put_object_acl(
 
     let b_owner_acct = cfg.as_deref().map_or(ROOT_ACCOUNT, |c| c.effective_owner());
     let b_owner = owner_for_account(b_owner_acct, iam);
-    let view = state
-        .object_view_for(b_id, key, target_vid, vol_offset, flags)
-        .ok();
-    let eff_obj_acct = view
-        .as_ref()
-        .and_then(|v| v.attrs.owner())
-        .unwrap_or(b_owner_acct);
+    let view = match state.object_view_for(b_id, key, target_vid, vol_offset, flags) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(internal_error_response(
+                key,
+                &format!("could not read object attributes for ACL: {:?}", e),
+            ));
+        }
+    };
+    let eff_obj_acct = view.attrs.owner().unwrap_or(b_owner_acct);
     let obj_owner = owner_for_account(eff_obj_acct, iam);
 
     let has_canned = headers.contains_key("x-amz-acl");

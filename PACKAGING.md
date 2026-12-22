@@ -46,8 +46,8 @@ They need no network beyond loopback.
 ## systemd
 
 [`deploy/systemd/awanfs.service`](deploy/systemd/awanfs.service):
-- runs `/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs` with `DynamicUser=yes` and
-  `StateDirectory=awanfs`;
+- runs `/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs` as `User=awanfs` / `Group=awanfs`
+  with `StateDirectory=awanfs` (`0700`);
 - reads the keys from `/etc/awanfs/awanfs.env` (mode 0600);
 - stops with `SIGTERM`: requests in flight finish, every volume is synced, exit 0.
 

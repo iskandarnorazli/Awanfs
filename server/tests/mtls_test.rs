@@ -86,7 +86,14 @@ async fn server(ca_file: &Path, mode: ClientCertMode) -> Server {
     let mut st = S3ServiceState::new();
     st.auth = AuthConfig { credentials: None, allow_anonymous: false };
     *st.iam.write() = Some(iam);
-    let rc = ReloadingCert::open(&fixture("server.pem"), &fixture("server.key")).unwrap();
+    let server_key = dir.join("server.key");
+    std::fs::copy(fixture("server.key"), &server_key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&server_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let rc = ReloadingCert::open(&fixture("server.pem"), &server_key).unwrap();
     let ca = ReloadingClientCa::open(ca_file, mode).unwrap();
     let cfg = server_config_with_clients(rc, Some(Arc::clone(&ca)));
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -297,7 +304,15 @@ fn client_cert_flags_without_tls_or_ca_stop_the_binary() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--client-ca needs TLS"));
     let out = awanfs(&["--port", "0", "--allow-anonymous", "--client-cert", "required"]);
     assert_eq!(out.status.code(), Some(2), "--client-cert without --client-ca");
-    let (c, k) = (tls_fixture("cert.pem"), tls_fixture("key.pem"));
+    let flag_dir = temp_dir("flags");
+    let k = flag_dir.join("key.pem");
+    std::fs::copy(tls_fixture("key.pem"), &k).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let c = tls_fixture("cert.pem");
     let out = awanfs(&["--port", "0", "--allow-anonymous", "--cert", c.to_str().unwrap(), "--key", k.to_str().unwrap(), "--client-ca", ca, "--client-cert", "sometimes"]);
     assert_eq!(out.status.code(), Some(2), "a bad --client-cert");
 }

@@ -647,11 +647,14 @@ TOML
     aws --endpoint-url "$c_url" s3api get-object --bucket verify-zstd --key text.txt --range bytes=65530-65545 "$EVID/zstd-range-r.out" >/dev/null && same "$EVID/zstd-range.expect" "$EVID/zstd-range-r.out"
   ); }
 
-j_mtls() { local m_dir m_port m_url m_cfg m_pid="" ok=0 mf;
+j_mtls() { local m_dir m_port m_url m_cfg m_key m_pid="" ok=0 mf;
   m_dir="$(mktemp -d)" && mf="$ROOT/server/tests/fixtures/mtls" &&
   m_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') &&
   m_url="https://localhost:$m_port" &&
   m_cfg="$m_dir/users.toml" &&
+  m_key="$m_dir/server.key" &&
+  cp "$mf/server.key" "$m_key" &&
+  chmod 600 "$m_key" &&
   cat >"$m_cfg" <<'TOML' &&
 [[users]]
 name = "writer"
@@ -672,7 +675,7 @@ TOML
   chmod 600 "$m_cfg" &&
   (
     trap '[ -n "${m_pid:-}" ] && kill "$m_pid" 2>/dev/null; wait "${m_pid:-}" 2>/dev/null; rm -rf "$m_dir"' EXIT
-    "$BIN" --port "$m_port" --data-dir "$m_dir/data" --config "$m_cfg" --cert "$mf/server.pem" --key "$mf/server.key" --client-ca "$mf/ca.pem" >>"$EVID/mtls-server.log" 2>&1 & m_pid=$!
+    "$BIN" --port "$m_port" --data-dir "$m_dir/data" --config "$m_cfg" --cert "$mf/server.pem" --key "$m_key" --client-ca "$mf/ca.pem" >>"$EVID/mtls-server.log" 2>&1 & m_pid=$!
     for _ in $(seq 1 100); do if curl -sf --cacert "$mf/server_ca.pem" "$m_url/_awanfs/health/ready" >/dev/null; then ok=1; break; fi; sleep 0.1; done
     [ "$ok" -eq 1 ] &&
     echo "sent with a client certificate" >"$EVID/mtls.bin" &&

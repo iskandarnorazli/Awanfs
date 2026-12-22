@@ -42,7 +42,7 @@ sudo tar -C /etc -cpf "/backups/awanfs-etc-${STAMP}.tar" awanfs
 sudo chmod 600 "/backups/awanfs-etc-${STAMP}.tar"
 ```
 
-Note: systemd units using `DynamicUser=yes` with `/var/lib/awanfs` (see [Run as a System Service](services.md)) omit fixed `chown -R awanfs:awanfs` during restore unless a dedicated `awanfs` system user is configured.
+Note: `deploy/systemd/awanfs.service` runs as the dedicated `awanfs:awanfs` system user (see [Run as a System Service](services.md)); restore `/var/lib/awanfs` and external `0600` config/key files with `chown -R awanfs:awanfs` so the service can read them on startup.
 
 Windows (elevated PowerShell; copies config, TLS, and SSE files alongside your data backup):
 

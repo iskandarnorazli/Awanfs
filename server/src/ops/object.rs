@@ -931,6 +931,18 @@ pub(crate) fn ec_version_id_for_stamp(stamp: Option<(u16, u64)>) -> Option<Strin
     }
 }
 
+fn internal_error_maybe_head(key: &str, detail: &str, head: bool) -> Response<ResponseBody> {
+    if head {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(CONTENT_LENGTH, "0")
+            .body(empty_body())
+            .or_500()
+    } else {
+        internal_error_response(key, detail)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn version_get_response(
     state: &S3ServiceState,
@@ -1007,23 +1019,22 @@ fn version_get_response(
     let view = match state.object_view_for(b_id, key, v.id(), v.vol_offset, v.flags) {
         Ok(view) => view,
         Err(e) => {
-            let vid_s = v.id_string();
-            if state
-                .pool
-                .as_ref()
-                .is_some_and(|p| p.is_ec_object_version(b_id, key, Some(&vid_s)))
-            {
-                crate::s3_api::ObjectView {
-                    attrs: crate::attrs::Attrs::new(),
-                }
-            } else {
-                return internal_error_response(key, &format!("could not read the version's attributes: {:?}", e));
-            }
+            return internal_error_maybe_head(
+                key,
+                &format!("could not read the version's attributes: {:?}", e),
+                head,
+            );
         }
     };
     let stored_sse = match view.attrs.sse() {
         Ok(s) => s,
-        Err(e) => return internal_error_response(key, &format!("could not read encryption metadata: {:?}", e)),
+        Err(e) => {
+            return internal_error_maybe_head(
+                key,
+                &format!("could not read encryption metadata: {:?}", e),
+                head,
+            );
+        }
     };
     let sse_dek = match crate::sse::authorize_read_sse(
         stored_sse.as_ref(),
@@ -1041,7 +1052,13 @@ fn version_get_response(
                 .or_else(|| state.multipart.get_completed_extents(b_id, key))
             {
                 Some(e) => e,
-                None => return internal_error_response(key, "the multipart object's part list is missing"),
+                None => {
+                    return internal_error_maybe_head(
+                        key,
+                        "the multipart object's part list is missing",
+                        head,
+                    );
+                }
             };
             let parts_count = extents.len();
             if pn < 1 || (pn as usize) > parts_count {
@@ -1166,7 +1183,7 @@ fn version_get_response(
     );
     if let Some(dek) = sse_dek {
         let Some(sse_attr) = stored_sse.as_ref() else {
-            return internal_error_response(key, "a data key was resolved for an object without SSE");
+            return internal_error_maybe_head(key, "a data key was resolved for an object without SSE", head);
         };
         let what = format!("{}/{}", bucket, key);
         if let Some(h) = range {
@@ -1264,13 +1281,13 @@ fn version_get_response(
                         match parse_range_header(h, v.size) {
                             Ok(Some(r)) => {
                                 let len = r.end - r.start + 1;
-                                let sub_bytes = match pool.read_ec_range_version(
+                                let body = match state.ec_range_body(
+                                    pool,
                                     b_id,
                                     key,
                                     Some(&vid_s),
                                     r.start,
                                     len,
-                                    &state.metrics,
                                 ) {
                                     Ok(Some(b)) => b,
                                     Ok(None) => {
@@ -1290,7 +1307,7 @@ fn version_get_response(
                                     .status(StatusCode::PARTIAL_CONTENT)
                                     .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
                                     .header(CONTENT_LENGTH, len.to_string())
-                                    .body(full_body(sub_bytes))
+                                    .body(body)
                                     .or_500();
                             }
                             Err(()) => {
@@ -1309,7 +1326,7 @@ fn version_get_response(
                             Ok(None) => {}
                         }
                     }
-                    let payload = match pool.read_ec_object_version(b_id, key, Some(&vid_s), &state.metrics) {
+                    let body = match state.ec_range_body(pool, b_id, key, Some(&vid_s), 0, v.size) {
                         Ok(Some(b)) => b,
                         Ok(None) => {
                             return crate::s3_api::service_unavailable_response(
@@ -1327,7 +1344,7 @@ fn version_get_response(
                     return with_checksum_headers(builder, &view.attrs, cksum_mode)
                         .status(StatusCode::OK)
                         .header(CONTENT_LENGTH, v.size.to_string())
-                        .body(full_body(payload))
+                        .body(body)
                         .or_500();
                 }
             }
@@ -1685,8 +1702,26 @@ pub async fn copy_object(
         return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
     }
     let any_encrypted = src_sse.is_some() || dst_sse_pair.is_some();
-    let stream_copy = src_size > STREAM_PUT_MIN
-        && (any_encrypted || ((src_flags & crate::meta_index::FLAG_COMPRESSED == 0) && !state.compresses(bucket)));
+    let any_compressed = (src_flags & crate::meta_index::FLAG_COMPRESSED != 0) || state.compresses(bucket);
+    let stream_copy = src_size > STREAM_PUT_MIN;
+    let copy_budget_charge = if stream_copy {
+        crate::volume::STREAM_CHUNK as u64
+    } else {
+        src_size
+    };
+    let _copy_budget = if copy_budget_charge > 0 {
+        match state.body_budget.acquire_async(copy_budget_charge).await {
+            Ok(g) => Some(g),
+            Err(_) => {
+                return Ok(crate::s3_api::slow_down_response(
+                    key,
+                    "Please reduce your request rate; in-flight body memory budget exhausted.",
+                ));
+            }
+        }
+    } else {
+        None
+    };
 
     let (bytes, mut dst_etag_hi, mut dst_etag_lo) = if stream_copy {
         (Bytes::new(), src_etag_hi, src_etag_lo)
@@ -1793,6 +1828,36 @@ pub async fn copy_object(
                 src_size,
                 src_flags,
                 src_pair,
+                created_ns,
+            )
+            .await
+        {
+            Ok((o, f, ehi, elo)) => {
+                dst_etag_hi = ehi;
+                dst_etag_lo = elo;
+                (o, f, None)
+            }
+            Err(e) => match S3ServiceState::late_record(&e) {
+                Some((o, f)) => (o, f, Some(e)),
+                None => return Ok(internal_error_response(key, &format!("could not store the copy: {:?}", e))),
+            },
+        }
+    } else if stream_copy && any_compressed {
+        match state
+            .stream_copy_compressed_object(
+                b_id,
+                bucket,
+                key,
+                &copy_attrs,
+                flags,
+                src_b_id,
+                src_key,
+                src_ec_vid,
+                src_vol_offset,
+                src_size,
+                src_flags,
+                dst_etag_hi,
+                dst_etag_lo,
                 created_ns,
             )
             .await
@@ -3228,7 +3293,13 @@ pub async fn get_or_head_object(
     };
     let view = match state.object_view_for(b_id, key, 0, meta.vol_offset, unpack_flags(meta.bucket_flags)) {
         Ok(v) => v,
-        Err(e) => return Ok(internal_error_response(key, &format!("could not read the object's attributes: {:?}", e))),
+        Err(e) => {
+            return Ok(internal_error_maybe_head(
+                key,
+                &format!("could not read the object's attributes: {:?}", e),
+                is_head,
+            ));
+        }
     };
     let tag_count = view.attrs.tag_count();
     let is_compressed = unpack_flags(meta.bucket_flags) & crate::meta_index::FLAG_COMPRESSED != 0;
@@ -3240,13 +3311,25 @@ pub async fn get_or_head_object(
         || headers.contains_key("if-modified-since");
     let stored_sse = match view.attrs.sse() {
         Ok(s) => s,
-        Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
+        Err(e) => {
+            return Ok(internal_error_maybe_head(
+                key,
+                &format!("could not decode SSE attribute: {:?}", e),
+                is_head,
+            ));
+        }
     };
     let mp_part_extents = if let Some(pn) = part_num {
         if is_multipart {
             let extents = match state.multipart.get_completed_extents(b_id, key) {
                 Some(e) => e,
-                None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
+                None => {
+                    return Ok(internal_error_maybe_head(
+                        key,
+                        "the multipart object's part list is missing",
+                        is_head,
+                    ));
+                }
             };
             let parts_count = extents.len();
             if (pn as usize) > parts_count {
@@ -3382,7 +3465,11 @@ pub async fn get_or_head_object(
             Ok(Some(range)) => {
                 if let Some(dek) = sse_dek {
                     let Some(sse_attr) = stored_sse.as_ref() else {
-                        return Ok(internal_error_response(key, "a data key was resolved for an object without SSE"));
+                        return Ok(internal_error_maybe_head(
+                            key,
+                            "a data key was resolved for an object without SSE",
+                            is_head,
+                        ));
                     };
                     let len = range.end - range.start + 1;
                     let body = if is_head {
@@ -3426,7 +3513,7 @@ pub async fn get_or_head_object(
                             .is_some_and(|rec| rec.vol_offset == meta.vol_offset || state.volume_for(meta.vol_offset).is_err())
                         {
                             let len = range.end - range.start + 1;
-                            let sub_bytes = match pool.read_ec_range_version(b_id, key, None, range.start, len, &state.metrics) {
+                            let body = match state.ec_range_body(pool, b_id, key, None, range.start, len) {
                                 Ok(Some(b)) => b,
                                 Ok(None) => return Ok(crate::s3_api::service_unavailable_response(key, "erasure-coded object metadata missing")),
                                 Err(e) => return Ok(crate::s3_api::service_unavailable_response(key, &format!("could not reconstruct erasure-coded range: {}", e))),
@@ -3439,7 +3526,7 @@ pub async fn get_or_head_object(
                                 .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
                                 .header(CONTENT_LENGTH, u64_header_value(len))
                                 .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
-                                .body(full_body(sub_bytes))
+                                .body(body)
                                 .or_500());
                         }
                     }
@@ -3589,7 +3676,11 @@ pub async fn get_or_head_object(
 
     if let Some(dek) = sse_dek {
         let Some(sse_attr) = stored_sse.as_ref() else {
-            return Ok(internal_error_response(key, "a data key was resolved for an object without SSE"));
+            return Ok(internal_error_maybe_head(
+                key,
+                "a data key was resolved for an object without SSE",
+                is_head,
+            ));
         };
         let body = if is_head {
             empty_body()
@@ -3631,7 +3722,7 @@ pub async fn get_or_head_object(
                 .get_ec_record_version(b_id, key, None)
                 .is_some_and(|rec| rec.vol_offset == meta.vol_offset || state.volume_for(meta.vol_offset).is_err())
             {
-                let payload = match pool.read_ec_object_version(b_id, key, None, &state.metrics) {
+                let body = match state.ec_range_body(pool, b_id, key, None, 0, meta.size) {
                     Ok(Some(b)) => b,
                     Ok(None) => return Ok(crate::s3_api::service_unavailable_response(key, "erasure-coded object metadata missing")),
                     Err(e) => return Ok(crate::s3_api::service_unavailable_response(key, &format!("could not reconstruct erasure-coded object: {}", e))),
@@ -3643,7 +3734,7 @@ pub async fn get_or_head_object(
                     .header(ACCEPT_RANGES, "bytes")
                     .header(CONTENT_LENGTH, u64_header_value(meta.size))
                     .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
-                    .body(full_body(payload))
+                    .body(body)
                     .or_500());
             }
         }

@@ -27,21 +27,31 @@ jobs:
       - name: Lint and render templates
         run: |
           set -euo pipefail
-          helm lint deploy/helm/awanfs
-          helm template awanfs deploy/helm/awanfs > /tmp/default.yaml
+          helm lint deploy/helm/awanfs --set auth.existingSecret=awanfs-creds
+          helm template awanfs deploy/helm/awanfs --set auth.existingSecret=awanfs-creds > /tmp/default.yaml
           grep -q "runAsUser: 10001" /tmp/default.yaml
           grep -q "readOnlyRootFilesystem: true" /tmp/default.yaml
+          grep -q "automountServiceAccountToken: false" /tmp/default.yaml
           grep -q "/_awanfs/health/live" /tmp/default.yaml
           grep -q "/_awanfs/health/ready" /tmp/default.yaml
           helm template awanfs deploy/helm/awanfs \
+            --set auth.existingSecret=awanfs-creds \
             --set tls.enabled=true \
             --set tls.existingSecret=awanfs-tls \
             --set serviceMonitor.enabled=true > /tmp/tls-mon.yaml
           grep -q "kind: ServiceMonitor" /tmp/tls-mon.yaml
           grep -q "AWANFS_TLS_CERT" /tmp/tls-mon.yaml
           grep -q "scheme: HTTPS" /tmp/tls-mon.yaml
+          grep -q "defaultMode: 288" /tmp/tls-mon.yaml
           set +e
-          err=$(helm template awanfs deploy/helm/awanfs --set replicas=2 2>&1)
+          err_creds=$(helm template awanfs deploy/helm/awanfs 2>&1)
+          rc_creds=$?
+          set -e
+          echo "$err_creds"
+          [ "$rc_creds" -ne 0 ] || { echo "ERROR: expected empty auth credentials to fail"; exit 1; }
+          echo "$err_creds" | grep -q "Set auth.existingSecret or both auth.accessKey and auth.secretKey"
+          set +e
+          err=$(helm template awanfs deploy/helm/awanfs --set auth.existingSecret=awanfs-creds --set replicas=2 2>&1)
           rc=$?
           set -e
           echo "$err"
@@ -104,3 +114,28 @@ jobs:
           aws --endpoint-url http://127.0.0.1:19000 s3api get-object --bucket helm-bkt --key k /tmp/helm-out2.txt
           cmp /tmp/helm-in.txt /tmp/helm-out2.txt
           echo "PVC data survived pod deletion and restart"
+
+          kill "$pf_pid" 2>/dev/null || true
+          wait "$pf_pid" 2>/dev/null || true
+          pf_pid=""
+
+          # F-01 (#884): verify tls.enabled=true boots non-root UID 10001 cleanly with Secret defaultMode 288 (0440).
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/helm-tls.key -out /tmp/helm-tls.crt \
+            -days 2 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          kubectl create secret tls awanfs-tls --cert=/tmp/helm-tls.crt --key=/tmp/helm-tls.key
+          helm upgrade awanfs deploy/helm/awanfs \
+            --reuse-values \
+            --set tls.enabled=true \
+            --set tls.existingSecret=awanfs-tls
+          kubectl rollout status statefulset/awanfs --timeout=120s
+          kubectl wait --for=condition=Ready pod/awanfs-0 --timeout=120s
+
+          kubectl port-forward svc/awanfs 19443:9000 >/tmp/pf3.log 2>&1 &
+          pf_pid=$!
+          for i in $(seq 1 50); do curl -sf --cacert /tmp/helm-tls.crt https://127.0.0.1:19443/_awanfs/health/ready && break; sleep 0.2; done
+          curl -sf --cacert /tmp/helm-tls.crt https://127.0.0.1:19443/_awanfs/health/ready
+          aws --endpoint-url https://127.0.0.1:19443 --ca-bundle /tmp/helm-tls.crt s3api get-object --bucket helm-bkt --key k /tmp/helm-tls-out.txt
+          cmp /tmp/helm-in.txt /tmp/helm-tls-out.txt
+          echo "TLS-enabled Helm StatefulSet booted cleanly as non-root and served HTTPS"

@@ -365,8 +365,15 @@ fn authorize_for(
     }
 
     // Step 5: ACL on the resource grants the permission (unless BucketOwnerEnforced).
+    // For a user of another account, its own identity policy must also allow (H3.1, #884).
+    let cross_account_acl_id_ok = match principal {
+        Principal::User { .. } if !caller_owns_resource => {
+            context.identity_policy == PolicyMatch::Allow
+        }
+        _ => true,
+    };
     if let Some(b) = bucket {
-        if b.ownership != BucketOwnership::BucketOwnerEnforced {
+        if b.ownership != BucketOwnership::BucketOwnerEnforced && cross_account_acl_id_ok {
             let acl = match target_kind {
                 TargetKind::Object => object.map(|o| o.acl).unwrap_or(b.acl),
                 TargetKind::Service | TargetKind::Bucket => b.acl,

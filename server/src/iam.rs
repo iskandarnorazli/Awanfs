@@ -30,7 +30,6 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -325,17 +324,34 @@ impl Iam {
     }
 
     /// Reads a config file; on Unix it must not be readable or writable by group or others.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    /// Opens once and verifies permissions via `fstat` (`File::metadata`) to avoid TOCTOU,
+    /// then zeroizes the raw TOML buffer after parsing (#884).
+    fn load_with_stamp(path: &Path) -> Result<(Self, crate::sse::FileStamp), String> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        let meta = file.metadata().map_err(|e| format!("{}: {}", path.display(), e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path).map_err(|e| format!("{}: {}", path.display(), e))?.permissions().mode();
+            let mode = meta.permissions().mode();
             if mode & 0o077 != 0 {
-                return Err(format!("{} holds secrets and is readable by others (mode {:o}); chmod 600 it", path.display(), mode & 0o777));
+                return Err(format!(
+                    "{} holds secrets and is readable by others (mode {:o}); chmod 600 it",
+                    path.display(),
+                    mode & 0o777
+                ));
             }
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-        Self::parse(&text)
+        let stamp = crate::sse::FileStamp::from_metadata(&meta);
+        let mut text = crate::sse::ZeroizeString(String::new());
+        file.read_to_string(&mut text.0)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        Self::parse(&text.0).map(|iam| (iam, stamp))
+    }
+
+    /// Reads a config file; on Unix it must not be readable or writable by group or others.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Self::load_with_stamp(path).map(|(iam, _)| iam)
     }
 
     pub fn user(&self, access_key: &str) -> Option<&User> {
@@ -480,7 +496,7 @@ fn next_iam_generation() -> u64 {
 pub struct ReloadingIam {
     path: PathBuf,
     current: RwLock<Arc<Iam>>,
-    stamp: RwLock<Option<SystemTime>>,
+    stamp: RwLock<Option<crate::sse::FileStamp>>,
     generation: std::sync::atomic::AtomicU64,
     on_reload_hooks: RwLock<Vec<Arc<dyn Fn() + Send + Sync>>>,
     production_profile: std::sync::atomic::AtomicBool,
@@ -502,11 +518,11 @@ impl std::fmt::Debug for ReloadingIam {
 
 impl ReloadingIam {
     pub fn open(path: &Path) -> Result<Arc<Self>, String> {
-        let iam = Iam::load(path)?;
+        let (iam, stamp) = Iam::load_with_stamp(path)?;
         Ok(Arc::new(ReloadingIam {
             path: path.to_path_buf(),
             current: RwLock::new(Arc::new(iam)),
-            stamp: RwLock::new(std::fs::metadata(path).and_then(|m| m.modified()).ok()),
+            stamp: RwLock::new(Some(stamp)),
             generation: std::sync::atomic::AtomicU64::new(next_iam_generation()),
             on_reload_hooks: RwLock::new(Vec::new()),
             production_profile: std::sync::atomic::AtomicBool::new(false),
@@ -544,7 +560,7 @@ impl ReloadingIam {
     }
 
     pub fn reload(&self) -> Result<(), String> {
-        let iam = Iam::load(&self.path)?;
+        let (iam, stamp) = Iam::load_with_stamp(&self.path)?;
         if self.forbid_users.load(std::sync::atomic::Ordering::Acquire) && !iam.is_empty() {
             return Err("--allow-anonymous forbids loading [[users]] from --config".to_string());
         }
@@ -554,7 +570,7 @@ impl ReloadingIam {
             )?;
         }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(iam);
-        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
         self.generation
             .store(next_iam_generation(), std::sync::atomic::Ordering::Release);
         let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = self
@@ -568,9 +584,9 @@ impl ReloadingIam {
         Ok(())
     }
 
-    fn reload_if_changed(&self) -> Result<bool, String> {
-        let now = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if now == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
+    pub fn reload_if_changed(&self) -> Result<bool, String> {
+        let now = crate::sse::FileStamp::for_path(&self.path);
+        if now.is_some() && now == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
             return Ok(false);
         }
         self.reload().map(|_| true)

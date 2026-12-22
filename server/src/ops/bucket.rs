@@ -914,19 +914,20 @@ fn listing_object_owner(
     b_owner_acct: &str,
     ownership: crate::acl::BucketOwnership,
     iam: Option<&crate::iam::Iam>,
-) -> crate::acl::AclOwner {
+) -> Result<crate::acl::AclOwner, crate::volume::VolumeError> {
     let eff_acct = if ownership != crate::acl::BucketOwnership::BucketOwnerEnforced
         && (flags & crate::meta_index::FLAG_ATTRS != 0 || state.attr_updates.has_updates())
     {
         let key_str = String::from_utf8_lossy(key);
         state
-            .object_view_for(b_id, &key_str, target_vid, vol_offset, flags)
-            .ok()
-            .and_then(|v| v.attrs.owner().map(str::to_string))
+            .object_view_for(b_id, &key_str, target_vid, vol_offset, flags)?
+            .attrs
+            .owner()
+            .map(str::to_string)
     } else {
         None
     };
-    crate::acl::owner_for_account(eff_acct.as_deref().unwrap_or(b_owner_acct), iam)
+    Ok(crate::acl::owner_for_account(eff_acct.as_deref().unwrap_or(b_owner_acct), iam))
 }
 
 pub async fn list_objects(
@@ -985,18 +986,24 @@ pub async fn list_objects(
         .collect();
     let prefix_strings: Vec<String> = page.prefixes.iter().map(|p| enc(&String::from_utf8_lossy(p))).collect();
     let lm_strings: Vec<String> = page.objects.iter().map(|(_, m)| crate::versions::iso8601(m.created_at.saturating_mul(1_000_000))).collect();
-    let owners: Vec<crate::acl::AclOwner> = page
-        .objects
-        .iter()
-        .map(|(k, m)| {
-            let flags = crate::meta_index::unpack_flags(m.bucket_flags);
-            let target_vid = {
-                let key_s = String::from_utf8_lossy(k);
-                state.versions.read().current(b_id, &key_s).map_or(0, |v| v.id())
-            };
-            listing_object_owner(&state, b_id, k, target_vid, m.vol_offset, flags, b_owner_acct, ownership, iam)
-        })
-        .collect();
+    let mut owners: Vec<crate::acl::AclOwner> = Vec::with_capacity(page.objects.len());
+    for (k, m) in &page.objects {
+        let flags = crate::meta_index::unpack_flags(m.bucket_flags);
+        let target_vid = {
+            let key_s = String::from_utf8_lossy(k);
+            state.versions.read().current(b_id, &key_s).map_or(0, |v| v.id())
+        };
+        let owner = match listing_object_owner(&state, b_id, k, target_vid, m.vol_offset, flags, b_owner_acct, ownership, iam) {
+            Ok(o) => o,
+            Err(e) => {
+                return Ok(internal_error_response(
+                    bucket,
+                    &format!("could not read object owner attributes: {:?}", e),
+                ));
+            }
+        };
+        owners.push(owner);
+    }
     let contents: Vec<S3ObjectEntry> = page
         .objects
         .iter()
@@ -1247,7 +1254,7 @@ pub async fn list_object_versions(
                 break 'outer;
             }
             let vid = v.id_string();
-            let v_owner = listing_object_owner(
+            let v_owner = match listing_object_owner(
                 &state,
                 b_id,
                 k.as_bytes(),
@@ -1257,7 +1264,15 @@ pub async fn list_object_versions(
                 b_owner_acct,
                 ownership,
                 iam,
-            );
+            ) {
+                Ok(o) => o,
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        bucket,
+                        &format!("could not read version owner attributes: {:?}", e),
+                    ));
+                }
+            };
             entries.push(VersionListing {
                 key: enc(&k),
                 version_id: vid.clone(),

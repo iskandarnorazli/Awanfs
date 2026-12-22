@@ -13,9 +13,10 @@ use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use crate::sse::FileStamp;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
 /// Loads a certificate chain and its private key from in-memory PEM bytes.
 pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey, String> {
@@ -31,18 +32,66 @@ pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Ce
     Ok(CertifiedKey::new(chain, signing))
 }
 
-/// Loads a certificate chain and its private key from PEM files.
-pub fn load_certified_key(cert: &Path, key: &Path) -> Result<CertifiedKey, String> {
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| format!("{}: {}", cert.display(), e))?
+/// Loads a certificate chain and its private key from PEM files, enforcing Unix `0o077`
+/// permission checks on the private key via `fstat` (`File::metadata`) and zeroizing the
+/// in-memory key PEM buffer after parsing (#884).
+fn load_certified_key_with_stamps(
+    cert: &Path,
+    key: &Path,
+) -> Result<(CertifiedKey, FileStamp, FileStamp), String> {
+    let mut cert_file = std::fs::File::open(cert).map_err(|e| format!("{}: {}", cert.display(), e))?;
+    let cert_meta = cert_file.metadata().map_err(|e| format!("{}: {}", cert.display(), e))?;
+    let cert_stamp = FileStamp::from_metadata(&cert_meta);
+    let mut cert_bytes = Vec::new();
+    cert_file
+        .read_to_end(&mut cert_bytes)
+        .map_err(|e| format!("{}: {}", cert.display(), e))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("{}: {}", cert.display(), e))?;
     if chain.is_empty() {
         return Err(format!("{}: no certificate in the file", cert.display()));
     }
-    let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {}", key.display(), e))?;
-    let signing = rustls::crypto::ring::sign::any_supported_type(&key_der).map_err(|e| format!("{}: {}", key.display(), e))?;
-    Ok(CertifiedKey::new(chain, signing))
+
+    let mut key_file = std::fs::File::open(key).map_err(|e| format!("{}: {}", key.display(), e))?;
+    let key_meta = key_file.metadata().map_err(|e| format!("{}: {}", key.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = key_meta.permissions().mode();
+        // SAFETY: libc::getegid() is thread-safe and has no preconditions.
+        let egid = unsafe { libc::getegid() };
+        // Allow root-owned read-only 0440 key files whose group matches our primary egid
+        // (Kubernetes Secret volumes with fsGroup and standard root:<svc> read-only mounts);
+        // reject all other group/world-accessible modes (F51 + F-01, #884).
+        let is_root_readonly_group_mount =
+            key_meta.uid() == 0 && key_meta.gid() == egid && (mode & 0o777) == 0o440;
+        if mode & 0o077 != 0 && !is_root_readonly_group_mount {
+            return Err(format!(
+                "{} holds the TLS private key and is readable by others (mode {:o}); chmod 600 it",
+                key.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    let key_stamp = FileStamp::from_metadata(&key_meta);
+    let mut key_bytes = crate::sse::ZeroizeBytes(Vec::new());
+    key_file
+        .read_to_end(&mut key_bytes.0)
+        .map_err(|e| format!("{}: {}", key.display(), e))?;
+
+    let signing = PrivateKeyDer::from_pem_slice(&key_bytes.0)
+        .map_err(|e| format!("{}: {}", key.display(), e))
+        .and_then(|key_der| {
+            rustls::crypto::ring::sign::any_supported_type(&key_der)
+                .map_err(|e| format!("{}: {}", key.display(), e))
+        })?;
+    Ok((CertifiedKey::new(chain, signing), cert_stamp, key_stamp))
+}
+
+/// Loads a certificate chain and its private key from PEM files.
+pub fn load_certified_key(cert: &Path, key: &Path) -> Result<CertifiedKey, String> {
+    load_certified_key_with_stamps(cert, key).map(|(ck, _, _)| ck)
 }
 
 /// The certificate the server presents; `reload` swaps it for new handshakes.
@@ -51,36 +100,32 @@ pub struct ReloadingCert {
     cert_path: PathBuf,
     key_path: PathBuf,
     current: RwLock<Arc<CertifiedKey>>,
-    stamp: RwLock<Option<(SystemTime, SystemTime)>>,
-}
-
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+    stamp: RwLock<Option<(FileStamp, FileStamp)>>,
 }
 
 impl ReloadingCert {
     pub fn open(cert: &Path, key: &Path) -> Result<Arc<Self>, String> {
-        let ck = load_certified_key(cert, key)?;
+        let (ck, cert_stamp, key_stamp) = load_certified_key_with_stamps(cert, key)?;
         Ok(Arc::new(ReloadingCert {
             cert_path: cert.to_path_buf(),
             key_path: key.to_path_buf(),
             current: RwLock::new(Arc::new(ck)),
-            stamp: RwLock::new(mtime(cert).zip(mtime(key))),
+            stamp: RwLock::new(Some((cert_stamp, key_stamp))),
         }))
     }
 
     /// Loads the files again. `Ok(true)` when the new certificate is in use.
     pub fn reload(&self) -> Result<bool, String> {
-        let ck = load_certified_key(&self.cert_path, &self.key_path)?;
+        let (ck, cert_stamp, key_stamp) = load_certified_key_with_stamps(&self.cert_path, &self.key_path)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ck);
-        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = mtime(&self.cert_path).zip(mtime(&self.key_path));
+        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = Some((cert_stamp, key_stamp));
         Ok(true)
     }
 
-    /// Reloads when either file's modification time changed since the last load.
+    /// Reloads when either file's metadata fingerprint changed since the last load.
     pub fn reload_if_changed(&self) -> Result<bool, String> {
-        let now = mtime(&self.cert_path).zip(mtime(&self.key_path));
-        if now == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
+        let now = FileStamp::for_path(&self.cert_path).zip(FileStamp::for_path(&self.key_path));
+        if now.is_some() && now == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
             return Ok(false);
         }
         self.reload()
@@ -221,11 +266,21 @@ pub fn load_client_verifier_from_pem(
     b.build().map_err(|e| format!("client CA PEM: {}", e))
 }
 
-/// Builds a verifier for client certificates signed by a CA in the PEM file `path`.
-fn load_client_verifier(path: &Path, mode: ClientCertMode) -> Result<Arc<dyn ClientCertVerifier>, String> {
+/// Builds a verifier for client certificates signed by a CA in the PEM file `path`,
+/// returning the verifier and the opened file's [`FileStamp`].
+fn load_client_verifier_with_stamp(
+    path: &Path,
+    mode: ClientCertMode,
+) -> Result<(Arc<dyn ClientCertVerifier>, FileStamp), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {}", path.display(), e))?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let mut pem = Vec::new();
+    file.read_to_end(&mut pem)
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
     let mut roots = RootCertStore::empty();
     let mut n = 0usize;
-    for c in CertificateDer::pem_file_iter(path).map_err(|e| format!("{}: {}", path.display(), e))? {
+    for c in CertificateDer::pem_slice_iter(&pem) {
         let c = c.map_err(|e| format!("{}: {}", path.display(), e))?;
         roots.add(c).map_err(|e| format!("{}: {}", path.display(), e))?;
         n += 1;
@@ -239,7 +294,8 @@ fn load_client_verifier(path: &Path, mode: ClientCertMode) -> Result<Arc<dyn Cli
         ClientCertMode::Optional => b.allow_unauthenticated(),
         ClientCertMode::Required => b,
     };
-    b.build().map_err(|e| format!("{}: {}", path.display(), e))
+    let verifier = b.build().map_err(|e| format!("{}: {}", path.display(), e))?;
+    Ok((verifier, stamp))
 }
 
 /// The client CA bundle (`--client-ca`); `reload` swaps it for new handshakes (#360).
@@ -247,7 +303,7 @@ pub struct ReloadingClientCa {
     path: PathBuf,
     mode: ClientCertMode,
     current: RwLock<Arc<dyn ClientCertVerifier>>,
-    stamp: RwLock<Option<SystemTime>>,
+    stamp: RwLock<Option<FileStamp>>,
 }
 
 impl std::fmt::Debug for ReloadingClientCa {
@@ -258,12 +314,12 @@ impl std::fmt::Debug for ReloadingClientCa {
 
 impl ReloadingClientCa {
     pub fn open(path: &Path, mode: ClientCertMode) -> Result<Arc<Self>, String> {
-        let v = load_client_verifier(path, mode)?;
+        let (v, stamp) = load_client_verifier_with_stamp(path, mode)?;
         Ok(Arc::new(ReloadingClientCa {
             path: path.to_path_buf(),
             mode,
             current: RwLock::new(v),
-            stamp: RwLock::new(mtime(path)),
+            stamp: RwLock::new(Some(stamp)),
         }))
     }
 
@@ -274,13 +330,14 @@ impl ReloadingClientCa {
 
 impl Reloadable for ReloadingClientCa {
     fn reload(&self) -> Result<bool, String> {
-        let v = load_client_verifier(&self.path, self.mode)?;
+        let (v, stamp) = load_client_verifier_with_stamp(&self.path, self.mode)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = v;
-        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = mtime(&self.path);
+        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
         Ok(true)
     }
     fn reload_if_changed(&self) -> Result<bool, String> {
-        if mtime(&self.path) == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
+        let now = FileStamp::for_path(&self.path);
+        if now.is_some() && now == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
             return Ok(false);
         }
         self.reload()

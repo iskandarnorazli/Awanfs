@@ -83,7 +83,160 @@ fn system_os_boot_id() -> Option<String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        let mut buf = [0u8; 64];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `sysctlbyname` writes at most `len` bytes into `buf` and updates `len`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len > 0 && len <= buf.len() {
+            let s = String::from_utf8_lossy(&buf[..len])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(all(windows, not(miri)))]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_LOCAL_MACHINE,
+            KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+        };
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        // 1. Read volatile HKLM\HARDWARE creation timestamp: recreated in RAM by ntoskrnl on
+        //    every cold boot across all Windows Desktop and Windows Server SKUs (even when
+        //    EnablePrefetcher == 0) and unaffected by post-boot wall-clock jumps (F-03, #884).
+        let hw_subkey = wide("HARDWARE");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let hw_ft: Option<u64> = {
+            // SAFETY: `hw_subkey` is NUL-terminated UTF-16 and `hkey` is a valid out-pointer.
+            let open_rc = unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE, hw_subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+            };
+            if open_rc == ERROR_SUCCESS && !hkey.is_null() {
+                let mut ft = FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                };
+                // SAFETY: `hkey` is an open HKEY; optional pointers are null; `ft` is valid out-pointer.
+                let q_rc = unsafe {
+                    RegQueryInfoKeyW(
+                        hkey,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut ft,
+                    )
+                };
+                // SAFETY: `hkey` was opened by RegOpenKeyExW above and is closed once.
+                unsafe {
+                    RegCloseKey(hkey);
+                }
+                let raw = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                if q_rc == ERROR_SUCCESS && raw != 0 {
+                    Some(raw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // 2. Also read PrefetchParameters\BootId when present (monotonic counter on Windows
+        //    Desktop; complements hw_ft even if wall clock were rewound across a reboot).
+        let subkey = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters");
+        let value = wide("BootId");
+        let mut boot_id_val: u32 = 0;
+        let mut cb: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `boot_id_val` is a valid 4-byte out-buffer with `cb == 4` and NUL-terminated UTF-16 keys.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut boot_id_val as *mut u32).cast(),
+                &mut cb,
+            )
+        };
+        let boot_id = if rc == ERROR_SUCCESS && boot_id_val != 0 {
+            Some(boot_id_val)
+        } else {
+            None
+        };
+
+        if hw_ft.is_none() && boot_id.is_none() {
+            return None;
+        }
+
+        let crypto_subkey = wide(r"SOFTWARE\Microsoft\Cryptography");
+        let guid_value = wide("MachineGuid");
+        let mut guid_buf = [0u16; 128];
+        let mut guid_cb: u32 = (guid_buf.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: `guid_buf` is a valid wide buffer of `guid_cb` bytes and NUL-terminated UTF-16 keys.
+        let guid_rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                crypto_subkey.as_ptr(),
+                guid_value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                guid_buf.as_mut_ptr().cast(),
+                &mut guid_cb,
+            )
+        };
+        let host = if guid_rc == ERROR_SUCCESS && guid_cb >= 2 {
+            let units = ((guid_cb as usize) / 2).min(guid_buf.len());
+            let guid = String::from_utf16_lossy(&guid_buf[..units])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !guid.is_empty() {
+                guid
+            } else {
+                "boot".to_string()
+            }
+        } else {
+            "boot".to_string()
+        };
+
+        match (boot_id, hw_ft) {
+            (Some(b), Some(hw)) => Some(format!("win:{host}:{b}:{hw}")),
+            (None, Some(hw)) => Some(format!("win:{host}:hw:{hw}")),
+            (Some(b), None) => Some(format!("win:{host}:{b}")),
+            (None, None) => None,
+        }
+    }
+    #[cfg(any(
+        miri,
+        not(any(target_os = "linux", target_os = "macos", windows))
+    ))]
     {
         None
     }

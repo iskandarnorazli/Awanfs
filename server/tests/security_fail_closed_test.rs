@@ -53,8 +53,15 @@ fn write_restricted_file(path: &Path, content: &str) {
 #[tokio::test]
 async fn secure_transport_policy_uses_per_connection_tls_not_global_is_https() {
     let dir = temp_dir("secure_transport");
+    let tls_dir = temp_dir("secure_transport_tls");
     let cert_path = tls_fixture("cert.pem");
-    let key_path = tls_fixture("key.pem");
+    let key_path = tls_dir.join("key.pem");
+    std::fs::copy(tls_fixture("key.pem"), &key_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let cert = ReloadingCert::open(&cert_path, &key_path).unwrap();
 
     // Configure an IAM user (non-root) so bucket-policy Deny applies cleanly and deterministically.

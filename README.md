@@ -161,7 +161,7 @@ sudo dnf install ./awanfs-0.2.2.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 ```
 
-- **Distroless container (`UID 10001`), Compose & Helm:** multi-arch image at `ghcr.io/iskandarnorazli/awanfs`; Prometheus + Grafana stack via `docker compose -f deploy/compose/docker-compose.yml up -d` ([`deploy/compose/README.md`](deploy/compose/README.md)); Kubernetes chart via `helm install awanfs deploy/helm/awanfs` ([`deploy/helm/awanfs`](deploy/helm/awanfs)).
+- **Distroless container (`UID 10001`), Compose & Helm:** multi-arch image at `ghcr.io/iskandarnorazli/awanfs`; Prometheus + Grafana stack via `docker compose -f deploy/compose/docker-compose.yml up -d` ([`deploy/compose/README.md`](deploy/compose/README.md)); Kubernetes chart via `helm install awanfs deploy/helm/awanfs --set auth.existingSecret=awanfs-creds` ([`deploy/helm/awanfs`](deploy/helm/awanfs)).
 
 </details>
 

@@ -338,6 +338,7 @@ fn differential_100k_policy_and_authz_against_reference() {
             && !(got_pol.is_public && restrict_public_buckets && !is_owner)
             && cross_account_id_ok;
         let acl_ok = ownership != BucketOwnership::BucketOwnerEnforced
+            && cross_account_id_ok
             && acl_grants.grants.iter().any(|g| {
                 let p_ok = sp.acl_permission.is_some_and(|req| g.permission == AclPermission::FullControl || g.permission == req);
                 let w_ok = match &g.grantee {

@@ -18,9 +18,22 @@ fn client_trusting(cert: &str) -> reqwest::Client {
     reqwest::Client::builder().add_root_certificate(Certificate::from_pem(&pem).unwrap()).build().unwrap()
 }
 
+fn copy_key_0600(src: &Path, dst: &Path) {
+    std::fs::copy(src, dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn https_put_and_get_with_a_trusted_certificate_and_refused_otherwise() {
-    let rc = ReloadingCert::open(&fixture("cert.pem"), &fixture("key.pem")).unwrap();
+    let dir = std::env::temp_dir().join(format!("awanfs_tls_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let init_key = dir.join("init-key.pem");
+    copy_key_0600(&fixture("key.pem"), &init_key);
+    let rc = ReloadingCert::open(&fixture("cert.pem"), &init_key).unwrap();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let handle = start_s3_reactor_with(addr, Arc::new(S3ServiceState::new()), Some(server_config(Arc::clone(&rc)))).await.unwrap();
     let url = format!("https://localhost:{}", handle.local_addr.port());
@@ -48,17 +61,15 @@ async fn https_put_and_get_with_a_trusted_certificate_and_refused_otherwise() {
     assert!(plain.map(|r| !r.status().is_success()).unwrap_or(true), "plain HTTP on the TLS port gets no object");
 
     // Swap in the second certificate: new connections present it.
-    let dir = std::env::temp_dir().join(format!("awanfs_tls_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let (cp, kp) = (dir.join("cert.pem"), dir.join("key.pem"));
     std::fs::copy(fixture("cert.pem"), &cp).unwrap();
-    std::fs::copy(fixture("key.pem"), &kp).unwrap();
+    copy_key_0600(&fixture("key.pem"), &kp);
     let rc2 = ReloadingCert::open(&cp, &kp).unwrap();
     let handle2 = start_s3_reactor_with(addr, Arc::new(S3ServiceState::new()), Some(server_config(Arc::clone(&rc2)))).await.unwrap();
     let url2 = format!("https://localhost:{}", handle2.local_addr.port());
     assert!(client_trusting("cert.pem").get(format!("{}/", url2)).send().await.is_ok());
     std::fs::copy(fixture("cert2.pem"), &cp).unwrap();
-    std::fs::copy(fixture("key2.pem"), &kp).unwrap();
+    copy_key_0600(&fixture("key2.pem"), &kp);
     assert!(rc2.reload().unwrap());
     assert!(client_trusting("cert2.pem").get(format!("{}/", url2)).send().await.is_ok(), "the reloaded certificate is presented");
     let e_old = client_trusting("cert.pem")

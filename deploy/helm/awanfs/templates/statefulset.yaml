@@ -21,6 +21,7 @@ spec:
       labels:
         {{- include "awanfs.selectorLabels" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -100,6 +101,9 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.tls.existingSecret }}
+            # 0440 (root:fsGroup=10001 read-only): Kubernetes Secret volumes are owned by root,
+            # so UID 10001 reads via fsGroup while world/write bits stay cleared (F-01, #884).
+            defaultMode: 288
         {{- end }}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:

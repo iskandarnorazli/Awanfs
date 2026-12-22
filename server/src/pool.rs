@@ -989,6 +989,88 @@ impl VolumePool {
         Ok(Bytes::from(out))
     }
 
+    /// Opens an incremental stripe-by-stripe reader for `[start, start + len)` of an erasure-coded
+    /// object, validating that at least `K` online shards have intact `AWEC` headers synchronously
+    /// before returning so HTTP handlers can fail closed with `503 ServiceUnavailable` before
+    /// sending response headers (F69, #884).
+    pub fn open_ec_range_stream(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<EcRangeStream>, PoolError> {
+        let record = match self.get_ec_record_version(bucket_id, key, version_id) {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        if record.stripe_data_size == 0 || record.data_shards == 0 {
+            return Err(PoolError::CorruptManifest(format!(
+                "invalid EC geometry stripe_data_size={} data_shards={}",
+                record.stripe_data_size, record.data_shards
+            )));
+        }
+        let end = start.checked_add(len).ok_or_else(|| {
+            PoolError::CorruptManifest("range overflow".to_string())
+        })?;
+        if end > record.size {
+            return Err(PoolError::CorruptManifest(format!(
+                "range {}..{} exceeds object size {}",
+                start, end, record.size
+            )));
+        }
+
+        let k = record.data_shards;
+        let m = record.parity_shards;
+        let total_shards = k + m;
+        let mut shard_files: Vec<Option<File>> = Vec::with_capacity(total_shards);
+        let mut open_count = 0usize;
+        for shard_idx in 0..total_shards {
+            let slot = match self.drives.get(shard_idx) {
+                Some(s) if s.is_available() => s,
+                _ => {
+                    shard_files.push(None);
+                    continue;
+                }
+            };
+            let path = slot.dir.join("ec").join(format!("{}.ec", record.ec_id));
+            match open_and_verify_ec_shard(&path, shard_idx as u16, &record) {
+                Ok(f) => {
+                    open_count += 1;
+                    shard_files.push(Some(f));
+                }
+                Err(_) => {
+                    shard_files.push(None);
+                }
+            }
+        }
+        if open_count < k {
+            return Err(PoolError::InsufficientShards {
+                available: open_count,
+                required: k,
+            });
+        }
+
+        let stripe_size = record.stripe_data_size as u64;
+        let (first_stripe, last_stripe, done) = if len == 0 {
+            (0, 0, true)
+        } else {
+            ((start / stripe_size) as u32, ((end - 1) / stripe_size) as u32, false)
+        };
+        Ok(Some(EcRangeStream {
+            record,
+            shard_files,
+            start,
+            end,
+            first_stripe,
+            last_stripe,
+            next_stripe: 0,
+            any_degraded: false,
+            done,
+        }))
+    }
+
     /// Deletes an erasure-coded object from the in-memory index and writes a tombstone
     /// manifest across online drives (and removes its `.ec` shard files).
     pub fn delete_ec_object(&self, bucket_id: u32, key: &str, deleted_at_ns: u64) {
@@ -1073,6 +1155,7 @@ impl VolumePool {
                         .ec_id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    || (!rec.deleted && (rec.stripe_data_size == 0 || rec.data_shards == 0))
                 {
                     continue;
                 }
@@ -1192,6 +1275,105 @@ impl VolumePool {
                 }
             }
         }
+    }
+}
+
+/// Incremental stripe-by-stripe reader for `[start, end)` of an erasure-coded object (F69, #884).
+/// Holds open shard file descriptors once and reconstructs at most one stripe in RAM at a time.
+pub struct EcRangeStream {
+    record: EcObjectRecord,
+    shard_files: Vec<Option<File>>,
+    start: u64,
+    end: u64,
+    first_stripe: u32,
+    last_stripe: u32,
+    next_stripe: u32,
+    any_degraded: bool,
+    done: bool,
+}
+
+impl EcRangeStream {
+    /// Reads and reconstructs the next stripe overlapping `[start, end)`, returning the exact
+    /// requested byte slice for that stripe, or `Ok(None)` when the range is complete.
+    pub fn next_chunk<M: ErasureMetrics>(
+        &mut self,
+        metrics: &M,
+    ) -> Result<Option<Vec<u8>>, PoolError> {
+        if self.done {
+            return Ok(None);
+        }
+        let k = self.record.data_shards;
+        let m = self.record.parity_shards;
+        let total_shards = k + m;
+        let stripe_size = self.record.stripe_data_size as u64;
+
+        // Skip stripes strictly before `first_stripe` once on the first call.
+        while self.next_stripe < self.first_stripe {
+            let stripe_start = (self.next_stripe as u64) * stripe_size;
+            let stripe_orig_len = (self.record.size - stripe_start).min(stripe_size) as usize;
+            let expected_shard_len = stripe_orig_len.div_ceil(k);
+            for shard_slot in &mut self.shard_files {
+                if let Some(ref mut f) = shard_slot {
+                    if skip_stripe_record(f, expected_shard_len).is_err() {
+                        *shard_slot = None;
+                    }
+                }
+            }
+            self.next_stripe += 1;
+        }
+
+        if self.next_stripe > self.last_stripe {
+            self.done = true;
+            if self.any_degraded {
+                metrics.record_erasure_degraded_read();
+            }
+            return Ok(None);
+        }
+
+        let stripe_idx = self.next_stripe;
+        self.next_stripe += 1;
+
+        let stripe_start = (stripe_idx as u64) * stripe_size;
+        let stripe_orig_len = (self.record.size - stripe_start).min(stripe_size) as usize;
+        let expected_shard_len = stripe_orig_len.div_ceil(k);
+
+        let mut stripe_shards: Vec<Option<ChecksummedShard>> = Vec::with_capacity(total_shards);
+        for shard_slot in &mut self.shard_files {
+            let shard = match shard_slot {
+                Some(ref mut f) => match read_stripe_record(f, expected_shard_len) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        *shard_slot = None;
+                        None
+                    }
+                },
+                None => None,
+            };
+            stripe_shards.push(shard);
+        }
+
+        let (stripe_bytes, degraded) =
+            reconstruct_stripe(&mut stripe_shards, k, m, stripe_orig_len)?;
+        if degraded {
+            self.any_degraded = true;
+            metrics.record_erasure_reconstruction();
+        }
+
+        let slice_lo = self.start.saturating_sub(stripe_start) as usize;
+        let slice_hi = (self.end.min(stripe_start + stripe_orig_len as u64) - stripe_start) as usize;
+        let out = if slice_lo == 0 && slice_hi == stripe_bytes.len() {
+            stripe_bytes
+        } else {
+            stripe_bytes[slice_lo..slice_hi].to_vec()
+        };
+
+        if self.next_stripe > self.last_stripe {
+            self.done = true;
+            if self.any_degraded {
+                metrics.record_erasure_degraded_read();
+            }
+        }
+        Ok(Some(out))
     }
 }
 
