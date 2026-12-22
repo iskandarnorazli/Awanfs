@@ -2832,3 +2832,12 @@ default = "0"
 feature = "server"
 what = "fail closed during `awanfs update` if no Ed25519 release verification key is configured (`1`/`true`/`yes`, `0`/`false`/`no`)"
 test = ["server/tests/release_update_kms_security_test.rs::update_require_sig_env_fails_closed_in_cli_and_parser"]
+
+[[setting]]
+id = "admin-allowed-hosts"
+flags = []
+env = ["AWANFS_ADMIN_ALLOWED_HOSTS"]
+default = "none: only localhost, *.localhost, and literal IP addresses are allowed on /_awanfs/*"
+feature = "health"
+what = "comma-separated host or leading-wildcard (*.example.internal) patterns allowed in Host and Origin headers on /_awanfs/* endpoints (e.g. awanfs in Docker Compose)"
+test = ["server/src/hostcheck.rs::compose_service_host_allowlist_permits_configured_service_only"]

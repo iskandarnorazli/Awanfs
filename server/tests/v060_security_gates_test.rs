@@ -196,6 +196,19 @@ async fn strict_ascii_upgrade_and_duplicate_host_rejected_fail_closed() {
             "{label}: expected 400 Bad Request, got: {resp}"
         );
     }
+
+    // Positive control: benign opportunistic RFC 7540 `Upgrade: h2c` (sent by Java 21 HttpClient)
+    // is safely ignored and answered with HTTP/1.1 200 OK (never 101 Switching Protocols).
+    let h2c_req = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAEAAEAAAAIAAAAAAAMAAAAAAAQBAAAAAAUAAEAAAAYABgAA\r\n\r\n",
+        addr.port()
+    );
+    let h2c_resp = raw_http(addr, h2c_req.as_bytes()).await;
+    assert!(
+        h2c_resp.starts_with("HTTP/1.1 200 OK"),
+        "benign single-token Upgrade: h2c must be ignored with HTTP/1.1 200 OK, got: {h2c_resp}"
+    );
+    assert!(!h2c_resp.contains("101 Switching Protocols"));
 }
 
 #[tokio::test]

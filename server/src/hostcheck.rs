@@ -480,13 +480,16 @@ pub fn parse_strict_ascii_websocket_upgrade(
     Ok(true)
 }
 
-/// Rejects any HTTP `Upgrade` header or `Connection: upgrade` request on servers that expose
-/// zero WebSocket/upgrade routes, blocking proxy-vs-backend upgrade downgrade attacks.
+/// Rejects malformed, non-ASCII, stacked, or non-`h2c` HTTP `Upgrade` headers on servers that
+/// expose zero WebSocket/upgrade routes, blocking proxy-vs-backend upgrade downgrade attacks while
+/// safely ignoring benign RFC 7540 opportunistic `Upgrade: h2c` hints (sent by default by Java's
+/// `java.net.http.HttpClient` and `curl --http2`) since HTTP/1.1 `serve_connection` never upgrades.
 pub fn reject_upgrade_headers(headers: &HeaderMap) -> Result<(), UpgradeRefusal> {
     let upgrade_values: Vec<&HeaderValue> = headers.get_all(UPGRADE).iter().collect();
     if upgrade_values.len() > 1 {
         return Err(UpgradeRefusal::AmbiguousMultipleUpgrade);
     }
+    let has_conn_upgrade = connection_has_ascii_upgrade(headers)?;
     if let Some(upg) = upgrade_values.first() {
         let raw = upg.as_bytes();
         if !raw.is_ascii() {
@@ -495,9 +498,12 @@ pub fn reject_upgrade_headers(headers: &HeaderMap) -> Result<(), UpgradeRefusal>
         if raw.contains(&b',') {
             return Err(UpgradeRefusal::AmbiguousMultipleUpgrade);
         }
+        if trim_http_ows(raw).eq_ignore_ascii_case(b"h2c") {
+            return Ok(());
+        }
         return Err(UpgradeRefusal::UpgradeNotSupported);
     }
-    if connection_has_ascii_upgrade(headers)? {
+    if has_conn_upgrade {
         return Err(UpgradeRefusal::UpgradeNotSupported);
     }
     Ok(())
