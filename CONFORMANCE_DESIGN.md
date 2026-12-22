@@ -229,8 +229,9 @@ place access is decided. Handlers do not check access themselves. In order:
 4. The bucket policy allows the action for this principal and its conditions hold; for a caller of
    another account, its identity policy must also allow: allow.
 5. An ACL on the resource grants the permission the operation table names, to this
-   principal, to AuthenticatedUsers (signed callers) or to AllUsers: allow. With
-   `BucketOwnerEnforced` ownership, ACLs are not consulted.
+   principal, to AuthenticatedUsers (signed callers) or to AllUsers; for a user of another
+   account, its identity policy must also allow (#884): allow. With `BucketOwnerEnforced`
+   ownership, ACLs are not consulted.
 6. Otherwise deny: 403 `AccessDenied`.
 
 An identity policy only reaches the caller's own account's resources. Reaching another

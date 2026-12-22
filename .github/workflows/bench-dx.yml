@@ -39,11 +39,36 @@ jobs:
             exit 0
           fi
           command -v unzip >/dev/null 2>&1 || (sudo apt-get update -q && sudo apt-get install -y -q unzip)
+          command -v gpg >/dev/null 2>&1 || (sudo apt-get update -q && sudo apt-get install -y -q gnupg)
           arch=$(uname -m)
+          # F65 (#884): verify AWS CLI v2 bundle against the pinned AWS CLI Team PGP primary fingerprint.
+          aws_fp="FB5DB77FD5C118B80511ADA8A6310ACC4672475C"
+          gnupg_tmp=$(mktemp -d)
+          chmod 700 "$gnupg_tmp"
+          trap 'rm -rf "$gnupg_tmp" /tmp/awscliv2.zip /tmp/awscliv2.zip.sig /tmp/awscli' EXIT
           curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip" -o /tmp/awscliv2.zip
+          curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip.sig" -o /tmp/awscliv2.zip.sig
+          imported=0
+          for key_url in \
+            "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x${aws_fp}" \
+            "https://pgp.mit.edu/pks/lookup?op=get&search=0x${aws_fp}" \
+            "https://keys.openpgp.org/vks/v1/by-fingerprint/${aws_fp}"; do
+            if curl -fsSL "$key_url" -o "$gnupg_tmp/awscli.asc" \
+              && GNUPGHOME="$gnupg_tmp" gpg --batch --import "$gnupg_tmp/awscli.asc" \
+              && GNUPGHOME="$gnupg_tmp" gpg --batch --list-keys --with-colons | grep -q "^fpr:::::::::${aws_fp}:"; then
+              imported=1
+              break
+            fi
+          done
+          [ "$imported" = 1 ] || { echo "ERROR: could not import AWS CLI PGP key ${aws_fp}" >&2; exit 1; }
+          status=$(GNUPGHOME="$gnupg_tmp" gpg --batch --status-fd=1 --verify /tmp/awscliv2.zip.sig /tmp/awscliv2.zip)
+          echo "$status"
+          echo "$status" | grep -Eq "^\[GNUPG:\] VALIDSIG (${aws_fp} |[0-9A-F]{40} .* ${aws_fp}$)" || {
+            echo "ERROR: AWS CLI GPG signature verification failed (expected VALIDSIG ${aws_fp})" >&2
+            exit 1
+          }
           unzip -q /tmp/awscliv2.zip -d /tmp/awscli
           sudo /tmp/awscli/aws/install
-          rm -rf /tmp/awscliv2.zip /tmp/awscli
           aws --version
       - name: Ensure aws CLI (Windows)
         if: runner.os == 'Windows'

@@ -153,6 +153,123 @@ pub fn decode(stored: &[u8]) -> Result<Vec<u8>, CompressError> {
     decode_range(stored, 0, size).map(|(v, _)| v)
 }
 
+/// Minimum logical size considered for compression.
+pub const fn min_size() -> usize {
+    MIN_SIZE
+}
+
+/// Whether the first block shrank enough (at least 1/8) to justify compressing the object.
+pub fn first_block_shrinks(raw_len: usize, compressed_len: usize) -> bool {
+    compressed_len.saturating_mul(8) <= raw_len.saturating_mul(7)
+}
+
+/// Compresses a single logical block at the standard zstd level.
+pub fn compress_block(plain_block: &[u8]) -> Option<Vec<u8>> {
+    zstd::bulk::compress(plain_block, LEVEL).ok()
+}
+
+/// Writes the `AWZ1` header and block-length table before streaming the compressed frames.
+pub fn write_header_and_table<W: std::io::Write>(
+    w: &mut W,
+    logical_size: u64,
+    block_lens: &[u32],
+) -> std::io::Result<()> {
+    w.write_all(MAGIC)?;
+    w.write_all(&(BLOCK as u32).to_le_bytes())?;
+    w.write_all(&logical_size.to_le_bytes())?;
+    w.write_all(&(block_lens.len() as u32).to_le_bytes())?;
+    for &len in block_lens {
+        w.write_all(&len.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Parsed `AWZ1` frame directory for streaming block-by-block decompression without buffering
+/// the entire compressed payload in RAM (F71, #884).
+pub struct StreamLayout {
+    pub block: usize,
+    pub logical: u64,
+    /// `(offset_in_stored, stored_frame_len)` for each logical block.
+    pub frames: Vec<(u64, usize)>,
+}
+
+/// Parses an `AWZ1` header and block-length table via positioned reads and feeds the raw
+/// header+table bytes into `crc` so callers can verify the full stored payload CRC32C while
+/// streaming blocks.
+pub fn parse_stream_layout<R>(
+    stored_len: u64,
+    crc: &mut u32,
+    mut read_at: R,
+) -> Result<StreamLayout, CompressError>
+where
+    R: FnMut(u64, &mut [u8]) -> std::io::Result<()>,
+{
+    if stored_len < PREFIX_LEN as u64 {
+        return Err(CompressError::Malformed("no AWZ1 header"));
+    }
+    let mut prefix = [0u8; PREFIX_LEN];
+    read_at(0, &mut prefix).map_err(|_| CompressError::Malformed("io error reading AWZ1 prefix"))?;
+    *crc = crc32c::crc32c_append(*crc, &prefix);
+    let logical = logical_size(&prefix).ok_or(CompressError::Malformed("no AWZ1 header"))?;
+    let block = u32::from_le_bytes(prefix[4..8].try_into().unwrap());
+    if block == 0 || block > MAX_BLOCK {
+        return Err(CompressError::Malformed("block size"));
+    }
+    let n = u32::from_le_bytes(prefix[16..20].try_into().unwrap()) as u64;
+    if n != logical.div_ceil(block as u64) {
+        return Err(CompressError::Malformed("block count does not match the size"));
+    }
+    let table_bytes = n
+        .checked_mul(4)
+        .ok_or(CompressError::Malformed("table"))?;
+    let table_end = (PREFIX_LEN as u64)
+        .checked_add(table_bytes)
+        .ok_or(CompressError::Malformed("table"))?;
+    if table_end > stored_len {
+        return Err(CompressError::Malformed("table runs past the payload"));
+    }
+    let mut table = vec![0u8; table_bytes as usize];
+    if !table.is_empty() {
+        read_at(PREFIX_LEN as u64, &mut table)
+            .map_err(|_| CompressError::Malformed("io error reading AWZ1 table"))?;
+        *crc = crc32c::crc32c_append(*crc, &table);
+    }
+    let mut frames = Vec::with_capacity(n as usize);
+    let mut at = table_end;
+    for i in 0..n as usize {
+        let p = 4 * i;
+        let len = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as usize;
+        let end = at
+            .checked_add(len as u64)
+            .filter(|&e| e <= stored_len)
+            .ok_or(CompressError::Malformed("block runs past the payload"))?;
+        frames.push((at, len));
+        at = end;
+    }
+    if at != stored_len {
+        return Err(CompressError::Malformed("bytes after the last block"));
+    }
+    Ok(StreamLayout {
+        block: block as usize,
+        logical,
+        frames,
+    })
+}
+
+/// Decompresses a single `AWZ1` block frame and verifies its exact expected plaintext length.
+pub fn decode_block(
+    compressed_frame: &[u8],
+    expected_plain_len: usize,
+    block_index: usize,
+) -> Result<Vec<u8>, CompressError> {
+    let raw = zstd::bulk::decompress(compressed_frame, expected_plain_len)
+        .map_err(|_| CompressError::BadBlock(block_index))?;
+    if raw.len() != expected_plain_len {
+        return Err(CompressError::BadBlock(block_index));
+    }
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

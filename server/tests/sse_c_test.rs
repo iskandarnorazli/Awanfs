@@ -1360,7 +1360,16 @@ async fn ssec_over_tls_works_without_plain_http_switch() {
     let _guard = DirGuard(dir.clone());
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
     let pem = std::fs::read(fixtures.join("cert.pem")).unwrap();
-    let rc = ReloadingCert::open(&fixtures.join("cert.pem"), &fixtures.join("key.pem")).unwrap();
+    let tls_dir = temp_dir("tls_ok_keys");
+    let _tls_guard = DirGuard(tls_dir.clone());
+    let key_path = tls_dir.join("key.pem");
+    std::fs::copy(fixtures.join("key.pem"), &key_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let rc = ReloadingCert::open(&fixtures.join("cert.pem"), &key_path).unwrap();
     let st = Arc::new(S3ServiceState::with_data_dir(&dir));
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let handle = start_s3_reactor_with(addr, Arc::clone(&st), Some(server_config(rc)))

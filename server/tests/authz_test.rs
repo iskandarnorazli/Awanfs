@@ -357,8 +357,15 @@ fn reference_authorize(
     }
 
     // Step 5: ACL grants permission (unless BucketOwnerEnforced or op ignores ACLs).
+    // For a user of another account, its own identity policy must also allow (H3.1, #884).
+    let cross_account_acl_id_ok = match principal {
+        Principal::User { .. } if !caller_owns_resource => {
+            identity_policy == PolicyMatch::Allow
+        }
+        _ => true,
+    };
     if let (Some(b), Some(req_perm)) = (bucket, sp.acl_permission) {
-        if b.ownership != BucketOwnership::BucketOwnerEnforced {
+        if b.ownership != BucketOwnership::BucketOwnerEnforced && cross_account_acl_id_ok {
             let acl = match sp.target {
                 TargetKind::Object => object.map(|o| o.acl).unwrap_or(b.acl),
                 _ => b.acl,
@@ -1359,7 +1366,7 @@ fn cross_account_bucket_policy_requires_identity_policy_allow() {
         Decision::Allow(Reason::BucketPolicy)
     );
 
-    // 4. ACL grants to B's user are unchanged (even with identity_policy = NoOpinion).
+    // 4. Cross-account ACL grants to B's user require B's identity policy Allow (H3.1, #884).
     let b_acl = AclGrants {
         grants: vec![AclGrant {
             grantee: Grantee::CanonicalUser("id-bob".to_string()),
@@ -1386,6 +1393,26 @@ fn cross_account_bucket_policy_requires_identity_policy_allow() {
             }),
             &AuthzContext {
                 identity_policy: PolicyMatch::NoOpinion,
+                _marker: PhantomData,
+            },
+        ),
+        Decision::Deny {
+            code: "AccessDenied",
+            reason: Reason::DefaultDeny,
+        }
+    );
+    assert_eq!(
+        authorize(
+            &user_b,
+            Operation::GetObject,
+            Some(&b_with_acl),
+            Some(&ObjectTarget {
+                key: "obj",
+                owner_account: "acct-a",
+                acl: &b_acl,
+            }),
+            &AuthzContext {
+                identity_policy: PolicyMatch::Allow,
                 _marker: PhantomData,
             },
         ),

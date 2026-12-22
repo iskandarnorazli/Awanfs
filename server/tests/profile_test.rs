@@ -97,7 +97,14 @@ fn an_unknown_profile_stops_the_binary() {
 #[tokio::test]
 async fn a_safe_production_server_starts_and_says_so_and_default_says_default() {
     let dir = std::env::temp_dir().join(format!("awanfs_profile_ok_{}", std::process::id()));
-    let (cert, key) = (fixture("cert.pem"), fixture("key.pem"));
+    let cert = fixture("cert.pem");
+    let key = std::env::temp_dir().join(format!("awanfs_profile_key_{}.pem", std::process::id()));
+    std::fs::copy(fixture("key.pem"), &key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let (mut child, addr) = start(
         &[
             "--port", "0", "--listen", "127.0.0.1", "--profile", "production",

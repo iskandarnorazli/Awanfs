@@ -188,6 +188,10 @@ mod linux {
         let (cp, kp) = (tls.join("cert.pem"), tls.join("key.pem"));
         std::fs::copy(tls_fixture("cert.pem"), &cp).unwrap();
         std::fs::copy(tls_fixture("key.pem"), &kp).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let s = start(&["--allow-anonymous", "--data-dir", d.to_str().unwrap(), "--cert", cp.to_str().unwrap(), "--key", kp.to_str().unwrap()]);
         let url = format!("https://localhost:{}/", s.port);
         let trusting = |name: &str| {
@@ -197,8 +201,13 @@ mod linux {
         assert!(trusting("cert.pem").get(&url).send().await.is_ok());
         // Replace both files by rename, as certbot and Kubernetes secrets do: new inodes.
         std::fs::copy(tls_fixture("cert2.pem"), tls.join("cert.new")).unwrap();
-        std::fs::copy(tls_fixture("key2.pem"), tls.join("key.new")).unwrap();
-        std::fs::rename(tls.join("key.new"), &kp).unwrap();
+        let key_new = tls.join("key.new");
+        std::fs::copy(tls_fixture("key2.pem"), &key_new).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_new, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::rename(&key_new, &kp).unwrap();
         std::fs::rename(tls.join("cert.new"), &cp).unwrap();
         sighup(&s);
         let c2 = trusting("cert2.pem");

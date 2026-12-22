@@ -253,6 +253,8 @@ impl std::error::Error for BodyBudgetExhausted {}
 struct BodyBudgetInner {
     limit: u64,
     in_use: AtomicU64,
+    peak_in_use: AtomicU64,
+    total_acquired: AtomicU64,
     rejected: AtomicU64,
     wait_timeout: Duration,
     notify: tokio::sync::Notify,
@@ -317,6 +319,8 @@ impl BodyBudget {
             inner: Arc::new(BodyBudgetInner {
                 limit,
                 in_use: AtomicU64::new(0),
+                peak_in_use: AtomicU64::new(0),
+                total_acquired: AtomicU64::new(0),
                 rejected: AtomicU64::new(0),
                 wait_timeout,
                 notify: tokio::sync::Notify::new(),
@@ -360,6 +364,20 @@ impl BodyBudget {
         self.inner.in_use.load(Ordering::Acquire)
     }
 
+    pub fn peak_in_use(&self) -> u64 {
+        self.inner.peak_in_use.load(Ordering::Acquire)
+    }
+
+    pub fn total_acquired(&self) -> u64 {
+        self.inner.total_acquired.load(Ordering::Acquire)
+    }
+
+    pub fn reset_peak(&self) {
+        let cur = self.inner.in_use.load(Ordering::Acquire);
+        self.inner.peak_in_use.store(cur, Ordering::Release);
+        self.inner.total_acquired.store(0, Ordering::Release);
+    }
+
     pub fn rejected(&self) -> u64 {
         self.inner.rejected.load(Ordering::Relaxed)
     }
@@ -385,6 +403,9 @@ impl BodyBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    let new_in_use = cur + charge;
+                    self.inner.peak_in_use.fetch_max(new_in_use, Ordering::AcqRel);
+                    self.inner.total_acquired.fetch_add(charge, Ordering::Relaxed);
                     return Some(AdmissionGuard {
                         inner: Arc::clone(&self.inner),
                         bytes: charge,

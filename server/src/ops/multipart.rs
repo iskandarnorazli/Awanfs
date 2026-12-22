@@ -1055,6 +1055,10 @@ pub async fn complete_multipart_upload(
                 .or_500());
         }
     };
+    // Release the XML body admission guard immediately after parsing so downstream streaming
+    // FULL_OBJECT checksum work cannot deadlock against our own XML BodyBudget hold (F-02, #884).
+    drop(body_bytes);
+    drop(_body_guard);
     let upload_complete_meta = state.multipart.upload_complete_info(upload_id);
     let upload_info = upload_complete_meta.as_ref().map(|(alg, ct, _, _)| (*alg, ct.clone()));
     let upload_attrs = upload_complete_meta.as_ref().map(|(_, _, _, attrs)| attrs.clone());
@@ -1142,11 +1146,24 @@ pub async fn complete_multipart_upload(
                     part_raws.push(raw);
                 }
                 let computed = if cksum_type == "FULL_OBJECT" {
+                    let stream_charge = crate::stream_read::read_chunk()
+                        .max(crate::sse::AWE1_CHUNK_STORED + crate::sse::AWE1_CHUNK_PLAIN)
+                        .max(crate::volume::STREAM_CHUNK) as u64;
+                    let stream_guard = match state.body_budget.acquire_async(stream_charge).await {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return Ok(crate::s3_api::slow_down_response(
+                                key,
+                                "Please reduce your request rate; in-flight body memory budget exhausted.",
+                            ));
+                        }
+                    };
                     let state_c = Arc::clone(&state);
                     let extents_c = extents.clone();
                     let key_c = key.to_string();
                     let dek_c = complete_sse.as_ref().map(|(_, d)| d.clone());
                     let res = tokio::task::spawn_blocking(move || -> Result<String, crate::volume::VolumeError> {
+                        let budget_guard = stream_guard;
                         let mut full_hasher = crate::checksum::Checksum::new(alg);
                         let chunk_len = crate::stream_read::read_chunk();
                         let mut buf = vec![0u8; chunk_len];
@@ -1156,8 +1173,15 @@ pub async fn complete_multipart_upload(
                                     ext.staged_path.as_deref(),
                                     (idx + 1) as u32,
                                 );
-                                let bytes = state_c.read_encrypted_part_bytes(b_id, &key_c, ext, actual_pn, dek)?;
-                                full_hasher.update(&bytes);
+                                state_c.hash_encrypted_part_streaming(
+                                    b_id,
+                                    &key_c,
+                                    ext,
+                                    actual_pn,
+                                    dek,
+                                    &budget_guard,
+                                    &mut full_hasher,
+                                )?;
                                 continue;
                             }
                             if total_size <= crate::s3_api::VERIFY_WHILE_SENDING_MIN
@@ -1178,8 +1202,13 @@ pub async fn complete_multipart_upload(
                                     pos += n as u64;
                                 }
                             } else {
-                                let bytes = state_c.read_part_unmapped(b_id, &key_c, ext)?;
-                                full_hasher.update(&bytes);
+                                state_c.hash_part_unmapped_streaming(
+                                    b_id,
+                                    &key_c,
+                                    ext,
+                                    &budget_guard,
+                                    &mut full_hasher,
+                                )?;
                             }
                         }
                         Ok(full_hasher.finish_base64())

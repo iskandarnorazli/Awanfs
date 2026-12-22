@@ -16,6 +16,7 @@ services:
     volumes:
       - awanfs-data:/data
     read_only: true
+    pids_limit: 256
     cap_drop:
       - ALL
     security_opt:
@@ -34,6 +35,10 @@ services:
       - prometheus-data:/prometheus
     ports:
       - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 256
     cap_drop:
       - ALL
     security_opt:
@@ -54,6 +59,10 @@ services:
       - grafana-data:/var/lib/grafana
     ports:
       - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 256
     cap_drop:
       - ALL
     security_opt:

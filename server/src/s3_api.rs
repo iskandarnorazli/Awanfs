@@ -291,6 +291,61 @@ impl hyper::body::Body for ChunksBody {
     }
 }
 
+/// Owned byte buffer carrying a `BodyBudget` permit released automatically when the frame is sent.
+struct BudgetedBytes {
+    buf: Vec<u8>,
+    _guard: Option<crate::memory::AdmissionGuard>,
+}
+
+impl AsRef<[u8]> for BudgetedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+/// Streaming HTTP response body backed by an incremental `EcRangeStream` task bounded by `BodyBudget` (F69).
+struct EcStreamBody {
+    rx: Option<tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>>,
+    remaining: u64,
+}
+
+impl hyper::body::Body for EcStreamBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let Some(rx) = self.rx.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(Ok(b))) => {
+                self.remaining = self.remaining.saturating_sub(b.len() as u64);
+                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(b))))
+            }
+            std::task::Poll::Ready(Some(Err(e))) => {
+                self.rx = None;
+                std::task::Poll::Ready(Some(Err(e)))
+            }
+            std::task::Poll::Ready(None) => {
+                self.rx = None;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0 && self.rx.is_none()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.remaining)
+    }
+}
+
 /// Objects above this size are checksummed while they are sent, not before, and a range of
 /// one is not checksummed (#155, decision 46). It is the largest payload the cache holds.
 pub const VERIFY_WHILE_SENDING_MIN: u64 = 4 * 1024 * 1024;
@@ -3730,8 +3785,7 @@ impl S3ServiceState {
             }
         }
         if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
-            let full = self.load_compressed(b_id, vol_offset, size)?;
-            return Ok(full.slice(start as usize..(start + len) as usize));
+            return self.load_compressed_range(b_id, vol_offset, size, start, start + len - 1);
         }
         if flags & AWAN_FLAG_MULTIPART == 0 {
             if vol_offset == 0 {
@@ -4083,6 +4137,489 @@ impl S3ServiceState {
             }
             Err(e) => return Err(e),
         };
+        if let Err(e) = self.make_durable(&vm, dst_b_id, loc.seq).await {
+            self.note_record(dst_b_id, &loc);
+            return Err(VolumeError::AfterRecord {
+                loc,
+                flags: eff_flags,
+                cause: format!("could not sync the object: {:?}", e),
+            });
+        }
+        self.note_record(dst_b_id, &loc);
+        Ok((g, eff_flags, final_etag_hi, final_etag_lo))
+    }
+
+    /// Streams a large (`> STREAM_PUT_MIN`) unencrypted CopyObject where either the source is
+    /// compressed (`FLAG_COMPRESSED`) or the destination bucket compresses (`compresses(dst)`),
+    /// keeping peak heap usage bounded within `BodyBudget` (F71, #884).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_copy_compressed_object(
+        self: &Arc<Self>,
+        dst_b_id: u32,
+        dst_bucket: &str,
+        dst_key: &str,
+        dst_attrs: &[u8],
+        dst_flags: u16,
+        src_b_id: u32,
+        src_key: &str,
+        src_version_id: Option<String>,
+        src_vol_offset: u64,
+        src_size: u64,
+        src_flags: u16,
+        etag_hi: u64,
+        etag_lo: u64,
+        created_at: u64,
+    ) -> Result<(u64, u16, u64, u64), VolumeError> {
+        let src_compressed = src_flags & crate::meta_index::FLAG_COMPRESSED != 0;
+        let dst_compresses = self.compresses(dst_bucket);
+        let base_flags = if dst_attrs.is_empty() {
+            dst_flags
+        } else {
+            dst_flags | crate::meta_index::FLAG_ATTRS
+        };
+
+        // Case 1: Compressed -> Compressed (stream raw verified AWZ1 bytes directly, 1 MiB window).
+        if src_compressed && dst_compresses {
+            let eff_flags = base_flags | crate::meta_index::FLAG_COMPRESSED;
+            let state = Arc::clone(self);
+            let dst_key_s = dst_key.to_string();
+            let src_key_s = src_key.to_string();
+            let attrs_vec = dst_attrs.to_vec();
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<(Arc<VolumeManager>, NeedleLocation, u64), VolumeError> {
+                    let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
+                    let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                            return Err(e);
+                        }
+                    };
+                    let mut writer = state.begin_needle_on_active(
+                        dst_b_id,
+                        &dst_key_s,
+                        &attrs_vec,
+                        stored_sz,
+                        eff_flags,
+                    )?;
+                    writer.set_created_at(created_at);
+                    if let Err(e) = src_vm.copy_payload(src_local, expected_crc, |piece| writer.write(piece)) {
+                        state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                        return Err(e);
+                    }
+                    let vm = Arc::clone(writer.volume());
+                    let g = global_offset(vm.id(), writer.offset());
+                    match writer.finish(etag_hi, etag_lo) {
+                        Ok(l) => {
+                            state.streams.note_append(dst_b_id, &dst_key_s, g);
+                            Ok((vm, l, g))
+                        }
+                        Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                            state.streams.note_append(dst_b_id, &dst_key_s, g);
+                            Err(VolumeError::AfterRecord { loc, flags, cause })
+                        }
+                        Err(e) => Err(e),
+                    }
+                },
+            )
+            .await
+            .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
+
+            let (vm, loc, g) = match res {
+                Ok(x) => x,
+                Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                    self.note_record(dst_b_id, &loc);
+                    return Err(VolumeError::AfterRecord { loc, flags, cause });
+                }
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = self.make_durable(&vm, dst_b_id, loc.seq).await {
+                self.note_record(dst_b_id, &loc);
+                return Err(VolumeError::AfterRecord {
+                    loc,
+                    flags: eff_flags,
+                    cause: format!("could not sync the object: {:?}", e),
+                });
+            }
+            self.note_record(dst_b_id, &loc);
+            return Ok((g, eff_flags, etag_hi, etag_lo));
+        }
+
+        // Case 2: Compressed -> Uncompressed (stream-decompress 64 KiB AWZ1 blocks into NeedleWriter).
+        if src_compressed && !dst_compresses {
+            let eff_flags = base_flags;
+            let state = Arc::clone(self);
+            let dst_key_s = dst_key.to_string();
+            let src_key_s = src_key.to_string();
+            let attrs_vec = dst_attrs.to_vec();
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<(Arc<VolumeManager>, NeedleLocation, u64), VolumeError> {
+                    let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
+                    let (payload_at, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                            return Err(e);
+                        }
+                    };
+                    let mut crc = 0u32;
+                    let layout = crate::compress::parse_stream_layout(stored_sz, &mut crc, |off, buf| {
+                        src_vm
+                            .read_cached(payload_at + off, buf)
+                            .map_err(|e| std::io::Error::other(format!("{:?}", e)))
+                    })
+                    .map_err(decode_error)?;
+                    if layout.logical != src_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let mut writer = state.begin_needle_on_active(
+                        dst_b_id,
+                        &dst_key_s,
+                        &attrs_vec,
+                        src_size,
+                        eff_flags,
+                    )?;
+                    writer.set_created_at(created_at);
+                    let mut frame_buf = Vec::new();
+                    let mut written = 0u64;
+                    for (idx, &(off, flen)) in layout.frames.iter().enumerate() {
+                        frame_buf.resize(flen, 0);
+                        src_vm.read_cached(payload_at + off, &mut frame_buf)?;
+                        crc = crc32c::crc32c_append(crc, &frame_buf);
+                        let want = (layout.logical - (idx as u64) * (layout.block as u64))
+                            .min(layout.block as u64) as usize;
+                        let plain = crate::compress::decode_block(&frame_buf, want, idx)
+                            .map_err(decode_error)?;
+                        writer.write(&plain)?;
+                        written += plain.len() as u64;
+                    }
+                    if crc != expected_crc {
+                        let err = VolumeError::CrcMismatch {
+                            expected: expected_crc,
+                            actual: crc,
+                        };
+                        state.record_read_corruption(src_vol_offset, &src_key_s, &err);
+                        return Err(err);
+                    }
+                    if written != src_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let vm = Arc::clone(writer.volume());
+                    let g = global_offset(vm.id(), writer.offset());
+                    match writer.finish(etag_hi, etag_lo) {
+                        Ok(l) => {
+                            state.streams.note_append(dst_b_id, &dst_key_s, g);
+                            Ok((vm, l, g))
+                        }
+                        Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                            state.streams.note_append(dst_b_id, &dst_key_s, g);
+                            Err(VolumeError::AfterRecord { loc, flags, cause })
+                        }
+                        Err(e) => Err(e),
+                    }
+                },
+            )
+            .await
+            .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
+
+            let (vm, loc, g) = match res {
+                Ok(x) => x,
+                Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                    self.note_record(dst_b_id, &loc);
+                    return Err(VolumeError::AfterRecord { loc, flags, cause });
+                }
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = self.make_durable(&vm, dst_b_id, loc.seq).await {
+                self.note_record(dst_b_id, &loc);
+                return Err(VolumeError::AfterRecord {
+                    loc,
+                    flags: eff_flags,
+                    cause: format!("could not sync the object: {:?}", e),
+                });
+            }
+            self.note_record(dst_b_id, &loc);
+            return Ok((g, eff_flags, etag_hi, etag_lo));
+        }
+
+        // Case 3: Uncompressed -> Compressed (stream-compress 64 KiB blocks to temp file,
+        // checking 1/8 shrink gate on block 0 and total < src_size; fall back to raw stream copy
+        // if incompressible).
+        if src_size < crate::compress::min_size() as u64 {
+            return self
+                .stream_copy_object_version(
+                    dst_b_id, dst_key, dst_attrs, dst_flags, src_b_id, src_key, src_version_id,
+                    src_vol_offset, src_size, src_flags, etag_hi, etag_lo, created_at,
+                )
+                .await;
+        }
+        let eff_flags = base_flags | crate::meta_index::FLAG_COMPRESSED;
+        let state = Arc::clone(self);
+        let dst_key_s = dst_key.to_string();
+        let src_key_s = src_key.to_string();
+        let src_vid_c = src_version_id.clone();
+        let attrs_vec = dst_attrs.to_vec();
+        type StreamCompressOutcome = (Arc<VolumeManager>, NeedleLocation, u64, u64, u64);
+        let comp_res = tokio::task::spawn_blocking(
+            move || -> Result<Option<StreamCompressOutcome>, VolumeError> {
+                use md5::Digest as _;
+                use std::io::{Read as _, Seek as _, Write as _};
+
+                struct TempGuard(std::path::PathBuf);
+                impl Drop for TempGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
+
+                let tmp_dir = state.multipart.staging_dir.clone();
+                std::fs::create_dir_all(&tmp_dir)?;
+                let rand_id = u64::from_le_bytes(
+                    crate::sse::random_bytes::<8>().map_err(sse_error)?,
+                );
+                let tmp_path = tmp_dir.join(format!(
+                    ".zstd_copy_{}_{:016x}.tmp",
+                    std::process::id(),
+                    rand_id
+                ));
+                let _tmp_cleanup = TempGuard(tmp_path.clone());
+                let mut open_opts = std::fs::OpenOptions::new();
+                open_opts.create_new(true).read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.mode(0o600);
+                }
+                let mut tmp_file = open_opts.open(&tmp_path)?;
+
+                let mut pending = Vec::with_capacity(crate::compress::BLOCK);
+                let mut block_lens: Vec<u32> = Vec::new();
+                let mut compressed_bytes: u64 = 0;
+                let mut plain_md5 = md5::Md5::new();
+                let incompressible = std::cell::Cell::new(false);
+                let is_mp = src_flags & AWAN_FLAG_MULTIPART != 0;
+                const INCOMPRESSIBLE_ABORT: &str = "zstd_stream_incompressible_abort";
+
+                {
+                    let mut push_plain = |chunk: &[u8]| -> Result<(), VolumeError> {
+                        if incompressible.get() {
+                            return Err(VolumeError::Io(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                INCOMPRESSIBLE_ABORT,
+                            )));
+                        }
+                        if is_mp {
+                            plain_md5.update(chunk);
+                        }
+                        let mut slice = chunk;
+                        while !slice.is_empty() {
+                            let need = crate::compress::BLOCK - pending.len();
+                            let take = need.min(slice.len());
+                            pending.extend_from_slice(&slice[..take]);
+                            slice = &slice[take..];
+                            if pending.len() == crate::compress::BLOCK {
+                                let Some(comp) = crate::compress::compress_block(&pending) else {
+                                    incompressible.set(true);
+                                    return Err(VolumeError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        INCOMPRESSIBLE_ABORT,
+                                    )));
+                                };
+                                if block_lens.is_empty()
+                                    && !crate::compress::first_block_shrinks(pending.len(), comp.len())
+                                {
+                                    incompressible.set(true);
+                                    return Err(VolumeError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        INCOMPRESSIBLE_ABORT,
+                                    )));
+                                }
+                                tmp_file.write_all(&comp)?;
+                                block_lens.push(comp.len() as u32);
+                                compressed_bytes += comp.len() as u64;
+                                pending.clear();
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    let use_ec_src = state.pool.as_ref().is_some_and(|p| {
+                        p.get_ec_record_version(src_b_id, &src_key_s, src_vid_c.as_deref())
+                            .is_some_and(|rec| {
+                                rec.vol_offset == src_vol_offset || state.volume_for(src_vol_offset).is_err()
+                            })
+                    });
+                    if use_ec_src {
+                        let pool = state.pool.as_ref().unwrap();
+                        let streamed = pool.stream_ec_object_version(
+                            src_b_id,
+                            &src_key_s,
+                            src_vid_c.as_deref(),
+                            &state.metrics,
+                            |chunk| {
+                                push_plain(chunk).map_err(|e| {
+                                    crate::pool::PoolError::Io(std::io::Error::other(e.to_string()))
+                                })
+                            },
+                        );
+                        match streamed {
+                            Ok(Some(n)) if n == src_size => {}
+                            Ok(_) | Err(_) if incompressible.get() => {}
+                            Ok(_) => return Err(VolumeError::CorruptIndex),
+                            Err(e) => return Err(VolumeError::Io(std::io::Error::other(e.to_string()))),
+                        }
+                    } else if !is_mp {
+                        let (src_vm, src_local) = state.volume_for(src_vol_offset)?;
+                        let (_, stored_sz, expected_crc) = match src_vm.payload_extent_with_crc(src_b_id, src_local) {
+                            Ok(x) => x,
+                            Err(e) => {
+                                state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                                return Err(e);
+                            }
+                        };
+                        if stored_sz != src_size {
+                            return Err(VolumeError::CorruptIndex);
+                        }
+                        if let Err(e) = src_vm.copy_payload(src_local, expected_crc, &mut push_plain) {
+                            if !incompressible.get() {
+                                state.record_read_corruption(src_vol_offset, &src_key_s, &e);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        let extents = state
+                            .manifest_extents(src_b_id, src_vol_offset)
+                            .or_else(|| state.multipart.get_completed_extents(src_b_id, &src_key_s))
+                            .ok_or(VolumeError::CorruptIndex)?;
+                        let mut buf = vec![0u8; crate::volume::STREAM_CHUNK];
+                        let mut copied = 0u64;
+                        for ext in &extents {
+                            if incompressible.get() {
+                                break;
+                            }
+                            if let Some(ref path) = ext.staged_path {
+                                let file = std::fs::File::open(path)?;
+                                let mut pos = 0u64;
+                                while pos < ext.part_size && !incompressible.get() {
+                                    let n = (crate::volume::STREAM_CHUNK as u64).min(ext.part_size - pos) as usize;
+                                    state.work.disk_read();
+                                    crate::direct_io::read_exact_at(&file, pos, &mut buf[..n])?;
+                                    if let Err(e) = push_plain(&buf[..n]) {
+                                        if !incompressible.get() {
+                                            return Err(e);
+                                        }
+                                        break;
+                                    }
+                                    pos += n as u64;
+                                    copied += n as u64;
+                                }
+                            } else {
+                                let (part_vm, part_local) = state.volume_for(ext.vol_offset)?;
+                                let (_, stored_sz, expected_crc) = part_vm.payload_extent_with_crc(src_b_id, part_local)?;
+                                if stored_sz != ext.part_size {
+                                    return Err(VolumeError::CorruptIndex);
+                                }
+                                if let Err(e) = part_vm.copy_payload(part_local, expected_crc, &mut push_plain) {
+                                    if !incompressible.get() {
+                                        return Err(e);
+                                    }
+                                }
+                                copied += ext.part_size;
+                            }
+                        }
+                        if !incompressible.get() && copied != src_size {
+                            return Err(VolumeError::CorruptIndex);
+                        }
+                    }
+                }
+                let incompressible = incompressible.get();
+
+                if !incompressible && !pending.is_empty() {
+                    let Some(comp) = crate::compress::compress_block(&pending) else {
+                        return Ok(None);
+                    };
+                    if block_lens.is_empty()
+                        && !crate::compress::first_block_shrinks(pending.len(), comp.len())
+                    {
+                        return Ok(None);
+                    }
+                    tmp_file.write_all(&comp)?;
+                    block_lens.push(comp.len() as u32);
+                    compressed_bytes += comp.len() as u64;
+                    pending.clear();
+                }
+
+                let total_stored = (crate::compress::PREFIX_LEN as u64)
+                    + (block_lens.len() as u64) * 4
+                    + compressed_bytes;
+                if incompressible || total_stored >= src_size {
+                    return Ok(None);
+                }
+
+                let (final_etag_hi, final_etag_lo) = if is_mp {
+                    let raw: [u8; 16] = plain_md5.finalize().into();
+                    (
+                        u64::from_be_bytes(raw[0..8].try_into().unwrap()),
+                        u64::from_be_bytes(raw[8..16].try_into().unwrap()),
+                    )
+                } else {
+                    (etag_hi, etag_lo)
+                };
+
+                let mut header_buf = Vec::with_capacity(crate::compress::PREFIX_LEN + 4 * block_lens.len());
+                crate::compress::write_header_and_table(&mut header_buf, src_size, &block_lens)?;
+                let mut writer = state.begin_needle_on_active(
+                    dst_b_id,
+                    &dst_key_s,
+                    &attrs_vec,
+                    total_stored,
+                    eff_flags,
+                )?;
+                writer.set_created_at(created_at);
+                writer.write(&header_buf)?;
+                tmp_file.seek(std::io::SeekFrom::Start(0))?;
+                let mut copy_buf = vec![0u8; crate::volume::STREAM_CHUNK];
+                let mut left = compressed_bytes;
+                while left > 0 {
+                    let n = (copy_buf.len() as u64).min(left) as usize;
+                    tmp_file.read_exact(&mut copy_buf[..n])?;
+                    writer.write(&copy_buf[..n])?;
+                    left -= n as u64;
+                }
+                let vm = Arc::clone(writer.volume());
+                let g = global_offset(vm.id(), writer.offset());
+                match writer.finish(final_etag_hi, final_etag_lo) {
+                    Ok(l) => {
+                        state.streams.note_append(dst_b_id, &dst_key_s, g);
+                        Ok(Some((vm, l, g, final_etag_hi, final_etag_lo)))
+                    }
+                    Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                        state.streams.note_append(dst_b_id, &dst_key_s, g);
+                        Err(VolumeError::AfterRecord { loc, flags, cause })
+                    }
+                    Err(e) => Err(e),
+                }
+            },
+        )
+        .await
+        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
+
+        let Some((vm, loc, g, final_etag_hi, final_etag_lo)) = (match comp_res {
+            Ok(x) => x,
+            Err(VolumeError::AfterRecord { loc, flags, cause }) => {
+                self.note_record(dst_b_id, &loc);
+                return Err(VolumeError::AfterRecord { loc, flags, cause });
+            }
+            Err(e) => return Err(e),
+        }) else {
+            return self
+                .stream_copy_object_version(
+                    dst_b_id, dst_key, dst_attrs, dst_flags, src_b_id, src_key, src_version_id,
+                    src_vol_offset, src_size, src_flags, etag_hi, etag_lo, created_at,
+                )
+                .await;
+        };
+
         if let Err(e) = self.make_durable(&vm, dst_b_id, loc.seq).await {
             self.note_record(dst_b_id, &loc);
             return Err(VolumeError::AfterRecord {
@@ -6069,6 +6606,191 @@ impl S3ServiceState {
             }
         }
         first
+    }
+
+    /// Streams `[start, start + len)` of an erasure-coded object stripe-by-stripe within
+    /// `BodyBudget`, opening and validating `>= K` shard headers synchronously so callers fail
+    /// closed with `503 ServiceUnavailable` before sending response headers (F69, #884).
+    pub fn ec_range_body(
+        &self,
+        pool: &Arc<crate::pool::VolumePool>,
+        b_id: u32,
+        key: &str,
+        version_id: Option<&str>,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<ResponseBody>, crate::pool::PoolError> {
+        let Some(mut stream) = pool.open_ec_range_stream(b_id, key, version_id, start, len)? else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(empty_body()));
+        }
+        // Charge full stripe_data_size because EcRangeStream decodes a whole stripe even on
+        // 1-byte Range GETs; BodyBudget::try_acquire clamps to budget.limit() (F-07, #884).
+        let stripe_charge = pool.stripe_data_size() as u64;
+        let budget = Arc::clone(&self.body_budget);
+        let metrics = Arc::clone(&self.metrics);
+        let (tx, rx) = tokio::sync::mpsc::channel(crate::stream_read::read_ahead());
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let guard = match budget.acquire_blocking_until(stripe_charge, || tx.is_closed()) {
+                    Some(g) => g,
+                    None => return,
+                };
+                match stream.next_chunk(&metrics) {
+                    Ok(Some(chunk)) => {
+                        let bytes = Bytes::from_owner(BudgetedBytes {
+                            buf: chunk,
+                            _guard: Some(guard),
+                        });
+                        if tx.blocking_send(Ok(bytes)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Some(EcStreamBody { rx: Some(rx), remaining: len }.boxed()))
+    }
+
+    /// Streams decryption of an encrypted multipart part into `hasher` in bounded `BodyBudget`
+    /// windows instead of buffering full ciphertext + plaintext on the heap (F71, #884).
+    /// Callers acquire `AdmissionGuard` asynchronously before entering `spawn_blocking` (F-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hash_encrypted_part_streaming(
+        &self,
+        b_id: u32,
+        key: &str,
+        ext: &crate::multipart::PartExtent,
+        part_num: u32,
+        dek: &crate::sse::SseDek,
+        _budget_guard: &crate::memory::AdmissionGuard,
+        hasher: &mut crate::checksum::Checksum,
+    ) -> Result<(), VolumeError> {
+        let want_stored = crate::sse::stored_len(ext.part_size).map_err(sse_error)?;
+        let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+        let (file_opt, vol_opt) = match &ext.staged_path {
+            Some(path) => {
+                let file = std::fs::File::open(path)?;
+                if file.metadata()?.len() != want_stored {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                self.work.disk_read();
+                crate::direct_io::read_exact_at(&file, 0, &mut hdr)?;
+                (Some(file), None)
+            }
+            None => {
+                let (vm, local) = self.volume_for(ext.vol_offset)?;
+                let (payload_at, stored, _) = match vm.payload_extent_with_crc(b_id, local) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.record_read_corruption(ext.vol_offset, key, &e);
+                        return Err(e);
+                    }
+                };
+                if stored != want_stored {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                vm.read_cached(payload_at, &mut hdr)?;
+                (None, Some((vm, payload_at)))
+            }
+        };
+        let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
+        if hdr_len != ext.part_size {
+            return Err(VolumeError::CorruptIndex);
+        }
+        // Authenticate 0-byte encrypted parts' 16-byte AWE1 AES-256-GCM tag (F-06, #884).
+        if ext.part_size == 0 {
+            let (first_chunk, stored_start, stored_span) =
+                crate::sse::stored_range_for_plaintext(0, 0, 0).map_err(sse_error)?;
+            let mut raw = vec![0u8; stored_span as usize];
+            if let Some(ref file) = file_opt {
+                self.work.disk_read();
+                crate::direct_io::read_exact_at(file, stored_start, &mut raw)?;
+            } else if let Some((ref vm, payload_at)) = vol_opt {
+                vm.read_cached(payload_at + stored_start, &mut raw)?;
+            }
+            let _ = crate::sse::decrypt_range_from_chunks(
+                dek,
+                hdr_prefix,
+                part_num,
+                0,
+                0,
+                0,
+                first_chunk,
+                &raw,
+            )
+            .map_err(sse_error)?;
+            return Ok(());
+        }
+        let chunks_per_batch = (crate::stream_read::read_chunk() / crate::sse::AWE1_CHUNK_STORED).max(1) as u64;
+        let plain_batch = chunks_per_batch * (crate::sse::AWE1_CHUNK_PLAIN as u64);
+
+        let mut raw = Vec::new();
+        let mut pos = 0u64;
+        while pos < ext.part_size {
+            let take = (ext.part_size - pos).min(plain_batch);
+            let (first_chunk, stored_start, stored_span) =
+                crate::sse::stored_range_for_plaintext(ext.part_size, pos, take).map_err(sse_error)?;
+            raw.resize(stored_span as usize, 0);
+            if let Some(ref file) = file_opt {
+                self.work.disk_read();
+                crate::direct_io::read_exact_at(file, stored_start, &mut raw)?;
+            } else if let Some((ref vm, payload_at)) = vol_opt {
+                vm.read_cached(payload_at + stored_start, &mut raw)?;
+            }
+            let plain = crate::sse::decrypt_range_from_chunks(
+                dek,
+                hdr_prefix,
+                part_num,
+                ext.part_size,
+                pos,
+                take,
+                first_chunk,
+                &raw,
+            )
+            .map_err(sse_error)?;
+            hasher.update(&plain);
+            pos += take;
+        }
+        Ok(())
+    }
+
+    /// Streams a volume-stored unencrypted multipart part into `hasher` within `BodyBudget` (F71).
+    /// Callers acquire `AdmissionGuard` asynchronously before entering `spawn_blocking` (F-02).
+    pub fn hash_part_unmapped_streaming(
+        &self,
+        b_id: u32,
+        key: &str,
+        ext: &crate::multipart::PartExtent,
+        _budget_guard: &crate::memory::AdmissionGuard,
+        hasher: &mut crate::checksum::Checksum,
+    ) -> Result<(), VolumeError> {
+        let (vm, local) = self.volume_for(ext.vol_offset)?;
+        let (_, stored_sz, expected_crc) = match vm.payload_extent_with_crc(b_id, local) {
+            Ok(x) => x,
+            Err(e) => {
+                self.record_read_corruption(ext.vol_offset, key, &e);
+                return Err(e);
+            }
+        };
+        if stored_sz != ext.part_size {
+            return Err(VolumeError::CorruptIndex);
+        }
+        if let Err(e) = vm.copy_payload(local, expected_crc, |piece| {
+            hasher.update(piece);
+            Ok(())
+        }) {
+            self.record_read_corruption(ext.vol_offset, key, &e);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Marks the server not ready (for example while recovering), or ready again with `None`.

@@ -18,7 +18,18 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn fixture(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls").join(name).to_str().unwrap().to_string()
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls").join(name);
+    if name.contains("key") {
+        let dst = tmp(name);
+        std::fs::copy(&src, &dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        return dst.to_str().unwrap().to_string();
+    }
+    src.to_str().unwrap().to_string()
 }
 
 /// A config file only its owner can read, as the server requires on Unix.

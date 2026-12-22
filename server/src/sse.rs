@@ -86,6 +86,25 @@ pub fn zeroize_string(s: &mut str) {
     zeroize(unsafe { s.as_bytes_mut() });
 }
 
+/// RAII wrapper that zeroizes a secret byte buffer on drop (including early `?` returns / panics; F-09).
+pub(crate) struct ZeroizeBytes(pub(crate) Vec<u8>);
+
+impl Drop for ZeroizeBytes {
+    fn drop(&mut self) {
+        zeroize(&mut self.0);
+    }
+}
+
+/// RAII wrapper that zeroizes a secret UTF-8 string on drop (including early `?` returns / panics; F-09).
+pub(crate) struct ZeroizeString(pub(crate) String);
+
+impl Drop for ZeroizeString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+        self.0.clear();
+    }
+}
+
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -370,12 +389,17 @@ impl SseMasterKey {
     }
 
     /// Loads the master keys from `path`. On Unix the file must not be readable or writable by
-    /// group or others (mode 600), like the SSE-KMS keys file (#576, #602).
+    /// group or others (mode 600), like the SSE-KMS keys file (#576, #602, #884).
+    /// Opens once and checks permissions via `fstat` (`File::metadata`) to avoid stat-then-read TOCTOU.
     pub fn from_file(path: &Path) -> Result<Self, String> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
+            let mode = file
+                .metadata()
                 .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?
                 .permissions()
                 .mode();
@@ -387,11 +411,11 @@ impl SseMasterKey {
                 ));
             }
         }
-        let mut bytes = std::fs::read(path)
+        let mut bytes = ZeroizeBytes(Vec::new());
+        file.read_to_end(&mut bytes.0)
             .map_err(|e| format!("cannot read SSE master key file {}: {}", path.display(), e))?;
-        let res = Self::parse(&bytes);
-        zeroize(&mut bytes);
-        res.map_err(|e| format!("invalid SSE master key file {}: {}", path.display(), e))
+        Self::parse(&bytes.0)
+            .map_err(|e| format!("invalid SSE master key file {}: {}", path.display(), e))
     }
 
     pub fn len(&self) -> usize {
@@ -548,10 +572,10 @@ fn sse_kms_wrap_aad(key_id: &str, context_json: &str) -> Vec<u8> {
     aad
 }
 
-/// Named KMS 256-bit key store loaded from `--sse-kms-keys-file`. Redacted from `Debug`.
-/// Metadata fingerprint used to detect key file updates even across same-second atomic renames (#860).
+/// Metadata fingerprint used to detect key/config file updates even across same-second atomic
+/// renames (#860, #884).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]
@@ -563,7 +587,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -576,6 +600,10 @@ impl FileStamp {
             #[cfg(unix)]
             ctime_nsec: meta.ctime_nsec(),
         }
+    }
+
+    pub(crate) fn for_path(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
     }
 }
 
@@ -725,12 +753,11 @@ impl SseKmsStore {
             }
         }
         let stamp = Some(FileStamp::from_metadata(&meta));
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        let mut bytes = ZeroizeBytes(Vec::new());
+        file.read_to_end(&mut bytes.0)
             .map_err(|e| format!("cannot read SSE-KMS keys file {}: {}", path.display(), e))?;
-        let res = Self::parse_toml_map(&bytes);
-        zeroize(&mut bytes);
-        res.map(|m| (m, stamp))
+        Self::parse_toml_map(&bytes.0)
+            .map(|m| (m, stamp))
             .map_err(|e| format!("invalid SSE-KMS keys file {}: {}", path.display(), e))
     }
 

@@ -1265,7 +1265,7 @@ fn resolve_object_meta(
     b_id: u32,
     key: &str,
     vid: Option<&str>,
-) -> ResolvedObjectMeta {
+) -> Result<ResolvedObjectMeta, crate::volume::VolumeError> {
     let empty = ResolvedObjectMeta {
         exists: false,
         owner: None,
@@ -1275,27 +1275,31 @@ fn resolve_object_meta(
     let (target_vid, vol_offset, flags) = if vid.is_some() || state.versions.read().has(b_id, key) {
         let id = vid.and_then(crate::versions::parse_id);
         if vid.is_some() && id.is_none() {
-            return empty;
+            return Ok(empty);
         }
         let Some(v) = object::find_version(state, b_id, key, id) else {
-            return empty;
+            return Ok(empty);
         };
         if v.marker && vid.is_none() {
-            return empty;
+            return Ok(empty);
         }
         (v.id(), v.vol_offset, v.flags)
     } else {
-        let Ok(m) = state.engine.read().get_object(b_id, key.as_bytes()) else {
-            return empty;
+        let m = match state.engine.read().get_object(b_id, key.as_bytes()) {
+            Ok(m) => m,
+            Err(crate::meta_index::ERR_SPILL) => {
+                return Err(crate::volume::VolumeError::Io(std::io::Error::other(
+                    "spill index lookup failed during authorization",
+                )));
+            }
+            Err(_) => return Ok(empty),
         };
         (0, m.vol_offset, unpack_flags(m.bucket_flags))
     };
     if flags & FLAG_ATTRS == 0 && !state.attr_updates.has_updates() {
-        return ResolvedObjectMeta { exists: true, owner: None, acl: None, tags: Vec::new() };
+        return Ok(ResolvedObjectMeta { exists: true, owner: None, acl: None, tags: Vec::new() });
     }
-    let Ok(view) = state.object_view_for(b_id, key, target_vid, vol_offset, flags) else {
-        return ResolvedObjectMeta { exists: true, owner: None, acl: None, tags: Vec::new() };
-    };
+    let view = state.object_view_for(b_id, key, target_vid, vol_offset, flags)?;
     let owner = view.attrs.owner().map(str::to_string);
     let acl = view
         .attrs
@@ -1307,12 +1311,30 @@ fn resolve_object_meta(
         .tag_set()
         .map(|ts| ts.tags.into_iter().map(|t| (t.key, t.value)).collect())
         .unwrap_or_default();
-    ResolvedObjectMeta {
+    Ok(ResolvedObjectMeta {
         exists: true,
         owner,
         acl,
         tags,
+    })
+}
+
+fn meta_read_error_response(
+    op: Operation,
+    key: &str,
+    err: crate::volume::VolumeError,
+) -> Response<ResponseBody> {
+    if op == Operation::HeadObject {
+        return Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(CONTENT_LENGTH, "0")
+            .body(empty_body())
+            .or_500();
     }
+    crate::s3_api::internal_error_response(
+        key,
+        &format!("could not read object metadata for authorization: {:?}", err),
+    )
 }
 
 fn bucket_not_found_response(op: Operation, bucket: &str) -> Response<ResponseBody> {
@@ -1376,7 +1398,10 @@ pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolv
         ) {
         let vid = a.classified.query_map.get("versionId").map(String::as_str);
         if let Some(k) = a.classified.key.as_deref() {
-            let meta = resolve_object_meta(state, b_id, k, vid);
+            let meta = match resolve_object_meta(state, b_id, k, vid) {
+                Ok(m) => m,
+                Err(e) => return Err(meta_read_error_response(a.classified.op, k, e)),
+            };
             let owner = if ownership != BucketOwnership::BucketOwnerEnforced {
                 meta.owner
             } else {
@@ -1408,7 +1433,10 @@ pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolv
                     let src_ownership = src_cfg
                         .as_ref()
                         .map_or(state.default_bucket_ownership, |c| c.ownership_or(state.default_bucket_ownership));
-                    let src_meta = resolve_object_meta(state, src_b_id, &src.key, src.version_id.as_deref());
+                    let src_meta = match resolve_object_meta(state, src_b_id, &src.key, src.version_id.as_deref()) {
+                        Ok(m) => m,
+                        Err(e) => return Err(meta_read_error_response(a.classified.op, &src.key, e)),
+                    };
                     let src_obj_owner = if src_ownership != BucketOwnership::BucketOwnerEnforced {
                         src_meta.owner
                     } else {
@@ -2266,7 +2294,9 @@ fn authorize_key_action(
     secure_transport: bool,
     bypass: bool,
 ) -> bool {
-    let meta = resolve_object_meta(state, b_id, key, vid);
+    let Ok(meta) = resolve_object_meta(state, b_id, key, vid) else {
+        return false;
+    };
     let pctx = crate::policy::PolicyRequestContext {
         existing_tags: &meta.tags,
         secure_transport,

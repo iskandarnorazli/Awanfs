@@ -24,12 +24,14 @@ sudo chmod 0600 /etc/awanfs/awanfs.env
 
 ### 2. Install the systemd unit and start the service
 
-Write `/etc/systemd/system/awanfs.service` (kept in [`deploy/systemd/awanfs.service`](../../deploy/systemd/awanfs.service)):
+Create the dedicated `awanfs` system user (done automatically by `install.sh --systemd` and the `.deb`/`.rpm` packages), then write `/etc/systemd/system/awanfs.service` (kept in [`deploy/systemd/awanfs.service`](../../deploy/systemd/awanfs.service)):
 
 ```bash norun: requires root privileges and systemd host
+sudo useradd --system --user-group --home-dir /var/lib/awanfs --no-create-home --shell /usr/sbin/nologin awanfs
 cat <<'EOF' | sudo tee /etc/systemd/system/awanfs.service >/dev/null
 # AwanFS S3 server as a systemd service (#49).
-# Install: copy awanfs to /usr/local/bin, this file to /etc/systemd/system/, and put the keys
+# Install: create the awanfs system user (done automatically by install.sh --systemd and .deb/.rpm),
+# copy awanfs to /usr/local/bin, this file to /etc/systemd/system/, and put the keys
 # in /etc/awanfs/awanfs.env (mode 0600):
 #   AWANFS_ACCESS_KEY=...
 #   AWANFS_SECRET_KEY=...
@@ -53,7 +55,8 @@ TimeoutStopSec=45
 Restart=on-failure
 RestartSec=2
 
-DynamicUser=yes
+User=awanfs
+Group=awanfs
 StateDirectory=awanfs
 StateDirectoryMode=0700
 NoNewPrivileges=yes
@@ -85,13 +88,13 @@ EOF
 
 The unit file configures:
 
-- `DynamicUser=yes` and `StateDirectory=awanfs` (`/var/lib/awanfs`, mode `0700`)
+- `User=awanfs`, `Group=awanfs`, and `StateDirectory=awanfs` (`/var/lib/awanfs`, mode `0700`)
 - `EnvironmentFile=/etc/awanfs/awanfs.env` (read by systemd as `root` before dropping privileges)
 - `ExecStart=/usr/local/bin/awanfs --port 9000 --data-dir /var/lib/awanfs`
 - `KillSignal=SIGTERM` and `TimeoutStopSec=45` (so in-flight requests drain for up to 30 s and volumes sync cleanly before exit)
 - `LimitNOFILE=65536` and systemd filesystem/syscall sandboxing
 
-Note on `DynamicUser=yes` and `0600` external files: `DynamicUser=yes` assigns an ephemeral non-root UID on each start, so `awanfs` cannot open `root`-owned `0600` files passed to `--config`, `--key`, `--sse-master-key-file`, or `--sse-kms-keys-file`. When `ExecStart` points at `0600` secret files, either switch from `DynamicUser=yes` to a dedicated system `awanfs` user (`User=awanfs`, `Group=awanfs`, and `sudo chown awanfs:awanfs /etc/awanfs/*.key /etc/awanfs/awanfs.toml`), or keep `DynamicUser=yes` and pass them with systemd `LoadCredential=` under `%CREDENTIALS_DIRECTORY%`.
+Note on `0600` external files: ensure any secret files passed to `--config`, `--key`, `--sse-master-key-file`, or `--sse-kms-keys-file` are owned by `awanfs:awanfs` with mode `0600` (`sudo chown awanfs:awanfs /etc/awanfs/*.key /etc/awanfs/awanfs.toml && sudo chmod 600 /etc/awanfs/*.key /etc/awanfs/awanfs.toml`) so the `awanfs` service user can read and reload them while preventing group/world access.
 
 Enable, start, stop, restart, and inspect the service:
 

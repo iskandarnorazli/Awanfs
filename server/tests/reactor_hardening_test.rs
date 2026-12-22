@@ -330,7 +330,13 @@ async fn max_connections_two_holds_third_until_one_closes() {
 async fn max_connections_failed_tls_handshakes_do_not_leak_permits() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
     let cert = fixtures.join("cert.pem");
-    let key = fixtures.join("key.pem");
+    let key = std::env::temp_dir().join(format!("awanfs_reactor_tls_key_{}.pem", std::process::id()));
+    std::fs::copy(fixtures.join("key.pem"), &key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let cert_s = cert.to_str().unwrap();
     let key_s = key.to_str().unwrap();
 

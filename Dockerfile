@@ -4,7 +4,7 @@
 # The container listens on 0.0.0.0 inside its network namespace; publish the port to choose
 # who can reach it. For HTTPS, mount a certificate and set AWANFS_TLS_CERT and AWANFS_TLS_KEY.
 
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./server/
 COPY server/src ./server/src
@@ -16,7 +16,7 @@ ENV AWANFS_GIT_COMMIT=${AWANFS_GIT_COMMIT}
 RUN cargo build --locked --release --bin awanfs --manifest-path server/Cargo.toml \
  && mkdir -p /rootfs/data && chown 10001:10001 /rootfs/data
 
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian12@sha256:e5d81ddde149641e2a9ba55be4545bc125c67de07508b03ba4c22e6eb0ded5aa
 COPY --from=build /rootfs /
 COPY --from=build /src/server/target/release/awanfs /usr/local/bin/awanfs
 USER 10001:10001
