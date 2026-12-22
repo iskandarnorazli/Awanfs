@@ -24,7 +24,8 @@ use crate::cluster::replication::{
 };
 use crate::cluster::router::ClusterRouter;
 use crate::cluster::rpc::{
-    send_fence_epoch, send_install_replica_snapshot, send_replica_status, send_replicate_frame,
+    send_fence_epoch_with_auth, send_install_replica_snapshot_with_auth,
+    send_replica_status_with_auth, send_replicate_frame_with_auth, ClusterRpcAuth,
 };
 use crate::cluster::types::{
     ClusterSnapshot, ControlCommand, ControlResponse, Epoch, NodeId, NodeInfo, NodeStatus,
@@ -393,6 +394,7 @@ pub struct RepairCoordinator {
     metrics: Arc<RepairMetrics>,
     #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     faults: StdMutex<RepairFaults>,
+    rpc_auth: ClusterRpcAuth,
 }
 
 impl RepairCoordinator {
@@ -402,6 +404,7 @@ impl RepairCoordinator {
         replica_store: Arc<ReplicaStore>,
         router: Arc<ClusterRouter>,
     ) -> Self {
+        let rpc_auth = router.rpc_auth().clone();
         Self {
             node_id,
             sm,
@@ -410,7 +413,14 @@ impl RepairCoordinator {
             metrics: Arc::new(RepairMetrics::default()),
             #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
             faults: StdMutex::new(RepairFaults::default()),
+            rpc_auth,
         }
+    }
+
+    /// Override the peer RPC authentication policy used for catch-up, snapshot, and fence RPCs.
+    pub fn with_rpc_auth(mut self, rpc_auth: ClusterRpcAuth) -> Self {
+        self.rpc_auth = rpc_auth;
+        self
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -560,12 +570,13 @@ impl RepairCoordinator {
         target_addr: &str,
     ) -> Result<(u64, u64), RepairError> {
         let leader_digest = leader_state.state_digest();
-        let target_status = send_replica_status(
+        let target_status = send_replica_status_with_auth(
             target_addr,
             &ReplicaStatusRequest {
                 partition,
                 since_seq: u64::MAX,
             },
+            &self.rpc_auth,
         )
         .await
         .map_err(|reason| RepairError::CatchUpFailed {
@@ -603,12 +614,13 @@ impl RepairCoordinator {
             for frame in missing_frames {
                 let mut stamped = frame.clone();
                 stamped.epoch = stamped.epoch.max(target_epoch);
-                let resp = send_replicate_frame(
+                let resp = send_replicate_frame_with_auth(
                     target_addr,
                     &ReplicateRequest {
                         frame: stamped,
                         durability: Durability::Group,
                     },
+                    &self.rpc_auth,
                 )
                 .await
                 .map_err(|reason| RepairError::CatchUpFailed {
@@ -634,13 +646,14 @@ impl RepairCoordinator {
             // Log was compacted/missing or digest diverged at the same seq: install full snapshot.
             let mut snap_state = leader_state.clone();
             snap_state.max_seen_epoch = target_epoch;
-            let resp = send_install_replica_snapshot(
+            let resp = send_install_replica_snapshot_with_auth(
                 target_addr,
                 &InstallReplicaSnapshotRequest {
                     partition,
                     state: snap_state,
                     durability: Durability::Group,
                 },
+                &self.rpc_auth,
             )
             .await
             .map_err(|reason| RepairError::CatchUpFailed {
@@ -666,12 +679,13 @@ impl RepairCoordinator {
         }
 
         // Verify post-repair watermark and state digest match.
-        let after = send_replica_status(
+        let after = send_replica_status_with_auth(
             target_addr,
             &ReplicaStatusRequest {
                 partition,
                 since_seq: u64::MAX,
             },
+            &self.rpc_auth,
         )
         .await
         .map_err(|reason| RepairError::CatchUpFailed {
@@ -735,12 +749,13 @@ impl RepairCoordinator {
             let Some(target_addr) = snap.nodes.get(&target_id).map(|n| n.addr.clone()) else {
                 return Err(RepairError::UnknownNode(target_id));
             };
-            let st = send_replica_status(
+            let st = send_replica_status_with_auth(
                 &target_addr,
                 &ReplicaStatusRequest {
                     partition,
                     since_seq: u64::MAX,
                 },
+                &self.rpc_auth,
             )
             .await
             .map_err(|reason| RepairError::CatchUpFailed {
@@ -751,12 +766,13 @@ impl RepairCoordinator {
             (st.applied_seq, st.max_seen_epoch, st.state_digest)
         };
 
-        let source_status = send_replica_status(
+        let source_status = send_replica_status_with_auth(
             &source_addr,
             &ReplicaStatusRequest {
                 partition,
                 since_seq: target_seq,
             },
+            &self.rpc_auth,
         )
         .await
         .map_err(|reason| RepairError::CatchUpFailed {
@@ -791,12 +807,13 @@ impl RepairCoordinator {
                     })?;
             } else {
                 let target_addr = snap.nodes[&target_id].addr.clone();
-                let resp = send_replicate_frame(
+                let resp = send_replicate_frame_with_auth(
                     &target_addr,
                     &ReplicateRequest {
                         frame: stamped,
                         durability: Durability::Group,
                     },
+                    &self.rpc_auth,
                 )
                 .await
                 .map_err(|reason| RepairError::CatchUpFailed {
@@ -822,12 +839,13 @@ impl RepairCoordinator {
             (st.applied_seq, st.state_digest())
         } else {
             let target_addr = snap.nodes[&target_id].addr.clone();
-            let st = send_replica_status(
+            let st = send_replica_status_with_auth(
                 &target_addr,
                 &ReplicaStatusRequest {
                     partition,
                     since_seq: u64::MAX,
                 },
+                &self.rpc_auth,
             )
             .await
             .map_err(|reason| RepairError::CatchUpFailed {
@@ -893,7 +911,7 @@ impl RepairCoordinator {
                     Err(e) => errors.push(format!("local node {id}: {e}")),
                 }
             } else if let Some(info) = snap.nodes.get(&id) {
-                match send_fence_epoch(&info.addr, &req).await {
+                match send_fence_epoch_with_auth(&info.addr, &req, &self.rpc_auth).await {
                     Ok(FenceEpochResponse::Fenced { .. }) => fenced += 1,
                     Ok(FenceEpochResponse::Rejected(e)) => {
                         errors.push(format!("node {id} rejected fence: {e}"));
@@ -1321,12 +1339,13 @@ impl RepairCoordinator {
                     state_digest: st.state_digest(),
                 });
             } else if let Some(info) = snap.nodes.get(&replica_id) {
-                match send_replica_status(
+                match send_replica_status_with_auth(
                     &info.addr,
                     &ReplicaStatusRequest {
                         partition,
                         since_seq: u64::MAX,
                     },
+                    &self.rpc_auth,
                 )
                 .await
                 {

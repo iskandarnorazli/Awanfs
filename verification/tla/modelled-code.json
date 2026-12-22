@@ -400,7 +400,13 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "ef28d730ad9a6217944f8f55b0d2e9883b8b86ea089b5492b72eb3b551d85976"
+        "sha256": "b9d4d8913e40f8b617d98fbef4468021b81b26f1e8ffe35c71b3d88dea1d7935"
+      },
+      "replicate_with_assignment_opts_with_auth": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "ac768ee6a13ca1191871bd3f120f2a9a2a2fa966c4d2d26116413916519fcf2b"
       }
     },
     "server/src/cluster/router.rs": {
@@ -408,13 +414,13 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "5ab3816e2764af57fa56bd11739b0fed7fc83174645665952853b21df89d793d"
+        "sha256": "0327c4b2ab32e473abb0fe979f2411b09c57311d8fb24608192d7586cada9625"
       },
       "ClusterRouter::execute_local_write_with_assignment": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "81f78c023e243e2c769fc935e8f686f8af37bb7562eaa01f19491178cd8ae086"
+        "sha256": "f804f1f2ba665b5810ce71105458a37b54dac3dd25180f11d4761bf0fda5086d"
       },
       "ClusterRouter::handle_forwarded": {
         "models": [

@@ -28,10 +28,13 @@ use crate::cluster::repair::{
     RepairCycleReport, RepairError,
 };
 use crate::cluster::replication::{
-    replicate_with_assignment, ReplicaStore, ReplicationError, ReplicationOp, ReplicationReceipt,
+    replicate_with_assignment_with_auth, ReplicaStore, ReplicationError, ReplicationOp,
+    ReplicationReceipt,
 };
 use crate::cluster::router::{ClusterRequest, ClusterResponse, ClusterRouter, RouterError};
-use crate::cluster::rpc::{serve_rpc_with_auth, ClusterRpcAuth, HttpNetworkFactory};
+use crate::cluster::rpc::{
+    serve_rpc_with_auth_and_hostcheck, ClusterRpcAuth, HttpNetworkFactory,
+};
 use crate::cluster::state::ClusterState;
 use crate::cluster::types::{
     ClusterSnapshot, ControlCommand, ControlResponse, NodeId, NodeInfo, PartitionAssignment,
@@ -62,6 +65,10 @@ pub struct ControlPlaneConfig {
     pub snapshot_policy_logs: u64,
     /// Peer RPC authentication policy. Must be explicitly set (fail-closed by default, H2 / D6).
     pub rpc_auth: Option<ClusterRpcAuth>,
+    /// Additional DNS hostnames or leading-wildcard patterns (`*.awanfs.svc.cluster.local`)
+    /// accepted in the HTTP `Host` header of internal cluster RPCs alongside IP literals and
+    /// `localhost`/`*.localhost`.
+    pub allowed_rpc_hosts: Vec<String>,
 }
 
 impl Default for ControlPlaneConfig {
@@ -72,6 +79,7 @@ impl Default for ControlPlaneConfig {
             election_timeout_max_ms: 900,
             snapshot_policy_logs: 500,
             rpc_auth: None,
+            allowed_rpc_hosts: Vec::new(),
         }
     }
 }
@@ -513,28 +521,36 @@ impl ControlPlaneNode {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let router = Arc::new(ClusterRouter::new(
-            node_id,
-            raft.clone(),
-            sm.clone(),
-            replica_store.clone(),
-        ));
-        let repair = Arc::new(RepairCoordinator::new(
-            node_id,
-            sm.clone(),
-            replica_store.clone(),
-            router.clone(),
-        ));
+        let router = Arc::new(
+            ClusterRouter::new(
+                node_id,
+                raft.clone(),
+                sm.clone(),
+                replica_store.clone(),
+            )
+            .with_rpc_auth(rpc_auth.clone()),
+        );
+        let repair = Arc::new(
+            RepairCoordinator::new(
+                node_id,
+                sm.clone(),
+                replica_store.clone(),
+                router.clone(),
+            )
+            .with_rpc_auth(rpc_auth.clone()),
+        );
 
+        let hostcheck = crate::hostcheck::HostCheck::with_allowed_hosts(&cfg.allowed_rpc_hosts);
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let rpc_handle = tokio::spawn(serve_rpc_with_auth(
+        let rpc_handle = tokio::spawn(serve_rpc_with_auth_and_hostcheck(
             listener,
             raft.clone(),
             replica_store.clone(),
             router.clone(),
             rpc_auth,
+            hostcheck,
             shutdown_rx,
         ));
 
@@ -723,7 +739,7 @@ impl ControlPlaneNode {
             .iter()
             .map(|(&id, info)| (id, info.addr.clone()))
             .collect();
-        replicate_with_assignment(
+        replicate_with_assignment_with_auth(
             self.node_id,
             &self.replica_store,
             assignment,
@@ -731,6 +747,7 @@ impl ControlPlaneNode {
             op,
             durability,
             now_ms,
+            self.router.rpc_auth(),
         )
         .await
     }

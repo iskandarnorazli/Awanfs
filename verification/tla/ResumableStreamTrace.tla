@@ -8,7 +8,7 @@ EXTENDS Naturals, Sequences, TLC, ResumableStreamTraceData
 
 CONSTANTS
   MaxOffset, MaxRetries, AllowWakingProbe, AllowHoldBeforeAuth,
-  AllowWeakIfRange, ResetRetryOnProgress, UseIllegalTrace
+  AllowWeakIfRange, AllowCrossVersionResume, ResetRetryOnProgress, UseIllegalTrace
 
 VARIABLES
   storageAwake, probeCount, authed, holdingBudget, flightActive, objVersion,

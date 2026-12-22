@@ -581,3 +581,188 @@ async fn ca8_cluster_rpc_fail_closed_default_unstacked_capability_and_hostcheck(
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hostcheck_rejects_public_ip_origin_and_post_object_rejects_stacked_auth() {
+    let state = Arc::new(S3ServiceState::new());
+    let handle = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state))
+        .await
+        .unwrap();
+    let addr = handle.local_addr;
+    let create_req = format!(
+        "PUT /post-stacked-bkt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    let create_resp = raw_http(addr, create_req.as_bytes()).await;
+    assert!(
+        create_resp.starts_with("HTTP/1.1 200 OK"),
+        "setup CreateBucket must succeed, got: {create_resp}"
+    );
+
+    // F-03: Public IPv4/IPv6 Origin against loopback admin endpoint must be 403 Forbidden.
+    let pub_v4 = format!(
+        "GET /_awanfs/metrics HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://203.0.113.5\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    let resp_v4 = raw_http(addr, pub_v4.as_bytes()).await;
+    assert!(
+        resp_v4.starts_with("HTTP/1.1 403 Forbidden"),
+        "public IPv4 Origin must be rejected 403, got: {resp_v4}"
+    );
+
+    let pub_v6 = format!(
+        "GET /_awanfs/metrics HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://[2001:db8::1]\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    let resp_v6 = raw_http(addr, pub_v6.as_bytes()).await;
+    assert!(
+        resp_v6.starts_with("HTTP/1.1 403 Forbidden"),
+        "public IPv6 Origin must be rejected 403, got: {resp_v6}"
+    );
+
+    // F-09: PostObject with stacked Authorization header must be rejected with 400 InvalidArgument.
+    let boundary = "----AwanStackedBoundary";
+    let form_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nstacked.txt\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"stacked.txt\"\r\n\r\nhello\r\n\
+         --{boundary}--\r\n"
+    );
+    let stacked_post = format!(
+        "POST /post-stacked-bkt HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Authorization: AWS4-HMAC-SHA256 Credential=ak/20261222/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {form_body}",
+        addr.port(),
+        form_body.len()
+    );
+    let resp_post = raw_http(addr, stacked_post.as_bytes()).await;
+    assert!(
+        resp_post.starts_with("HTTP/1.1 400 Bad Request") && resp_post.contains("<Code>InvalidArgument</Code>"),
+        "PostObject with stacked Authorization must fail closed 400 InvalidArgument, got: {resp_post}"
+    );
+
+    handle.shutdown();
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn cluster_rpc_dns_host_allowlist_short_ttl_capability_and_shared_secret_stacking() {
+    use s3_server::cluster::raft::{ControlPlaneConfig, ControlPlaneNode};
+    use s3_server::cluster::replication::ReplicaStatusRequest;
+    use s3_server::cluster::rpc::{
+        send_replica_status_with_auth, serve_rpc_with_auth_and_hostcheck, ClusterRpcAuth,
+        CLUSTER_TOKEN_HEADER,
+    };
+    use s3_server::hostcheck::{HostCheck, ScopedCapability};
+
+    // F-05c: SharedSecret rejects stacked Authorization alongside x-awanfs-cluster-token.
+    let shared = ClusterRpcAuth::SharedSecret("peer-secret-xyz".to_string());
+    let mut hdrs = hyper::HeaderMap::new();
+    hdrs.insert(
+        hyper::header::HeaderName::from_static(CLUSTER_TOKEN_HEADER),
+        hyper::header::HeaderValue::from_static("peer-secret-xyz"),
+    );
+    assert_eq!(shared.verify(&hdrs), Ok(()));
+    hdrs.insert(
+        hyper::header::AUTHORIZATION,
+        hyper::header::HeaderValue::from_static("Bearer spoofed"),
+    );
+    assert_eq!(
+        shared.verify(&hdrs),
+        Err((hyper::StatusCode::FORBIDDEN, "invalid cluster authentication token"))
+    );
+
+    // F-04 & F-05a: DNS-named peer allowed via HostCheck + short-TTL (< 30s) ScopedCapability works end to end.
+    let dir = std::env::temp_dir().join(format!(
+        "awanfs_v060_cluster_dns_cap_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let short_cap = ClusterRpcAuth::ScopedCapability(ScopedCapability::new(
+        "short-ttl-secret",
+        "cluster:rpc",
+        15,
+    ));
+    let node = ControlPlaneNode::start(
+        1,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &dir,
+        ControlPlaneConfig {
+            rpc_auth: Some(short_cap.clone()),
+            allowed_rpc_hosts: vec!["*.awanfs.svc.cluster.local".to_string()],
+            ..ControlPlaneConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // F-04: DNS hostname matching allowed_rpc_hosts succeeds on /cluster/health, non-matching fails 403.
+    let dns_ok = format!(
+        "GET /cluster/health HTTP/1.1\r\nHost: awanfs-0.awanfs.svc.cluster.local:{}\r\nConnection: close\r\n\r\n",
+        node.addr().port()
+    );
+    let resp_dns_ok = raw_http(node.addr(), dns_ok.as_bytes()).await;
+    assert!(
+        resp_dns_ok.starts_with("HTTP/1.1 200 OK"),
+        "allowed DNS peer Host must return 200 OK, got: {resp_dns_ok}"
+    );
+    let dns_bad = format!(
+        "GET /cluster/health HTTP/1.1\r\nHost: evil.attacker:{}\r\nConnection: close\r\n\r\n",
+        node.addr().port()
+    );
+    let resp_dns_bad = raw_http(node.addr(), dns_bad.as_bytes()).await;
+    assert!(
+        resp_dns_bad.starts_with("HTTP/1.1 403 Forbidden"),
+        "unlisted DNS Host must return 403 Forbidden, got: {resp_dns_bad}"
+    );
+
+    // F-05a: send_replica_status_with_auth with max_ttl_secs = 15 (< 30) mints validly and succeeds.
+    let status = send_replica_status_with_auth(
+        &node.addr().to_string(),
+        &ReplicaStatusRequest {
+            partition: 0,
+            since_seq: 0,
+        },
+        &short_cap,
+    )
+    .await;
+    assert!(
+        status.is_ok(),
+        "short-TTL ScopedCapability (< 30s) must mint and authenticate cleanly, got: {status:?}"
+    );
+
+    // Verify serve_rpc_with_auth_and_hostcheck accepts custom HostCheck directly too.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let custom_addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let srv = tokio::spawn(serve_rpc_with_auth_and_hostcheck(
+        listener,
+        node.raft().clone(),
+        Arc::clone(node.replica_store()),
+        Arc::clone(node.router()),
+        short_cap,
+        HostCheck::with_allowed_hosts(["peer-a.internal"]),
+        rx,
+    ));
+    let custom_ok = format!(
+        "GET /cluster/health HTTP/1.1\r\nHost: peer-a.internal:{}\r\nConnection: close\r\n\r\n",
+        custom_addr.port()
+    );
+    let resp_custom = raw_http(custom_addr, custom_ok.as_bytes()).await;
+    assert!(
+        resp_custom.starts_with("HTTP/1.1 200 OK"),
+        "custom HostCheck peer-a.internal must return 200 OK, got: {resp_custom}"
+    );
+
+    let _ = tx.send(true);
+    srv.abort();
+    let _ = node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

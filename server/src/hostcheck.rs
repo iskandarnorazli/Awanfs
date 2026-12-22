@@ -169,6 +169,37 @@ impl HostCheck {
         self.extra_patterns.iter().any(|pat| pat.matches(&lower))
     }
 
+    /// Validates an `Origin` header's `host[:port]` authority against loopback, `localhost`,
+    /// `*.localhost`, explicit `extra_patterns`, or exact same-host match with the validated
+    /// request `Host`. Arbitrary public IP literals are always rejected to prevent cross-origin
+    /// browser fetches from public IP websites against loopback admin/RPC endpoints.
+    fn is_origin_allowed(&self, raw_origin_host_port: &str, request_host_port: &str) -> bool {
+        let Some(origin_host) = extract_origin_host_only(raw_origin_host_port) else {
+            return false;
+        };
+        if let Some(req_host) = extract_host_only(request_host_port) {
+            if origin_host.eq_ignore_ascii_case(req_host) {
+                return true;
+            }
+            if let (Ok(o_ip), Ok(r_ip)) = (origin_host.parse::<IpAddr>(), req_host.parse::<IpAddr>()) {
+                if o_ip == r_ip {
+                    return true;
+                }
+            }
+        }
+        if let Ok(ip) = origin_host.parse::<IpAddr>() {
+            return ip.is_loopback();
+        }
+        let lower = origin_host.to_ascii_lowercase();
+        if lower == "localhost" {
+            return true;
+        }
+        if let Some(sub) = lower.strip_suffix(".localhost") {
+            return !sub.is_empty() && !sub.starts_with('.') && !sub.ends_with('.') && !sub.contains("..");
+        }
+        self.extra_patterns.iter().any(|pat| pat.matches(&lower))
+    }
+
     /// Validates `Host`/`:authority` and optional `Origin` headers on an HTTP/1.x or HTTP/2 request.
     pub fn check_request(
         &self,
@@ -227,7 +258,7 @@ impl HostCheck {
                 self.record_refusal(origin_str);
                 return Err(HostRefusal::DisallowedOrigin(origin_str.to_string()));
             };
-            if !self.is_host_allowed(origin_host_port) {
+            if !self.is_origin_allowed(origin_host_port, effective_host) {
                 self.record_refusal(origin_str);
                 return Err(HostRefusal::DisallowedOrigin(origin_str.to_string()));
             }
@@ -284,6 +315,38 @@ fn extract_host_only(raw: &str) -> Option<&str> {
         } else {
             None
         }
+    } else if let Some((host, port)) = raw.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        validate_port(port)?;
+        Some(host)
+    } else {
+        Some(raw)
+    }
+}
+
+/// Strict RFC 3986 host extractor for `Origin` authorities: requires bracketed IPv6 (`[::1]`),
+/// rejecting unbracketed IPv6 literals like `http://::1`.
+fn extract_origin_host_only(raw: &str) -> Option<&str> {
+    if raw.is_empty() || !raw.is_ascii() {
+        return None;
+    }
+    if raw.bytes().any(|b| b <= b' ' || b == b'/' || b == b'@' || b == b'?' || b == b'#' || b == b'\\') {
+        return None;
+    }
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let ipv6 = &after_open[..close];
+        let rest = &after_open[close + 1..];
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            validate_port(port)?;
+        }
+        ipv6.parse::<std::net::Ipv6Addr>().ok().map(|_| ipv6)
+    } else if raw.matches(':').count() > 1 {
+        // RFC 3986 forbids unbracketed IPv6 in URI authority (`Origin`).
+        None
     } else if let Some((host, port)) = raw.split_once(':') {
         if host.is_empty() {
             return None;
@@ -478,6 +541,11 @@ impl ScopedCapability {
         out
     }
 
+    /// Maximum TTL (in seconds) permitted by this capability policy.
+    pub fn max_ttl_secs(&self) -> u64 {
+        self.max_ttl_secs
+    }
+
     /// Mints a canonical capability token expiring at `now_sec + ttl_secs`.
     pub fn mint(&self, now_sec: u64, ttl_secs: u64) -> Result<String, &'static str> {
         if self.secret.is_empty() || ttl_secs == 0 || ttl_secs > self.max_ttl_secs {
@@ -649,6 +717,38 @@ mod tests {
         h_ok.insert(HOST, HeaderValue::from_static("localhost:9000"));
         h_ok.insert(ORIGIN, HeaderValue::from_static("http://127.0.0.1:9000"));
         assert_eq!(hc.check_request(&h_ok, Some("localhost:9000")), Ok(()));
+
+        // Arbitrary public IPv4/IPv6 Origin must be refused against loopback Host (F-03).
+        let mut h_pub_v4 = HeaderMap::new();
+        h_pub_v4.insert(HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        h_pub_v4.insert(ORIGIN, HeaderValue::from_static("http://203.0.113.5"));
+        assert_eq!(
+            hc.check_request(&h_pub_v4, None),
+            Err(HostRefusal::DisallowedOrigin("http://203.0.113.5".to_string()))
+        );
+
+        let mut h_pub_v6 = HeaderMap::new();
+        h_pub_v6.insert(HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        h_pub_v6.insert(ORIGIN, HeaderValue::from_static("http://[2001:db8::1]"));
+        assert_eq!(
+            hc.check_request(&h_pub_v6, None),
+            Err(HostRefusal::DisallowedOrigin("http://[2001:db8::1]".to_string()))
+        );
+
+        // Unbracketed IPv6 in Origin violates RFC 3986 and must be refused.
+        let mut h_unbracketed_v6 = HeaderMap::new();
+        h_unbracketed_v6.insert(HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        h_unbracketed_v6.insert(ORIGIN, HeaderValue::from_static("http://::1"));
+        assert_eq!(
+            hc.check_request(&h_unbracketed_v6, None),
+            Err(HostRefusal::DisallowedOrigin("http://::1".to_string()))
+        );
+
+        // Bracketed loopback IPv6 Origin is allowed.
+        let mut h_loopback_v6 = HeaderMap::new();
+        h_loopback_v6.insert(HOST, HeaderValue::from_static("127.0.0.1:9000"));
+        h_loopback_v6.insert(ORIGIN, HeaderValue::from_static("http://[::1]:9000"));
+        assert_eq!(hc.check_request(&h_loopback_v6, None), Ok(()));
 
         // Spam 200 distinct hostile hosts: refusal log stays capped at MAX_LOGGED_REFUSED_HOSTS (64).
         for i in 0..200 {

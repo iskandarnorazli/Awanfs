@@ -4518,13 +4518,13 @@ mod kani_proofs {
         let s2: u64 = kani::any();
         let synced: u64 = kani::any();
         let mut set = WaiterSet::default();
-        set.waiting.push(Waiter { id: 1, seq: s1 });
-        set.waiting.push(Waiter { id: 2, seq: s2 });
+        set.waiting.push((s1, 1));
+        set.waiting.push((s2, 2));
         set.elected = Some(1);
 
         let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced, poisoned: true });
-        assert_eq!(plan.next.elected, None);
-        assert!(plan.next.waiting.is_empty());
+        assert_eq!(plan.waiters.elected, None);
+        assert!(plan.waiters.waiting.is_empty());
         assert_eq!(plan.wake.len(), 2);
     }
 
@@ -4539,8 +4539,10 @@ mod kani_proofs {
         let res = replica_log_step(state, ReplicaLogEvent::ApplyFrame { epoch, seq });
         if epoch == 0 || epoch < max_seen_epoch {
             assert_eq!(res, Err(STALE_EPOCH));
-        } else if seq == 0 || seq > applied_seq.saturating_add(1) {
-            assert_eq!(res, Err(OUT_OF_ORDER_SEQ));
+        } else if seq == 0 {
+            assert_eq!(res, Err(INVALID_ARGUMENT));
+        } else if seq > applied_seq.saturating_add(1) {
+            assert_eq!(res, Err(REPLICATION_SEQ_GAP));
         } else if let Ok(dec) = res {
             let next = match dec {
                 ReplicaLogDecision::Applied(n)
@@ -4611,11 +4613,23 @@ mod kani_proofs {
 
     #[kani::proof]
     fn proof_upload_step_terminal_states_refuse_all_events() {
-        let terminal = if kani::any() { UploadState::Completed } else { UploadState::Aborted };
+        let is_completed: bool = kani::any();
+        let terminal = if is_completed { UploadState::Completed } else { UploadState::Aborted };
         assert_eq!(upload_step(terminal, UploadEvent::UploadPart { sse_c: PartSseC::Absent }), Err(NO_SUCH_UPLOAD));
         assert_eq!(upload_step(terminal, UploadEvent::ListParts), Err(NO_SUCH_UPLOAD));
-        assert_eq!(upload_step(terminal, UploadEvent::Complete { sse_c: PartSseC::Absent }), Err(NO_SUCH_UPLOAD));
         assert_eq!(upload_step(terminal, UploadEvent::Abort), Err(NO_SUCH_UPLOAD));
+        if is_completed {
+            // Complete on an already-Completed upload is idempotent (fsm.rs:582).
+            assert_eq!(
+                upload_step(terminal, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+                Ok(UploadState::Completed)
+            );
+        } else {
+            assert_eq!(
+                upload_step(terminal, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+                Err(NO_SUCH_UPLOAD)
+            );
+        }
     }
 
     #[kani::proof]
@@ -4652,6 +4666,46 @@ mod kani_proofs {
         assert_eq!(
             single_flight_step(SingleFlightPhase::InFlight, SingleFlightEvent::LeaderFinished),
             (SingleFlightPhase::Absent, SingleFlightAction::CompleteAndBroadcast)
+        );
+    }
+}
+
+#[cfg(test)]
+mod kani_proof_mirror_tests {
+    use super::*;
+
+    #[test]
+    fn kani_fsm_proof_invariants_hold_on_boundary_cases() {
+        // Mirror of proof_waiter_step_poison_wakes_all_and_clears_election
+        let mut set = WaiterSet::default();
+        set.waiting.push((10, 1));
+        set.waiting.push((20, 2));
+        set.elected = Some(1);
+        let plan = waiter_step(&set, WaiterEvent::SyncFinished { synced: 5, poisoned: true });
+        assert_eq!(plan.waiters.elected, None);
+        assert!(plan.waiters.waiting.is_empty());
+        assert_eq!(plan.wake.len(), 2);
+
+        // Mirror of proof_replica_log_step_enforces_epoch_fence_and_contiguous_seq
+        let st = ReplicaLogState { max_seen_epoch: 3, applied_seq: 5 };
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 0, seq: 6 }), Err(STALE_EPOCH));
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 2, seq: 6 }), Err(STALE_EPOCH));
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 0 }), Err(INVALID_ARGUMENT));
+        assert_eq!(replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 7 }), Err(REPLICATION_SEQ_GAP));
+        assert_eq!(
+            replica_log_step(st, ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 6 }),
+            Ok(ReplicaLogDecision::Applied(ReplicaLogState { max_seen_epoch: 3, applied_seq: 6 }))
+        );
+
+        // Mirror of proof_upload_step_terminal_states_refuse_all_events
+        assert_eq!(
+            upload_step(UploadState::Completed, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+            Ok(UploadState::Completed)
+        );
+        assert_eq!(upload_step(UploadState::Completed, UploadEvent::Abort), Err(NO_SUCH_UPLOAD));
+        assert_eq!(
+            upload_step(UploadState::Aborted, UploadEvent::Complete { sse_c: PartSseC::Absent }),
+            Err(NO_SUCH_UPLOAD)
         );
     }
 }

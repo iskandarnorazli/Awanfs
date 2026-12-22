@@ -27,18 +27,20 @@
 EXTENDS Naturals
 
 CONSTANTS
-  MaxOffset,            \* e.g. 3 chunks
-  MaxRetries,           \* e.g. 2 transient retries per chunk
-  AllowWakingProbe,     \* FALSE: dormant probe performs 0 disk reads
-  AllowHoldBeforeAuth,  \* FALSE: budget/barrier hold requires authentication
-  AllowWeakIfRange,     \* FALSE: RFC 9110 forbids weak ETag matching If-Range
-  ResetRetryOnProgress  \* TRUE: advancing byte offset resets retry counter
+  MaxOffset,               \* e.g. 3 chunks
+  MaxRetries,              \* e.g. 2 transient retries per chunk
+  AllowWakingProbe,        \* FALSE: dormant probe performs 0 disk reads
+  AllowHoldBeforeAuth,     \* FALSE: budget/barrier hold requires authentication
+  AllowWeakIfRange,        \* FALSE: RFC 9110 forbids weak ETag matching If-Range
+  AllowCrossVersionResume, \* FALSE: If-Range mismatch serves 200 full body, never mixes versions
+  ResetRetryOnProgress     \* TRUE: advancing byte offset resets retry counter
 
 ASSUME MaxOffset \in Nat /\ MaxOffset >= 2
 ASSUME MaxRetries \in Nat /\ MaxRetries >= 1
 ASSUME AllowWakingProbe \in BOOLEAN
 ASSUME AllowHoldBeforeAuth \in BOOLEAN
 ASSUME AllowWeakIfRange \in BOOLEAN
+ASSUME AllowCrossVersionResume \in BOOLEAN
 ASSUME ResetRetryOnProgress \in BOOLEAN
 
 VARIABLES
@@ -122,11 +124,18 @@ ReadStrongIfRange ==
         /\ retries' = IF ResetRetryOnProgress THEN 0 ELSE retries
         /\ UNCHANGED <<clientEtag, corruptMix>>
      ELSE
-        \* Object mutated mid-stream: If-Range mismatch returns 200 full new version cleanly.
-        /\ clientOffset' = MaxOffset
-        /\ clientEtag' = objVersion
-        /\ retries' = 0
-        /\ UNCHANGED corruptMix
+        IF AllowCrossVersionResume THEN
+          \* Broken implementation: ignores ETag mismatch and serves partial bytes from objVersion.
+          /\ clientOffset' = clientOffset + 1
+          /\ corruptMix' = TRUE
+          /\ retries' = 0
+          /\ UNCHANGED clientEtag
+        ELSE
+          \* Object mutated mid-stream: If-Range mismatch returns 200 full new version cleanly.
+          /\ clientOffset' = MaxOffset
+          /\ clientEtag' = objVersion
+          /\ retries' = 0
+          /\ UNCHANGED corruptMix
   /\ UNCHANGED <<storageAwake, probeCount, authed, holdingBudget, flightActive,
                  objVersion, weakPartial>>
 

@@ -127,6 +127,10 @@ impl ClusterRpcAuth {
                 if expected.is_empty() {
                     return Err((StatusCode::FORBIDDEN, "empty cluster authentication secret is invalid"));
                 }
+                // Reject stacked Authorization alongside cluster shared-secret token.
+                if headers.contains_key(hyper::header::AUTHORIZATION) {
+                    return Err((StatusCode::FORBIDDEN, "invalid cluster authentication token"));
+                }
                 let mut iter = headers.get_all(CLUSTER_TOKEN_HEADER).iter();
                 let Some(raw) = iter.next() else {
                     return Err((StatusCode::UNAUTHORIZED, "missing cluster authentication token"));
@@ -238,9 +242,11 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if let Ok(tok) = cap.mint(now_sec, 30) {
-                req_builder = req_builder.header(CLUSTER_TOKEN_HEADER, tok);
-            }
+            let ttl = cap.max_ttl_secs().min(30);
+            let tok = cap
+                .mint(now_sec, ttl)
+                .map_err(|e| format!("mint cluster capability token: {e}"))?;
+            req_builder = req_builder.header(CLUSTER_TOKEN_HEADER, tok);
         }
         _ => {}
     }
@@ -634,10 +640,33 @@ pub async fn serve_rpc_with_auth(
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
     auth: ClusterRpcAuth,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_rpc_with_auth_and_hostcheck(
+        listener,
+        raft,
+        replica_store,
+        router,
+        auth,
+        crate::hostcheck::HostCheck::new(),
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// Serve internal cluster RPCs with explicit authentication and DNS-rebinding [`HostCheck`]
+/// allowlist (allowing DNS-named peers such as `*.awanfs.svc.cluster.local`).
+pub async fn serve_rpc_with_auth_and_hostcheck(
+    listener: TcpListener,
+    raft: ControlRaft,
+    replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
+    auth: ClusterRpcAuth,
+    hostcheck: crate::hostcheck::HostCheck,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let auth = Arc::new(auth);
-    let hostcheck = Arc::new(crate::hostcheck::HostCheck::new());
+    let hostcheck = Arc::new(hostcheck);
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -686,10 +715,35 @@ pub async fn serve_rpc_tls(
     replica_store: Arc<ReplicaStore>,
     router: Arc<ClusterRouter>,
     auth: ClusterRpcAuth,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_rpc_tls_with_hostcheck(
+        listener,
+        acceptor,
+        raft,
+        replica_store,
+        router,
+        auth,
+        crate::hostcheck::HostCheck::new(),
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// Serve internal cluster RPCs over TLS/mTLS with explicit authentication and [`HostCheck`] allowlist.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_rpc_tls_with_hostcheck(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    raft: ControlRaft,
+    replica_store: Arc<ReplicaStore>,
+    router: Arc<ClusterRouter>,
+    auth: ClusterRpcAuth,
+    hostcheck: crate::hostcheck::HostCheck,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let auth = Arc::new(auth);
-    let hostcheck = Arc::new(crate::hostcheck::HostCheck::new());
+    let hostcheck = Arc::new(hostcheck);
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
