@@ -45,9 +45,7 @@ class Awanfs < Formula
     else
       bin.install "awanfs-x86_64-unknown-linux-musl" => "awanfs"
     end
-  end
 
-  def post_install
     (var/"awanfs").mkpath
     (var/"log").mkpath
     (etc/"awanfs").mkpath
@@ -71,9 +69,12 @@ class Awanfs < Formula
   service do
     run [
       opt_bin/"awanfs",
-      "--port", "9000",
-      "--data-dir", var/"awanfs",
-      "--config", etc/"awanfs/awanfs.toml",
+      "--port",
+      "9000",
+      "--data-dir",
+      var/"awanfs",
+      "--config",
+      etc/"awanfs/awanfs.toml",
     ]
     keep_alive true
     working_dir var/"awanfs"
@@ -95,9 +96,12 @@ class Awanfs < Formula
     pid = spawn(
       env,
       (bin/"awanfs").to_s,
-      "--listen", "127.0.0.1",
-      "--port", port.to_s,
-      "--data-dir", data_dir.to_s,
+      "--listen",
+      "127.0.0.1",
+      "--port",
+      port.to_s,
+      "--data-dir",
+      data_dir.to_s,
       [:out, :err] => log_file.to_s,
     )
 
