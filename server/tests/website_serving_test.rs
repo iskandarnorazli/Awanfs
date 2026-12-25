@@ -288,6 +288,22 @@ async fn website_index_and_subdirectory_resolution() {
         .unwrap();
     assert_eq!(vhost_prec.status(), StatusCode::NOT_FOUND);
 
+    // 5b. HTTP/2 (`h2c`) sends `:authority` with no HTTP/1.1 `Host` header; vhost routing must resolve via `:authority`.
+    let h2c = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .redirect(RedirectPolicy::none())
+        .resolve("site-index.s3-website.example.com", web_addr)
+        .build()
+        .unwrap();
+    let h2_res = h2c
+        .get(format!("http://site-index.s3-website.example.com:{}/", web_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h2_res.version(), reqwest::Version::HTTP_2);
+    assert_eq!(h2_res.status(), StatusCode::OK);
+    assert_eq!(h2_res.text().await.unwrap(), "<h1>Home</h1>");
+
     // 6. HEAD returns metadata headers with empty body.
     let head = c
         .head(format!("{}/site-index/assets/app.js", web))
@@ -501,6 +517,71 @@ async fn website_custom_error_document_and_routing_rules() {
     assert_eq!(
         redir_replace.headers().get("location").unwrap(),
         &format!("http://{}/gone.html", vhost)
+    );
+
+    // 6. Subdirectory Deny existence oracle check: `GET /site-rules/secret` (no trailing slash)
+    //    must return 403 BOTH when `secret/index.html` is absent and when it exists.
+    let secret_dir_absent = c.get(format!("{}/site-rules/secret", web)).send().await.unwrap();
+    assert_eq!(
+        secret_dir_absent.status(),
+        StatusCode::FORBIDDEN,
+        "denied subdir without index.html must return 403, not 404"
+    );
+    assert_eq!(
+        c.put(format!("{}/site-rules/secret/index.html", s3))
+            .header("content-type", "text/html")
+            .body("SECRET-INDEX")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let secret_dir_present = c.get(format!("{}/site-rules/secret", web)).send().await.unwrap();
+    assert_eq!(secret_dir_present.status(), StatusCode::FORBIDDEN);
+    assert!(!secret_dir_present.text().await.unwrap().contains("SECRET-INDEX"));
+
+    // 7. Scoped bucket policy (`public/*` only): unconditional routing rule matching `private/`
+    //    must fail closed with 403 (not 301), while a rule under `public/` still redirects.
+    assert_eq!(c.put(format!("{}/site-scoped", s3)).send().await.unwrap().status(), StatusCode::OK);
+    let scoped_policy = r#"{
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Sid": "PublicPrefixOnly", "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::site-scoped/public/*"}
+        ]
+    }"#;
+    assert_eq!(
+        c.put(format!("{}/site-scoped?policy", s3)).body(scoped_policy).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let scoped_website = r#"<WebsiteConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+        <IndexDocument><Suffix>index.html</Suffix></IndexDocument>
+        <RoutingRules>
+            <RoutingRule>
+                <Condition><KeyPrefixEquals>private/</KeyPrefixEquals></Condition>
+                <Redirect><ReplaceKeyPrefixWith>leaked/</ReplaceKeyPrefixWith><HttpRedirectCode>301</HttpRedirectCode></Redirect>
+            </RoutingRule>
+            <RoutingRule>
+                <Condition><KeyPrefixEquals>public/old/</KeyPrefixEquals></Condition>
+                <Redirect><ReplaceKeyPrefixWith>public/new/</ReplaceKeyPrefixWith><HttpRedirectCode>301</HttpRedirectCode></Redirect>
+            </RoutingRule>
+        </RoutingRules>
+    </WebsiteConfiguration>"#;
+    assert_eq!(
+        c.put(format!("{}/site-scoped?website", s3)).body(scoped_website).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let private_rule_res = c.get(format!("{}/site-scoped/private/foo", web)).send().await.unwrap();
+    assert_eq!(
+        private_rule_res.status(),
+        StatusCode::FORBIDDEN,
+        "scoped bucket policy allowing only public/* must not execute routing rule on private/"
+    );
+    let public_rule_res = c.get(format!("{}/site-scoped/public/old/page.html", web)).send().await.unwrap();
+    assert_eq!(public_rule_res.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        public_rule_res.headers().get("location").unwrap(),
+        &format!("http://{}/site-scoped/public/new/page.html", web_addr)
     );
 }
 
@@ -925,6 +1006,7 @@ async fn website_raw_tcp_security_negative_controls() {
         ("malformed_host_slash", "GET / HTTP/1.1\r\nHost: evil.com/bad\r\nConnection: close\r\n\r\n".to_string()),
         ("malformed_vhost_bucket", "GET / HTTP/1.1\r\nHost: bad_bucket.s3-website.example.com\r\nConnection: close\r\n\r\n".to_string()),
         ("duplicate_host_headers", format!("GET /site-sec/ HTTP/1.1\r\nHost: {}\r\nHost: evil.com\r\nConnection: close\r\n\r\n", web_addr)),
+        ("mismatched_uri_authority_and_host", "GET http://evil.localhost/ HTTP/1.1\r\nHost: site-sec.localhost\r\nConnection: close\r\n\r\n".to_string()),
         ("crlf_in_redirect_path", format!("GET /site-sec/old/x%0d%0aX-Injected:pwn HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", web_addr)),
         ("crlf_in_redirect_query", format!("GET /site-sec/old/x?a=1%0d%0aSet-Cookie:pwn=1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", web_addr)),
     ];

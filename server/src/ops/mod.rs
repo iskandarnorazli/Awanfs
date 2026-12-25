@@ -2629,7 +2629,8 @@ pub(crate) fn check_website_key_access(
 }
 
 /// Checks whether an unconditional prefix `<RoutingRule>` may fire for an anonymous website
-/// request (requires a public bucket policy without explicit deny, or public-read key/bucket ACL).
+/// request, strictly enforcing bucket policy `Action`/`Resource`/`Condition`/tags and ACL/PAB
+/// rules via `check_website_key_access` (#904).
 pub(crate) fn check_website_pre_route_access(
     state: &S3ServiceState,
     b_id: u32,
@@ -2638,25 +2639,6 @@ pub(crate) fn check_website_pre_route_access(
     key: &str,
     pmeta: &WebsitePolicyMeta<'_>,
 ) -> bool {
-    let empty_tags: Vec<(String, String)> = Vec::new();
-    let pctx = pmeta.to_context(&empty_tags);
-    let pol_dec = evaluate_bucket_policy_decision(
-        Some(bucket_cfg),
-        &Principal::Anonymous,
-        Operation::GetObject,
-        bucket,
-        Some(key),
-        false,
-        &pctx,
-    );
-    if pol_dec.explicit_deny {
-        record_authz_reason("step1-bucket-policy-deny");
-        return false;
-    }
-    if bucket_cfg.bucket_policy().is_some_and(|p| p.is_public) {
-        record_authz_reason("step4-bucket-policy");
-        return true;
-    }
     matches!(
         check_website_key_access(state, b_id, bucket_cfg, bucket, key, pmeta),
         Ok(WebsiteKeyAccess::AllowedExists | WebsiteKeyAccess::AllowedMissing)

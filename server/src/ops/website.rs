@@ -271,9 +271,22 @@ pub async fn handle_website_request(
     }
     let is_head = method == Method::HEAD;
 
-    let host_hdr = match req.headers().get(HOST) {
-        None => None,
-        Some(v) => match v.to_str() {
+    let mut host_iter = req.headers().get_all(HOST).iter();
+    let host_hdr = match (host_iter.next(), host_iter.next()) {
+        (Some(_), Some(_)) => {
+            return Ok(WebsiteOutcome {
+                response: html_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "Multiple Host headers are not permitted.",
+                    is_head,
+                ),
+                bucket: String::new(),
+                key: String::new(),
+                error_code: Some("InvalidRequest"),
+            });
+        }
+        (Some(v), None) => match v.to_str() {
             Ok(s) => Some(s),
             Err(_) => {
                 return Ok(WebsiteOutcome {
@@ -289,9 +302,27 @@ pub async fn handle_website_request(
                 });
             }
         },
+        (None, _) => None,
     };
+    let authority = req.uri().authority().map(|a| a.as_str());
+    if let (Some(h), Some(a)) = (host_hdr, authority) {
+        if !h.eq_ignore_ascii_case(a) {
+            return Ok(WebsiteOutcome {
+                response: html_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "Host header does not match request URI authority.",
+                    is_head,
+                ),
+                bucket: String::new(),
+                key: String::new(),
+                error_code: Some("InvalidRequest"),
+            });
+        }
+    }
+    let effective_host = host_hdr.or(authority);
 
-    let target = match parse_website_target(req.uri().path(), req.uri().query(), host_hdr) {
+    let target = match parse_website_target(req.uri().path(), req.uri().query(), effective_host) {
         Ok(t) => t,
         Err(err) => {
             let st = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
@@ -721,7 +752,7 @@ pub async fn handle_website_request(
                                         }
                                     }
                                 }
-                                Ok(WebsiteKeyAccess::Denied { exists: true }) => {
+                                Ok(WebsiteKeyAccess::Denied { .. }) => {
                                     return render_website_error(
                                         state,
                                         b_id,
