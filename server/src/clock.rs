@@ -816,6 +816,14 @@ impl ClockGuard {
         }
     }
 
+    /// Samples `clock` first and returns a fresh [`ClockCheckpoint`] snapshot for WORM notary
+    /// receipt anchoring without modifying any AST-hashed `ClockGuard` method (#900).
+    pub fn current_checkpoint_snapshot(&self, clock: &dyn Clock) -> ClockCheckpoint {
+        let _ = self.sample(clock);
+        let inner = self.inner.lock();
+        Self::build_checkpoint(&inner, clock)
+    }
+
     /// Explicitly resets the guard to `Normal` and re-anchors to `clock` (`ClockGuardEvent::Reset`).
     pub fn reset(&self, clock: &dyn Clock) -> io::Result<()> {
         let wall_now = clock.now_ns();

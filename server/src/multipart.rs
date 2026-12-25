@@ -75,6 +75,8 @@ pub struct CompletedUploadResult {
     pub version_id: Option<String>,
     pub checksum: Option<(crate::checksum::ChecksumAlgorithm, String, String)>,
     pub sse_headers: Vec<(&'static str, String)>,
+    /// Additive `x-awanfs-notary-*` headers persisted with this completed upload (#900).
+    pub notary_headers: Vec<(&'static str, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

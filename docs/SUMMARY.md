@@ -12,6 +12,7 @@
 
 - [Configure TLS and Client Certificates (mTLS)](how-to/tls.md)
 - [Encryption Setup and Key Rotation](how-to/encryption.md)
+- [Hybrid Post-Quantum TLS 1.3 and WORM Notary Receipts](how-to/post-quantum-tls-and-notary.md)
 - [Configure Bucket Lifecycle Rules](how-to/lifecycle.md)
 - [Run as a System Service (systemd & Windows Service)](how-to/services.md)
 - [Run in Docker and Monitor (Prometheus, Grafana, Logs, Traces)](how-to/docker-and-monitoring.md)

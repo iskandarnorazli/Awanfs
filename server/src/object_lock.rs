@@ -81,7 +81,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 /// Parses an ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|+HH:MM|-HH:MM)`)
 /// into seconds since the Unix epoch, preserving the validated string for exact round-trip.
-pub(crate) fn parse_iso8601_z(s: &str) -> Option<(u64, String)> {
+pub fn parse_iso8601_z(s: &str) -> Option<(u64, String)> {
     let b = s.as_bytes();
     if b.len() < 20 || !s.is_ascii() {
         return None;

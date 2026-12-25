@@ -158,6 +158,40 @@
           }
         }
       }
+    },
+    "/_awanfs/notary/pubkey": {
+      "get": {
+        "summary": "Active hybrid Ed25519 + ML-DSA-65 WORM notary public key bundle (#900, non-waking probe).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Returns {\"configured\":false} when notary is unconfigured or compiled without --features worm-notary, or {\"configured\":true,...} with the active public key bundle.",
+            "headers": {
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NotaryPubkeyResponse"}}}
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard.",
+            "content": {"text/plain; charset=utf-8": {"schema": {"type": "string"}}}
+          }
+        }
+      },
+      "head": {
+        "summary": "Notary public key headers only (empty body).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Notary public key headers (empty body).",
+            "headers": {
+              "cache-control": {"schema": {"type": "string", "const": "no-store, no-cache, must-revalidate, max-age=0"}}
+            }
+          },
+          "403": {
+            "description": "Rejected by DNS-rebinding Host/Origin guard."
+          }
+        }
+      }
     }
   },
   "components": {
@@ -184,6 +218,19 @@
           "volume_id": {"type": "integer", "minimum": 0},
           "offset": {"type": "integer", "minimum": 0},
           "error": {"type": "string"}
+        }
+      },
+      "NotaryPubkeyResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["configured"],
+        "properties": {
+          "configured": {"enum": [false, true], "description": "Whether --worm-notary-key is active on this server."},
+          "schema_version": {"type": "integer", "minimum": 1, "description": "Notary public key schema version (1)."},
+          "alg_suite": {"type": "string", "description": "Hybrid signature algorithm suite (ed25519+ml-dsa-65)."},
+          "key_id": {"type": "string", "description": "16-lowercase-hex deterministic public key fingerprint."},
+          "ed25519_public_key_b64": {"type": "string", "description": "Standard RFC 4648 padded base64 of 32-byte Ed25519 public key."},
+          "mldsa65_public_key_b64": {"type": "string", "description": "Standard RFC 4648 padded base64 of 1952-byte FIPS 204 ML-DSA-65 public key."}
         }
       }
     }

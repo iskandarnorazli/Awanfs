@@ -54,6 +54,7 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--client-ca", "AWANFS_CLIENT_CA"),
     ("--sse-master-key-file", "AWANFS_SSE_MASTER_KEY_FILE"),
     ("--sse-kms-keys-file", "AWANFS_SSE_KMS_KEYS_FILE"),
+    ("--worm-notary-key", "AWANFS_WORM_NOTARY_KEY"),
 ];
 
 const PATH_VALUE_FLAGS: &[&str] = &[
@@ -65,6 +66,7 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--client-ca",
     "--sse-master-key-file",
     "--sse-kms-keys-file",
+    "--worm-notary-key",
     "--access-log",
 ];
 
@@ -80,6 +82,8 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_DURABILITY",
     "AWANFS_TLS_CERT",
     "AWANFS_TLS_KEY",
+    "AWANFS_PQ_TLS",
+    "AWANFS_REQUIRE_PQ_TLS",
     "AWANFS_CLIENT_CA",
     "AWANFS_CLIENT_CERT",
     "AWANFS_ADMIN_LISTEN",
@@ -98,6 +102,7 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_ALLOW_SSEC_OVER_HTTP",
     "AWANFS_SSE_MASTER_KEY_FILE",
     "AWANFS_SSE_KMS_KEYS_FILE",
+    "AWANFS_WORM_NOTARY_KEY",
     "AWANFS_WORKER_THREADS",
     "AWANFS_MAX_CONNECTIONS",
     "AWANFS_PER_BUCKET_METRICS",

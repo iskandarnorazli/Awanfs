@@ -306,14 +306,18 @@ pub async fn put_object_retention(
     };
     let vid = query_map.get("versionId").map(String::as_str);
     match state
-        .update_object_lock(b_id, key, vid, event, retention_opt.as_ref())
+        .update_object_lock_with_notary(b_id, key, vid, event, retention_opt.as_ref())
         .await
     {
-        Ok(_) => Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_LENGTH, "0")
-            .body(empty_body())
-            .or_500()),
+        Ok((_outcome, notary_headers)) => {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, "0");
+            for (k, v) in notary_headers {
+                resp = resp.header(k, v);
+            }
+            Ok(resp.body(empty_body()).or_500())
+        }
         Err(e) => Ok(map_set_attr_error(e, key, vid.is_some())),
     }
 }
@@ -405,14 +409,101 @@ pub async fn put_object_legal_hold(
     };
     let vid = query_map.get("versionId").map(String::as_str);
     match state
-        .update_object_lock(b_id, key, vid, LockEvent::PutLegalHold { on }, None)
+        .update_object_lock_with_notary(b_id, key, vid, LockEvent::PutLegalHold { on }, None)
         .await
     {
-        Ok(_) => Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_LENGTH, "0")
-            .body(empty_body())
-            .or_500()),
+        Ok((_outcome, notary_headers)) => {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, "0");
+            for (k, v) in notary_headers {
+                resp = resp.header(k, v);
+            }
+            Ok(resp.body(empty_body()).or_500())
+        }
         Err(e) => Ok(map_set_attr_error(e, key, vid.is_some())),
     }
+}
+
+/// `GET /{bucket}/{key}?notary-receipt[&versionId=<vid>]` (#900).
+/// Authorized by `ops::authorize` under `s3:GetObject` / `s3:GetObjectVersion`.
+pub async fn get_object_notary_receipt(
+    state: Arc<S3ServiceState>,
+    b_id: u32,
+    key: &str,
+    query_map: &HashMap<String, String>,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let vid = query_map.get("versionId").map(String::as_str);
+    let parsed_id = match vid {
+        Some(s) => match crate::versions::parse_id(s) {
+            Some(id) => Some(id),
+            None => return Ok(no_such_version(key, false)),
+        },
+        None => None,
+    };
+    let v_opt = find_version(&state, b_id, key, parsed_id).or_else(|| {
+        if parsed_id.is_none() && !state.versions.read().has(b_id, key) {
+            find_version(&state, b_id, key, Some(0))
+        } else {
+            None
+        }
+    });
+    let Some(v) = v_opt else {
+        return Ok(if parsed_id.is_some() {
+            no_such_version(key, false)
+        } else {
+            xml_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchKey",
+                "The specified key does not exist.",
+                key,
+            )
+        });
+    };
+    if v.marker {
+        let xml = s3_error_xml(
+            "MethodNotAllowed",
+            "The specified method is not allowed against a delete marker.",
+            key,
+            "req-notary",
+        );
+        return Ok(Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(CONTENT_TYPE, "application/xml")
+            .header("x-amz-delete-marker", "true")
+            .header("x-amz-version-id", v.id_string())
+            .body(full_body(Bytes::from(xml)))
+            .or_500());
+    }
+
+    #[cfg(feature = "worm-notary")]
+    {
+        if let Some(ref notary) = state.notary {
+            match notary.read_latest_receipt_bytes(b_id, key, v.id()) {
+                Ok(Some(bytes)) => {
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(CONTENT_LENGTH, bytes.len().to_string())
+                        .body(full_body(Bytes::from(bytes)))
+                        .or_500();
+                    return Ok(crate::hostcheck::with_no_store(resp));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("could not read the object's notary receipt: {}", e),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(xml_error(
+        StatusCode::NOT_FOUND,
+        "NoSuchNotaryReceipt",
+        "The specified object does not have a WORM notary receipt.",
+        key,
+    ))
 }

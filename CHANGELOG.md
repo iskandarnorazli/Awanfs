@@ -14,6 +14,8 @@ A release's date is the day its tag is pushed.
 
 ### Added
 - Add in-repo Homebrew formula (`packaging/homebrew/awanfs.rb`) for checksum-verified macOS Apple Silicon and Linux static `musl` release binaries (with offline vendored source fallback on Intel Macs), `brew services` daemon definition, start/health/stop `brew test`, `macos-latest` CI workflow (`.github/workflows/homebrew.yml`), and Homebrew install/service docs (#658).
+- Add opt-in hybrid post-quantum TLS 1.3 key exchange (`--features pq-tls`, `X25519MLKEM768` / `0x11EC` via pure-Rust FIPS 203 `ml-kem` + `ring` X25519) with `--pq-tls` (prefer with classical fallback) and `--require-pq-tls` (TLS 1.3 + `X25519MLKEM768` only, PSK resumption disabled, enforced across S3 and `--admin-listen`, with `awanfs status` support and `awanfs_tls_handshakes_total` / `awanfs_tls_pq_rejected_total` metrics) (#900).
+- Add opt-in detached hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 WORM Object-Lock notary receipts (`--features worm-notary`, `--worm-notary-key`, `awanfs notary-keygen`, `awanfs verify-receipt --json`, `GET /_awanfs/notary/pubkey`, `GET /{bucket}/{key}?notary-receipt[&versionId=...]`, RFC 6962 §2.1 `sealed_volume_root` receipts on volume rollover, `ClockGuardFrozen` `503` fail-closed guards, and `awanfs_notary_unattested_compliance_total` / `awanfs_notary_pending_volume_roots` metrics), stored strictly outside `AWN3` volumes (`FORMAT_VERSION == 3` unchanged) (#900).
 
 ### Fixed
 - Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
