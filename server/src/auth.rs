@@ -320,11 +320,21 @@ pub fn authenticate(
     Ok(())
 }
 
-/// The secret for an access key, and who it belongs to: the root pair, or a config user.
-pub(crate) fn secret_for<'a>(cfg: &'a AuthConfig, iam: Option<&'a Iam>, access_key: &str) -> Option<(Principal, &'a str)> {
+/// Resolved credential secret for SigV4 lookup: IAM users carry a precomputed per-process
+/// salted `secret_tag` (#879); static root `AuthConfig` credentials derive the tag inline.
+enum CredentialSecret<'a> {
+    Untagged(&'a str),
+    Tagged(&'a str, &'a [u8; 32]),
+}
+
+fn secret_and_tag_for<'a>(
+    cfg: &'a AuthConfig,
+    iam: Option<&'a Iam>,
+    access_key: &str,
+) -> Option<(Principal, CredentialSecret<'a>)> {
     if let Some((a, s)) = &cfg.credentials {
         if a == access_key {
-            return Some((Principal::Root, s.as_str()));
+            return Some((Principal::Root, CredentialSecret::Untagged(s.as_str())));
         }
     }
     iam.and_then(|i| i.user(access_key)).map(|u| {
@@ -334,8 +344,15 @@ pub(crate) fn secret_for<'a>(cfg: &'a AuthConfig, iam: Option<&'a Iam>, access_k
                 name: u.name.clone(),
                 id: u.id.clone(),
             },
-            u.secret.as_str(),
+            CredentialSecret::Tagged(u.secret.as_str(), u.secret_tag()),
         )
+    })
+}
+
+/// The secret for an access key, and who it belongs to: the root pair, or a config user.
+pub(crate) fn secret_for<'a>(cfg: &'a AuthConfig, iam: Option<&'a Iam>, access_key: &str) -> Option<(Principal, &'a str)> {
+    secret_and_tag_for(cfg, iam, access_key).map(|(p, cs)| match cs {
+        CredentialSecret::Untagged(s) | CredentialSecret::Tagged(s, _) => (p, s),
     })
 }
 
@@ -366,11 +383,15 @@ fn authenticate_inner(
     now_sec: u64,
     mode: SigV4Mode,
 ) -> Result<Principal, &'static str> {
-    let has_auth_header = headers.contains_key("authorization");
-    let auth_header = match headers.get("authorization") {
-        Some(v) => Some(v.to_str().map_err(|_| "AuthorizationHeaderMalformed")?),
-        None => None,
+    let mut auth_iter = headers.get_all("authorization").iter();
+    let (auth_header, has_dup_auth) = match auth_iter.next() {
+        Some(v) => (
+            Some(v.to_str().map_err(|_| "AuthorizationHeaderMalformed")?),
+            auth_iter.next().is_some(),
+        ),
+        None => (None, false),
     };
+    let has_auth_header = auth_header.is_some();
     let pairs = if raw_query.is_empty() { Vec::new() } else { query_pairs(raw_query) };
     let q = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
     let presigned = q("X-Amz-Algorithm").is_some()
@@ -381,7 +402,7 @@ fn authenticate_inner(
     if has_auth_header && presigned {
         return Err("InvalidArgument");
     }
-    if has_auth_header && headers.get_all("authorization").iter().count() > 1 {
+    if has_dup_auth {
         return Err("AuthorizationHeaderMalformed");
     }
     if !has_auth_header && !presigned {
@@ -432,12 +453,12 @@ fn authenticate_inner(
                 if service != "s3" {
                     return Err("AuthorizationHeaderMalformed");
                 }
-                if headers.get_all("x-amz-content-sha256").iter().count() > 1 {
+                let mut sha_iter = headers.get_all("x-amz-content-sha256").iter();
+                let sha_first = sha_iter.next().ok_or("AuthorizationHeaderMalformed")?;
+                if sha_iter.next().is_some() {
                     return Err("AuthorizationHeaderMalformed");
                 }
-                let sha_val = headers
-                    .get("x-amz-content-sha256")
-                    .ok_or("AuthorizationHeaderMalformed")?
+                let sha_val = sha_first
                     .to_str()
                     .map_err(|_| "AuthorizationHeaderMalformed")?;
                 if !is_valid_x_amz_content_sha256(sha_val) {
@@ -446,7 +467,7 @@ fn authenticate_inner(
                 if !signed_headers_contains(signed_headers, "x-amz-content-sha256") {
                     return Err("AuthorizationHeaderMalformed");
                 }
-                let time_hdr = if headers.contains_key("x-amz-date") { "x-amz-date" } else { "date" };
+                let time_hdr = if matches!(amz_date, Cow::Borrowed(_)) { "x-amz-date" } else { "date" };
                 if !signed_headers_contains(signed_headers, time_hdr) {
                     return Err("AuthorizationHeaderMalformed");
                 }
@@ -502,10 +523,11 @@ fn authenticate_inner(
             return Err("RequestTimeTooSkewed");
         }
         if mode == SigV4Mode::S3 {
-            if headers.get_all("x-amz-content-sha256").iter().count() > 1 {
-                return Err("AuthorizationQueryParametersError");
-            }
-            if let Some(v) = headers.get("x-amz-content-sha256") {
+            let mut sha_iter = headers.get_all("x-amz-content-sha256").iter();
+            if let Some(v) = sha_iter.next() {
+                if sha_iter.next().is_some() {
+                    return Err("AuthorizationQueryParametersError");
+                }
                 let s = v.to_str().map_err(|_| "AuthorizationQueryParametersError")?;
                 if !is_valid_x_amz_content_sha256(s) || s.starts_with("STREAMING-") {
                     return Err("AuthorizationQueryParametersError");
@@ -558,8 +580,15 @@ fn authenticate_inner(
         }
     }
 
-    let (principal, secret) = secret_for(cfg, iam, p.access_key).ok_or("InvalidAccessKeyId")?;
-    let signing_key = cache.get_or_derive(secret, p.date8, p.region, p.service);
+    let (principal, cred_secret) = secret_and_tag_for(cfg, iam, p.access_key).ok_or("InvalidAccessKeyId")?;
+    let signing_key = crate::sigv4::ZeroizeKey(match cred_secret {
+        CredentialSecret::Tagged(secret, tag) => {
+            cache.get_or_derive_with_tag(tag, secret, p.date8, p.region, p.service)
+        }
+        CredentialSecret::Untagged(secret) => {
+            cache.get_or_derive(secret, p.date8, p.region, p.service)
+        }
+    });
     let path_bytes = if raw_path.is_empty() { b"/" } else { raw_path.as_bytes() };
 
     let verify_reading = |how: HeaderText| -> Result<bool, &'static str> {
@@ -581,7 +610,7 @@ fn authenticate_inner(
         let cr_digest: [u8; 32] = hasher.finalize().into();
         let cr_hex = crate::sigv4::hex_lower_32(&cr_digest);
         let expected = crate::sigv4::hmac_sha256_hex_parts(
-            &signing_key,
+            &signing_key.0,
             &[
                 b"AWS4-HMAC-SHA256\n",
                 amz_date.as_bytes(),
@@ -656,6 +685,7 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 /// Checks the chain of chunk and trailer signatures of one signed `aws-chunked` body.
 pub struct ChunkVerifier {
     secret: String,
+    secret_tag: [u8; 32],
     date8: String,
     region: String,
     service: String,
@@ -667,6 +697,7 @@ pub struct ChunkVerifier {
 impl Drop for ChunkVerifier {
     fn drop(&mut self) {
         crate::sse::zeroize_string(&mut self.secret);
+        crate::sse::zeroize(&mut self.secret_tag);
     }
 }
 
@@ -697,9 +728,14 @@ impl ChunkVerifier {
             }
         }
         let (access_key, date8, region, service) = parse_credential(cred?).ok()?;
-        let (_, secret) = secret_for(cfg, iam, access_key)?;
+        let (_, cred_secret) = secret_and_tag_for(cfg, iam, access_key)?;
+        let (secret, secret_tag) = match cred_secret {
+            CredentialSecret::Tagged(s, tag) => (s, *tag),
+            CredentialSecret::Untagged(s) => (s, crate::sigv4::compute_secret_tag(s)),
+        };
         Some(ChunkVerifier {
             secret: secret.to_string(),
+            secret_tag,
             date8: date8.to_string(),
             region: region.to_string(),
             service: service.to_string(),
@@ -740,9 +776,15 @@ impl ChunkVerifier {
     /// `check` for a chunk whose SHA-256 (hex) was computed as it arrived.
     pub fn check_digest(&mut self, cache: &SigV4KeyCache, data_sha256: &str, signature: Option<&str>) -> bool {
         let Some(signature) = signature else { return false };
-        let signing_key = cache.get_or_derive(&self.secret, &self.date8, &self.region, &self.service);
+        let signing_key = crate::sigv4::ZeroizeKey(cache.get_or_derive_with_tag(
+            &self.secret_tag,
+            &self.secret,
+            &self.date8,
+            &self.region,
+            &self.service,
+        ));
         let expected = crate::sigv4::hmac_sha256_hex_parts(
-            &signing_key,
+            &signing_key.0,
             &[
                 b"AWS4-HMAC-SHA256-PAYLOAD\n",
                 self.amz_date.as_bytes(),
@@ -803,9 +845,15 @@ impl ChunkVerifier {
         }
         let cr_digest: [u8; 32] = hasher.finalize().into();
         let cr_hex = crate::sigv4::hex_lower_32(&cr_digest);
-        let signing_key = cache.get_or_derive(&self.secret, &self.date8, &self.region, &self.service);
+        let signing_key = crate::sigv4::ZeroizeKey(cache.get_or_derive_with_tag(
+            &self.secret_tag,
+            &self.secret,
+            &self.date8,
+            &self.region,
+            &self.service,
+        ));
         let expected = crate::sigv4::hmac_sha256_hex_parts(
-            &signing_key,
+            &signing_key.0,
             &[
                 b"AWS4-HMAC-SHA256-TRAILER\n",
                 self.amz_date.as_bytes(),

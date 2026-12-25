@@ -12,6 +12,9 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Changed
+- Eliminate per-request `HMAC-SHA256` secret-tag computation in `SigV4KeyCache::get_or_derive` by using a per-process OS-CSPRNG-salted 256-bit dual-keyed SipHash-2-4-128 tag precomputed once per IAM user on load/reload (`Iam::parse`) and per `aws-chunked` stream (`ChunkVerifier`), while preserving `#858` no-plaintext-secret cache keys, `Debug` redaction, bounded capacity, zeroize-on-drop, and full invalidation on `ReloadingIam::reload()` (#879).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security

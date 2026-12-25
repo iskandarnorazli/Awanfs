@@ -52,8 +52,8 @@ pub fn set_fault_tamper_sigv4(tamper: bool) {
 /// Default maximum number of derived signing keys cached in memory (#858).
 pub const DEFAULT_MAX_ENTRIES: usize = 1024;
 
-/// Salted-hash key: `(HMAC-SHA256(salt, secret_key), date, region, service)`.
-/// Never stores the plaintext secret key in memory (#858) and `Debug` never prints it (#501).
+/// Salted-tag key: `(256-bit dual-keyed SipHash-2-4-128 tag, date, region, service)`.
+/// Never stores the plaintext secret key in memory (#858, #879) and `Debug` never prints it (#501).
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey([u8; 32], String, String, String);
 
@@ -136,18 +136,126 @@ fn generate_cache_salt() -> [u8; 32] {
     *b"awanfs-miri-sigv4-cache-salt-v01"
 }
 
+static PROCESS_TAG_SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+#[inline]
+fn process_tag_salt() -> &'static [u8; 32] {
+    PROCESS_TAG_SALT.get_or_init(generate_cache_salt)
+}
+
+/// Standard SipHash-2-4-128 (Aumasson & Bernstein reference specification: 128-bit key `(k0, k1)`,
+/// 128-bit output via `v1 ^= 0xee`, 4 finalization rounds for `h0`, then `v1 ^= 0xdd` + 4 rounds
+/// for `h1`). Constant-time ARX operations, zero heap allocations, Miri-safe.
+#[inline]
+fn siphash_2_4_128(k0: u64, k1: u64, msg: &[u8]) -> [u8; 16] {
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1 ^ 0xee;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    macro_rules! sipround {
+        () => {
+            v0 = v0.wrapping_add(v1);
+            v1 = v1.rotate_left(13);
+            v1 ^= v0;
+            v0 = v0.rotate_left(32);
+            v2 = v2.wrapping_add(v3);
+            v3 = v3.rotate_left(16);
+            v3 ^= v2;
+            v0 = v0.wrapping_add(v3);
+            v3 = v3.rotate_left(21);
+            v3 ^= v0;
+            v2 = v2.wrapping_add(v1);
+            v1 = v1.rotate_left(17);
+            v1 ^= v2;
+            v2 = v2.rotate_left(32);
+        };
+    }
+
+    let (chunks, rem) = msg.as_chunks::<8>();
+    for &chunk in chunks {
+        let m = u64::from_le_bytes(chunk);
+        v3 ^= m;
+        sipround!();
+        sipround!();
+        v0 ^= m;
+    }
+
+    let mut b = ((msg.len() as u64) & 0xff) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= (byte as u64) << (i * 8);
+    }
+    v3 ^= b;
+    sipround!();
+    sipround!();
+    v0 ^= b;
+
+    v2 ^= 0xee;
+    sipround!();
+    sipround!();
+    sipround!();
+    sipround!();
+    let h0 = v0 ^ v1 ^ v2 ^ v3;
+
+    v1 ^= 0xdd;
+    sipround!();
+    sipround!();
+    sipround!();
+    sipround!();
+    let h1 = v0 ^ v1 ^ v2 ^ v3;
+
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h0.to_le_bytes());
+    out[8..].copy_from_slice(&h1.to_le_bytes());
+    out
+}
+
+/// Computes the per-process OS-CSPRNG-salted 256-bit secret tag using two independent
+/// 128-bit-keyed SipHash-2-4-128 lanes (256-bit secret salt, 256-bit output / 128-bit
+/// collision bound, zero HMAC-SHA256 compression rounds, zero heap allocations, #879).
+///
+/// Precomputed once per IAM user on load/reload (`Iam::parse`) and once per `aws-chunked`
+/// stream (`ChunkVerifier::for_request_with`), and used directly for untagged lookups so
+/// plaintext secret keys are never stored in `CacheKey` or `Debug` output (#858).
+#[inline]
+pub(crate) fn compute_secret_tag(secret_key: &str) -> [u8; 32] {
+    let salt = process_tag_salt();
+    let k0a = u64::from_le_bytes(salt[0..8].try_into().expect("salt[0..8]"));
+    let k1a = u64::from_le_bytes(salt[8..16].try_into().expect("salt[8..16]"));
+    let k0b = u64::from_le_bytes(salt[16..24].try_into().expect("salt[16..24]"));
+    let k1b = u64::from_le_bytes(salt[24..32].try_into().expect("salt[24..32]"));
+    let bytes = secret_key.as_bytes();
+    let a = siphash_2_4_128(k0a, k1a, bytes);
+    let b = siphash_2_4_128(k0b, k1b, bytes);
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&a);
+    out[16..].copy_from_slice(&b);
+    out
+}
+
+/// Stack RAII guard wiping a derived 32-byte signing key on scope exit (including early `?` returns).
+pub(crate) struct ZeroizeKey(pub(crate) [u8; 32]);
+
+impl Drop for ZeroizeKey {
+    fn drop(&mut self) {
+        crate::sse::zeroize(&mut self.0);
+    }
+}
+
 pub struct SigV4KeyCache {
-    salt: [u8; 32],
     max_entries: usize,
     last_iam_gen: std::sync::atomic::AtomicU64,
     clear_epoch: std::sync::atomic::AtomicU64,
+    secret_tag_hmac_ops: std::sync::atomic::AtomicU64,
+    key_derivations: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, debug_assertions))]
+    inline_tag_ops: std::sync::atomic::AtomicU64,
     cache: RwLock<HashMap<CacheKey, CachedSigningKey>>,
 }
 
 impl Drop for SigV4KeyCache {
     fn drop(&mut self) {
         self.cache.get_mut().clear();
-        crate::sse::zeroize(&mut self.salt);
     }
 }
 
@@ -158,10 +266,13 @@ impl SigV4KeyCache {
 
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
-            salt: generate_cache_salt(),
             max_entries: max_entries.max(1),
             last_iam_gen: std::sync::atomic::AtomicU64::new(0),
             clear_epoch: std::sync::atomic::AtomicU64::new(0),
+            secret_tag_hmac_ops: std::sync::atomic::AtomicU64::new(0),
+            key_derivations: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, debug_assertions))]
+            inline_tag_ops: std::sync::atomic::AtomicU64::new(0),
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -179,6 +290,23 @@ impl SigV4KeyCache {
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.cache.read().is_empty()
+    }
+
+    /// Number of `HMAC-SHA256` secret-tag computations performed on cache lookups (#879).
+    pub fn secret_tag_hmac_count(&self) -> u64 {
+        self.secret_tag_hmac_ops.load(Ordering::Relaxed)
+    }
+
+    /// Number of full 4-step SigV4 signing-key derivations performed on cache misses.
+    pub fn key_derivations(&self) -> u64 {
+        self.key_derivations.load(Ordering::Relaxed)
+    }
+
+    /// Number of inline (non-precomputed) secret-tag computations performed in `get_or_derive`.
+    /// Compiled only in test/debug builds so release cache hits execute zero shared atomic writes.
+    #[cfg(any(test, debug_assertions))]
+    pub fn inline_tag_count(&self) -> u64 {
+        self.inline_tag_ops.load(Ordering::Relaxed)
     }
 
     /// Clears and zeroizes every cached entry (called on IAM reload / credential rotation, #858).
@@ -200,28 +328,23 @@ impl SigV4KeyCache {
         }
     }
 
-    fn secret_tag(&self, secret_key: &str) -> [u8; 32] {
-        let mut mac =
-            HmacSha256::new_from_slice(&self.salt).expect("HMAC can take key of any size");
-        mac.update(secret_key.as_bytes());
-        mac.finalize().into_bytes().into()
-    }
-
-    pub fn get_or_derive(
+    /// Looks up or derives the SigV4 signing key using a precomputed per-process salted
+    /// `secret_tag` (zero per-request tag computation on cache hit, #879).
+    pub(crate) fn get_or_derive_with_tag(
         &self,
+        secret_tag: &[u8; 32],
         secret_key: &str,
         date_yyyymmdd: &str,
         region: &str,
         service: &str,
     ) -> [u8; 32] {
         let epoch_before = self.clear_epoch.load(Ordering::Acquire);
-        let mut secret_tag = self.secret_tag(secret_key);
-        let lookup = (&secret_tag, date_yyyymmdd, region, service);
+        let lookup = (secret_tag, date_yyyymmdd, region, service);
         if let Some(derived) = self.cache.read().get(&lookup as &dyn CacheKeyRef) {
-            let out = derived.0;
-            crate::sse::zeroize(&mut secret_tag);
-            return out;
+            return derived.0;
         }
+
+        self.key_derivations.fetch_add(1, Ordering::Relaxed);
 
         // kDate = HMAC-SHA256("AWS4" + secret_key, date)
         let mut stack_key = [0u8; 128];
@@ -266,12 +389,11 @@ impl SigV4KeyCache {
         let k_signing_res: [u8; 32] = k_signing.finalize().into_bytes().into();
 
         let key = CacheKey(
-            secret_tag,
+            *secret_tag,
             date_yyyymmdd.to_string(),
             region.to_string(),
             service.to_string(),
         );
-        crate::sse::zeroize(&mut secret_tag);
         let mut guard = self.cache.write();
         if self.clear_epoch.load(Ordering::Acquire) == epoch_before {
             if guard.len() >= self.max_entries && !guard.contains_key(&key) {
@@ -281,6 +403,21 @@ impl SigV4KeyCache {
             guard.insert(key, CachedSigningKey(k_signing_res));
         }
         k_signing_res
+    }
+
+    pub fn get_or_derive(
+        &self,
+        secret_key: &str,
+        date_yyyymmdd: &str,
+        region: &str,
+        service: &str,
+    ) -> [u8; 32] {
+        #[cfg(any(test, debug_assertions))]
+        self.inline_tag_ops.fetch_add(1, Ordering::Relaxed);
+        let mut secret_tag = compute_secret_tag(secret_key);
+        let out = self.get_or_derive_with_tag(&secret_tag, secret_key, date_yyyymmdd, region, service);
+        crate::sse::zeroize(&mut secret_tag);
+        out
     }
 }
 
@@ -500,6 +637,93 @@ pub fn verify_sigv4_signature(
         Ok(())
     } else {
         Err("SignatureDoesNotMatch")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn siphash_2_4_128_matches_reference_vectors() {
+        // Official Aumasson & Bernstein SipHash-2-4-128 vectors for key = 00 01 .. 0f
+        // and msg = 00 01 .. (len-1).
+        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
+
+        let expected: &[(usize, [u8; 16])] = &[
+            (
+                0,
+                [
+                    0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7,
+                    0x55, 0x02, 0x93,
+                ],
+            ),
+            (
+                1,
+                [
+                    0xda, 0x87, 0xc1, 0xd8, 0x6b, 0x99, 0xaf, 0x44, 0x34, 0x76, 0x59, 0x11, 0x9b,
+                    0x22, 0xfc, 0x45,
+                ],
+            ),
+            (
+                7,
+                [
+                    0xa1, 0xf1, 0xeb, 0xbe, 0xd8, 0xdb, 0xc1, 0x53, 0xc0, 0xb8, 0x4a, 0xa6, 0x1f,
+                    0xf0, 0x82, 0x39,
+                ],
+            ),
+            (
+                8,
+                [
+                    0x3b, 0x62, 0xa9, 0xba, 0x62, 0x58, 0xf5, 0x61, 0x0f, 0x83, 0xe2, 0x64, 0xf3,
+                    0x14, 0x97, 0xb4,
+                ],
+            ),
+            (
+                15,
+                [
+                    0x54, 0x93, 0xe9, 0x99, 0x33, 0xb0, 0xa8, 0x11, 0x7e, 0x08, 0xec, 0x0f, 0x97,
+                    0xcf, 0xc3, 0xd9,
+                ],
+            ),
+            (
+                63,
+                [
+                    0x51, 0x50, 0xd1, 0x77, 0x2f, 0x50, 0x83, 0x4a, 0x50, 0x3e, 0x06, 0x9a, 0x97,
+                    0x3f, 0xbd, 0x7c,
+                ],
+            ),
+        ];
+
+        for &(len, want) in expected {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let got = siphash_2_4_128(k0, k1, &msg);
+            assert_eq!(got, want, "SipHash-2-4-128 mismatch for len={len}");
+        }
+    }
+
+    #[test]
+    fn cache_key_debug_redacts_tag_and_never_stores_plaintext_secret() {
+        let secret = "top-secret-key-879-NEVER-STORE-OR-PRINT";
+        let tag = compute_secret_tag(secret);
+        assert_ne!(tag, [0u8; 32]);
+        assert_ne!(&tag[..16], &tag[16..], "two independent SipHash lanes must differ");
+        assert_ne!(tag, compute_secret_tag("top-secret-key-879-DIFFERENT-SECRET!!"));
+
+        let key = CacheKey(
+            tag,
+            "20261225".to_string(),
+            "us-east-1".to_string(),
+            "s3".to_string(),
+        );
+        let dbg = format!("{key:?}");
+        assert_eq!(
+            dbg,
+            "CacheKey(\"<redacted>\", \"20261225\", \"us-east-1\", \"s3\")"
+        );
+        assert!(!format!("{key:#?}").contains(secret));
     }
 }
 
