@@ -593,15 +593,21 @@ async fn follower_restart_preserves_epoch_fence_and_idempotent_replay() {
     assert_eq!(r3.frame.epoch, 2);
     assert_eq!(r3.frame.seq, 3);
 
-    // Verify persisted replication file exists under `<data-dir>/cluster/`.
+    // Verify persisted AWN3 partition volume and repl_meta exist under `<data-dir>/cluster/partitions/p0000/`
+    // and legacy p0.json is NOT written (#897, Owner Decision Option A).
     let node3_dir = dirs[2].clone();
+    let p0_dir = node3_dir.join("cluster").join("partitions").join("p0000");
     assert!(
-        node3_dir
-            .join("cluster")
-            .join("replication")
-            .join("p0.json")
-            .is_file(),
-        "follower must persist partition state under <data-dir>/cluster/replication/p0.json"
+        p0_dir.join("gen_00000001").join("volume_0001.dat").is_file(),
+        "follower must persist AWN3 volume under <data-dir>/cluster/partitions/p0000/gen_00000001/volume_0001.dat"
+    );
+    assert!(
+        p0_dir.join("repl_meta.0").is_file() || p0_dir.join("repl_meta.1").is_file(),
+        "follower must persist repl_meta checkpoint under <data-dir>/cluster/partitions/p0000/"
+    );
+    assert!(
+        !node3_dir.join("cluster").join("replication").join("p0.json").exists(),
+        "legacy p0.json must not be created"
     );
 
     // Stop and restart follower node 3 on the exact same address and data dir.

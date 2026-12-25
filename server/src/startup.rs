@@ -64,6 +64,22 @@ pub struct Options {
     pub max_connections: usize,
     pub worker_threads: Option<String>,
     pub sandbox: bool,
+    // Multi-node cluster flags (#897)
+    pub cluster: bool,
+    pub cluster_node_id: Option<u64>,
+    pub cluster_listen: Option<String>,
+    pub cluster_advertise: Option<String>,
+    pub cluster_peers_raw: Option<String>,
+    pub cluster_rack: String,
+    pub cluster_partitions: u32,
+    pub cluster_replication_factor: usize,
+    pub cluster_lease_ms: u64,
+    pub cluster_tls_cert: Option<PathBuf>,
+    pub cluster_tls_key: Option<PathBuf>,
+    pub cluster_tls_ca: Option<PathBuf>,
+    pub cluster_tls_spiffe_id: Option<String>,
+    pub cluster_auth_token_file: Option<PathBuf>,
+    pub cluster_allow_insecure_loopback: bool,
     pub raw_args: Vec<String>,
     /// Problems found while reading a flag's value (a malformed number, a missing value).
     pub parse_errors: Vec<Problem>,
@@ -115,6 +131,24 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         max_connections: 0,
         worker_threads: None,
         sandbox,
+        cluster: std::env::var("AWANFS_CLUSTER").ok().as_deref() == Some("1"),
+        cluster_node_id: None,
+        cluster_listen: std::env::var("AWANFS_CLUSTER_LISTEN").ok().filter(|s| !s.is_empty()),
+        cluster_advertise: std::env::var("AWANFS_CLUSTER_ADVERTISE").ok().filter(|s| !s.is_empty()),
+        cluster_peers_raw: std::env::var("AWANFS_CLUSTER_PEERS").ok().filter(|s| !s.is_empty()),
+        cluster_rack: std::env::var("AWANFS_CLUSTER_RACK")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "rack-default".to_string()),
+        cluster_partitions: 64,
+        cluster_replication_factor: 3,
+        cluster_lease_ms: 5_000,
+        cluster_tls_cert: std::env::var("AWANFS_CLUSTER_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        cluster_tls_key: std::env::var("AWANFS_CLUSTER_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        cluster_tls_ca: std::env::var("AWANFS_CLUSTER_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        cluster_tls_spiffe_id: std::env::var("AWANFS_CLUSTER_TLS_SPIFFE_ID").ok().filter(|s| !s.is_empty()),
+        cluster_auth_token_file: std::env::var("AWANFS_CLUSTER_AUTH_TOKEN_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        cluster_allow_insecure_loopback: std::env::var("AWANFS_CLUSTER_ALLOW_INSECURE_LOOPBACK").ok().as_deref() == Some("1"),
         raw_args: raw_args.clone(),
         parse_errors: Vec::new(),
     };
@@ -167,6 +201,30 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 .push(problem("max-connections", format!("AWANFS_MAX_CONNECTIONS must be a non-negative integer, not {:?}", v))),
         },
         _ => {}
+    }
+    if let Some(raw) = std::env::var("AWANFS_CLUSTER_NODE_ID").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<u64>() {
+            Ok(n) if n >= 1 => o.cluster_node_id = Some(n),
+            _ => errors.push(problem("cluster-node-id", format!("AWANFS_CLUSTER_NODE_ID must be a positive integer (>= 1), not {:?}", raw))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_CLUSTER_PARTITIONS").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<u32>() {
+            Ok(n) => o.cluster_partitions = n,
+            Err(_) => errors.push(problem("cluster-partitions", format!("AWANFS_CLUSTER_PARTITIONS must be an integer (1..=1024), not {:?}", raw))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_CLUSTER_REPLICATION_FACTOR").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) => o.cluster_replication_factor = n,
+            Err(_) => errors.push(problem("cluster-replication-factor", format!("AWANFS_CLUSTER_REPLICATION_FACTOR must be an integer (1..=5), not {:?}", raw))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_CLUSTER_LEASE_MS").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<u64>() {
+            Ok(n) => o.cluster_lease_ms = n,
+            Err(_) => errors.push(problem("cluster-lease-ms", format!("AWANFS_CLUSTER_LEASE_MS must be an integer (1000..=60000), not {:?}", raw))),
+        }
     }
 
     let mut args = raw_args.into_iter().peekable();
@@ -400,12 +458,119 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                     }
                 }
             }
+        } else if arg == "--cluster" {
+            o.cluster = true;
+        } else if arg == "--cluster-node-id" {
+            match take_val(&mut args) {
+                None => errors.push(problem("cluster-node-id", "--cluster-node-id requires a positive integer (>= 1)")),
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) if n >= 1 => o.cluster_node_id = Some(n),
+                    _ => errors.push(problem("cluster-node-id", format!("--cluster-node-id must be a positive integer (>= 1), not {:?}", v))),
+                },
+            }
+        } else if arg == "--cluster-listen" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_listen = Some(v),
+                None => errors.push(problem("cluster-listen", "--cluster-listen requires ADDR:PORT")),
+            }
+        } else if arg == "--cluster-advertise" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_advertise = Some(v),
+                None => errors.push(problem("cluster-advertise", "--cluster-advertise requires HOST:PORT")),
+            }
+        } else if arg == "--cluster-peers" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_peers_raw = Some(v),
+                None => errors.push(problem("cluster-peers", "--cluster-peers requires id=host:port,... list")),
+            }
+        } else if arg == "--cluster-rack" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_rack = v,
+                None => errors.push(problem("cluster-rack", "--cluster-rack requires a rack name")),
+            }
+        } else if arg == "--cluster-partitions" {
+            match take_val(&mut args) {
+                None => errors.push(problem("cluster-partitions", "--cluster-partitions requires an integer (1..=1024)")),
+                Some(v) => match v.parse::<u32>() {
+                    Ok(n) => o.cluster_partitions = n,
+                    Err(_) => errors.push(problem("cluster-partitions", format!("--cluster-partitions must be an integer (1..=1024), not {:?}", v))),
+                },
+            }
+        } else if arg == "--cluster-replication-factor" {
+            match take_val(&mut args) {
+                None => errors.push(problem("cluster-replication-factor", "--cluster-replication-factor requires an integer (1..=5)")),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => o.cluster_replication_factor = n,
+                    Err(_) => errors.push(problem("cluster-replication-factor", format!("--cluster-replication-factor must be an integer (1..=5), not {:?}", v))),
+                },
+            }
+        } else if arg == "--cluster-lease-ms" {
+            match take_val(&mut args) {
+                None => errors.push(problem("cluster-lease-ms", "--cluster-lease-ms requires an integer (1000..=60000)")),
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => o.cluster_lease_ms = n,
+                    Err(_) => errors.push(problem("cluster-lease-ms", format!("--cluster-lease-ms must be an integer (1000..=60000), not {:?}", v))),
+                },
+            }
+        } else if arg == "--cluster-tls-cert" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_tls_cert = Some(PathBuf::from(v)),
+                None => errors.push(problem("cluster-tls-cert", "--cluster-tls-cert requires a PEM file path")),
+            }
+        } else if arg == "--cluster-tls-key" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_tls_key = Some(PathBuf::from(v)),
+                None => errors.push(problem("cluster-tls-key", "--cluster-tls-key requires a PEM file path")),
+            }
+        } else if arg == "--cluster-tls-ca" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_tls_ca = Some(PathBuf::from(v)),
+                None => errors.push(problem("cluster-tls-ca", "--cluster-tls-ca requires a PEM file path")),
+            }
+        } else if arg == "--cluster-tls-spiffe-id" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_tls_spiffe_id = Some(v),
+                None => errors.push(problem("cluster-tls-spiffe-id", "--cluster-tls-spiffe-id requires a spiffe:// URI or prefix")),
+            }
+        } else if arg == "--cluster-auth-token-file" {
+            match take_val(&mut args) {
+                Some(v) => o.cluster_auth_token_file = Some(PathBuf::from(v)),
+                None => errors.push(problem("cluster-auth-token-file", "--cluster-auth-token-file requires a 0600 secret file path")),
+            }
+        } else if arg == "--cluster-allow-insecure-loopback" {
+            o.cluster_allow_insecure_loopback = true;
         } else {
             errors.push(problem("cli", format!("unknown argument {:?}; run `awanfs --help` for usage", arg)));
         }
     }
     o.parse_errors = errors;
     o
+}
+
+/// Validated peer authentication configuration for `--cluster` mode (#897).
+pub enum CheckedClusterAuth {
+    MtlsSpiffe {
+        cert: Arc<crate::tls::ReloadingCert>,
+        client_ca: Arc<crate::tls::ReloadingClientCa>,
+        server_ca: Arc<crate::tls::ReloadingServerCa>,
+        spiffe_matcher: crate::tls::SpiffeSanMatcher,
+    },
+    SharedSecret(String),
+    InsecureLoopback,
+}
+
+/// Validated multi-node `--cluster` configuration loaded by `startup::check` (#897).
+pub struct CheckedCluster {
+    pub node_id: u64,
+    pub listen: SocketAddr,
+    pub advertise: String,
+    pub peers: std::collections::BTreeMap<u64, String>,
+    pub rack: String,
+    pub num_partitions: u32,
+    pub replication_factor: usize,
+    pub lease_ms: u64,
+    pub allowed_rpc_hosts: Vec<String>,
+    pub auth: CheckedClusterAuth,
 }
 
 /// Everything `check` loaded and decided, for the daemon to use.
@@ -425,6 +590,7 @@ pub struct Checked {
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
     pub profile: Profile,
+    pub cluster: Option<CheckedCluster>,
     pub warnings: Vec<Problem>,
 }
 
@@ -634,6 +800,272 @@ pub fn check(o: &Options) -> Report {
             }
         },
     };
+    // #897: Multi-node --cluster validation (shared identically by `awanfs` and `awanfs check-config`).
+    #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+    let mut cluster_has_mtls_spiffe = false;
+    #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+    let mut cluster_uses_token_auth = false;
+    #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+    let mut cluster_peer_count = 0usize;
+    let cluster: Option<CheckedCluster> = if o.cluster {
+        #[cfg(not(feature = "cluster"))]
+        {
+            errors.push(problem(
+                "cluster",
+                "--cluster requires an awanfs binary built with --features cluster",
+            ));
+            None
+        }
+        #[cfg(feature = "cluster")]
+        {
+            if o.data_dir.is_none() {
+                errors.push(problem("cluster", "--cluster requires --data-dir (volatile RAM mode is unsupported)"));
+            }
+            if o.pool_dirs.len() >= 2 {
+                errors.push(problem("cluster", "--cluster cannot be combined with --pool-dirs / multi-drive JBOD in this release"));
+            }
+            let node_id = match o.cluster_node_id {
+                Some(id) if id >= 1 => Some(id),
+                _ => {
+                    errors.push(problem("cluster-node-id", "--cluster requires --cluster-node-id <N> (>= 1)"));
+                    None
+                }
+            };
+            let listen_sa: Option<SocketAddr> = match o.cluster_listen.as_deref() {
+                None => {
+                    errors.push(problem("cluster-listen", "--cluster requires --cluster-listen <ADDR:PORT>"));
+                    None
+                }
+                Some(raw) => match raw.parse::<SocketAddr>() {
+                    Ok(sa) => Some(sa),
+                    Err(_) => {
+                        errors.push(problem("cluster-listen", format!("--cluster-listen must be ADDR:PORT, not {:?}", raw)));
+                        None
+                    }
+                },
+            };
+            let advertise: Option<String> = match (o.cluster_advertise.as_deref(), listen_sa) {
+                (Some(adv), _) => {
+                    if is_valid_host_port(adv) {
+                        Some(adv.to_string())
+                    } else {
+                        errors.push(problem("cluster-advertise", format!("--cluster-advertise must be HOST:PORT, not {:?}", adv)));
+                        None
+                    }
+                }
+                (None, Some(sa)) => {
+                    if sa.ip().is_unspecified() {
+                        errors.push(problem("cluster-advertise", "--cluster-advertise is required when --cluster-listen binds an unspecified address (0.0.0.0 / ::)"));
+                        None
+                    } else {
+                        Some(sa.to_string())
+                    }
+                }
+                (None, None) => None,
+            };
+
+            let mut peers = std::collections::BTreeMap::<u64, String>::new();
+            match o.cluster_peers_raw.as_deref() {
+                None => {
+                    errors.push(problem("cluster-peers", "--cluster requires --cluster-peers id=host:port,..."));
+                }
+                Some(raw) => {
+                    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let Some((id_s, addr_s)) = entry.split_once('=') else {
+                            errors.push(problem("cluster-peers", format!("invalid --cluster-peers entry {:?} (expected id=host:port)", entry)));
+                            continue;
+                        };
+                        let Ok(pid) = id_s.trim().parse::<u64>() else {
+                            errors.push(problem("cluster-peers", format!("invalid node id {:?} in --cluster-peers", id_s)));
+                            continue;
+                        };
+                        if pid == 0 {
+                            errors.push(problem("cluster-peers", "node id 0 is invalid in --cluster-peers (must be >= 1)"));
+                            continue;
+                        }
+                        let addr_s = addr_s.trim();
+                        if !is_valid_host_port(addr_s) {
+                            errors.push(problem("cluster-peers", format!("invalid peer address {:?} in --cluster-peers", addr_s)));
+                            continue;
+                        }
+                        if peers.insert(pid, addr_s.to_string()).is_some() {
+                            errors.push(problem("cluster-peers", format!("duplicate node id {pid} in --cluster-peers")));
+                        }
+                    }
+                }
+            }
+            cluster_peer_count = peers.len();
+            if let Some(id) = node_id {
+                if !peers.is_empty() && !peers.contains_key(&id) {
+                    errors.push(problem("cluster-peers", format!("--cluster-peers must include this node's id ({id})")));
+                }
+            }
+
+            if !(1..=1024).contains(&o.cluster_partitions) {
+                errors.push(problem("cluster-partitions", format!("--cluster-partitions must be in 1..=1024, not {}", o.cluster_partitions)));
+            }
+            if !(1..=5).contains(&o.cluster_replication_factor) {
+                errors.push(problem("cluster-replication-factor", format!("--cluster-replication-factor must be in 1..=5, not {}", o.cluster_replication_factor)));
+            } else if !peers.is_empty() && peers.len() < o.cluster_replication_factor {
+                errors.push(problem(
+                    "cluster-replication-factor",
+                    format!(
+                        "--cluster-replication-factor ({}) exceeds configured peer count ({})",
+                        o.cluster_replication_factor,
+                        peers.len()
+                    ),
+                ));
+            }
+            if !(1_000..=60_000).contains(&o.cluster_lease_ms) {
+                errors.push(problem("cluster-lease-ms", format!("--cluster-lease-ms must be in 1000..=60000, not {}", o.cluster_lease_ms)));
+            }
+            if let Err(e) = crate::cluster::rlog::RlogConfig::from_env() {
+                errors.push(problem("cluster-rlog", e));
+            }
+
+            // Peer auth validation (mutually exclusive & fail-closed).
+            let any_tls_flag = o.cluster_tls_cert.is_some()
+                || o.cluster_tls_key.is_some()
+                || o.cluster_tls_ca.is_some()
+                || o.cluster_tls_spiffe_id.is_some();
+            let has_token = o.cluster_auth_token_file.is_some();
+            let has_insecure = o.cluster_allow_insecure_loopback;
+            let auth_modes = usize::from(any_tls_flag) + usize::from(has_token) + usize::from(has_insecure);
+            if auth_modes > 1 {
+                errors.push(problem(
+                    "cluster-tls-cert",
+                    "cluster peer authentication modes (--cluster-tls-*, --cluster-auth-token-file, --cluster-allow-insecure-loopback) are mutually exclusive",
+                ));
+            }
+            let cluster_auth: Option<CheckedClusterAuth> = if any_tls_flag {
+                match (
+                    o.cluster_tls_cert.as_ref(),
+                    o.cluster_tls_key.as_ref(),
+                    o.cluster_tls_ca.as_ref(),
+                    o.cluster_tls_spiffe_id.as_deref(),
+                ) {
+                    (Some(cert_p), Some(key_p), Some(ca_p), Some(spiffe_raw)) => {
+                        let matcher_res = crate::tls::SpiffeSanMatcher::parse(spiffe_raw);
+                        let cert_res = crate::tls::ReloadingCert::open(cert_p, key_p);
+                        let client_ca_res = crate::tls::ReloadingClientCa::open(
+                            ca_p,
+                            crate::tls::ClientCertMode::Required,
+                        );
+                        let matcher = match matcher_res {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                errors.push(problem("cluster-tls-spiffe-id", e));
+                                None
+                            }
+                        };
+                        let cert = match cert_res {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                errors.push(problem("cluster-tls-cert", format!("cannot load cluster TLS cert/key: {e}")));
+                                None
+                            }
+                        };
+                        let client_ca = match client_ca_res {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                errors.push(problem("cluster-tls-ca", format!("cannot load cluster TLS CA: {e}")));
+                                None
+                            }
+                        };
+                        let server_ca = match matcher.clone() {
+                            Some(m) => match crate::tls::ReloadingServerCa::open(ca_p, Some(m)) {
+                                Ok(s) => Some(s),
+                                Err(e) => {
+                                    errors.push(problem("cluster-tls-ca", format!("cannot load cluster server CA: {e}")));
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
+                        match (cert, client_ca, server_ca, matcher) {
+                            (Some(cert), Some(client_ca), Some(server_ca), Some(spiffe_matcher)) => {
+                                cluster_has_mtls_spiffe = true;
+                                Some(CheckedClusterAuth::MtlsSpiffe {
+                                    cert,
+                                    client_ca,
+                                    server_ca,
+                                    spiffe_matcher,
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => {
+                        errors.push(problem(
+                            "cluster-tls-cert",
+                            "cluster mTLS requires all four flags together: --cluster-tls-cert, --cluster-tls-key, --cluster-tls-ca, and --cluster-tls-spiffe-id",
+                        ));
+                        None
+                    }
+                }
+            } else if let Some(ref token_path) = o.cluster_auth_token_file {
+                cluster_uses_token_auth = true;
+                match read_cluster_token_file(token_path) {
+                    Ok(tok) => Some(CheckedClusterAuth::SharedSecret(tok)),
+                    Err(e) => {
+                        errors.push(problem("cluster-auth-token-file", e));
+                        None
+                    }
+                }
+            } else if has_insecure {
+                let listen_loopback = listen_sa.is_some_and(|sa| sa.ip().is_loopback());
+                let peers_loopback = !peers.is_empty()
+                    && peers.values().all(|a| is_loopback_host_port(a));
+                if !listen_loopback || !peers_loopback {
+                    errors.push(problem(
+                        "cluster-allow-insecure-loopback",
+                        "--cluster-allow-insecure-loopback is only permitted when --cluster-listen and every peer in --cluster-peers are loopback addresses",
+                    ));
+                    None
+                } else {
+                    warnings.push(problem(
+                        "cluster-allow-insecure-loopback",
+                        "--cluster-allow-insecure-loopback disables peer RPC authentication on loopback; never use in production",
+                    ));
+                    Some(CheckedClusterAuth::InsecureLoopback)
+                }
+            } else {
+                errors.push(problem(
+                    "cluster-tls-cert",
+                    "cluster peer authentication is required: configure mTLS (--cluster-tls-cert/--cluster-tls-key/--cluster-tls-ca/--cluster-tls-spiffe-id), --cluster-auth-token-file, or --cluster-allow-insecure-loopback on loopback",
+                ));
+                None
+            };
+
+            let mut allowed_rpc_hosts = Vec::new();
+            for addr in peers.values().chain(advertise.iter()) {
+                if let Some(host) = extract_non_ip_host(addr) {
+                    if !allowed_rpc_hosts.contains(&host) {
+                        allowed_rpc_hosts.push(host);
+                    }
+                }
+            }
+
+            match (node_id, listen_sa, advertise, cluster_auth) {
+                (Some(node_id), Some(listen), Some(advertise), Some(auth)) => Some(CheckedCluster {
+                    node_id,
+                    listen,
+                    advertise,
+                    peers,
+                    rack: o.cluster_rack.clone(),
+                    num_partitions: o.cluster_partitions,
+                    replication_factor: o.cluster_replication_factor,
+                    lease_ms: o.cluster_lease_ms,
+                    allowed_rpc_hosts,
+                    auth,
+                }),
+                _ => None,
+            }
+        }
+    } else {
+        None
+    };
+
     // #358: --profile production refuses an unsafe configuration, one problem per reason.
     let profile = match Profile::parse(&o.profile_name) {
         Some(p) => Some(p),
@@ -663,6 +1095,12 @@ pub fn check(o: &Options) -> Report {
             admin_listen: o.admin_listen.as_deref(),
             has_test_flags: o.lifecycle_day_seconds != 86_400 || o.allow_small_parts,
             allow_ssec_over_http: o.allow_ssec_over_http,
+            cluster_enabled: o.cluster,
+            cluster_has_mtls_spiffe,
+            cluster_uses_token_auth,
+            cluster_insecure_loopback: o.cluster_allow_insecure_loopback,
+            cluster_replication_factor: o.cluster_replication_factor,
+            cluster_peer_count,
         };
         for p in crate::profile::production_problems(&facts) {
             errors.push(problem("profile", format!("--profile production: {}", p)));
@@ -697,12 +1135,99 @@ pub fn check(o: &Options) -> Report {
                 tls,
                 client_verifier,
                 profile,
+                cluster,
                 warnings: warnings.clone(),
             })
         }
         _ => None,
     };
     Report { errors, warnings, checked }
+}
+
+#[cfg(feature = "cluster")]
+fn is_valid_host_port(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.len() > 255
+        || addr.contains("://")
+        || addr.contains('/')
+        || addr.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if addr.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    let Some((host, port_s)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || port_s.parse::<u16>().is_err() {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+#[cfg(feature = "cluster")]
+fn is_loopback_host_port(addr: &str) -> bool {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    if let Some((host, port_s)) = addr.rsplit_once(':') {
+        if port_s.parse::<u16>().is_ok() {
+            let h = host.trim_start_matches('[').trim_end_matches(']');
+            return h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1";
+        }
+    }
+    false
+}
+
+#[cfg(feature = "cluster")]
+fn extract_non_ip_host(addr: &str) -> Option<String> {
+    if addr.parse::<SocketAddr>().is_ok() {
+        return None;
+    }
+    let (host, _) = addr.rsplit_once(':')?;
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    if h.parse::<std::net::IpAddr>().is_ok() || h.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(h.to_ascii_lowercase())
+}
+
+#[cfg(feature = "cluster")]
+fn read_cluster_token_file(path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat --cluster-auth-token-file {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "--cluster-auth-token-file {} has insecure mode {:04o}; permissions must be 0600 (no group/other bits)",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read --cluster-auth-token-file {}: {e}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.len() < crate::profile::MIN_SECRET_LEN {
+        return Err(format!(
+            "--cluster-auth-token-file {} secret is {} bytes; minimum is {} bytes",
+            path.display(),
+            trimmed.len(),
+            crate::profile::MIN_SECRET_LEN
+        ));
+    }
+    if crate::profile::KNOWN_DEFAULT_SECRETS.contains(&trimmed.as_str()) {
+        return Err(format!(
+            "--cluster-auth-token-file {} uses a published default secret",
+            path.display()
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// `awanfs check-config [flags...]`: prints each problem as `error: <setting>: <reason>` and each

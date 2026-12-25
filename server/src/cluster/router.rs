@@ -1,26 +1,35 @@
-//! Cluster-wide S3 request routing, transparent leader forwarding, follower reads,
+//! Cluster-wide S3 request routing, transparent binary-streaming leader forwarding, follower reads,
 //! automatic leader failover with epoch fencing, and linearizable conditional
-//! PUT/DELETE CAS (`CLUSTERING.md` Sections 4, 5, 6, 9; `ClusterReplication.tla`; #799 Step 4).
+//! PUT/DELETE CAS (`CLUSTERING.md` Sections 4, 5, 6, 9; `ClusterReplication.tla`; #799 Step 4, #897).
 //!
 //! Never modifies stored volume or needle bytes (`FORMAT_VERSION` remains untouched).
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::cluster::partition_store::{
+    empty_sha256_hex, SealedFileKind, MAX_SEALED_CHUNK_BYTES,
+};
 use crate::cluster::raft::{ControlRaft, FileStateMachine};
 use crate::cluster::replication::{
-    replicate_with_assignment_opts_with_auth, FenceEpochRequest, FenceEpochResponse,
-    ReplicaStatusRequest, ReplicaStore, ReplicateRequest, ReplicateResponse, ReplicationError,
-    ReplicationFrame, ReplicationOp,
+    replicate_with_assignment_checked, AppendNeedleHeader, AppendNeedleWireResponse,
+    FenceEpochRequest, FenceEpochResponse, InstallSealedCommitRequest, InstallSealedCommitResponse,
+    ReplicaStatusRequest, ReplicaStatusWireRequest, ReplicaStore, ReplicationError, ReplicationOp,
+    VolumeChunkRequest, CLUSTER_PROTOCOL_VERSION,
 };
 use crate::cluster::rpc::{
-    send_client_write_with_auth, send_fence_epoch_with_auth, send_forward_request_with_auth,
-    send_read_index_with_auth, send_replica_status_with_auth, send_replicate_frame_with_auth,
+    send_append_needle_with_auth, send_client_write_with_auth, send_fence_epoch_with_auth,
+    send_forward_request_with_auth, send_install_sealed_with_auth, send_read_index_with_auth,
+    send_replica_status_v2_with_auth, send_replica_status_with_auth, send_volume_chunk_with_auth,
     ClusterRpcAuth,
 };
 use crate::cluster::types::{
@@ -33,6 +42,15 @@ const MAX_ROUTE_ATTEMPTS: usize = 6;
 const ROUTE_RETRY_BACKOFF: Duration = Duration::from_millis(25);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const STATE_CONVERGE_TIMEOUT: Duration = Duration::from_secs(3);
+
+const INTERNAL_CLUSTER_OP_HEADER: &str = "x-awanfs-internal-cluster-op";
+const INTERNAL_CLUSTER_META_HEADER: &str = "x-awanfs-internal-cluster-meta";
+
+static FAILOVER_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(100_000);
+
+fn next_failover_transfer_id() -> u64 {
+    FAILOVER_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Deterministically map `(bucket, key)` to a partition in `[0, num_partitions)`.
 pub fn partition_for_key(bucket: &str, key: &str, num_partitions: u32) -> PartitionId {
@@ -62,7 +80,7 @@ pub enum ReadConsistency {
     Follower,
 }
 
-/// Cluster-routed S3 object operation.
+/// Cluster-routed S3 object operation (high-level cluster router API).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClusterRequest {
     Put {
@@ -301,7 +319,43 @@ impl std::fmt::Display for RouterError {
 
 impl std::error::Error for RouterError {}
 
-/// Wire request for `POST /cluster/router/forward`.
+/// Binary-framed request metadata for `POST /cluster/router/forward` (§4.3 item 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardMeta {
+    pub protocol_version: u16,
+    pub hop: u8,
+    pub method: String,
+    pub uri: String,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<u64>,
+    pub remote_addr: String,
+    pub now_ms: u64,
+    pub durability: Option<Durability>,
+}
+
+/// Binary-framed response metadata for `POST /cluster/router/forward` (§4.3 item 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardResponseMeta {
+    pub protocol_version: u16,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<u64>,
+}
+
+/// Dependency-inverted S3 request handler invoked on a partition leader for forwarded S3 traffic
+/// (implemented by `ClusterBridge` in `ops_handlers` so `cluster_control` never imports `ops/`).
+pub trait ForwardedS3Handler: Send + Sync + 'static {
+    fn handle(
+        &self,
+        meta: ForwardMeta,
+        body: Bytes,
+    ) -> Pin<Box<dyn Future<Output = (ForwardResponseMeta, Bytes)> + Send + '_>>;
+}
+
+/// High-level forward envelope for [`ClusterRequest`] (serialized over binary streaming
+/// `/cluster/router/forward` with raw payload bytes outside JSON!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardRequest {
     pub request: ClusterRequest,
@@ -309,8 +363,504 @@ pub struct ForwardRequest {
     pub hop: u8,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+enum InternalClusterMeta {
+    Put {
+        bucket: String,
+        key: String,
+        etag: String,
+        durability: Durability,
+    },
+    ConditionalPut {
+        bucket: String,
+        key: String,
+        etag: String,
+        if_none_match: bool,
+        if_match: Option<String>,
+        durability: Durability,
+    },
+    Get {
+        bucket: String,
+        key: String,
+        consistency: ReadConsistency,
+    },
+    Head {
+        bucket: String,
+        key: String,
+        consistency: ReadConsistency,
+    },
+    Delete {
+        bucket: String,
+        key: String,
+        durability: Durability,
+    },
+    ConditionalDelete {
+        bucket: String,
+        key: String,
+        if_match: Option<String>,
+        durability: Durability,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum InternalClusterRespMeta {
+    Ok(ClusterResponseMeta),
+    Err(RouterError),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum ClusterResponseMeta {
+    PutOk {
+        partition: PartitionId,
+        epoch: Epoch,
+        seq: u64,
+        etag: String,
+        served_by: NodeId,
+        acked_replicas: Vec<NodeId>,
+    },
+    GetOk {
+        partition: PartitionId,
+        epoch: Epoch,
+        seq: u64,
+        etag: String,
+        served_by: NodeId,
+        follower_read: bool,
+    },
+    HeadOk {
+        partition: PartitionId,
+        epoch: Epoch,
+        seq: u64,
+        content_length: usize,
+        etag: String,
+        served_by: NodeId,
+        follower_read: bool,
+    },
+    DeleteOk {
+        partition: PartitionId,
+        epoch: Epoch,
+        seq: u64,
+        served_by: NodeId,
+        acked_replicas: Vec<NodeId>,
+    },
+    NotFound {
+        partition: PartitionId,
+        served_by: NodeId,
+        follower_read: bool,
+    },
+}
+
+impl ForwardRequest {
+    /// Split into JSON metadata (`ForwardMeta`) + raw payload `Bytes` (zero JSON payload encoding).
+    pub fn to_stream_frame(&self) -> (ForwardMeta, Bytes) {
+        let (method, bucket, key, durability, internal_meta, body) = match &self.request {
+            ClusterRequest::Put {
+                bucket,
+                key,
+                value,
+                etag,
+                durability,
+            } => (
+                "PUT",
+                bucket.as_str(),
+                key.as_str(),
+                Some(*durability),
+                InternalClusterMeta::Put {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    etag: etag.clone(),
+                    durability: *durability,
+                },
+                Bytes::copy_from_slice(value),
+            ),
+            ClusterRequest::ConditionalPut {
+                bucket,
+                key,
+                value,
+                etag,
+                if_none_match,
+                if_match,
+                durability,
+            } => (
+                "PUT",
+                bucket.as_str(),
+                key.as_str(),
+                Some(*durability),
+                InternalClusterMeta::ConditionalPut {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    etag: etag.clone(),
+                    if_none_match: *if_none_match,
+                    if_match: if_match.clone(),
+                    durability: *durability,
+                },
+                Bytes::copy_from_slice(value),
+            ),
+            ClusterRequest::Get {
+                bucket,
+                key,
+                consistency,
+            } => (
+                "GET",
+                bucket.as_str(),
+                key.as_str(),
+                None,
+                InternalClusterMeta::Get {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    consistency: *consistency,
+                },
+                Bytes::new(),
+            ),
+            ClusterRequest::Head {
+                bucket,
+                key,
+                consistency,
+            } => (
+                "HEAD",
+                bucket.as_str(),
+                key.as_str(),
+                None,
+                InternalClusterMeta::Head {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    consistency: *consistency,
+                },
+                Bytes::new(),
+            ),
+            ClusterRequest::Delete {
+                bucket,
+                key,
+                durability,
+            } => (
+                "DELETE",
+                bucket.as_str(),
+                key.as_str(),
+                Some(*durability),
+                InternalClusterMeta::Delete {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    durability: *durability,
+                },
+                Bytes::new(),
+            ),
+            ClusterRequest::ConditionalDelete {
+                bucket,
+                key,
+                if_match,
+                durability,
+            } => (
+                "DELETE",
+                bucket.as_str(),
+                key.as_str(),
+                Some(*durability),
+                InternalClusterMeta::ConditionalDelete {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    if_match: if_match.clone(),
+                    durability: *durability,
+                },
+                Bytes::new(),
+            ),
+        };
+        let encoded_meta = serde_json::to_string(&internal_meta).unwrap_or_default();
+        let meta = ForwardMeta {
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
+            hop: self.hop,
+            method: method.to_string(),
+            uri: format!("/{bucket}/{key}"),
+            headers: vec![
+                (INTERNAL_CLUSTER_OP_HEADER.to_string(), "1".to_string()),
+                (INTERNAL_CLUSTER_META_HEADER.to_string(), encoded_meta),
+            ],
+            content_length: Some(body.len() as u64),
+            remote_addr: "127.0.0.1:0".to_string(),
+            now_ms: self.now_ms,
+            durability,
+        };
+        (meta, body)
+    }
+
+    pub fn from_stream_frame(meta: &ForwardMeta, body: Bytes) -> Result<Self, String> {
+        let raw = meta
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(INTERNAL_CLUSTER_META_HEADER))
+            .map(|(_, v)| v.as_str())
+            .ok_or_else(|| "missing internal cluster meta header".to_string())?;
+        let parsed: InternalClusterMeta =
+            serde_json::from_str(raw).map_err(|e| format!("decode internal meta: {e}"))?;
+        let request = match parsed {
+            InternalClusterMeta::Put {
+                bucket,
+                key,
+                etag,
+                durability,
+            } => ClusterRequest::Put {
+                bucket,
+                key,
+                value: body.to_vec(),
+                etag,
+                durability,
+            },
+            InternalClusterMeta::ConditionalPut {
+                bucket,
+                key,
+                etag,
+                if_none_match,
+                if_match,
+                durability,
+            } => ClusterRequest::ConditionalPut {
+                bucket,
+                key,
+                value: body.to_vec(),
+                etag,
+                if_none_match,
+                if_match,
+                durability,
+            },
+            InternalClusterMeta::Get {
+                bucket,
+                key,
+                consistency,
+            } => ClusterRequest::Get {
+                bucket,
+                key,
+                consistency,
+            },
+            InternalClusterMeta::Head {
+                bucket,
+                key,
+                consistency,
+            } => ClusterRequest::Head {
+                bucket,
+                key,
+                consistency,
+            },
+            InternalClusterMeta::Delete {
+                bucket,
+                key,
+                durability,
+            } => ClusterRequest::Delete {
+                bucket,
+                key,
+                durability,
+            },
+            InternalClusterMeta::ConditionalDelete {
+                bucket,
+                key,
+                if_match,
+                durability,
+            } => ClusterRequest::ConditionalDelete {
+                bucket,
+                key,
+                if_match,
+                durability,
+            },
+        };
+        Ok(Self {
+            request,
+            now_ms: meta.now_ms,
+            hop: meta.hop,
+        })
+    }
+}
+
+impl ClusterResponse {
+    pub fn to_forward_response(res: Result<Self, RouterError>) -> (ForwardResponseMeta, Bytes) {
+        let (status, payload, resp_meta) = match res {
+            Ok(Self::PutOk {
+                partition,
+                epoch,
+                seq,
+                etag,
+                served_by,
+                acked_replicas,
+            }) => (
+                200,
+                Bytes::new(),
+                InternalClusterRespMeta::Ok(ClusterResponseMeta::PutOk {
+                    partition,
+                    epoch,
+                    seq,
+                    etag,
+                    served_by,
+                    acked_replicas,
+                }),
+            ),
+            Ok(Self::GetOk {
+                partition,
+                epoch,
+                seq,
+                value,
+                etag,
+                served_by,
+                follower_read,
+            }) => (
+                200,
+                Bytes::from(value),
+                InternalClusterRespMeta::Ok(ClusterResponseMeta::GetOk {
+                    partition,
+                    epoch,
+                    seq,
+                    etag,
+                    served_by,
+                    follower_read,
+                }),
+            ),
+            Ok(Self::HeadOk {
+                partition,
+                epoch,
+                seq,
+                content_length,
+                etag,
+                served_by,
+                follower_read,
+            }) => (
+                200,
+                Bytes::new(),
+                InternalClusterRespMeta::Ok(ClusterResponseMeta::HeadOk {
+                    partition,
+                    epoch,
+                    seq,
+                    content_length,
+                    etag,
+                    served_by,
+                    follower_read,
+                }),
+            ),
+            Ok(Self::DeleteOk {
+                partition,
+                epoch,
+                seq,
+                served_by,
+                acked_replicas,
+            }) => (
+                200,
+                Bytes::new(),
+                InternalClusterRespMeta::Ok(ClusterResponseMeta::DeleteOk {
+                    partition,
+                    epoch,
+                    seq,
+                    served_by,
+                    acked_replicas,
+                }),
+            ),
+            Ok(Self::NotFound {
+                partition,
+                served_by,
+                follower_read,
+            }) => (
+                404,
+                Bytes::new(),
+                InternalClusterRespMeta::Ok(ClusterResponseMeta::NotFound {
+                    partition,
+                    served_by,
+                    follower_read,
+                }),
+            ),
+            Err(err) => (err.status_code(), Bytes::new(), InternalClusterRespMeta::Err(err)),
+        };
+        let encoded = serde_json::to_string(&resp_meta).unwrap_or_default();
+        let meta = ForwardResponseMeta {
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
+            status,
+            headers: vec![(INTERNAL_CLUSTER_META_HEADER.to_string(), encoded)],
+            content_length: Some(payload.len() as u64),
+        };
+        (meta, payload)
+    }
+
+    pub fn from_forward_response(
+        meta: &ForwardResponseMeta,
+        body: Bytes,
+    ) -> Result<Result<Self, RouterError>, String> {
+        let raw = meta
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(INTERNAL_CLUSTER_META_HEADER))
+            .map(|(_, v)| v.as_str())
+            .ok_or_else(|| "missing internal cluster response meta header".to_string())?;
+        let parsed: InternalClusterRespMeta =
+            serde_json::from_str(raw).map_err(|e| format!("decode internal resp meta: {e}"))?;
+        match parsed {
+            InternalClusterRespMeta::Err(err) => Ok(Err(err)),
+            InternalClusterRespMeta::Ok(ClusterResponseMeta::PutOk {
+                partition,
+                epoch,
+                seq,
+                etag,
+                served_by,
+                acked_replicas,
+            }) => Ok(Ok(Self::PutOk {
+                partition,
+                epoch,
+                seq,
+                etag,
+                served_by,
+                acked_replicas,
+            })),
+            InternalClusterRespMeta::Ok(ClusterResponseMeta::GetOk {
+                partition,
+                epoch,
+                seq,
+                etag,
+                served_by,
+                follower_read,
+            }) => Ok(Ok(Self::GetOk {
+                partition,
+                epoch,
+                seq,
+                value: body.to_vec(),
+                etag,
+                served_by,
+                follower_read,
+            })),
+            InternalClusterRespMeta::Ok(ClusterResponseMeta::HeadOk {
+                partition,
+                epoch,
+                seq,
+                content_length,
+                etag,
+                served_by,
+                follower_read,
+            }) => Ok(Ok(Self::HeadOk {
+                partition,
+                epoch,
+                seq,
+                content_length,
+                etag,
+                served_by,
+                follower_read,
+            })),
+            InternalClusterRespMeta::Ok(ClusterResponseMeta::DeleteOk {
+                partition,
+                epoch,
+                seq,
+                served_by,
+                acked_replicas,
+            }) => Ok(Ok(Self::DeleteOk {
+                partition,
+                epoch,
+                seq,
+                served_by,
+                acked_replicas,
+            })),
+            InternalClusterRespMeta::Ok(ClusterResponseMeta::NotFound {
+                partition,
+                served_by,
+                follower_read,
+            }) => Ok(Ok(Self::NotFound {
+                partition,
+                served_by,
+                follower_read,
+            })),
+        }
+    }
+}
+
 /// Wire request for `POST /cluster/router/read-index`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadIndexRequest {
     pub partition: PartitionId,
     pub now_ms: u64,
@@ -318,11 +868,14 @@ pub struct ReadIndexRequest {
 
 /// Wire response for `POST /cluster/router/read-index`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadIndexResponse {
     pub partition: PartitionId,
     pub epoch: Epoch,
     pub applied_seq: u64,
     pub leader: NodeId,
+    #[serde(default)]
+    pub state_digest: u64,
 }
 
 /// Fault-injection switches used exclusively by negative-control tests to prove
@@ -345,6 +898,7 @@ pub struct ClusterRouter {
     faults: StdMutex<RouterFaults>,
     clock_guard: Option<(Arc<dyn crate::clock::Clock>, Arc<crate::clock::ClockGuard>)>,
     rpc_auth: ClusterRpcAuth,
+    s3_forward_handler: StdMutex<Option<Arc<dyn ForwardedS3Handler>>>,
 }
 
 impl ClusterRouter {
@@ -364,19 +918,25 @@ impl ClusterRouter {
             faults: StdMutex::new(RouterFaults::default()),
             clock_guard: None,
             rpc_auth: ClusterRpcAuth::Disabled,
+            s3_forward_handler: StdMutex::new(None),
         }
     }
 
-    /// Attach explicit peer RPC authentication used for forwarding, read-index,
-    /// replication, and failover RPCs.
     pub fn with_rpc_auth(mut self, rpc_auth: ClusterRpcAuth) -> Self {
         self.rpc_auth = rpc_auth;
         self
     }
 
-    /// Configured peer RPC authentication policy for outbound cluster RPCs.
     pub fn rpc_auth(&self) -> &ClusterRpcAuth {
         &self.rpc_auth
+    }
+
+    pub fn state_machine(&self) -> &FileStateMachine {
+        &self.sm
+    }
+
+    pub fn replica_store(&self) -> &Arc<ReplicaStore> {
+        &self.replica_store
     }
 
     /// Attach a local [`Clock`] and [`ClockGuard`] so lease checks never trust
@@ -390,7 +950,15 @@ impl ClusterRouter {
         self
     }
 
-    fn effective_now_ms(
+    /// Register the S3-layer callback invoked when a peer forwards an S3 HTTP request to this leader.
+    pub fn set_s3_forward_handler(&self, handler: Arc<dyn ForwardedS3Handler>) {
+        *self
+            .s3_forward_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    pub fn effective_now_ms(
         &self,
         caller_now_ms: u64,
         partition: PartitionId,
@@ -404,7 +972,6 @@ impl ClusterRouter {
             return Err(RouterError::LeaseExpired { partition, epoch });
         }
         let local_ms = local_ns / 1_000_000;
-        // Take the max so a caller can never rewind time to spoof an expired lease.
         Ok(local_ms.max(caller_now_ms))
     }
 
@@ -429,7 +996,7 @@ impl ClusterRouter {
         }
     }
 
-    fn partition_write_lock(&self, partition: PartitionId) -> Arc<AsyncMutex<()>> {
+    pub fn partition_write_lock(&self, partition: PartitionId) -> Arc<AsyncMutex<()>> {
         let mut guard = self
             .partition_locks
             .lock()
@@ -441,11 +1008,6 @@ impl ClusterRouter {
     }
 
     /// Execute a client [`ClusterRequest`] received on any node in the cluster.
-    ///
-    /// Routes deterministically to the key's partition leader (forwarding over internal
-    /// HTTP/JSON RPC when this node is not the leader, with bounded re-lookup/retry on
-    /// transient leadership changes). When `ReadConsistency::Follower` is requested on a
-    /// caught-up follower replica, serves locally after verifying the leader's read-index.
     pub async fn handle_request(
         &self,
         req: ClusterRequest,
@@ -514,21 +1076,20 @@ impl ClusterRouter {
                 )
                 .await
                 {
-                    let local_state = self.replica_store.partition_state(partition);
-                    if local_state.max_seen_epoch >= read_idx.epoch
-                        && local_state.applied_seq >= read_idx.applied_seq
+                    let (local_epoch, local_seq, _, _, local_digest) =
+                        self.replica_store.partition_watermark(partition);
+                    let digest_ok = local_seq > read_idx.applied_seq
+                        || read_idx.state_digest == 0
+                        || local_digest == read_idx.state_digest;
+                    if local_epoch >= read_idx.epoch
+                        && local_seq >= read_idx.applied_seq
+                        && digest_ok
                     {
-                        return self.serve_read_from_local_state(
-                            partition,
-                            &local_state,
-                            &req,
-                            true,
-                        );
+                        return self.serve_read_from_local_store(partition, &req, true);
                     }
                 }
             }
 
-            // Forward to current partition leader.
             let fwd = ForwardRequest {
                 request: req.clone(),
                 now_ms,
@@ -565,7 +1126,56 @@ impl ClusterRouter {
         Err(last_err.unwrap_or_else(|| RouterError::Internal("routing exhausted".to_string())))
     }
 
-    /// Handle an incoming forwarded request from a peer node (`POST /cluster/router/forward`).
+    /// Unified handler for `POST /cluster/router/forward` binary frames (§4.3 item 5).
+    pub async fn handle_forwarded_stream(
+        &self,
+        meta: ForwardMeta,
+        body: Bytes,
+    ) -> (ForwardResponseMeta, Bytes) {
+        let is_internal = meta
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(INTERNAL_CLUSTER_OP_HEADER));
+        if is_internal {
+            let res = match ForwardRequest::from_stream_frame(&meta, body) {
+                Ok(fwd) => self.handle_forwarded(fwd).await,
+                Err(e) => Err(RouterError::Internal(e)),
+            };
+            return ClusterResponse::to_forward_response(res);
+        }
+
+        if meta.hop > MAX_FORWARD_HOPS {
+            return (
+                ForwardResponseMeta {
+                    protocol_version: CLUSTER_PROTOCOL_VERSION,
+                    status: 503,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    content_length: Some(25),
+                },
+                Bytes::from_static(b"exceeded max forward hops"),
+            );
+        }
+
+        let handler = self
+            .s3_forward_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match handler {
+            Some(h) => h.handle(meta, body).await,
+            None => (
+                ForwardResponseMeta {
+                    protocol_version: CLUSTER_PROTOCOL_VERSION,
+                    status: 503,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    content_length: Some(28),
+                },
+                Bytes::from_static(b"s3 forward handler not ready"),
+            ),
+        }
+    }
+
+    /// Handle an incoming forwarded [`ForwardRequest`] from a peer node.
     pub async fn handle_forwarded(
         &self,
         fwd: ForwardRequest,
@@ -648,12 +1258,14 @@ impl ClusterRouter {
                 });
             }
         }
-        let state = self.replica_store.partition_state(req.partition);
+        let (_, applied_seq, _, _, state_digest) =
+            self.replica_store.partition_watermark(req.partition);
         Ok(ReadIndexResponse {
             partition: req.partition,
             epoch: assignment.epoch,
-            applied_seq: state.applied_seq,
+            applied_seq,
             leader: self.node_id,
+            state_digest,
         })
     }
 
@@ -674,41 +1286,44 @@ impl ClusterRouter {
                 epoch: assignment.epoch,
             });
         }
-        let state = self.replica_store.partition_state(assignment.partition);
-        self.serve_read_from_local_state(assignment.partition, &state, req, follower_read)
+        self.serve_read_from_local_store(assignment.partition, req, follower_read)
     }
 
-    fn serve_read_from_local_state(
+    fn serve_read_from_local_store(
         &self,
         partition: PartitionId,
-        state: &crate::cluster::replication::PartitionReplicaState,
         req: &ClusterRequest,
         follower_read: bool,
     ) -> Result<ClusterResponse, RouterError> {
         let (bucket, key) = req.bucket_and_key();
         let full_key = scoped_key(bucket, key);
-        match state.objects.get(&full_key) {
-            Some(obj) => match req {
+        let is_get = matches!(req, ClusterRequest::Get { .. });
+        let found = self
+            .replica_store
+            .read_legacy_object(partition, &full_key, is_get)
+            .map_err(|e| RouterError::Internal(e.to_string()))?;
+        match found {
+            Some((value, etag, content_length, epoch, seq)) => match req {
                 ClusterRequest::Get { .. } => Ok(ClusterResponse::GetOk {
                     partition,
-                    epoch: obj.epoch,
-                    seq: obj.seq,
-                    value: obj.value.clone(),
-                    etag: obj.etag.clone(),
+                    epoch,
+                    seq,
+                    value,
+                    etag,
                     served_by: self.node_id,
                     follower_read,
                 }),
                 ClusterRequest::Head { .. } => Ok(ClusterResponse::HeadOk {
                     partition,
-                    epoch: obj.epoch,
-                    seq: obj.seq,
-                    content_length: obj.value.len(),
-                    etag: obj.etag.clone(),
+                    epoch,
+                    seq,
+                    content_length,
+                    etag,
                     served_by: self.node_id,
                     follower_read,
                 }),
                 _ => Err(RouterError::Internal(
-                    "serve_read_from_local_state called for non-read".to_string(),
+                    "serve_read_from_local_store called for non-read".to_string(),
                 )),
             },
             None => Ok(ClusterResponse::NotFound {
@@ -720,10 +1335,7 @@ impl ClusterRouter {
     }
 
     /// Execute a leader write or conditional CAS under the per-partition serialization lock
-    /// using an explicit [`PartitionAssignment`].
-    ///
-    /// Public so tests can also simulate a partitioned stale leader holding an older epoch's
-    /// assignment and verify follower epoch fencing rejects the write.
+    /// using an explicit [`PartitionAssignment`] with post-quorum `CheckLeaseOnCommit` (§6).
     pub async fn execute_local_write_with_assignment(
         &self,
         assignment: &PartitionAssignment,
@@ -809,7 +1421,27 @@ impl ClusterRouter {
             }
         };
 
-        let receipt = replicate_with_assignment_opts_with_auth(
+        let check_lease_on_commit = || -> Result<(), ReplicationError> {
+            let eff = self
+                .effective_now_ms(now_ms, assignment.partition, assignment.epoch)
+                .map_err(|_| ReplicationError::LeaseExpired {
+                    partition: assignment.partition,
+                    epoch: assignment.epoch,
+                    now_ms,
+                    lease_expires_ms: assignment.lease_expires_ms,
+                })?;
+            if eff >= assignment.lease_expires_ms {
+                return Err(ReplicationError::LeaseExpired {
+                    partition: assignment.partition,
+                    epoch: assignment.epoch,
+                    now_ms: eff,
+                    lease_expires_ms: assignment.lease_expires_ms,
+                });
+            }
+            Ok(())
+        };
+
+        let receipt = replicate_with_assignment_checked(
             self.node_id,
             &self.replica_store,
             assignment,
@@ -820,6 +1452,7 @@ impl ClusterRouter {
             faults.disable_lease_check,
             faults.disable_cas_check,
             &self.rpc_auth,
+            check_lease_on_commit,
         )
         .await
         .map_err(map_replication_error)?;
@@ -893,11 +1526,128 @@ impl ClusterRouter {
         }
     }
 
+    /// Pull sealed `AWN3` volumes from `source_addr` into this node's local [`ReplicaStore`]
+    /// and atomically cut over to `gen_<next>` via `commit_install_sealed`.
+    async fn pull_sealed_into_local(
+        &self,
+        partition: PartitionId,
+        source_addr: &str,
+        target_epoch: Epoch,
+    ) -> Result<(), RouterError> {
+        let tid = next_failover_transfer_id();
+        let status = send_replica_status_v2_with_auth(
+            source_addr,
+            &ReplicaStatusWireRequest {
+                protocol_version: CLUSTER_PROTOCOL_VERSION,
+                partition,
+                since_seq: None,
+                max_entries: 1,
+                check_bucket_empty: None,
+                seal_for_transfer: Some(tid),
+            },
+            &self.rpc_auth,
+        )
+        .await
+        .map_err(|reason| RouterError::FailoverFailed { partition, reason })?;
+
+        let rb_sha = status
+            .rolled_back_sha256
+            .unwrap_or_else(empty_sha256_hex);
+
+        for desc in &status.sealed_volumes {
+            for fk in [SealedFileKind::Dat, SealedFileKind::Idx] {
+                let mut offset = 0u64;
+                loop {
+                    let (chdr, data) = send_volume_chunk_with_auth(
+                        source_addr,
+                        &VolumeChunkRequest {
+                            protocol_version: CLUSTER_PROTOCOL_VERSION,
+                            partition,
+                            epoch: target_epoch,
+                            transfer_id: tid,
+                            volume_id: desc.volume_id,
+                            file_kind: fk,
+                            offset,
+                            max_len: MAX_SEALED_CHUNK_BYTES as u32,
+                        },
+                        &self.rpc_auth,
+                    )
+                    .await
+                    .map_err(|reason| RouterError::FailoverFailed { partition, reason })?;
+
+                    self.replica_store
+                        .stage_sealed_chunk(partition, tid, desc.volume_id, fk, offset, &data)
+                        .map_err(|e| RouterError::FailoverFailed {
+                            partition,
+                            reason: e.to_string(),
+                        })?;
+                    offset = offset.saturating_add(data.len() as u64);
+                    if chdr.eof || data.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if rb_sha != empty_sha256_hex() {
+            let mut offset = 0u64;
+            loop {
+                let (chdr, data) = send_volume_chunk_with_auth(
+                    source_addr,
+                    &VolumeChunkRequest {
+                        protocol_version: CLUSTER_PROTOCOL_VERSION,
+                        partition,
+                        epoch: target_epoch,
+                        transfer_id: tid,
+                        volume_id: 0,
+                        file_kind: SealedFileKind::RolledBack,
+                        offset,
+                        max_len: MAX_SEALED_CHUNK_BYTES as u32,
+                    },
+                    &self.rpc_auth,
+                )
+                .await
+                .map_err(|reason| RouterError::FailoverFailed { partition, reason })?;
+
+                self.replica_store
+                    .stage_sealed_chunk(partition, tid, 0, SealedFileKind::RolledBack, offset, &data)
+                    .map_err(|e| RouterError::FailoverFailed {
+                        partition,
+                        reason: e.to_string(),
+                    })?;
+                offset = offset.saturating_add(data.len() as u64);
+                if chdr.eof || data.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let commit = self.replica_store.commit_install_sealed(&InstallSealedCommitRequest {
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
+            partition,
+            epoch: target_epoch,
+            transfer_id: tid,
+            snapshot_seq: status.applied_seq,
+            expected_state_digest: status.state_digest,
+            volumes: status.sealed_volumes,
+            rolled_back_sha256: rb_sha,
+        });
+        match commit {
+            InstallSealedCommitResponse::Installed { .. } => Ok(()),
+            InstallSealedCommitResponse::Rejected { code, reason, .. } => {
+                Err(RouterError::FailoverFailed {
+                    partition,
+                    reason: format!("install-sealed rejected ({code}): {reason}"),
+                })
+            }
+        }
+    }
+
     /// Perform automatic partition leader failover on this replica:
-    /// 1. Verify surviving replica quorum and pull any committed tail from the most up-to-date peer.
+    /// 1. Verify surviving replica quorum and pull sealed state from the most up-to-date peer if behind.
     /// 2. Acquire a new leader lease at `epoch + 1` via the `openraft` control plane.
     /// 3. Fence local store and reachable followers at `epoch + 1` (requiring a majority fence).
-    /// 4. Reconcile any lagging followers up to the new leader's `applied_seq` at `epoch + 1`.
+    /// 4. Reconcile any lagging followers via streaming `append-needle` tail or `install-sealed`.
     pub async fn failover_partition(
         &self,
         partition: PartitionId,
@@ -922,11 +1672,10 @@ impl ClusterRouter {
         }
 
         let quorum = assignment.replicas.len() / 2 + 1;
-        let local_before = self.replica_store.partition_state(partition);
+        let (local_epoch, local_seq, _, _, _) = self.replica_store.partition_watermark(partition);
 
-        // 1. Query surviving peers for their replica status and missing frames.
-        let mut reachable_peers: Vec<(NodeId, String, u64, Epoch, Vec<ReplicationFrame>)> =
-            Vec::new();
+        // 1. Query surviving peers for their replica watermark.
+        let mut reachable_peers: Vec<(NodeId, String, u64, Epoch)> = Vec::new();
         for &peer_id in &assignment.replicas {
             if peer_id == self.node_id {
                 continue;
@@ -938,19 +1687,13 @@ impl ClusterRouter {
                 &peer_addr,
                 &ReplicaStatusRequest {
                     partition,
-                    since_seq: local_before.applied_seq,
+                    since_seq: u64::MAX,
                 },
                 &self.rpc_auth,
             )
             .await
             {
-                reachable_peers.push((
-                    peer_id,
-                    peer_addr,
-                    status.applied_seq,
-                    status.max_seen_epoch,
-                    status.frames,
-                ));
+                reachable_peers.push((peer_id, peer_addr, status.applied_seq, status.max_seen_epoch));
             }
         }
 
@@ -965,17 +1708,16 @@ impl ClusterRouter {
         }
 
         // Catch up local replica from the most up-to-date reachable peer before taking leadership.
-        if let Some((_, _, best_seq, best_epoch, best_frames)) = reachable_peers
+        if let Some((_, best_addr, best_seq, best_epoch)) = reachable_peers
             .iter()
-            .max_by_key(|(_, _, seq, ep, _)| (*ep, *seq))
+            .max_by_key(|(_, _, seq, ep)| (*ep, *seq))
         {
-            let peer_is_ahead = *best_epoch > local_before.max_seen_epoch
-                || (*best_epoch == local_before.max_seen_epoch
-                    && *best_seq > local_before.applied_seq);
-            if peer_is_ahead {
-                for frame in best_frames {
-                    let _ = self.replica_store.apply_frame(frame.clone(), Durability::Group);
-                }
+            let peer_is_ahead = *best_epoch > local_epoch
+                || (*best_epoch == local_epoch && *best_seq > local_seq);
+            if peer_is_ahead && *best_seq > local_seq {
+                let pull_epoch = (*best_epoch).max(local_epoch).max(1);
+                self.pull_sealed_into_local(partition, best_addr, pull_epoch)
+                    .await?;
             }
         }
 
@@ -1035,11 +1777,12 @@ impl ClusterRouter {
 
         let mut fenced_count = 1usize;
         let fence_req = FenceEpochRequest {
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
             partition,
             epoch: new_assignment.epoch,
         };
         let mut fenced_followers: Vec<(NodeId, String, u64)> = Vec::new();
-        for (peer_id, peer_addr, peer_seq, _, _) in &reachable_peers {
+        for (peer_id, peer_addr, peer_seq, _) in &reachable_peers {
             if let Ok(FenceEpochResponse::Fenced { .. }) =
                 send_fence_epoch_with_auth(peer_addr, &fence_req, &self.rpc_auth).await
             {
@@ -1058,21 +1801,73 @@ impl ClusterRouter {
             });
         }
 
-        // 4. Reconcile any lagging fenced follower up to the leader's committed log.
-        let leader_state = self.replica_store.partition_state(partition);
+        // 4. Reconcile any lagging fenced follower via append-needle tail or install-sealed.
+        let (_, leader_seq, _, _, _) = self.replica_store.partition_watermark(partition);
         for (_peer_id, peer_addr, peer_seq) in fenced_followers {
-            if peer_seq < leader_state.applied_seq {
-                for frame in leader_state.log.iter().filter(|f| f.seq > peer_seq) {
-                    let mut restamped = frame.clone();
-                    restamped.epoch = new_assignment.epoch;
-                    let req = ReplicateRequest {
-                        frame: restamped,
-                        durability: Durability::Group,
-                    };
-                    let _ = send_replicate_frame_with_auth(&peer_addr, &req, &self.rpc_auth).await.map(|r| match r {
-                        ReplicateResponse::Ack { .. } => Ok(()),
-                        ReplicateResponse::Rejected(e) => Err(e),
-                    });
+            if peer_seq < leader_seq {
+                let tail_shipped = match self
+                    .replica_store
+                    .collect_tail_ops_for_shipping(partition, peer_seq)
+                {
+                    Ok(Some(ops)) => {
+                        let mut ok = true;
+                        for (seq, _orig_epoch, spec, payload) in ops {
+                            if let Ok(hdr) = AppendNeedleHeader::from_spec(
+                                partition,
+                                new_assignment.epoch,
+                                seq,
+                                Durability::Group,
+                                &spec,
+                                payload.len() as u64,
+                            ) {
+                                match send_append_needle_with_auth(
+                                    &peer_addr,
+                                    &hdr,
+                                    Bytes::from(spec.key.into_bytes()),
+                                    Bytes::from(spec.attrs_raw),
+                                    payload,
+                                    &self.rpc_auth,
+                                )
+                                .await
+                                {
+                                    Ok(AppendNeedleWireResponse::Ack { .. }) => {}
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    }
+                    _ => false,
+                };
+
+                if !tail_shipped {
+                    let tid = next_failover_transfer_id();
+                    if let Ok((snap_seq, snap_digest, volumes, rb_sha)) =
+                        self.replica_store.prepare_sealed_manifest(partition, tid)
+                    {
+                        let _ = send_install_sealed_with_auth(
+                            &peer_addr,
+                            &InstallSealedCommitRequest {
+                                protocol_version: CLUSTER_PROTOCOL_VERSION,
+                                partition,
+                                epoch: new_assignment.epoch,
+                                transfer_id: tid,
+                                snapshot_seq: snap_seq,
+                                expected_state_digest: snap_digest,
+                                volumes,
+                                rolled_back_sha256: rb_sha,
+                            },
+                            &self.rpc_auth,
+                        )
+                        .await;
+                        self.replica_store.release_transfer_pin(partition, tid);
+                    }
                 }
             }
         }

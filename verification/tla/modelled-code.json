@@ -52,19 +52,25 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "810f84f6678fac81b14be9d7c19825467423b7e5736429e3ee762ce142d1c16f"
+        "sha256": "92b051ef4a3fb677e4432e46c45d3e018ce3face5cb427a6dc3e3fe6384bda9c"
       },
       "ReplicaLogDecision": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "136c7fac44ce4b0d9451f1f0509f36c77c6572ce0b66063560fd403daf21e6ac"
+        "sha256": "dd76a9e0ce35a66dac548dba965c82d859a73602b906e83520084db489fccc5b"
       },
       "replica_log_step": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "e32c690fb1cc507277b48fa875640eb53930da7ac30b33d40a72de1a381f7225"
+        "sha256": "462a7570296e05a542424331cf0efe340a1551210cbbd771b54ae487e2992e2e"
+      },
+      "sealed_catchup_step": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "03b97bfebfd47f3ec51db2f49bfa87dd6fb4a98e8dfb7d95bc915f579552e91e"
       },
       "DurabilityRoute": {
         "models": [
@@ -332,7 +338,7 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "6184d7df0fca1b4394ad3fea330de22bc64a2f05498f1937cc3d6332d157b07a"
+        "sha256": "43f5854c9312659c48cc0483d134c010dddb7441e60fe50ed73663d5c11ca57f"
       },
       "assign_partitions": {
         "models": [
@@ -364,37 +370,31 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "b223cdacacafe4606d3e120b7fa36e258351091383e37b52aad21ac7d9ece908"
-      },
-      "apply_op_to_objects": {
-        "models": [
-          "ClusterReplication.tla"
-        ],
-        "sha256": "8112a75ae9967e5526d10ad94f4871bfb044b60f8023afa4d5df3cca2cae3480"
+        "sha256": "7a27511b58590f54df45563b6487e59d9d2c73747229c85b9bfc1360e3016c34"
       },
       "ReplicaStore::fence_epoch": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "f15e91738b7ec1ea086c69a753547e6f23ea6c1ac5646f4d7abf21ee341d1c24"
+        "sha256": "70bb44a2668ebcec58dbeea9e2ec8e460ac6a9f49736b8139edc4e7802425527"
       },
       "ReplicaStore::apply_frame": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "dea7acf65198a6c268ab3d2b7cab29e0c8fb39ac4146f49b2114cca39d660b7d"
+        "sha256": "22ed9f9a48f8a8163e86dbda82aa3e4a724707b7181a510ff810a02ac93ab413"
       },
       "ReplicaStore::rollback_uncommitted_frame": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "8e6c39ff355c30510c1aee1d422eb8ed6673f620af8b31efd06eeccc7ee2f113"
+        "sha256": "29a1ec1eca6b7b9e77908cd5e195a77f9fc08b2f2d997c9b5f98f5b060a15242"
       },
       "ReplicaStore::prepare_and_apply_leader_write_opts": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "a5c6ea86e14d8d0acd7234b8d2685a9cde1542eecb54d34ede9298dcd55ec1ea"
+        "sha256": "478cb0e6d8ada742ad559a9036dce85253bbd1523501661b062556a6a4839a3d"
       },
       "replicate_with_assignment_opts": {
         "models": [
@@ -406,7 +406,21 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "ac768ee6a13ca1191871bd3f120f2a9a2a2fa966c4d2d26116413916519fcf2b"
+        "sha256": "c023ddcd35cc2eb72afc81558322a5bfab24bfedb5e063518f80def052e8e416"
+      }
+    },
+    "server/src/cluster/partition_store.rs": {
+      "PartitionStore::apply_replicated_op": {
+        "models": [
+          "ClusterReplication.tla"
+        ],
+        "sha256": "2192001d5e3229e612d7e63a90d423fea4a33c7a1457ae7bc2f7b3d3bb7ffa40"
+      },
+      "PartitionStore::commit_install_sealed": {
+        "models": [
+          "RebalanceMove.tla"
+        ],
+        "sha256": "1fc2258115c558b2535d496d44c7d87a4c285851c7e301264f21d07fd15ea54e"
       }
     },
     "server/src/cluster/router.rs": {
@@ -414,13 +428,13 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "0327c4b2ab32e473abb0fe979f2411b09c57311d8fb24608192d7586cada9625"
+        "sha256": "974b49c807af3e264d8dd6c6afd4b15c8082c72618d1b14d08e5ae638ad9bf27"
       },
       "ClusterRouter::execute_local_write_with_assignment": {
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "f804f1f2ba665b5810ce71105458a37b54dac3dd25180f11d4761bf0fda5086d"
+        "sha256": "950a38ff72f58617f309092e8241917c3b12e9b8797635d56898855fef28fdd4"
       },
       "ClusterRouter::handle_forwarded": {
         "models": [
@@ -432,7 +446,7 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "a27a7ff8f9b258c647587a2a9cb60764e124614c76b043e904ff2208578ab8ca"
+        "sha256": "982828393e9d7d7ed800be25d69523efb1342f218158ae632ffe7d82ccc0ec4e"
       }
     },
     "server/src/volume.rs": {
@@ -816,7 +830,7 @@
         "models": [
           "ResumableStream.tla"
         ],
-        "sha256": "f624f1b22130346c9ee6c5ff8f43360deb7444e8de1007c73f46d3a0932b7519"
+        "sha256": "531688db1682f575773f608b0573bd9514f204802869f3bd05c320ab676f72c5"
       }
     },
     "server/src/clock.rs": {

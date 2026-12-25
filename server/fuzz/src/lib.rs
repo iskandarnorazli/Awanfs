@@ -2039,19 +2039,23 @@ pub fn check_form_upload(data: &[u8]) {
 ///   invariants.
 pub fn check_cluster_rpc(data: &[u8]) {
     use s3_server::cluster::replication::{
-        FenceEpochRequest, FenceEpochResponse, InstallReplicaSnapshotRequest,
-        InstallReplicaSnapshotResponse, ReplicaStatusRequest, ReplicaStatusResponse,
-        ReplicateRequest, ReplicateResponse, ReplicationFrame,
+        AppendNeedleHeader, FenceEpochRequest, FenceEpochResponse, InstallSealedCommitRequest,
+        InstallSealedCommitResponse, ReplicaStatusRequest, ReplicaStatusResponse,
+        ReplicaStatusWireRequest, ReplicateRequest, ReplicateResponse, ReplicationFrame,
+        VolumeChunkHeader,
     };
+    use s3_server::cluster::rlog::RlogRecord;
     use s3_server::cluster::router::{
-        ClusterRequest, ClusterResponse, ForwardRequest, ReadIndexRequest, ReadIndexResponse,
+        ClusterRequest, ClusterResponse, ForwardMeta, ForwardRequest, ForwardResponseMeta,
+        ReadIndexRequest, ReadIndexResponse,
     };
     use s3_server::cluster::state::ClusterState;
     use s3_server::cluster::types::{ClusterSnapshot, ControlCommand, ControlResponse};
     use s3_server::fsm::{
-        partition_lease_step, rebalance_move_step, replica_log_step, PartitionLeaseEvent,
-        PartitionLeaseState, RebalanceMoveEvent, RebalanceMovePhase, ReplicaLogDecision,
-        ReplicaLogEvent, ReplicaLogState, INVALID_ARGUMENT, LEASE_ACTIVE, REBALANCE_NOT_CAUGHT_UP,
+        partition_lease_step, rebalance_move_step, replica_log_step, sealed_catchup_step,
+        PartitionLeaseEvent, PartitionLeaseState, RebalanceMoveEvent, RebalanceMovePhase,
+        ReplicaLogDecision, ReplicaLogEvent, ReplicaLogState, SealedCatchUpEvent,
+        SealedCatchUpPhase, INVALID_ARGUMENT, LEASE_ACTIVE, REBALANCE_NOT_CAUGHT_UP,
         REBALANCE_TERMINAL, STALE_EPOCH,
     };
 
@@ -2072,9 +2076,12 @@ pub fn check_cluster_rpc(data: &[u8]) {
     check_json_rt!(FenceEpochRequest);
     check_json_rt!(FenceEpochResponse);
     check_json_rt!(ReplicaStatusRequest);
+    check_json_rt!(ReplicaStatusWireRequest);
     check_json_rt!(ReplicaStatusResponse);
-    check_json_rt!(InstallReplicaSnapshotRequest);
-    check_json_rt!(InstallReplicaSnapshotResponse);
+    check_json_rt!(InstallSealedCommitRequest);
+    check_json_rt!(InstallSealedCommitResponse);
+    check_json_rt!(ForwardMeta);
+    check_json_rt!(ForwardResponseMeta);
     check_json_rt!(ForwardRequest);
     check_json_rt!(ReadIndexRequest);
     check_json_rt!(ReadIndexResponse);
@@ -2085,15 +2092,47 @@ pub fn check_cluster_rpc(data: &[u8]) {
     check_json_rt!(ReplicationFrame);
     check_json_rt!(ClusterSnapshot);
 
-    if let Ok(req) = serde_json::from_slice::<InstallReplicaSnapshotRequest>(data) {
-        let d1 = req.state.state_digest();
-        let d2 = req.state.state_digest();
-        assert_eq!(d1, d2, "state_digest must be deterministic");
+    // Binary v2 wire decoders must never panic and must round-trip deterministically on Ok.
+    if let Ok(hdr) = AppendNeedleHeader::decode(data) {
+        let enc = hdr.encode();
+        let dec = AppendNeedleHeader::decode(&enc).expect("re-decode AppendNeedleHeader");
+        assert_eq!(hdr, dec);
+    }
+    if let Ok(vhdr) = VolumeChunkHeader::decode(data) {
+        let enc = vhdr.encode();
+        let dec = VolumeChunkHeader::decode(&enc).expect("re-decode VolumeChunkHeader");
+        assert_eq!(vhdr, dec);
+    }
+    if let Ok((rec, _)) = RlogRecord::decode(data) {
+        let enc = rec.encode().expect("re-encode RlogRecord");
+        let (dec, consumed) = RlogRecord::decode(&enc).expect("re-decode RlogRecord");
+        assert_eq!(consumed, enc.len());
+        assert_eq!(rec, dec);
     }
 
     if let Ok(cmd) = serde_json::from_slice::<ControlCommand>(data) {
         let mut st = ClusterState::default();
         let _resp = st.apply(cmd);
+    }
+
+    // Drive sealed_catchup_step through arbitrary event bytes and verify monotonic/safe transitions.
+    let mut sc_phase = SealedCatchUpPhase::Idle;
+    for &b in data.iter().take(32) {
+        let ev = match b % 8 {
+            0 => SealedCatchUpEvent::Start,
+            1 => SealedCatchUpEvent::ChunkVerified,
+            2 => SealedCatchUpEvent::AllVolumesDownloaded,
+            3 => SealedCatchUpEvent::VolumesVerified,
+            4 => SealedCatchUpEvent::TailReplayed {
+                digest_matches: (b & 8) != 0,
+            },
+            5 => SealedCatchUpEvent::TransferError,
+            6 => SealedCatchUpEvent::CapExceeded,
+            _ => SealedCatchUpEvent::Reset,
+        };
+        if let Ok(next) = sealed_catchup_step(sc_phase, ev) {
+            sc_phase = next;
+        }
     }
 
     // Drive arbitrary event sequences into replica_log_step, partition_lease_step, and
@@ -2131,7 +2170,8 @@ pub fn check_cluster_rpc(data: &[u8]) {
             Ok(
                 ReplicaLogDecision::Applied(next)
                 | ReplicaLogDecision::IdempotentDuplicate(next)
-                | ReplicaLogDecision::EpochAdvanced(next),
+                | ReplicaLogDecision::EpochAdvanced(next)
+                | ReplicaLogDecision::SealedInstalled(next),
             ) => {
                 assert!(
                     next.max_seen_epoch >= repl_state.max_seen_epoch,

@@ -115,6 +115,21 @@ Options:
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
+      --cluster                    Enable multi-node Raft + replicated AWN3 cluster mode (requires --features cluster; or AWANFS_CLUSTER=1)
+      --cluster-node-id <N>        Unique cluster node ID >= 1 (or AWANFS_CLUSTER_NODE_ID)
+      --cluster-listen <ADDR:PORT> Bind address for internal cluster RPCs (or AWANFS_CLUSTER_LISTEN)
+      --cluster-advertise <HOST:PORT>  Advertised address for peer RPCs (defaults to --cluster-listen; or AWANFS_CLUSTER_ADVERTISE)
+      --cluster-peers <ID=ADDR,...> Comma-separated peer list including self (or AWANFS_CLUSTER_PEERS)
+      --cluster-rack <NAME>        Failure-domain rack name (default: rack-default; or AWANFS_CLUSTER_RACK)
+      --cluster-partitions <N>     Fixed partition count 1..=1024 (default: 64; or AWANFS_CLUSTER_PARTITIONS)
+      --cluster-replication-factor <N>  Replicas per partition 1..=5 (default: 3; or AWANFS_CLUSTER_REPLICATION_FACTOR)
+      --cluster-lease-ms <N>       Partition leader lease duration 1000..=60000 ms (default: 5000; or AWANFS_CLUSTER_LEASE_MS)
+      --cluster-tls-cert <PATH>    Cluster peer mTLS leaf certificate PEM (or AWANFS_CLUSTER_TLS_CERT)
+      --cluster-tls-key <PATH>     Cluster peer mTLS leaf private key PEM (or AWANFS_CLUSTER_TLS_KEY)
+      --cluster-tls-ca <PATH>      Cluster peer mTLS CA bundle PEM (or AWANFS_CLUSTER_TLS_CA)
+      --cluster-tls-spiffe-id <URI> Allowed peer SPIFFE URI SAN or prefix (or AWANFS_CLUSTER_TLS_SPIFFE_ID)
+      --cluster-auth-token-file <PATH>  0600 shared-secret file for non-production peer auth (or AWANFS_CLUSTER_AUTH_TOKEN_FILE)
+      --cluster-allow-insecure-loopback Allow unauthenticated loopback-only cluster RPCs for dev/test (or AWANFS_CLUSTER_ALLOW_INSECURE_LOOPBACK=1)
   -V, --version                    Print the version, commit, format and target, and exit
   -h, --help                       Print this help message and exit"
     );
@@ -522,6 +537,98 @@ async fn serve_inner(
     state.is_https = https;
     let state = Arc::new(state);
     let state_for_stop = Arc::clone(&state);
+
+    // #897: Multi-node --cluster bootstrap, live S3 bridge, and background lease/repair loops.
+    // Single-node mode (`c.cluster.is_none()`) never instantiates ControlPlaneNode or creates `<data-dir>/cluster/`.
+    #[cfg(feature = "cluster")]
+    let cluster_runtime = if let Some(cluster_cfg) = c.cluster {
+        let Some(ref data_dir) = o.data_dir else {
+            return Err(ServeError::exit(2, "--cluster requires --data-dir"));
+        };
+        let rpc_auth = match cluster_cfg.auth {
+            s3_server::startup::CheckedClusterAuth::MtlsSpiffe {
+                cert,
+                client_ca,
+                server_ca,
+                spiffe_matcher,
+            } => {
+                cert.watch(std::time::Duration::from_secs(60));
+                s3_server::tls::watch_reloadable(Arc::clone(&client_ca), std::time::Duration::from_secs(60));
+                s3_server::tls::watch_reloadable(Arc::clone(&server_ca), std::time::Duration::from_secs(60));
+                let server_tls = s3_server::tls::server_config_with_clients(Arc::clone(&cert), Some(client_ca));
+                let client_tls = s3_server::tls::client_config_mtls(cert, server_ca);
+                s3_server::cluster::rpc::ClusterRpcAuth::mtls_spiffe(client_tls, server_tls, spiffe_matcher)
+            }
+            s3_server::startup::CheckedClusterAuth::SharedSecret(tok) => {
+                s3_server::cluster::rpc::ClusterRpcAuth::shared_secret(tok)
+            }
+            s3_server::startup::CheckedClusterAuth::InsecureLoopback => {
+                s3_server::cluster::rpc::ClusterRpcAuth::Disabled
+            }
+        };
+        let cp_cfg = s3_server::cluster::ControlPlaneConfig {
+            rpc_auth: Some(rpc_auth),
+            allowed_rpc_hosts: cluster_cfg.allowed_rpc_hosts.clone(),
+            clock: Some(Arc::clone(&state.clock)),
+            clock_guard: Some(Arc::clone(&state.clock_guard)),
+            ..s3_server::cluster::ControlPlaneConfig::default()
+        };
+        let cp_node = Arc::new(
+            s3_server::cluster::ControlPlaneNode::start(
+                cluster_cfg.node_id,
+                cluster_cfg.listen,
+                data_dir,
+                cp_cfg,
+            )
+            .await
+            .map_err(|e| ServeError::exit(2, format!("cannot start cluster control plane: {e}")))?,
+        );
+        let bridge = s3_server::cluster_bridge::ClusterS3Bridge::new(
+            Arc::clone(&state),
+            Arc::clone(&cp_node),
+            Arc::clone(&state.clock),
+            Arc::clone(&state.clock_guard),
+        );
+        let sink: Arc<dyn s3_server::cluster::BucketProjectionSink> = bridge.clone();
+        let fwd: Arc<dyn s3_server::cluster::ForwardedS3Handler> = bridge.clone();
+        let disp: Arc<dyn s3_server::s3_api::ClusterS3Dispatcher> = bridge.clone();
+        cp_node.attach_bucket_sink(sink).await;
+        cp_node.set_s3_forward_handler(fwd);
+        state.set_cluster_dispatcher(disp);
+
+        let bridge_for_ready = Arc::clone(&bridge);
+        let readiness_cb: s3_server::cluster::ReadinessCallback = Arc::new(move |err| {
+            bridge_for_ready.set_readiness_error(err);
+        });
+        let loops = s3_server::cluster::spawn_cluster_loops(
+            Arc::clone(&cp_node),
+            s3_server::cluster::ClusterBootstrapConfig {
+                node_id: cluster_cfg.node_id,
+                advertise_addr: cluster_cfg.advertise.clone(),
+                rack: cluster_cfg.rack.clone(),
+                peers: cluster_cfg.peers.clone(),
+                num_partitions: cluster_cfg.num_partitions,
+                replication_factor: cluster_cfg.replication_factor,
+                lease_ms: cluster_cfg.lease_ms,
+            },
+            Arc::clone(&state.clock),
+            Arc::clone(&state.clock_guard),
+            readiness_cb,
+        );
+        println!(
+            "Cluster node {} listening on {} (advertise {}, rack {}, {} partitions, RF={})",
+            cluster_cfg.node_id,
+            cp_node.addr(),
+            cluster_cfg.advertise,
+            cluster_cfg.rack,
+            cluster_cfg.num_partitions,
+            cluster_cfg.replication_factor
+        );
+        Some((cp_node, loops))
+    } else {
+        None
+    };
+
     // Automatic compaction (owner decision 15): on unless --auto-compaction off. With
     // --reclaim-within (#361) it also runs, more often, to bound how long dead bytes stay; then
     // it runs even with --auto-compaction off, compacting only for the bound.
@@ -626,6 +733,13 @@ async fn serve_inner(
     // The admin listener closes last, so probes see "shutting down" while S3 drains (#631).
     if let Some(a) = admin {
         let _ = a.shutdown_gracefully(std::time::Duration::from_secs(5)).await;
+    }
+    #[cfg(feature = "cluster")]
+    if let Some((cp_node, loops)) = cluster_runtime {
+        loops.stop_and_handover(&cp_node).await;
+        if let Ok(owned) = Arc::try_unwrap(cp_node) {
+            let _ = owned.shutdown().await;
+        }
     }
     if !state_for_stop.scheduler.shutdown(std::time::Duration::from_secs(10)).await {
         eprintln!("some background tasks did not finish within 10 s");

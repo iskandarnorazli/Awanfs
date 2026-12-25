@@ -596,6 +596,12 @@ pub const LEASE_EXPIRED: Refusal =
     refuse_because("Conflict", 409, "partition lease has already expired");
 pub const REPLICATION_SEQ_GAP: Refusal =
     refuse_because("Conflict", 409, "replication sequence number has a gap");
+pub const DIVERGED_REPLICA: Refusal =
+    refuse_because("DivergedReplica", 409, "replica frame digest disagrees with committed sequence");
+pub const DIGEST_MISMATCH: Refusal =
+    refuse_because("DigestMismatch", 409, "sealed catch-up state digest mismatch");
+pub const INVALID_CATCHUP_TRANSITION: Refusal =
+    refuse_because("InvalidState", 409, "invalid sealed catch-up phase transition");
 pub const REBALANCE_NOT_CAUGHT_UP: Refusal =
     refuse_because("Conflict", 409, "incoming replica has not caught up before cutover");
 pub const REBALANCE_TERMINAL: Refusal =
@@ -608,39 +614,48 @@ pub struct ReplicaLogState {
     pub applied_seq: u64,
 }
 
-/// Events for [`replica_log_step`] (#799 Step 3).
+/// Events for [`replica_log_step`] (#799 Step 3, #897).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplicaLogEvent {
-    /// Apply a replicated mutation frame tagged with `(epoch, seq)`.
+    /// Apply a replicated mutation frame tagged with `(epoch, seq)` (assumes digest verified when `seq <= applied_seq`).
     ApplyFrame { epoch: u64, seq: u64 },
+    /// Apply a replicated mutation frame with explicit `frame_digest` verification against retained `.rlog` (#897).
+    ApplyFrameChecked { epoch: u64, seq: u64, digest_matches: bool },
     /// Fence the replica at `epoch` (advancing `max_seen_epoch` without applying a mutation).
     AdvanceEpoch { epoch: u64 },
+    /// Install a sealed-volume incarnation at `(epoch, seq)` via atomic `data_gen` cutover (#897).
+    InstallSealed { epoch: u64, seq: u64 },
 }
 
-/// Decision returned by [`replica_log_step`] (#799 Step 3).
+/// Decision returned by [`replica_log_step`] (#799 Step 3, #897).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplicaLogDecision {
     /// New mutation frame accepted: caller must apply and persist `next`.
     Applied(ReplicaLogState),
-    /// Duplicate `(epoch, seq)` already applied: caller acks idempotently without re-applying.
+    /// Duplicate `(epoch, seq)` already applied with matching digest: caller acks idempotently without re-applying.
     IdempotentDuplicate(ReplicaLogState),
     /// Epoch fence advanced (or already at `epoch`): caller must persist `next`.
     EpochAdvanced(ReplicaLogState),
+    /// Sealed incarnation accepted: caller flips `data_gen` and adopts `next`.
+    SealedInstalled(ReplicaLogState),
 }
 
-/// Pure follower epoch-fencing and sequence progression transition (`ClusterReplication.tla` `FenceOldEpoch`, #799 Step 3).
+/// Pure follower epoch-fencing and sequence progression transition (`ClusterReplication.tla` `FenceOldEpoch`, #799 Step 3, #897).
 ///
 /// Rules:
 /// - `epoch == 0` or `epoch < state.max_seen_epoch` is ALWAYS refused with `STALE_EPOCH`.
 /// - `AdvanceEpoch`: when `epoch >= state.max_seen_epoch`, sets `max_seen_epoch = epoch` (preserving `applied_seq`).
-/// - `ApplyFrame`:
+/// - `ApplyFrame` / `ApplyFrameChecked`:
 ///   - `seq == 0` is refused with `INVALID_ARGUMENT`.
-///   - When `epoch == state.max_seen_epoch`:
-///     - `seq <= state.applied_seq` -> `IdempotentDuplicate(state)`
-///     - `seq == state.applied_seq + 1` -> `Applied { max_seen_epoch: epoch, applied_seq: seq }`
-///     - `seq > state.applied_seq + 1` -> `Err(REPLICATION_SEQ_GAP)`
-///   - When `epoch > state.max_seen_epoch`:
-///     - Advances `max_seen_epoch = epoch` and sets `applied_seq = seq` (`Applied`).
+///   - `seq <= state.applied_seq`:
+///     - If `digest_matches`: `IdempotentDuplicate { max_seen_epoch: epoch, applied_seq: state.applied_seq }`.
+///     - Otherwise (`!digest_matches`): `Err(DIVERGED_REPLICA)` (forces sealed-volume catch-up).
+///   - `seq == state.applied_seq + 1` -> `Applied { max_seen_epoch: epoch, applied_seq: seq }`.
+///   - `seq > state.applied_seq + 1` -> `Err(REPLICATION_SEQ_GAP)`.
+/// - `InstallSealed`:
+///   - `epoch == 0 || epoch < state.max_seen_epoch` -> `Err(STALE_EPOCH)`.
+///   - `epoch == state.max_seen_epoch && seq < state.applied_seq` -> `Err(REPLICATION_SEQ_GAP)`.
+///   - Otherwise (`epoch > state.max_seen_epoch || seq >= state.applied_seq`): `SealedInstalled { max_seen_epoch: epoch, applied_seq: seq }`.
 pub fn replica_log_step(
     state: ReplicaLogState,
     event: ReplicaLogEvent,
@@ -655,7 +670,19 @@ pub fn replica_log_step(
                 applied_seq: state.applied_seq,
             }))
         }
-        ReplicaLogEvent::ApplyFrame { epoch, seq } => {
+        ReplicaLogEvent::ApplyFrame { epoch, seq } => replica_log_step(
+            state,
+            ReplicaLogEvent::ApplyFrameChecked {
+                epoch,
+                seq,
+                digest_matches: true,
+            },
+        ),
+        ReplicaLogEvent::ApplyFrameChecked {
+            epoch,
+            seq,
+            digest_matches,
+        } => {
             if epoch == 0 || epoch < state.max_seen_epoch {
                 return Err(STALE_EPOCH);
             }
@@ -663,10 +690,13 @@ pub fn replica_log_step(
                 return Err(INVALID_ARGUMENT);
             }
             if seq <= state.applied_seq {
-                return Ok(ReplicaLogDecision::IdempotentDuplicate(ReplicaLogState {
-                    max_seen_epoch: epoch,
-                    applied_seq: state.applied_seq,
-                }));
+                if digest_matches {
+                    return Ok(ReplicaLogDecision::IdempotentDuplicate(ReplicaLogState {
+                        max_seen_epoch: epoch,
+                        applied_seq: state.applied_seq,
+                    }));
+                }
+                return Err(DIVERGED_REPLICA);
             }
             if seq != state.applied_seq.saturating_add(1) {
                 return Err(REPLICATION_SEQ_GAP);
@@ -676,6 +706,91 @@ pub fn replica_log_step(
                 applied_seq: seq,
             }))
         }
+        ReplicaLogEvent::InstallSealed { epoch, seq } => {
+            if epoch == 0 || epoch < state.max_seen_epoch {
+                return Err(STALE_EPOCH);
+            }
+            if epoch == state.max_seen_epoch && seq < state.applied_seq {
+                return Err(REPLICATION_SEQ_GAP);
+            }
+            Ok(ReplicaLogDecision::SealedInstalled(ReplicaLogState {
+                max_seen_epoch: epoch,
+                applied_seq: seq,
+            }))
+        }
+    }
+}
+
+/// Sealed-volume streaming catch-up lifecycle (`CLUSTERING.md` 4.5, `RebalanceMove.tla`, #897).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SealedCatchUpPhase {
+    #[default]
+    Idle,
+    DownloadingVolumes,
+    VerifyingVolumes,
+    ReplayingTail,
+    Committed,
+    Aborted,
+}
+
+/// Events driving [`sealed_catchup_step`] (#897).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedCatchUpEvent {
+    Start,
+    ChunkVerified,
+    AllVolumesDownloaded,
+    VolumesVerified,
+    TailReplayed { digest_matches: bool },
+    TransferError,
+    CapExceeded,
+    Reset,
+}
+
+/// Pure transition function for sealed-volume catch-up and atomic `data_gen` cutover (#897).
+///
+/// Guarantees a replica never reaches [`SealedCatchUpPhase::Committed`] unless all sealed volumes
+/// were downloaded, verified against manifest SHA-256 checksums, and replayed with an exact
+/// `state_digest` match (`digest_matches == true`).
+pub fn sealed_catchup_step(
+    phase: SealedCatchUpPhase,
+    event: SealedCatchUpEvent,
+) -> Result<SealedCatchUpPhase, Refusal> {
+    match (phase, event) {
+        (SealedCatchUpPhase::Idle, SealedCatchUpEvent::Start) => {
+            Ok(SealedCatchUpPhase::DownloadingVolumes)
+        }
+        (SealedCatchUpPhase::DownloadingVolumes, SealedCatchUpEvent::ChunkVerified) => {
+            Ok(SealedCatchUpPhase::DownloadingVolumes)
+        }
+        (SealedCatchUpPhase::DownloadingVolumes, SealedCatchUpEvent::AllVolumesDownloaded) => {
+            Ok(SealedCatchUpPhase::VerifyingVolumes)
+        }
+        (SealedCatchUpPhase::VerifyingVolumes, SealedCatchUpEvent::VolumesVerified) => {
+            Ok(SealedCatchUpPhase::ReplayingTail)
+        }
+        (
+            SealedCatchUpPhase::ReplayingTail,
+            SealedCatchUpEvent::TailReplayed {
+                digest_matches: true,
+            },
+        ) => Ok(SealedCatchUpPhase::Committed),
+        (
+            SealedCatchUpPhase::ReplayingTail,
+            SealedCatchUpEvent::TailReplayed {
+                digest_matches: false,
+            },
+        ) => Err(DIGEST_MISMATCH),
+        (
+            SealedCatchUpPhase::DownloadingVolumes
+            | SealedCatchUpPhase::VerifyingVolumes
+            | SealedCatchUpPhase::ReplayingTail,
+            SealedCatchUpEvent::TransferError | SealedCatchUpEvent::CapExceeded,
+        ) => Ok(SealedCatchUpPhase::Aborted),
+        (
+            SealedCatchUpPhase::Committed | SealedCatchUpPhase::Aborted,
+            SealedCatchUpEvent::Reset,
+        ) => Ok(SealedCatchUpPhase::Idle),
+        _ => Err(INVALID_CATCHUP_TRANSITION),
     }
 }
 
@@ -917,6 +1032,17 @@ mod tests {
             ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 0 },
             ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 1 },
             ReplicaLogEvent::ApplyFrame { epoch: 3, seq: 6 },
+            ReplicaLogEvent::ApplyFrameChecked { epoch: 2, seq: 5, digest_matches: true },
+            ReplicaLogEvent::ApplyFrameChecked { epoch: 2, seq: 5, digest_matches: false },
+            ReplicaLogEvent::ApplyFrameChecked { epoch: 3, seq: 5, digest_matches: true },
+            ReplicaLogEvent::ApplyFrameChecked { epoch: 3, seq: 5, digest_matches: false },
+            ReplicaLogEvent::InstallSealed { epoch: 0, seq: 0 },
+            ReplicaLogEvent::InstallSealed { epoch: 1, seq: 3 },
+            ReplicaLogEvent::InstallSealed { epoch: 2, seq: 3 },
+            ReplicaLogEvent::InstallSealed { epoch: 2, seq: 5 },
+            ReplicaLogEvent::InstallSealed { epoch: 2, seq: 8 },
+            ReplicaLogEvent::InstallSealed { epoch: 3, seq: 3 },
+            ReplicaLogEvent::InstallSealed { epoch: 3, seq: 8 },
         ];
 
         for state in states {
@@ -961,9 +1087,198 @@ mod tests {
                             assert_eq!(res, Err(REPLICATION_SEQ_GAP));
                         }
                     }
+                    ReplicaLogEvent::ApplyFrameChecked {
+                        epoch,
+                        seq,
+                        digest_matches,
+                    } => {
+                        if epoch == 0 || epoch < state.max_seen_epoch {
+                            assert_eq!(res, Err(STALE_EPOCH));
+                        } else if seq == 0 {
+                            assert_eq!(res, Err(INVALID_ARGUMENT));
+                        } else if seq <= state.applied_seq {
+                            if digest_matches {
+                                assert_eq!(
+                                    res,
+                                    Ok(ReplicaLogDecision::IdempotentDuplicate(ReplicaLogState {
+                                        max_seen_epoch: epoch,
+                                        applied_seq: state.applied_seq,
+                                    }))
+                                );
+                            } else {
+                                assert_eq!(res, Err(DIVERGED_REPLICA));
+                            }
+                        } else if seq == state.applied_seq + 1 {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::Applied(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: seq,
+                                }))
+                            );
+                        } else {
+                            assert_eq!(res, Err(REPLICATION_SEQ_GAP));
+                        }
+                    }
+                    ReplicaLogEvent::InstallSealed { epoch, seq } => {
+                        if epoch == 0 || epoch < state.max_seen_epoch {
+                            assert_eq!(res, Err(STALE_EPOCH));
+                        } else if epoch == state.max_seen_epoch && seq < state.applied_seq {
+                            assert_eq!(res, Err(REPLICATION_SEQ_GAP));
+                        } else {
+                            assert_eq!(
+                                res,
+                                Ok(ReplicaLogDecision::SealedInstalled(ReplicaLogState {
+                                    max_seen_epoch: epoch,
+                                    applied_seq: seq,
+                                }))
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn replica_log_diverged_digest_never_returns_duplicate() {
+        let state = ReplicaLogState { max_seen_epoch: 2, applied_seq: 5 };
+        // Same epoch with mismatched digest must NEVER be silently acked as IdempotentDuplicate.
+        assert_eq!(
+            replica_log_step(
+                state,
+                ReplicaLogEvent::ApplyFrameChecked {
+                    epoch: 2,
+                    seq: 5,
+                    digest_matches: false,
+                },
+            ),
+            Err(DIVERGED_REPLICA)
+        );
+        // Higher epoch with mismatched digest also forces sealed catch-up.
+        assert_eq!(
+            replica_log_step(
+                state,
+                ReplicaLogEvent::ApplyFrameChecked {
+                    epoch: 3,
+                    seq: 4,
+                    digest_matches: false,
+                },
+            ),
+            Err(DIVERGED_REPLICA)
+        );
+        // Strictly higher epoch InstallSealed can reset diverged applied_seq downward while preserving monotonic epoch.
+        assert_eq!(
+            replica_log_step(state, ReplicaLogEvent::InstallSealed { epoch: 3, seq: 3 }),
+            Ok(ReplicaLogDecision::SealedInstalled(ReplicaLogState {
+                max_seen_epoch: 3,
+                applied_seq: 3,
+            }))
+        );
+        // Same epoch InstallSealed cannot regress applied_seq.
+        assert_eq!(
+            replica_log_step(state, ReplicaLogEvent::InstallSealed { epoch: 2, seq: 3 }),
+            Err(REPLICATION_SEQ_GAP)
+        );
+    }
+
+    #[test]
+    fn sealed_catchup_every_pair_is_decided() {
+        let phases = [
+            SealedCatchUpPhase::Idle,
+            SealedCatchUpPhase::DownloadingVolumes,
+            SealedCatchUpPhase::VerifyingVolumes,
+            SealedCatchUpPhase::ReplayingTail,
+            SealedCatchUpPhase::Committed,
+            SealedCatchUpPhase::Aborted,
+        ];
+        let events = [
+            SealedCatchUpEvent::Start,
+            SealedCatchUpEvent::ChunkVerified,
+            SealedCatchUpEvent::AllVolumesDownloaded,
+            SealedCatchUpEvent::VolumesVerified,
+            SealedCatchUpEvent::TailReplayed { digest_matches: true },
+            SealedCatchUpEvent::TailReplayed { digest_matches: false },
+            SealedCatchUpEvent::TransferError,
+            SealedCatchUpEvent::CapExceeded,
+            SealedCatchUpEvent::Reset,
+        ];
+
+        for phase in phases {
+            for event in events {
+                let res = sealed_catchup_step(phase, event);
+                match (phase, event) {
+                    (SealedCatchUpPhase::Idle, SealedCatchUpEvent::Start) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::DownloadingVolumes));
+                    }
+                    (SealedCatchUpPhase::DownloadingVolumes, SealedCatchUpEvent::ChunkVerified) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::DownloadingVolumes));
+                    }
+                    (
+                        SealedCatchUpPhase::DownloadingVolumes,
+                        SealedCatchUpEvent::AllVolumesDownloaded,
+                    ) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::VerifyingVolumes));
+                    }
+                    (SealedCatchUpPhase::VerifyingVolumes, SealedCatchUpEvent::VolumesVerified) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::ReplayingTail));
+                    }
+                    (
+                        SealedCatchUpPhase::ReplayingTail,
+                        SealedCatchUpEvent::TailReplayed {
+                            digest_matches: true,
+                        },
+                    ) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::Committed));
+                    }
+                    (
+                        SealedCatchUpPhase::ReplayingTail,
+                        SealedCatchUpEvent::TailReplayed {
+                            digest_matches: false,
+                        },
+                    ) => {
+                        assert_eq!(res, Err(DIGEST_MISMATCH));
+                    }
+                    (
+                        SealedCatchUpPhase::DownloadingVolumes
+                        | SealedCatchUpPhase::VerifyingVolumes
+                        | SealedCatchUpPhase::ReplayingTail,
+                        SealedCatchUpEvent::TransferError | SealedCatchUpEvent::CapExceeded,
+                    ) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::Aborted));
+                    }
+                    (
+                        SealedCatchUpPhase::Committed | SealedCatchUpPhase::Aborted,
+                        SealedCatchUpEvent::Reset,
+                    ) => {
+                        assert_eq!(res, Ok(SealedCatchUpPhase::Idle));
+                    }
+                    _ => {
+                        assert_eq!(res, Err(INVALID_CATCHUP_TRANSITION));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sealed_catchup_never_commits_without_digest_match() {
+        let p = sealed_catchup_step(SealedCatchUpPhase::Idle, SealedCatchUpEvent::Start).unwrap();
+        let p = sealed_catchup_step(p, SealedCatchUpEvent::ChunkVerified).unwrap();
+        let p = sealed_catchup_step(p, SealedCatchUpEvent::AllVolumesDownloaded).unwrap();
+        let p = sealed_catchup_step(p, SealedCatchUpEvent::VolumesVerified).unwrap();
+        assert_eq!(p, SealedCatchUpPhase::ReplayingTail);
+        assert_eq!(
+            sealed_catchup_step(p, SealedCatchUpEvent::TailReplayed { digest_matches: false }),
+            Err(DIGEST_MISMATCH)
+        );
+        // Caller aborts on digest mismatch, then resets cleanly.
+        let aborted = sealed_catchup_step(p, SealedCatchUpEvent::TransferError).unwrap();
+        assert_eq!(aborted, SealedCatchUpPhase::Aborted);
+        assert_eq!(
+            sealed_catchup_step(aborted, SealedCatchUpEvent::Reset),
+            Ok(SealedCatchUpPhase::Idle)
+        );
     }
 
     #[test]
@@ -4549,7 +4864,8 @@ mod kani_proofs {
             let next = match dec {
                 ReplicaLogDecision::Applied(n)
                 | ReplicaLogDecision::IdempotentDuplicate(n)
-                | ReplicaLogDecision::EpochAdvanced(n) => n,
+                | ReplicaLogDecision::EpochAdvanced(n)
+                | ReplicaLogDecision::SealedInstalled(n) => n,
             };
             assert!(next.max_seen_epoch >= state.max_seen_epoch);
             assert!(next.applied_seq >= state.applied_seq);

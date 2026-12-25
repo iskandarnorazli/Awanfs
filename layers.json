@@ -74,6 +74,7 @@
     },
     "index_and_volumes": {
       "globs": [
+        "server/src/attr_updates.rs",
         "server/src/fsm.rs",
         "server/src/meta_index.rs",
         "server/src/spill.rs",
@@ -232,7 +233,8 @@
     "binary_entrypoints": {
       "globs": [
         "server/src/main.rs",
-        "server/src/startup.rs"
+        "server/src/startup.rs",
+        "server/src/cluster_bridge.rs"
       ],
       "forbidden_imports": [
         "tooling_scripts",

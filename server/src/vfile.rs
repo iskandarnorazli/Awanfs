@@ -67,6 +67,18 @@ pub trait VolFs: Send + Sync + 'static {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Persists directory entry mutations (creates, renames, unlinks) in `dir`.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// Ensures directory `dir` and all ancestors exist.
+    fn create_dir_all(&self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    /// Removes `dir` and all files/subdirectories underneath it (no-op if absent).
+    fn remove_dir_all(&self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    /// Direct child subdirectories of `dir`, in path order; empty when `dir` does not exist.
+    fn list_dirs(&self, _dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
 }
 
 /// A volume file on disk, with the handles the volume code keeps today:
@@ -199,6 +211,32 @@ impl VolFs for DiskFs {
             }
         }
         Ok(())
+    }
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)
+    }
+    fn remove_dir_all(&self, dir: &Path) -> io::Result<()> {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    fn list_dirs(&self, dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for e in rd {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                out.push(e.path());
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 }
 

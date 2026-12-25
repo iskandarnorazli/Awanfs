@@ -1,5 +1,5 @@
 //! Control-plane data types for multi-node cluster membership, partition maps,
-//! and partition leader leases (`CLUSTERING.md` Sections 4 & 9, #799 Step 2).
+//! partition leader leases, and replicated bucket DDL (`CLUSTERING.md` Sections 4 & 9, #799 Step 2, #897).
 
 use std::collections::BTreeMap;
 
@@ -13,6 +13,16 @@ pub type PartitionId = u32;
 
 /// Monotonically increasing fencing epoch for a partition leader.
 pub type Epoch = u64;
+
+pub const CLUSTER_SNAPSHOT_VERSION: u16 = 2;
+
+fn default_snapshot_version() -> u16 {
+    CLUSTER_SNAPSHOT_VERSION
+}
+
+fn default_next_bucket_id() -> u32 {
+    1
+}
 
 /// Health status of a cluster node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +55,25 @@ pub struct PartitionAssignment {
     pub epoch: Epoch,
     /// Wall-clock timestamp (ms since Unix epoch) at which the current leader lease expires.
     pub lease_expires_ms: u64,
+}
+
+/// Replicated cluster-wide bucket definition and subresource configs stored in Raft (#897).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedBucketRecord {
+    pub bucket_id: u16,
+    pub name: String,
+    pub owner: String,
+    pub namespace: String,
+    pub created_ns: u64,
+    /// Two-phase `DeleteBucket` barrier: while true, all new PUTs to this bucket fail with `409 InvalidBucketState`.
+    #[serde(default)]
+    pub deleting: bool,
+    /// Versioning state (`""` = Unset, `"Enabled"`, `"Suspended"`).
+    #[serde(default)]
+    pub versioning: String,
+    /// Bucket configuration documents keyed by `ConfigKind::as_str()` (`policy`, `acl`, `object-lock`, `durability`, ...).
+    #[serde(default)]
+    pub configs: BTreeMap<String, Vec<u8>>,
 }
 
 /// Commands replicated through the control-plane Raft log.
@@ -94,6 +123,31 @@ pub enum ControlCommand {
         now_ms: u64,
         lease_duration_ms: u64,
     },
+    /// Create a new bucket with a cluster-unique monotonic `u16` bucket ID (#897).
+    CreateBucket {
+        name: String,
+        owner: String,
+        namespace: String,
+        created_ns: u64,
+    },
+    /// Phase 1 of two-phase `DeleteBucket`: blocks new PUTs while verifying emptiness across all partitions (#897).
+    BeginDeleteBucket { bucket_id: u16 },
+    /// Abort Phase 1 `DeleteBucket` if any partition is found non-empty (#897).
+    AbortDeleteBucket { bucket_id: u16 },
+    /// Phase 2 of two-phase `DeleteBucket`: permanently removes the bucket after emptiness proof (#897).
+    FinalizeDeleteBucket { bucket_id: u16 },
+    /// Update bucket versioning (`Enabled` / `Suspended`) validated via `fsm::versioning_step` (#897).
+    SetBucketVersioning { bucket_id: u16, status: String },
+    /// Set a bucket configuration document (`policy`, `acl`, `object-lock`, `durability`, ...) (#897).
+    SetBucketConfig {
+        bucket_id: u16,
+        kind: String,
+        bytes: Vec<u8>,
+    },
+    /// Delete a bucket configuration document (#897).
+    DeleteBucketConfig { bucket_id: u16, kind: String },
+    /// Linearizable Raft catalog read-sync returning the committed cluster snapshot (#897).
+    SyncCatalog,
 }
 
 /// Application-level refusal returned by the control-plane state machine.
@@ -118,13 +172,35 @@ pub enum ControlResponse {
     PartitionsAssigned { count: usize },
     LeaseGranted(PartitionAssignment),
     PartitionUpdated(PartitionAssignment),
+    BucketCreated(ReplicatedBucketRecord),
+    BucketUpdated(ReplicatedBucketRecord),
+    Snapshot(Box<ClusterSnapshot>),
     Rejected(ControlError),
 }
 
-/// Serializable snapshot of the full control-plane state.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Serializable snapshot of the full control-plane state (v2 adds monotonic bucket catalog, #897).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterSnapshot {
+    #[serde(default = "default_snapshot_version")]
+    pub snapshot_version: u16,
     pub nodes: BTreeMap<NodeId, NodeInfo>,
     pub partitions: BTreeMap<PartitionId, PartitionAssignment>,
     pub replication_factor: usize,
+    #[serde(default = "default_next_bucket_id")]
+    pub next_bucket_id: u32,
+    #[serde(default)]
+    pub buckets: BTreeMap<u16, ReplicatedBucketRecord>,
+}
+
+impl Default for ClusterSnapshot {
+    fn default() -> Self {
+        Self {
+            snapshot_version: CLUSTER_SNAPSHOT_VERSION,
+            nodes: BTreeMap::new(),
+            partitions: BTreeMap::new(),
+            replication_factor: 0,
+            next_bucket_id: 1,
+            buckets: BTreeMap::new(),
+        }
+    }
 }

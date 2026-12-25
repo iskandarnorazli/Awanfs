@@ -2,6 +2,7 @@
 //! High-Performance S3 Storage Server — Columnar SoA Index & Needle Storage Substrate
 
 pub mod acl;
+pub mod attr_updates;
 pub mod aws_chunked;
 pub mod body_timeout;
 pub mod bucket_config;
@@ -11,6 +12,8 @@ pub mod clock;
 pub mod checksum;
 #[cfg(feature = "cluster")]
 pub mod cluster;
+#[cfg(feature = "cluster")]
+pub mod cluster_bridge;
 pub mod coalesce;
 pub mod build_info;
 pub mod compaction;

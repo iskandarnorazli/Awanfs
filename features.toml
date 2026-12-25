@@ -2846,3 +2846,158 @@ default = "none: only localhost, *.localhost, and literal IP addresses are allow
 feature = "health"
 what = "comma-separated host or leading-wildcard (*.example.internal) patterns allowed in Host and Origin headers on /_awanfs/* endpoints (e.g. awanfs in Docker Compose)"
 test = ["server/src/hostcheck.rs::compose_service_host_allowlist_permits_configured_service_only"]
+
+[[setting]]
+id = "cluster"
+flags = ["--cluster"]
+env = ["AWANFS_CLUSTER"]
+default = "off"
+feature = "multi-node-clustering"
+what = "enable multi-node Raft control plane + replicated AWN3 partition volume storage (requires a binary built with --features cluster and --data-dir)"
+derives = ["--profile production requires full cluster mTLS + SPIFFE identity, --cluster-replication-factor >= 3, and >= 3 peers"]
+test = ["server/tests/cluster_live_e2e_test.rs::cluster_check_config_and_profile_production_fail_closed"]
+
+[[setting]]
+id = "cluster-node-id"
+flags = ["--cluster-node-id"]
+env = ["AWANFS_CLUSTER_NODE_ID"]
+default = "none"
+feature = "multi-node-clustering"
+what = "unique positive integer node ID (>= 1) for this node in --cluster mode"
+test = ["server/tests/cluster_live_e2e_test.rs::cluster_check_config_and_profile_production_fail_closed"]
+
+[[setting]]
+id = "cluster-listen"
+flags = ["--cluster-listen"]
+env = ["AWANFS_CLUSTER_LISTEN"]
+default = "none"
+feature = "multi-node-clustering"
+what = "ADDR:PORT bind address for internal cluster Raft, replication, and forwarding RPCs"
+test = ["server/tests/cluster_live_e2e_test.rs::cluster_check_config_and_profile_production_fail_closed"]
+
+[[setting]]
+id = "cluster-advertise"
+flags = ["--cluster-advertise"]
+env = ["AWANFS_CLUSTER_ADVERTISE"]
+default = "same as --cluster-listen"
+feature = "multi-node-clustering"
+what = "HOST:PORT advertised to cluster peers for internal RPCs (required when --cluster-listen binds 0.0.0.0 or ::)"
+test = ["server/tests/cluster_live_e2e_test.rs::cluster_check_config_and_profile_production_fail_closed"]
+
+[[setting]]
+id = "cluster-peers"
+flags = ["--cluster-peers"]
+env = ["AWANFS_CLUSTER_PEERS"]
+default = "none"
+feature = "multi-node-clustering"
+what = "comma-separated id=host:port peer list (must include this node's --cluster-node-id)"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-rack"
+flags = ["--cluster-rack"]
+env = ["AWANFS_CLUSTER_RACK"]
+default = "rack-default"
+feature = "multi-node-clustering"
+what = "failure-domain rack label used for rack-diverse partition replica placement"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-partitions"
+flags = ["--cluster-partitions"]
+env = ["AWANFS_CLUSTER_PARTITIONS"]
+default = "64"
+feature = "multi-node-clustering"
+what = "fixed partition count (1..=1024) for consistent-hash key placement"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-replication-factor"
+flags = ["--cluster-replication-factor"]
+env = ["AWANFS_CLUSTER_REPLICATION_FACTOR"]
+default = "3"
+feature = "multi-node-clustering"
+what = "replica count per partition (1..=5; must be >= 3 under --profile production)"
+test = ["server/tests/cluster_live_e2e_test.rs::cluster_check_config_and_profile_production_fail_closed"]
+
+[[setting]]
+id = "cluster-lease-ms"
+flags = ["--cluster-lease-ms"]
+env = ["AWANFS_CLUSTER_LEASE_MS"]
+default = "5000"
+feature = "multi-node-clustering"
+what = "partition leader lease duration in milliseconds (1000..=60000)"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-tls-cert"
+flags = ["--cluster-tls-cert"]
+env = ["AWANFS_CLUSTER_TLS_CERT"]
+default = "none"
+feature = "multi-node-clustering"
+what = "PEM leaf certificate for internal cluster peer mTLS (hot-reloaded every 60 s)"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-tls-key"
+flags = ["--cluster-tls-key"]
+env = ["AWANFS_CLUSTER_TLS_KEY"]
+default = "none"
+feature = "multi-node-clustering"
+what = "PEM private key (chmod 0600 on Unix) for internal cluster peer mTLS"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-tls-ca"
+flags = ["--cluster-tls-ca"]
+env = ["AWANFS_CLUSTER_TLS_CA"]
+default = "none"
+feature = "multi-node-clustering"
+what = "PEM CA bundle verifying internal cluster peer client and server certificates (hot-reloaded every 60 s)"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-tls-spiffe-id"
+flags = ["--cluster-tls-spiffe-id"]
+env = ["AWANFS_CLUSTER_TLS_SPIFFE_ID"]
+default = "none"
+feature = "multi-node-clustering"
+what = "exact SPIFFE URI SAN or trailing-slash prefix required on every cluster peer mTLS certificate"
+test = ["server/tests/cluster_live_e2e_test.rs::live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart"]
+
+[[setting]]
+id = "cluster-auth-token-file"
+flags = ["--cluster-auth-token-file"]
+env = ["AWANFS_CLUSTER_AUTH_TOKEN_FILE"]
+default = "none"
+feature = "multi-node-clustering"
+what = "path to a 0600 shared-secret file (>= 32 bytes) for non-production peer RPC auth (refused under --profile production)"
+test = ["server/tests/cluster_live_e2e_test.rs::cluster_check_config_and_profile_production_fail_closed"]
+
+[[setting]]
+id = "cluster-allow-insecure-loopback"
+flags = ["--cluster-allow-insecure-loopback"]
+env = ["AWANFS_CLUSTER_ALLOW_INSECURE_LOOPBACK"]
+default = "off"
+feature = "multi-node-clustering"
+what = "opt-in dev/test switch allowing unauthenticated cluster RPCs when --cluster-listen and all --cluster-peers are loopback (refused under --profile production)"
+test = ["server/tests/cluster_live_e2e_test.rs::exp_897_live_3node_rlog_rss_bounded"]
+
+[[setting]]
+id = "cluster-rlog-seg-bytes"
+flags = []
+env = ["AWANFS_CLUSTER_RLOG_SEG_BYTES"]
+default = "67108864"
+feature = "multi-node-clustering"
+what = "maximum bytes per bounded binary .rlog replication journal segment (1 MiB..=256 MiB)"
+test = ["server/tests/cluster_live_e2e_test.rs::exp_897_live_3node_rlog_rss_bounded"]
+
+[[setting]]
+id = "cluster-rlog-max-segments"
+flags = []
+env = ["AWANFS_CLUSTER_RLOG_MAX_SEGMENTS"]
+default = "4"
+feature = "multi-node-clustering"
+what = "maximum retained binary .rlog segments per partition before pruning older segments to sealed-volume catch-up (2..=64)"
+test = ["server/tests/cluster_live_e2e_test.rs::exp_897_live_3node_rlog_rss_bounded"]
+

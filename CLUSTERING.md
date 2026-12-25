@@ -201,3 +201,15 @@ pull request (`AGENTS.md`).
 2. Large objects: option B, erasure-coded when written above a measured threshold.
 3. Availability target: 99.999% of requests per month (section 8.5).
 4. Failure domains: racks in one site first; zones later.
+
+## 11. Shipped `AWN3` partition storage and `--cluster` runtime (#897)
+
+Behind `--features cluster` (zero overhead and zero `<data-dir>/cluster/` directory when `--cluster` is unset):
+
+- **On-disk layout (unchanged `FORMAT_VERSION = 3` `AWN3` volumes):** Each partition `P` stores real `AWN3` volumes and `.idx` journals under `<data-dir>/cluster/partitions/p<P:04>/gen_<G:08>/volume_<V:04>.{dat,idx}` plus bounded binary metadata-only `.rlog` segments (`AWANRLG1`, default 4 x 64 MiB), two-slot atomic `repl_meta.{0,1}`, and `rolled_back.bin`. Legacy `p<id>.json` files are rejected fail-closed at startup.
+- **Replication and catch-up RPCs (`CLUSTER_PROTOCOL_VERSION = 2`):**
+  - `POST /cluster/replication/append-needle`: binary `AWNA` header + streaming key, attrs, and payload with deferred `NeedleWriter::finish()`, per-follower FIFO ordering, post-quorum `CheckLeaseOnCommit`, and `fsm::replica_log_step` epoch/seq/digest checks.
+  - `POST /cluster/replication/volume-chunk` + `POST /cluster/replication/install-sealed`: chunked sealed `AWN3` volume transfer, SHA-256 verification, `fsm::sealed_catchup_step`, and atomic `data_gen` cutover when a follower falls behind `.rlog` retention or diverges.
+- **Bucket DDL and S3 bridge:** Bucket creation, versioning, configs, and strict two-phase `DeleteBucket` replicate through `openraft` and project lock-step into `S3ServiceState` (`server/src/cluster_bridge.rs`). Object ops route to the partition leader (forwarding raw HTTP + SigV4 headers over `/cluster/router/forward` with full leader-side re-authentication and authorization); bucket listings K-way merge across partition leaders; multipart uploads stage on the partition leader's disk and flatten into one replicated `AWN3` needle on `CompleteMultipartUpload`.
+- **Peer mTLS + SPIFFE & `--profile production`:** `--profile production --cluster` requires full peer mTLS (`--cluster-tls-cert`, `--cluster-tls-key`, `--cluster-tls-ca`, `--cluster-tls-spiffe-id`), `--cluster-replication-factor >= 3`, and `>= 3` peers, rejecting `--cluster-auth-token-file` and `--cluster-allow-insecure-loopback`. `awanfs check-config` validates all cluster flags and certificates before opening ports.
+
