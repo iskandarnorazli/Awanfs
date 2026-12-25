@@ -50,11 +50,91 @@ struct TaskStats {
     sum_us: AtomicU64,
 }
 
+/// Prometheus counters and gauges for one external async sink (`#870`, `#901`).
+#[derive(Default)]
+pub struct SinkMetrics {
+    delivered: AtomicU64,
+    dropped: AtomicU64,
+    errors: AtomicU64,
+    queue_lag: AtomicU64,
+    queue_lag_high_water: AtomicU64,
+}
+
+impl SinkMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_enqueued(&self) {
+        let cur = self.queue_lag.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut prev = self.queue_lag_high_water.load(Ordering::Relaxed);
+        while cur > prev {
+            match self.queue_lag_high_water.compare_exchange_weak(
+                prev,
+                cur,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub fn record_dequeued(&self) {
+        let mut cur = self.queue_lag.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.queue_lag.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn record_delivered(&self) {
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dropped(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    pub fn queue_lag(&self) -> u64 {
+        self.queue_lag.load(Ordering::Relaxed)
+    }
+
+    pub fn queue_lag_high_water(&self) -> u64 {
+        self.queue_lag_high_water.load(Ordering::Relaxed)
+    }
+}
+
 pub struct Metrics {
     ops: Vec<OpStats>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     tasks: RwLock<BTreeMap<String, Arc<TaskStats>>>,
+    sinks: RwLock<BTreeMap<String, Arc<SinkMetrics>>>,
     durability_writes: [AtomicU64; 3],
     erasure_degraded_reads: AtomicU64,
     erasure_reconstructions: AtomicU64,
@@ -67,6 +147,7 @@ impl Default for Metrics {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             tasks: RwLock::new(BTreeMap::new()),
+            sinks: RwLock::new(BTreeMap::new()),
             durability_writes: std::array::from_fn(|_| AtomicU64::new(0)),
             erasure_degraded_reads: AtomicU64::new(0),
             erasure_reconstructions: AtomicU64::new(0),
@@ -128,6 +209,16 @@ impl Metrics {
 
     pub fn erasure_reconstructions(&self) -> u64 {
         self.erasure_reconstructions.load(Ordering::Relaxed)
+    }
+
+    /// Registers (or retrieves) a named external sink's Prometheus metrics (`#870`, `#901`).
+    pub fn register_sink(&self, name: impl Into<String>) -> Arc<SinkMetrics> {
+        let name = name.into();
+        let mut guard = self.sinks.write();
+        guard
+            .entry(name)
+            .or_insert_with(|| Arc::new(SinkMetrics::new()))
+            .clone()
     }
 }
 
@@ -219,5 +310,31 @@ impl Metrics {
             "# HELP awanfs_erasure_reconstructions_total Erasure-coded stripes reconstructed from parity (#27).\n# TYPE awanfs_erasure_reconstructions_total counter\nawanfs_erasure_reconstructions_total {}",
             self.erasure_reconstructions.load(Ordering::Relaxed)
         );
+        let sinks = self.sinks.read();
+        out.push_str("# HELP awanfs_sink_events_delivered_total External async sink records successfully delivered (#870).\n# TYPE awanfs_sink_events_delivered_total counter\n");
+        for (name, s) in sinks.iter() {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "awanfs_sink_events_delivered_total{{sink=\"{}\"}} {}", escaped, s.delivered());
+        }
+        out.push_str("# HELP awanfs_sink_events_dropped_total External async sink records dropped because the bounded queue was full (#870).\n# TYPE awanfs_sink_events_dropped_total counter\n");
+        for (name, s) in sinks.iter() {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "awanfs_sink_events_dropped_total{{sink=\"{}\"}} {}", escaped, s.dropped());
+        }
+        out.push_str("# HELP awanfs_sink_delivery_errors_total External async sink delivery failures due to I/O, HTTP, TLS, or SSRF errors (#870).\n# TYPE awanfs_sink_delivery_errors_total counter\n");
+        for (name, s) in sinks.iter() {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "awanfs_sink_delivery_errors_total{{sink=\"{}\"}} {}", escaped, s.errors());
+        }
+        out.push_str("# HELP awanfs_sink_queue_lag Current number of queued records waiting for external sink delivery (#870).\n# TYPE awanfs_sink_queue_lag gauge\n");
+        for (name, s) in sinks.iter() {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "awanfs_sink_queue_lag{{sink=\"{}\"}} {}", escaped, s.queue_lag());
+        }
+        out.push_str("# HELP awanfs_sink_queue_lag_high_water Peak observed external sink queue lag since server startup (#870).\n# TYPE awanfs_sink_queue_lag_high_water gauge\n");
+        for (name, s) in sinks.iter() {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "awanfs_sink_queue_lag_high_water{{sink=\"{}\"}} {}", escaped, s.queue_lag_high_water());
+        }
     }
 }

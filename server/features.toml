@@ -2065,6 +2065,20 @@ server_tests = [
 fuzz = ["traceparent"]
 
 [[feature]]
+id = "event-sink"
+name = "External EventBus commit-event sink (--event-sink: NDJSON file, signed webhook, mTLS RFC 5424 Syslog)"
+status = "done"
+gaps = { fuzz = "not needed: parses operator CLI URIs only, not untrusted S3 request input" }
+issue = "#870"
+user_visible = false
+server_tests = [
+  "server/tests/event_sink_test.rs::binary_event_sink_delivers_ordered_commits_to_ndjson_file_and_webhook",
+  "server/tests/event_sink_test.rs::binary_event_sink_survives_stalled_consumer_without_blocking_s3_and_counts_lag_and_drops",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+  "server/tests/event_sink_test.rs::binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction",
+]
+
+[[feature]]
 id = "memory-budget"
 name = "Memory budget, body admission control, timeouts, and payload cache"
 status = "done"
@@ -2846,3 +2860,76 @@ default = "none: only localhost, *.localhost, and literal IP addresses are allow
 feature = "health"
 what = "comma-separated host or leading-wildcard (*.example.internal) patterns allowed in Host and Origin headers on /_awanfs/* endpoints (e.g. awanfs in Docker Compose)"
 test = ["server/src/hostcheck.rs::compose_service_host_allowlist_permits_configured_service_only"]
+
+[[setting]]
+id = "event-sink"
+flags = ["--event-sink"]
+env = ["AWANFS_EVENT_SINK"]
+default = "none: no external commit event sink"
+feature = "event-sink"
+what = "external EventBus commit-event sink URI: file:///path (or file:<path>) for atomic NDJSON append, http(s)://host[:port][/path] for NDJSON webhooks, or syslog+tls://host[:port] for mTLS RFC 5424 Syslog (#870)"
+derives = ["--profile production refuses plain http:// to non-loopback hosts", "--sandbox allows file:// sinks and refuses network sinks"]
+test = [
+  "server/tests/event_sink_test.rs::binary_event_sink_delivers_ordered_commits_to_ndjson_file_and_webhook",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "event-sink-hmac-secret"
+flags = ["--event-sink-hmac-secret"]
+env = ["AWANFS_EVENT_SINK_HMAC_SECRET"]
+default = "none"
+feature = "event-sink"
+what = "optional HMAC-SHA256 shared secret for signing HTTP/HTTPS --event-sink webhook bodies in X-AwanFS-Signature-256 (requires an http:// or https:// --event-sink)"
+test = [
+  "server/tests/event_sink_test.rs::binary_event_sink_delivers_ordered_commits_to_ndjson_file_and_webhook",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "event-sink-ca"
+flags = ["--event-sink-ca"]
+env = ["AWANFS_EVENT_SINK_CA"]
+default = "system native root CAs"
+feature = "event-sink"
+what = "PEM CA bundle path for verifying https:// or syslog+tls:// --event-sink servers"
+test = [
+  "server/tests/event_sink_test.rs::binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "event-sink-cert"
+flags = ["--event-sink-cert"]
+env = ["AWANFS_EVENT_SINK_CERT"]
+default = "none"
+feature = "event-sink"
+what = "client certificate PEM path for mTLS authentication to https:// or syslog+tls:// --event-sink servers (goes with --event-sink-key)"
+test = [
+  "server/tests/event_sink_test.rs::binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "event-sink-key"
+flags = ["--event-sink-key"]
+env = ["AWANFS_EVENT_SINK_KEY"]
+default = "none"
+feature = "event-sink"
+what = "client private key PEM path for mTLS authentication to https:// or syslog+tls:// --event-sink servers (goes with --event-sink-cert; Unix 0o077 permissions checked)"
+test = [
+  "server/tests/event_sink_test.rs::binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "event-sink-queue-size"
+flags = ["--event-sink-queue-size"]
+env = ["AWANFS_EVENT_SINK_QUEUE_SIZE"]
+default = "4096"
+feature = "event-sink"
+what = "bounded async queue depth for --event-sink before excess CommitEvent records are dropped and counted in awanfs_sink_events_dropped_total"
+test = [
+  "server/tests/event_sink_test.rs::binary_event_sink_survives_stalled_consumer_without_blocking_s3_and_counts_lag_and_drops",
+  "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]

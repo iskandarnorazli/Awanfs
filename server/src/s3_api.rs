@@ -2627,6 +2627,11 @@ impl S3ServiceState {
         self.per_bucket_metrics.store(enabled, Ordering::Relaxed);
     }
 
+    /// Subscribes `name` to the server's bounded commit-event broadcast bus (#159, #870).
+    pub fn subscribe_events(&self, name: impl Into<String>) -> crate::events::CommitSubscriber {
+        self.events.subscribe(name)
+    }
+
     /// Returns current and all-version usage counters for bucket `b_id` (#159).
     pub fn bucket_usage(&self, b_id: u32) -> Option<BucketUsageReport> {
         let engine = self.engine.read();

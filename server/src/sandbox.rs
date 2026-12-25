@@ -37,6 +37,8 @@ pub struct Plan {
     pub read_files: Vec<PathBuf>,
     /// The access log, when it is a file: its directory may create and append.
     pub append_file: Option<PathBuf>,
+    /// Additional append-only files (such as `file://` `--event-sink`, #870).
+    pub extra_append_files: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -63,6 +65,9 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--client-ca", "AWANFS_CLIENT_CA"),
     ("--sse-master-key-file", "AWANFS_SSE_MASTER_KEY_FILE"),
     ("--sse-kms-keys-file", "AWANFS_SSE_KMS_KEYS_FILE"),
+    ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
+    ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
+    ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
 ];
 
 /// The value of `--flag value` in `args` (the last one wins, as in `serve()`), else `env`.
@@ -146,6 +151,20 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
     if flag_value(args, &["--otlp-endpoint"], env("OTEL_EXPORTER_OTLP_ENDPOINT")).is_some() {
         return Err("--sandbox cannot be used with --otlp-endpoint yet (name resolution reads files under /etc)".to_string());
     }
+    let mut extra_append_files = Vec::new();
+    if let Some(raw_sink) = flag_value(args, &["--event-sink"], env("AWANFS_EVENT_SINK")) {
+        match crate::sink::SinkTarget::parse(&raw_sink) {
+            Ok(crate::sink::SinkTarget::NdjsonFile { path }) => {
+                extra_append_files.push(path);
+            }
+            Ok(target) if target.is_network() => {
+                return Err(
+                    "--sandbox cannot be used with network --event-sink targets yet (name resolution and system TLS roots read files under /etc); use file:// or disable --sandbox".to_string(),
+                );
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
     let read_files = READ_FILE_FLAGS
         .iter()
         .filter_map(|(flag, var)| flag_value(args, &[flag], env(var)))
@@ -157,6 +176,7 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
         extra_data_dirs,
         read_files,
         append_file,
+        extra_append_files,
     })
 }
 
@@ -228,7 +248,13 @@ fn landlock_files(plan: &Plan) -> Result<Enforcement, String> {
             .chain(SYSTEM_READ_ONLY_PATHS.iter().map(PathBuf::from))
             .collect(),
     );
-    let appendable = existing(plan.append_file.iter().map(|f| rule_dir(f)).collect());
+    let appendable = existing(
+        plan.append_file
+            .iter()
+            .chain(plan.extra_append_files.iter())
+            .map(|f| rule_dir(f))
+            .collect(),
+    );
     let rw_dirs = plan.all_data_dirs();
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
@@ -359,6 +385,10 @@ mod tests {
         assert_eq!(p.read_files, vec![PathBuf::from("/tls/k.pem")]);
         let e = plan(&args(&["--sandbox", "-d", "/d", "--otlp-endpoint", "http://x:4318"]), none).unwrap_err();
         assert!(e.contains("--otlp-endpoint"), "{}", e);
+        let p_ev = plan(&args(&["--sandbox", "-d", "/d", "--event-sink", "file:///var/log/events.ndjson"]), none).unwrap();
+        assert_eq!(p_ev.extra_append_files, vec![PathBuf::from("/var/log/events.ndjson")]);
+        let e_ev = plan(&args(&["--sandbox", "-d", "/d", "--event-sink", "https://collector.example:443/hook"]), none).unwrap_err();
+        assert!(e_ev.contains("--event-sink"), "{}", e_ev);
     }
 
     #[cfg(target_os = "linux")]

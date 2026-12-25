@@ -169,6 +169,7 @@
         "server/src/reactor.rs",
         "server/src/request_log.rs",
         "server/src/scheduler.rs",
+        "server/src/sink.rs",
         "server/src/trace.rs",
         "server/src/update.rs",
         "server/src/win_reg_acl.rs",
