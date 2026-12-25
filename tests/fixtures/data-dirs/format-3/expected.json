@@ -52,12 +52,20 @@
       "size": 132072
     },
     {
+      "bucket": "plain-bkt",
+      "etag": "\"d77ebf11d0c61b3aaad0bd2cdb3c21ba-3\"",
+      "key": "secret-mpu.bin",
+      "sha256": "05b102bfb79f51bc6052e4ab2921d2eb671ee6280368b6986940dab077abdc63",
+      "size": 75000,
+      "sse": "AES256"
+    },
+    {
       "bucket": "versioned-bkt",
       "etag": "\"256fb6e2a40e4fe0cb663711531bbad5\"",
       "key": "doc",
       "sha256": "0d6d33da424489f67400e5814b8ca252d385bdbc3a3dea85e57eb65d9565dd52",
       "size": 2031,
-      "version_id": "18ee5d57fb189672"
+      "version_id": "18f49185adacfb23"
     },
     {
       "bucket": "versioned-bkt",
@@ -65,13 +73,13 @@
       "key": "doc",
       "sha256": "d237eff011a84eab352329df7c8dad1d9efec87969eb7c0cfddbea6aee930128",
       "size": 2032,
-      "version_id": "18ee5d57fb28dda2"
+      "version_id": "18f49185ae5f6482"
     },
     {
       "bucket": "versioned-bkt",
       "deleted": true,
       "key": "doc",
-      "marker_version_id": "18ee5d57fb370f34"
+      "marker_version_id": "18f49185af12f206"
     },
     {
       "bucket": "versioned-bkt",
@@ -79,10 +87,28 @@
       "key": "kept",
       "sha256": "1364da2197d592204d8c313d1c424bbec259437a358d4ecc784c5c9d3ebe4dfa",
       "size": 700
+    },
+    {
+      "bucket": "versioned-bkt",
+      "etag": "\"6ce0f3c70aa2d5aee97da4de16358fda\"",
+      "key": "secret-doc",
+      "sha256": "cd81704894e6dd8c3988a97d1a44bf1278d05361fd523bb96093becc97fe6819",
+      "size": 3051,
+      "sse": "AES256",
+      "version_id": "18f49185b07f03fd"
+    },
+    {
+      "bucket": "versioned-bkt",
+      "etag": "\"24041cb832b34a056c8fedd4918935b8\"",
+      "key": "secret-doc",
+      "sha256": "5a99adfaae96d27a536b1259c98c8df83a40c649b95bb4eefc645d2877413cc5",
+      "size": 3052,
+      "sse": "AES256",
+      "version_id": "18f49185b14103d5"
     }
   ],
   "versioning": {
     "versioned-bkt": "Enabled"
   },
-  "written_by": "awanfs 0.1.0 (74de853ee2aa, format 3, x86_64-unknown-linux-gnu) through its S3 API"
+  "written_by": "awanfs 0.3.0 (bd29741cc59d-dirty, format 3, x86_64-unknown-linux-gnu) through its S3 API"
 }

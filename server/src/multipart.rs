@@ -324,7 +324,11 @@ impl MultipartManager {
             .map(|u| (u.initiator_account.clone(), u.owner_account.clone()))
     }
 
-    /// Checks multipart upload SSE parameters via `fsm::upload_step` (#121).
+    pub fn upload_bucket_id(&self, upload_id: &str) -> Option<u32> {
+        self.uploads.read().get(upload_id).map(|u| u.bucket_id)
+    }
+
+    /// Checks multipart upload SSE parameters via `fsm::upload_step` (#121, #881).
     pub fn check_upload_sse(
         &self,
         upload_id: &str,
@@ -339,10 +343,17 @@ impl MultipartManager {
             .get(upload_id)
             .copied()
             .ok_or(crate::fsm::NO_SUCH_UPLOAD)?;
-        let sse_attr = self.uploads.read().get(upload_id).and_then(|u| u.sse.clone());
+        let (upload_b_id, upload_key, sse_attr) = {
+            let guard = self.uploads.read();
+            match guard.get(upload_id) {
+                Some(u) => (u.bucket_id, u.key.clone(), u.sse.clone()),
+                None => (0, String::new(), None),
+            }
+        };
+        let init_ctx = crate::sse::SseObjectContext::new(upload_b_id, &upload_key, 0);
         let part_sse = match (&sse_attr, provided) {
             (Some(attr @ crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::SseC(k)) => {
-                if attr.verify_ssec_key(k) {
+                if attr.verify_ssec_key_with_context(k, &init_ctx) {
                     crate::fsm::PartSseC::Matched
                 } else {
                     crate::fsm::PartSseC::Mismatched
@@ -373,7 +384,7 @@ impl MultipartManager {
         match (&sse_attr, provided) {
             (Some(attr @ crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::SseC(k)) => {
                 let dek = attr
-                    .derive_dek(k)
+                    .derive_dek_with_context(k, &init_ctx)
                     .map_err(|_| crate::fsm::SSE_C_MISMATCH)?;
                 Ok(Some((attr.clone(), dek)))
             }
@@ -381,9 +392,11 @@ impl MultipartManager {
             (
                 Some(
                     attr @ crate::sse::SseAttr::SseS3 {
+                        format,
                         wrap_nonce,
                         wrapped_dek,
                         key_fp,
+                        nonce_prefix,
                         ..
                     },
                 ),
@@ -394,39 +407,96 @@ impl MultipartManager {
                     code: "InternalError",
                     why: "SSE-S3 master key is not loaded for encrypted multipart upload",
                 })?;
-                let dek = mk.unwrap_dek_for(*key_fp, *wrap_nonce, wrapped_dek).map_err(|_| {
-                    crate::fsm::Refusal {
-                        status: 500,
-                        code: "InternalError",
-                        why: "SSE-S3 DEK unwrap failed (master key mismatch or corrupt metadata)",
+                let dek = match format {
+                    crate::sse::SseFormat::LegacyAwe1 => {
+                        mk.unwrap_dek_for(*key_fp, *wrap_nonce, wrapped_dek)
                     }
+                    crate::sse::SseFormat::V3Awe2 => {
+                        let fp = key_fp.ok_or(crate::fsm::Refusal {
+                            status: 500,
+                            code: "InternalError",
+                            why: "SSE-S3 v3 upload metadata missing key fingerprint",
+                        })?;
+                        mk.unwrap_dek_v3(
+                            &fp,
+                            *wrap_nonce,
+                            wrapped_dek,
+                            &init_ctx,
+                            attr.flags_byte(),
+                            nonce_prefix,
+                        )
+                    }
+                }
+                .map_err(|_| crate::fsm::Refusal {
+                    status: 500,
+                    code: "InternalError",
+                    why: "SSE-S3 DEK unwrap failed (master key mismatch or corrupt metadata)",
                 })?;
                 Ok(Some((attr.clone(), dek)))
             }
             (
                 Some(
                     attr @ crate::sse::SseAttr::SseKms {
+                        format,
+                        provider_kind,
+                        key_version,
                         wrap_nonce,
                         wrapped_dek,
                         key_id,
                         context_json,
+                        nonce_prefix,
                         ..
                     },
                 ),
                 _,
             ) => {
+                if *provider_kind != crate::sse::SSE_KMS_PROVIDER_LOCAL_FILE {
+                    return Err(crate::fsm::Refusal {
+                        status: 500,
+                        code: "InternalError",
+                        why: "SSE-KMS upload requires an unsupported external KMS provider",
+                    });
+                }
                 let store = kms_store.ok_or(crate::fsm::Refusal {
                     status: 500,
                     code: "InternalError",
                     why: "SSE-KMS keys file is not loaded for encrypted multipart upload",
                 })?;
-                let dek = store
-                    .unwrap_dek(key_id, *wrap_nonce, wrapped_dek, context_json)
-                    .map_err(|_| crate::fsm::Refusal {
-                        status: 500,
-                        code: "InternalError",
-                        why: "SSE-KMS DEK unwrap failed (key missing, mismatch, or corrupt metadata)",
-                    })?;
+                let dek = match format {
+                    crate::sse::SseFormat::LegacyAwe1 => {
+                        let wn: [u8; 12] = wrap_nonce.as_slice().try_into().map_err(|_| {
+                            crate::fsm::Refusal {
+                                status: 500,
+                                code: "InternalError",
+                                why: "SSE-KMS wrap nonce corrupt",
+                            }
+                        })?;
+                        let wd: &[u8; crate::sse::SSE_S3_WRAPPED_LEN] =
+                            wrapped_dek.as_slice().try_into().map_err(|_| {
+                                crate::fsm::Refusal {
+                                    status: 500,
+                                    code: "InternalError",
+                                    why: "SSE-KMS wrapped DEK corrupt",
+                                }
+                            })?;
+                        store.unwrap_dek(key_id, wn, wd, context_json)
+                    }
+                    crate::sse::SseFormat::V3Awe2 => store.unwrap_dek_v3(
+                        key_id,
+                        key_version,
+                        wrap_nonce,
+                        wrapped_dek,
+                        context_json,
+                        &init_ctx,
+                        attr.flags_byte(),
+                        nonce_prefix,
+                    ),
+                }
+                .map_err(|_| crate::fsm::Refusal {
+                    status: 500,
+                    code: "InternalError",
+                    why: "SSE-KMS DEK unwrap failed (key missing, mismatch, or corrupt metadata)",
+                })?;
                 Ok(Some((attr.clone(), dek)))
             }
             (None, _) => Ok(None),

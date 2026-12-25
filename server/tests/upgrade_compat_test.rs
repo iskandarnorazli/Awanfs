@@ -194,6 +194,11 @@ async fn format_3_data_dir_loads_and_upgrades_nothing_in_place() {
     upgrade("format-3").await;
 }
 
+#[tokio::test]
+async fn format_4_data_dir_loads_and_upgrades_nothing_in_place() {
+    upgrade("format-4").await;
+}
+
 #[test]
 fn every_format_up_to_the_current_one_has_a_fixture() {
     for v in 1..=FORMAT_VERSION {

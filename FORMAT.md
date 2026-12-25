@@ -1,6 +1,6 @@
 # AwanFS on-disk format
 
-Format version **3** (`FORMAT_VERSION` in `server/src/volume.rs`). Owner decision 20: a newer
+Format version **4** (`FORMAT_VERSION` in `server/src/volume.rs`). Owner decision 20: a newer
 version is refused at startup with an error naming both versions; an older version is read as
 it is; nothing is rewritten in place. `server/tests/format_version_test.rs` builds a format 1
 volume from this document, byte by byte, and checks the server still serves it.
@@ -10,6 +10,7 @@ volume from this document, byte by byte, and checks the server still serves it.
 | 1 | The layout below. |
 | 2 | Compressed needles (flag 0x20, #51) and versions (flags 0x40, 0x80, 0x100, #31). A needle with any of these flags is never written to a format 1 volume (the server opens a new volume first), so an older AwanFS never misreads one. |
 | 3 | The attributes block (flag 0x400, header bytes 18..20, decision 43, #150). New volumes are written as format 3; a needle with a block is never written to an older volume. A needle without one is byte for byte a format 2 needle, and format 2 volumes are read as they are. An AwanFS that reads only format 2 refuses a format 3 volume at startup (decision 20). |
+| 4 | `TAG_SSE` version 3 (`0x0050`, 64-bit `nonce_prefix`, full `(bucket_id, key, version_id, flags, nonce_prefix)` AAD binding, and variable-length SSE-KMS envelope ready for external HSM/KMIP providers) paired with `AWE2` encrypted chunk framing (20-byte header with 64-bit `hdr_prefix`, per-part `HKDF-SHA256` subkey, and full `(bucket_id, key, version_id, part_number, hdr_prefix)` chunk AAD; #881). New volumes are written as format 4; a needle carrying `TAG_SSE` v3 is never written to a format 3 or older volume. Legacy `TAG_SSE` v1/v2 and `AWE1` objects in format 3 volumes remain read-compatible without in-place upgrade. |
 
 All integers are little-endian. Sectors are 4096 bytes.
 
@@ -243,19 +244,51 @@ A tag number is never reused. 0x8000 and above are for tests.
 | 0x0031 | Object ACL (`AccessControlPolicy` XML) | acl (mutable) | #122, #203 (Decision 3A) |
 | 0x0040 | Object Lock retention (`mode (u8: 0=Governance, 1=Compliance) \|\| retain_until_ns (u64 LE) \|\| iso_text (UTF-8)`; empty = cleared) | retention (mutable) | #120, #203 (Decision 3A) |
 | 0x0041 | Object Lock legal hold (`u8`: 0=OFF, 1=ON) | legal hold (mutable) | #120, #203 (Decision 3A) |
-| 0x0050 | `TAG_SSE`: server-side encryption metadata (`version \| mode \| cipher \| flags \| nonce_prefix \| plaintext_size \| key_md5 \| key_salt \| verifier_mac`) | encryption (write-time) | #121 (Decision 3A & 4A) |
+| 0x0050 | `TAG_SSE`: server-side encryption metadata (`v3`/`AWE2` in format 4; legacy `v1`/`v2`/`AWE1` in format 3) | encryption (write-time) | #121, #881 (Decision 3A, 4A, 71) |
 | 0x0060 | Storage class (`STANDARD`, etc.) | storage class (mutable) | #159, #203 (Decision 3A) |
 
-#### `TAG_SSE` (`0x0050`) binary layout
+#### `TAG_SSE` (`0x0050`) binary layout — version 3 (`AWE2`, format 4, #881)
+
+New writes emit `TAG_SSE` version 3 paired with `AWE2` payload framing. Common 20-byte header:
 
 | Bytes | Field |
 |---|---|
-| 0 | `version: u8` (`1` for SSE-C, SSE-KMS, and legacy SSE-S3; `2` for SSE-S3 with `key_fp`, #598) |
+| 0 | `version: u8 = 3` |
+| 1 | `mode: u8` (`1 = SSE-C` 84B; `2 = SSE-S3` 88B; `3 = SSE-KMS` variable length >= 91B for local file) |
+| 2 | `cipher: u8 = 2` (`AES-256-GCM`, 64 KiB plaintext chunks, `AWE2` framing) |
+| 3 | `flags: u8` (`bit 0 = multipart`; `bit 1 = deferred_version` for multipart/streamed writes whose chunks bind `u64::from_be_bytes(nonce_prefix)` while `TAG_SSE v3` binds committed `version_id`; bits `2..7 = 0`) |
+| 4..12 | `nonce_prefix: [u8; 8]` (64-bit CSPRNG; matches `AWE2` `hdr_prefix` on single-part objects, or acts as upload binding nonce on multipart objects) |
+| 12..20 | `plaintext_size: u64` LE (logical object size; boot recovery reads bytes `12..20` for version 3) |
+
+Mode-specific tails starting at byte 20:
+
+- **Mode 1 (`SSE-C`, 84 bytes total):**
+  - `20..36`: `key_md5: [u8; 16]` (MD5 of the 32-byte customer key)
+  - `36..52`: `key_salt: [u8; 16]` (128-bit CSPRNG salt)
+  - `52..84`: `verifier_mac: [u8; 32]` (`HMAC-SHA256(key = customer_key, msg = "awanfs-sse-c-verifier-v3" || key_salt || bucket_id[4 BE] || key_len[4 BE] || key || version_id[8 BE] || flags[1] || nonce_prefix[8])`)
+- **Mode 2 (`SSE-S3`, 88 bytes total):**
+  - `20..32`: `wrap_nonce: [u8; 12]` (96-bit CSPRNG GCM wrap nonce)
+  - `32..80`: `wrapped_dek: [u8; 48]` (`AES-256-GCM(key = master_key, nonce = wrap_nonce, aad = "awanfs-sse-s3-wrap-v3" || key_fp[8] || bucket_id[4 BE] || key_len[4 BE] || key || version_id[8 BE] || flags[1] || nonce_prefix[8], plaintext = dek[32])`)
+  - `80..88`: `key_fp: [u8; 8]` (first 8 bytes of `HMAC-SHA256(key = master_key, msg = "awanfs-sse-s3-key-id-v1")`)
+- **Mode 3 (`SSE-KMS`, variable length, extensible for `#899` external KMS/HSM):**
+  - `20`: `provider_kind: u8` (`0 = local_file`, `1 = helper_rpc` reserved for `#899`, `2 = kmip_2_1` reserved for `#899`)
+  - `21..23`: `key_version_len: u16` LE (`V` in `0..=256`), followed by `key_version` (UTF-8; empty for `local_file`)
+  - `+0..+2`: `wrap_iv_len: u16` LE (`I` in `0..=64`; `12` for `local_file`), followed by `wrap_iv`
+  - `+0..+2`: `wrapped_dek_len: u16` LE (`W` in `32..=8192`; `48` for `local_file`), followed by `wrapped_dek`
+  - `+0..+2`: `key_id_len: u16` LE (`K` in `1..=2048`), followed by `key_id` (UTF-8)
+  - `+0..+2`: `ctx_len: u16` LE (`C` in `0..=8192`), followed by `context_json` (sorted canonical JSON UTF-8 or empty)
+  - Local file wrap AAD is the 32-byte digest `SHA-256("awanfs-sse-kms-wrap-v3\0" || bucket_id[4 BE] || key_len[4 BE] || key || version_id[8 BE] || flags[1] || nonce_prefix[8] || provider_kind[1] || key_version_len[2 LE] || key_version || key_id_len[2 LE] || key_id || ctx_len[2 LE] || context_json)`.
+
+#### `TAG_SSE` (`0x0050`) binary layout — legacy versions 1 & 2 (`AWE1`, format 3, read-compatible)
+
+| Bytes | Field |
+|---|---|
+| 0 | `version: u8` (`1` for legacy SSE-C, SSE-KMS, and v1 SSE-S3; `2` for legacy SSE-S3 with `key_fp`, #598) |
 | 1 | `mode: u8` (`1 = SSE-C` 80B; `2 = SSE-S3` 76B in version 1, 84B in version 2; `3 = SSE-KMS` >= 80B variable length) |
 | 2 | `cipher: u8 = 1` (`AES-256-GCM`, 64 KiB plaintext chunks, `AWE1` framing) |
 | 3 | `flags: u8` (`bit 0 = multipart`; bits `1..7 = 0`) |
 | 4..8 | `nonce_prefix: [u8; 4]` (CSPRNG per single-part object; upload-level random prefix for multipart) |
-| 8..16 | `plaintext_size: u64` LE (logical object size; boot recovery reads this into index rows) |
+| 8..16 | `plaintext_size: u64` LE (logical object size; boot recovery reads bytes `8..16` for versions 1 & 2) |
 | 16..32 | `key_md5: [u8; 16]` (mode 1: MD5 of the 32-byte SSE-C customer key for response echo) |
 | 32..48 | `key_salt: [u8; 16]` (mode 1: CSPRNG salt for HKDF-SHA256 DEK derivation and salted HMAC verifier) |
 | 48..80 | `verifier_mac: [u8; 32]` (mode 1: `HMAC-SHA256(key = customer_key, msg = "awanfs-sse-c-verifier-v1" \|\| key_salt)`) |
@@ -269,7 +302,7 @@ A tag number is never reused. 0x8000 and above are for tests.
 | (78+K)..(80+K) | `ctx_len: u16` LE (mode 3, `0..=8192`) |
 | (80+K)..(80+K+C) | `ctx_json_utf8` (mode 3, `C = ctx_len`, sorted canonical JSON or empty) |
 
-Modes 1 and 3 keep attribute version 1. Version-1 mode-2 records (76 bytes) remain readable: unwrap tries each key configured in `--sse-master-key-file` in file order, and the GCM authentication tag identifies the matching key. Version-2 mode-2 records match `key_fp` against configured keys first and fail before calling AES-GCM if none match.
+Version-1 mode-2 records (76 bytes) remain readable: unwrap tries each key configured in `--sse-master-key-file` in file order, and the GCM authentication tag identifies the matching key. Version-2 and version-3 mode-2 records match `key_fp` against configured keys first and fail before calling AES-GCM if none match. Legacy `TAG_SSE` v1/v2 records are never accepted for `AWE2` payloads, and `TAG_SSE` v3 records never accept `AWE1` payloads (no downgrade).
 
 ## Attribute update needle (flag 0x200, format 3, #203)
 
@@ -332,26 +365,41 @@ index row holds the object's size, which recovery reads from bytes 8..16.
 
 A range GET decodes only the blocks it overlaps.
 
-## Encrypted payloads (`AWE1`, #121 Decisions 3A & 4A)
+## Encrypted payloads (`AWE2` in format 4, #881; legacy `AWE1` in format 3, #121)
 
-Objects carrying `TAG_SSE` (`0x0050`) skip zstd compression (`FLAG_COMPRESSED` is never set) and store AES-256-GCM chunked ciphertext (`AWE1`) inside the single-part needle payload (`part_number = 0`) or each staged multipart part file (`part_number = 1..=10000`).
+Objects carrying `TAG_SSE` (`0x0050`) skip zstd compression (`FLAG_COMPRESSED` is never set) and store AES-256-GCM chunked ciphertext inside the single-part needle payload (`part_number = 0`) or each staged multipart part file (`part_number = 1..=10000`).
 
-### `AWE1` container header (16 bytes)
+### `AWE2` container header (20 bytes, format 4, #881)
+
+| Bytes | Field |
+|---|---|
+| 0..4 | magic `AWE2` |
+| 4..12 | `plaintext_len: u64` LE (for single-part, matches `TAG_SSE.plaintext_size`; for multipart part, matches `part_size`) |
+| 12..20 | `hdr_prefix: [u8; 8]` (64-bit CSPRNG; for single-part, matches `TAG_SSE.nonce_prefix`; for multipart part, fresh 64-bit CSPRNG per upload/copy attempt) |
+
+### `AWE2` chunk framing, per-part HKDF subkey, nonce, and AAD
+
+- Plaintext chunk size: `CHUNK_PLAIN = 65536` (64 KiB). GCM tag length: `TAG_LEN = 16`. Full stored chunk: `CHUNK_STORED = 65552`.
+- Chunks above `u32::MAX` (`256 TiB`) are refused. A `0`-byte plaintext writes `1` empty chunk (`0B` ciphertext + `16B` GCM tag with `is_last_chunk = 1`, `36B` total stored) so empty encrypted objects and parts are authenticated.
+- **SSE-C v3 DEK derivation:** `DEK = HKDF-SHA256(salt = key_salt, ikm = customer_key, info = "awanfs-sse-c-dek-v3" || bucket_id[4 BE] || key_len[4 BE] || key || chunk_aad_version_id[8 BE])` (32 bytes).
+- **Per-part/per-attempt subkey (F58):** `part_key = HKDF-SHA256(salt = hdr_prefix[8], ikm = dek[32], info = "awanfs-awe2-part-key-v1" || part_number[4 BE])` (32 bytes), isolating every multipart part and every retry attempt under an independent 256-bit AES-GCM key.
+- **12-byte GCM nonce:** `hdr_prefix[0..8] || chunk_index.to_be_bytes()[0..4]`.
+- **Variable-length GCM AAD (F59):** `"AWE2" || bucket_id[4 BE] || key_len[4 BE] || key_utf8 || chunk_aad_version_id[8 BE] || part_number[4 BE] || hdr_prefix[8] || chunk_index[4 BE] || is_last_chunk[1]`, where `chunk_aad_version_id` equals the committed `version_id` (`0` for unversioned / null) when `TAG_SSE.flags & SSE_FLAG_DEFERRED_VERSION == 0`, or `u64::from_be_bytes(TAG_SSE.nonce_prefix)` when `SSE_FLAG_DEFERRED_VERSION` is set (multipart uploads and streamed PUTs, whose final committed `version_id` is cryptographically bound together with `nonce_prefix` inside `TAG_SSE v3`'s wrapped-DEK AAD / SSE-C `verifier_mac`).
+- **O(1) range seek:** plaintext byte `off` lies in chunk `i = off / 65536`, stored at payload byte offset `20 + i * 65552`. A range GET reads and authenticates only the chunks covering `[start, end]`.
+
+### Legacy `AWE1` container header and framing (16 bytes, format 3, read-compatible)
 
 | Bytes | Field |
 |---|---|
 | 0..4 | magic `AWE1` |
 | 4..12 | `plaintext_len: u64` LE (for single-part, matches `TAG_SSE.plaintext_size`; for multipart part, matches `part_size`) |
-| 12..16 | `nonce_prefix: [u8; 4]` (for single-part, matches `TAG_SSE.nonce_prefix`; for multipart part, fresh CSPRNG per upload attempt) |
+| 12..16 | `nonce_prefix: [u8; 4]` (for single-part, matches `TAG_SSE.nonce_prefix`; for multipart part, fresh 32-bit CSPRNG per upload attempt) |
 
-### Chunk framing, nonce, and AAD
-
-- Plaintext chunk size: `CHUNK_PLAIN = 65536` (64 KiB). GCM tag length: `TAG_LEN = 16`. Full stored chunk: `CHUNK_STORED = 65552`.
-- Chunks above `u32::MAX` (`256 TiB`) are refused. A `0`-byte plaintext writes `1` empty chunk (`0B` ciphertext + `16B` GCM tag with `is_last_chunk = 1`, `32B` total stored) so empty encrypted objects are authenticated.
-- **SSE-C DEK derivation:** `DEK = HKDF-SHA256(salt = key_salt, ikm = customer_key, info = "awanfs-sse-c-dek-v1")` (32 bytes), isolating each object under its own random 128-bit salt.
-- **12-byte GCM nonce:** `nonce_prefix[0..4] || part_number.to_be_bytes()[0..4] || chunk_index.to_be_bytes()[0..4]`.
-- **13-byte GCM AAD:** `"AWE1" || part_number.to_be_bytes()[0..4] || chunk_index.to_be_bytes()[0..4] || is_last_chunk (u8: 0 or 1)`.
-- **O(1) range seek:** plaintext byte `off` lies in chunk `i = off / 65536`, stored at payload byte offset `16 + i * 65552`. A range GET reads and authenticates only the chunks covering `[start, end]`.
+- Plaintext chunk size `65536`, tag length `16`, stored chunk `65552`; 0-byte payload stores `32B` (`16B` header + `16B` tag).
+- **Legacy SSE-C DEK derivation:** `DEK = HKDF-SHA256(salt = key_salt, ikm = customer_key, info = "awanfs-sse-c-dek-v1")`.
+- **12-byte GCM nonce:** `nonce_prefix[0..4] || part_number[4 BE] || chunk_index[4 BE]`.
+- **13-byte GCM AAD:** `"AWE1" || part_number[4 BE] || chunk_index[4 BE] || is_last_chunk[1]`.
+- **O(1) range seek:** chunk `i` starts at payload byte offset `16 + i * 65552`.
 
 ## Versions (flags 0x40, 0x80, 0x100, format 2)
 

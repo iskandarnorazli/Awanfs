@@ -433,13 +433,19 @@ async fn range_get_touches_only_overlapped_chunks() {
         let (vid, local) = s3_server::split_offset(meta.vol_offset);
         let vol_path = dir.join(format!("volume_{:04}.dat", vid));
         let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&vol_path).unwrap();
-        // Header (64B) + key ("obj" = 3B) + TAG_SSE attrs block + AWE1 header (16B) + 5 chunks
+        // Header (64B) + key ("obj" = 3B) + TAG_SSE attrs block + AWE2 header (20B) + 5 chunks
         let mut hbuf = [0u8; 64];
         f.seek(SeekFrom::Start(local)).unwrap();
         f.read_exact(&mut hbuf).unwrap();
         let key_len = u16::from_le_bytes([hbuf[16], hbuf[17]]) as u64;
         let attrs_len = u16::from_le_bytes([hbuf[18], hbuf[19]]) as u64;
-        let chunk5_off = local + 64 + key_len + attrs_len + 16 + 5 * (s3_server::sse::AWE1_CHUNK_STORED as u64) + 10;
+        let chunk5_off = local
+            + 64
+            + key_len
+            + attrs_len
+            + (s3_server::sse::AWE2_HEADER_LEN as u64)
+            + 5 * (s3_server::sse::AWE1_CHUNK_STORED as u64)
+            + 10;
         let mut byte = [0u8; 1];
         f.seek(SeekFrom::Start(chunk5_off)).unwrap();
         f.read_exact(&mut byte).unwrap();
