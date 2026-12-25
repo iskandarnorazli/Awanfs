@@ -79,7 +79,9 @@ jobs:
           echo "expected_version=$expected_version installed_bin=$installed_bin"
           "$installed_bin" --version | tee "$RUNNER_TEMP/awanfs-version.txt"
           grep -q "^awanfs ${expected_version} (" "$RUNNER_TEMP/awanfs-version.txt"
-          plist="$(brew --prefix)/opt/awanfs/homebrew.mxcl.awanfs.plist"
+          ls -la "$(brew --prefix)/opt/awanfs/"
+          plist="$(ls "$(brew --prefix)/opt/awanfs/"*.plist | head -n 1)"
+          echo "plist=$plist"
           test -f "$plist"
           plutil -lint "$plist"
           grep -q -- "--data-dir" "$plist"
@@ -116,6 +118,7 @@ jobs:
           set -e
           echo "$audit_out"
           [ "$audit_rc" -ne 0 ] || { echo "ERROR: expected brew audit --strict to fail on trailing period in desc"; exit 1; }
+          echo "$audit_out" | grep -Eqi "full stop|period|desc"
           echo "Negative control 1 OK: brew audit --strict rejected bad formula (exit $audit_rc)"
 
           # Negative control 2: flipped SHA-256 must fail `brew fetch --force`.
@@ -139,7 +142,7 @@ jobs:
           set -e
           echo "$sha_out"
           [ "$sha_rc" -ne 0 ] || { echo "ERROR: expected brew fetch to fail on mismatched SHA-256"; exit 1; }
-          echo "$sha_out" | grep -qi "sha256\|checksum\|mismatch"
+          echo "$sha_out" | grep -Eqi "sha256|checksum|mismatch"
           echo "Negative control 2 OK: brew fetch rejected corrupted SHA-256 (exit $sha_rc)"
 
       - name: Clean up local tap
