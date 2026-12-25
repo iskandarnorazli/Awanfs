@@ -12,6 +12,9 @@ A release's date is the day its tag is pushed.
 
 ## [Unreleased]
 
+### Fixed
+- Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security
