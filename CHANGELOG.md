@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Security
 - Upgrade server-side encryption on-disk framing to `AWE2` + `TAG_SSE v3` (`FORMAT_VERSION = 4`), replacing the 32-bit multipart retry nonce prefix with a 64-bit random `hdr_prefix` + per-part `HKDF-SHA256` subkey and binding `(bucket_id, key, version_id, part_number, hdr_prefix)` into AES-256-GCM chunk AAD and wrapped-DEK/verifier metadata across SSE-C, SSE-S3, and SSE-KMS while keeping legacy `AWE1` / `TAG_SSE v1–v2` format-3 volumes read-compatible and committing the `format-3` and `format-4` upgrade fixtures (#881).
 
+### Fixed
+- Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security
