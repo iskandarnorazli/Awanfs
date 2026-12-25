@@ -81,6 +81,16 @@ class CiDiscoveryTest(unittest.TestCase):
         self.assertTrue(any("real_race_test" in p for p in probs), probs)
         self.assertTrue(any("stale_test" in p for p in probs), probs)
 
+    def test_detects_missing_or_incomplete_homebrew_workflow(self):
+        self._write("packaging/homebrew/awanfs.rb", "class Awanfs < Formula\nend\n")
+        probs = c.check_all(self.root)
+        self.assertTrue(any("homebrew.yml: workflow file missing" in p for p in probs), probs)
+
+        self._write(".github/workflows/homebrew.yml", "jobs:\n  hb:\n    runs-on: macos-latest\n")
+        probs = c.check_all(self.root)
+        self.assertTrue(any("brew audit --strict" in p for p in probs), probs)
+        self.assertTrue(any("brew test" in p for p in probs), probs)
+
     def test_real_repo_passes(self):
         self.assertEqual(c.check_all(c.ROOT), [])
 
