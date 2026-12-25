@@ -44,6 +44,7 @@ pub struct Options {
     pub client_cert_mode: Option<String>,
     pub http_port: Option<u16>,
     pub admin_listen: Option<String>,
+    pub website_listen: Option<String>,
     pub compaction_mb: Option<u64>,
     pub scrub_mib_per_sec: u64,
     pub otlp: Option<String>,
@@ -93,6 +94,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
         http_port: None,
         admin_listen: std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty()),
+        website_listen: std::env::var("AWANFS_WEBSITE_LISTEN").ok().filter(|s| !s.is_empty()),
         compaction_mb: None,
         scrub_mib_per_sec: crate::scrub::DEFAULT_SCRUB_MIB_PER_SEC,
         otlp: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty()),
@@ -230,6 +232,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             match take_val(&mut args) {
                 Some(v) => o.admin_listen = Some(v),
                 None => errors.push(problem("admin-listen", "--admin-listen requires a host:port address")),
+            }
+        } else if arg == "--website-listen" {
+            match take_val(&mut args) {
+                Some(v) => o.website_listen = Some(v),
+                None => errors.push(problem("website-listen", "--website-listen requires a host:port address")),
             }
         } else if arg == "--compaction-rate" {
             match take_val(&mut args) {
@@ -418,6 +425,7 @@ pub struct Checked {
     pub durability: Durability,
     pub addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
+    pub website_addr: Option<SocketAddr>,
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
     pub default_bucket_ownership: crate::acl::BucketOwnership,
@@ -533,6 +541,20 @@ pub fn check(o: &Options) -> Report {
                 errors.push(problem(
                     "admin-listen",
                     format!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw),
+                ));
+                None
+            }
+        },
+    };
+    // #904: opt-in dedicated plain-HTTP static website listener.
+    let website_addr = match o.website_listen.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse() {
+            Ok(a) => Some(a),
+            Err(_) => {
+                errors.push(problem(
+                    "website-listen",
+                    format!("--website-listen must be ADDR:PORT (for example 127.0.0.1:8080), not {:?}", raw),
                 ));
                 None
             }
@@ -667,6 +689,15 @@ pub fn check(o: &Options) -> Report {
         for p in crate::profile::production_problems(&facts) {
             errors.push(problem("profile", format!("--profile production: {}", p)));
         }
+        if let Some(addr) = website_addr {
+            warnings.push(problem(
+                "website-listen",
+                format!(
+                    "--website-listen {} serves plain HTTP public static websites under --profile production; terminate TLS at a reverse proxy/CDN and ensure only intentionally public buckets configure ?website",
+                    addr
+                ),
+            ));
+        }
     }
 
     if o.sandbox {
@@ -690,6 +721,7 @@ pub fn check(o: &Options) -> Report {
                 durability,
                 addr,
                 admin_addr,
+                website_addr,
                 sse_master_key,
                 sse_kms_store,
                 default_bucket_ownership: own,

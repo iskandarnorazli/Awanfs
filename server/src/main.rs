@@ -79,6 +79,9 @@ Options:
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
       --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address;
                                    the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
+      --website-listen <ADDR:PORT> Opt-in dedicated plain-HTTP listener serving public static websites from
+                                   ?website bucket configs (GET/HEAD only, enforces Public Access Block;
+                                   disabled by default; or AWANFS_WEBSITE_LISTEN)
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
       --reclaim-within <DUR>       Deleted and overwritten bytes leave the volume files within DUR (30d, 12h,
@@ -372,6 +375,7 @@ async fn serve_inner(
     let durability = c.durability;
     let addr = c.addr;
     let admin_addr = c.admin_addr;
+    let website_addr = c.website_addr;
     let listen = o.listen.clone();
     let http_port = o.http_port;
     let allow_ssec_over_http = o.allow_ssec_over_http;
@@ -592,6 +596,21 @@ async fn serve_inner(
         ),
         None => None,
     };
+    let website = match website_addr {
+        Some(w) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                w,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig {
+                    max_connections,
+                    role: s3_server::reactor::ListenerRole::WebsiteOnly,
+                    ..Default::default()
+                },
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let listen_msg = format!(
         "S3 Storage Server listening on {}://{} (profile {})",
         if https { "https" } else { "http" },
@@ -601,6 +620,9 @@ async fn serve_inner(
     println!("{}", listen_msg);
     if let Some(ref a) = admin {
         println!("Admin endpoints on http://{}", a.local_addr);
+    }
+    if let Some(ref w) = website {
+        println!("Website endpoints on http://{}", w.local_addr);
     }
     if let Some(ready) = on_ready {
         ready(&listen_msg);
@@ -613,6 +635,9 @@ async fn serve_inner(
     }
     // Readiness goes false first, so a load balancer stops sending new requests.
     state_for_stop.set_not_ready(Some("shutting down"));
+    if let Some(w) = website {
+        let _ = w.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
+    }
     if let Some(p) = plain {
         let _ = p.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
     }
