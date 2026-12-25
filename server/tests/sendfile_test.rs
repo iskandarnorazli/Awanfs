@@ -1,10 +1,12 @@
 //! Experiment #767: Linux `sendfile(2)` zero-copy fast path for large plain-HTTP/1.1 GETs.
 //!
 //! Covers:
-//! - Exact byte match on 1 MiB, 4 MiB, and 5 MiB full GETs and Range GETs (>= 1 MiB and < 1 MiB)
+//! - Exact byte match on 1 MiB, 4 MiB, 5 MiB, and 16 MiB full GETs and Range GETs (>= 1 MiB and < 1 MiB)
+//! - Multi-extent Linux `sendfile(2)` on unencrypted uncompressed multipart full GET and cross-part Range GET
 //! - HTTP/1.1 keep-alive back-to-back GETs and pipelined GETs on one TCP socket
-//! - Volume fd pinning across volume rollover and online compaction/unlinking
-//! - Strict fallback to normal path on small objects, HEAD, SSE-C, zstd compression, multipart,
+//! - Mid-flight volume fd pinning across volume rollover and online compaction/unlinking
+//!   (bounded SO_RCVBUF + 16 MiB payload, proving `sendfile_hits() == 0` across unlink)
+//! - Strict fallback to normal path on small objects, HEAD, SSE-C, zstd compression,
 //!   TLS (HTTPS), HTTP/2 (h2c), disabled threshold (`u64::MAX`), scrub-marked needles, and
 //!   corrupted needle headers
 //! - Mechanism-fired proof via `WorkCounters` and `/_awanfs/metrics`
@@ -20,7 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 const MIB: usize = 1024 * 1024;
 
@@ -349,12 +351,14 @@ async fn sendfile_keepalive_back_to_back_and_pipelined_http1_framing() {
 #[tokio::test]
 async fn sendfile_pins_volume_fd_across_rollover_and_compaction() {
     let (dir, state, url, handle) = start_with_sendfile("pinfd", MIB as u64).await;
-    // Small volume span (4 MiB) so a couple of 1.5 MiB objects roll over to volume 2.
-    state.set_volume_span(4 * MIB as u64);
+    // 20 MiB volume span so a 16 MiB target + 512 KiB dead needle fill volume 1 and a 6 MiB
+    // filler rolls over to volume 2; 16 MiB exceeds Linux loopback socket buffers so sendfile(2)
+    // is guaranteed to remain mid-flight across online compaction and unlink.
+    state.set_volume_span(20 * MIB as u64);
     let c = reqwest::Client::builder().http1_only().build().unwrap();
 
-    let payload = noise(2 * MIB + 123, 21);
-    let filler = noise(2 * MIB, 22);
+    let payload = noise(16 * MIB + 123, 21);
+    let filler = noise(6 * MIB, 22);
     assert_eq!(
         c.put(format!("{}/sf-bkt/target", url)).body(payload.clone()).send().await.unwrap().status(),
         StatusCode::OK
@@ -380,9 +384,11 @@ async fn sendfile_pins_volume_fd_across_rollover_and_compaction() {
     let vol1_path = dir.join("volume_0001.dat");
     assert!(vol1_path.exists());
 
-    // Open a raw TCP connection with a tiny read window, read only response headers + first 1 KiB
-    // so the server's sendfile transfer is pinned mid-flight on volume 1.
-    let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
+    // Open a raw TCP socket with an explicit 16 KiB SO_RCVBUF and read only the HTTP response
+    // headers so the server's 16 MiB sendfile(2) blocks on EAGAIN mid-flight on volume 1.
+    let sock = TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(16 * 1024).unwrap();
+    let mut stream = sock.connect(handle.local_addr).await.unwrap();
     let req = format!(
         "GET /sf-bkt/target HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         handle.local_addr
@@ -402,12 +408,25 @@ async fn sendfile_pins_volume_fd_across_rollover_and_compaction() {
     let head = std::str::from_utf8(&raw[..header_end]).unwrap();
     assert!(head.starts_with("HTTP/1.1 200 OK"), "head={}", head);
 
-    // Now run online compaction while the response from volume 1 is open on the socket.
+    // Yield briefly and assert the 16 MiB sendfile transfer has NOT completed before compaction.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        state.work.sendfile_hits(),
+        0,
+        "sendfile must still be mid-flight before compaction starts"
+    );
+
+    // Run online compaction while sendfile(2) is still actively streaming from volume 1.
     let report = state.perform_online_compaction().await.unwrap();
     assert!(report.volume_removed, "volume 1 should be unlinked by compaction: {:?}", report);
     assert!(!vol1_path.exists(), "volume_0001.dat must be unlinked from filesystem");
+    assert_eq!(
+        state.work.sendfile_hits(),
+        0,
+        "sendfile must still be mid-flight immediately after volume_0001.dat is unlinked"
+    );
 
-    // Finish reading the entire 2 MiB + 123 byte body: pinned Arc<DiskFile> keeps the inode valid.
+    // Finish draining the entire 16 MiB + 123 byte body: pinned Arc<DiskFile> keeps the inode valid.
     let mut body = raw.split_off(header_end);
     while body.len() < payload.len() {
         let mut tmp = vec![0u8; 64 * 1024];
@@ -421,12 +440,12 @@ async fn sendfile_pins_volume_fd_across_rollover_and_compaction() {
     assert_eq!(
         state.work.sendfile_hits(),
         1,
-        "pinned volume fd transfer must have served via sendfile"
+        "pinned volume fd transfer must complete via sendfile after unlink"
     );
 }
 
 #[tokio::test]
-async fn sendfile_falls_back_on_small_head_ssec_compressed_multipart_tls_h2c_and_killswitch() {
+async fn sendfile_multipart_and_fallbacks_on_small_head_ssec_compressed_tls_h2c_and_killswitch() {
     let dir = temp_dir("fallbacks");
     let cfg_path = dir.join("buckets.toml");
     std::fs::write(&cfg_path, "[[buckets]]\nname = \"comp-bkt\"\ncompression = \"zstd\"\n").unwrap();
