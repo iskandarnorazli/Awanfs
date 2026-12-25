@@ -149,9 +149,10 @@ AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret awanfs --port 9000 --pool-d
 ## Reference Appendices
 
 <details>
-<summary><strong>Linux Packages, Containers, Helm, and Self-Update</strong></summary>
+<summary><strong>Homebrew, Linux Packages, Containers, Helm, and Self-Update</strong></summary>
 
 - **Installer flags:** `install.sh` accepts `--version vX.Y.Z`, `--prefix DIR`, `--gnu` (glibc instead of static musl), `--force`, and `--systemd` (installs systemd unit, `awanfs` user, and `/etc/awanfs/awanfs.env` with generated keys). `install.ps1` reads `AWANFS_VERSION`, `AWANFS_INSTALL_DIR`, and `AWANFS_INSTALL_FORCE=1`.
+- **Homebrew (macOS Apple Silicon & Linux, `#658`):** stage the in-repo formula [`packaging/homebrew/awanfs.rb`](packaging/homebrew/awanfs.rb) into a local tap (`brew tap-new --no-git local/awanfs`) and install via `brew install --formula local/awanfs/awanfs`; includes `brew services` support ([quickstart](docs/quickstart.md#install-with-homebrew-macos-apple-silicon--linux), [service guide](docs/how-to/services.md#homebrew-service-macos--linux)).
 - **Self-update:** `awanfs update [--check] [--version vX.Y.Z] [--force]` verifies SHA-256 (plus optional Ed25519 `AWANFS_UPDATE_PUBKEY` / `AWANFS_UPDATE_REQUIRE_SIG=1`, custom mirror `AWANFS_UPDATE_BASE_URL`, and custom CA bundle `AWANFS_UPDATE_CA_FILE`); see [`docs/operations.md`](docs/operations.md#self-update).
 - **Debian / Ubuntu / Fedora packages (`.deb` / `.rpm`, `#655`):** installs `/usr/bin/awanfs`, systemd unit, `awanfs` user, `/var/lib/awanfs`, and commented `/etc/awanfs/awanfs.toml` (edit credentials before starting):
 
