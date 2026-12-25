@@ -414,3 +414,120 @@ pub fn client_cert_of(conn: &rustls::ServerConnection) -> Option<ClientCert> {
     let leaf = conn.peer_certificates()?.first()?;
     Some(ClientCert { uris: cert_uris(leaf.as_ref()).into() })
 }
+
+/// Loads a client certificate chain and private key from PEM files for outbound mTLS,
+/// enforcing Unix `0o077` permissions on the private key and zeroizing the raw key PEM buffer.
+pub fn load_client_identity(
+    cert: &Path,
+    key: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let mut cert_file = std::fs::File::open(cert).map_err(|e| format!("{}: {}", cert.display(), e))?;
+    let mut cert_bytes = Vec::new();
+    cert_file
+        .read_to_end(&mut cert_bytes)
+        .map_err(|e| format!("{}: {}", cert.display(), e))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{}: {}", cert.display(), e))?;
+    if chain.is_empty() {
+        return Err(format!("{}: no certificate in the file", cert.display()));
+    }
+
+    let mut key_file = std::fs::File::open(key).map_err(|e| format!("{}: {}", key.display(), e))?;
+    let key_meta = key_file.metadata().map_err(|e| format!("{}: {}", key.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = key_meta.permissions().mode();
+        // SAFETY: libc::getegid() is thread-safe and has no preconditions.
+        let egid = unsafe { libc::getegid() };
+        let is_root_readonly_group_mount =
+            key_meta.uid() == 0 && key_meta.gid() == egid && (mode & 0o777) == 0o440;
+        if mode & 0o077 != 0 && !is_root_readonly_group_mount {
+            return Err(format!(
+                "{} holds a TLS private key and is readable by others (mode {:o}); chmod 600 it",
+                key.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    let _ = key_meta;
+    let mut key_bytes = crate::sse::ZeroizeBytes(Vec::new());
+    key_file
+        .read_to_end(&mut key_bytes.0)
+        .map_err(|e| format!("{}: {}", key.display(), e))?;
+    let key_der = PrivateKeyDer::from_pem_slice(&key_bytes.0)
+        .map_err(|e| format!("{}: {}", key.display(), e))?;
+    // Validate that the private key parses into a supported signing key before returning.
+    rustls::crypto::ring::sign::any_supported_type(&key_der)
+        .map_err(|e| format!("{}: {}", key.display(), e))?;
+    Ok((chain, key_der))
+}
+
+/// Builds a rustls `ClientConfig` trusting `ca_file` (or OS native root CAs when `None`)
+/// and optionally authenticating with a client certificate/key pair for outbound mTLS (#870).
+pub fn client_config(
+    ca_file: Option<&Path>,
+    client_cert: Option<&Path>,
+    client_key: Option<&Path>,
+    alpn: Vec<Vec<u8>>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = RootCertStore::empty();
+    if let Some(path) = ca_file {
+        let mut count = 0usize;
+        let iter = CertificateDer::pem_file_iter(path)
+            .map_err(|e| format!("failed to read CA file {}: {}", path.display(), e))?;
+        for item in iter {
+            let cert = item.map_err(|e| format!("invalid PEM in {}: {}", path.display(), e))?;
+            roots
+                .add(cert)
+                .map_err(|e| format!("failed to trust cert in {}: {}", path.display(), e))?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(format!("no certificates found in {}", path.display()));
+        }
+    } else {
+        let native = rustls_native_certs::load_native_certs();
+        let mut added = 0usize;
+        for cert in native.certs {
+            if roots.add(cert).is_ok() {
+                added += 1;
+            }
+        }
+        if added == 0 {
+            let detail = native
+                .errors
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "could not load any system root CA certificates{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", detail)
+                }
+            ));
+        }
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol configuration failed: {}", e))?
+        .with_root_certificates(roots);
+    let mut cfg = match (client_cert, client_key) {
+        (Some(cert), Some(key)) => {
+            let (chain, key_der) = load_client_identity(cert, key)?;
+            builder
+                .with_client_auth_cert(chain, key_der)
+                .map_err(|e| format!("mTLS client identity rejected: {}", e))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => return Err("TLS client certificate and private key must be provided together".to_string()),
+    };
+    cfg.alpn_protocols = alpn;
+    Ok(Arc::new(cfg))
+}
