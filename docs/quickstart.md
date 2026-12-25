@@ -16,6 +16,22 @@ Release binaries are built by [`.github/workflows/release.yml`](../.github/workf
 python scripts/build_release_matrix.py
 ```
 
+### Install with Homebrew (macOS Apple Silicon & Linux)
+
+AwanFS ships an in-repo Homebrew formula at [`packaging/homebrew/awanfs.rb`](../packaging/homebrew/awanfs.rb) (no separate tap repository) covering SHA-256 verified release binaries for macOS Apple Silicon (`aarch64-apple-darwin`) and Linux (`x86_64` / `aarch64` static `musl`), plus an offline vendored source build on Intel Macs and a `brew services` definition.
+
+Modern Homebrew (`4.6+`) requires formulae to live inside a tap and rejects direct `brew install --formula <url>` or standalone `.rb` paths outside a tap. Stage the formula into a local tap and install it with `--formula`:
+
+```bash norun: requires Homebrew and downloads published release binary
+brew tap-new --no-git local/awanfs
+curl -fsSL https://raw.githubusercontent.com/iskandarnorazli/Awanfs/main/packaging/homebrew/awanfs.rb \
+  -o "$(brew --repository local/awanfs)/Formula/awanfs.rb"
+brew install --formula local/awanfs/awanfs
+awanfs --version
+```
+
+To update to a newer published release later, re-download `awanfs.rb` into `"$(brew --repository local/awanfs)/Formula/awanfs.rb"` and run `brew reinstall --formula local/awanfs/awanfs`. For background daemon setup via `brew services`, see [Homebrew Service](how-to/services.md#homebrew-service-macos--linux).
+
 ## Start `awanfs` and Verify with AWS CLI
 
 Start `awanfs` with static root keys (`AWANFS_ACCESS_KEY` and `AWANFS_SECRET_KEY`), then create a bucket, upload `hello.txt`, and download it back in `4` commands with [`aws`](clients.md). Running `awanfs` without credentials, `--config`, or `--allow-anonymous` exits with status code `2` ([`sigv4-auth`](../features.toml#L1858), [`server/tests/auth_test.rs`](../server/tests/auth_test.rs)).

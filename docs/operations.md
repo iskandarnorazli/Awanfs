@@ -12,6 +12,10 @@ Install `awanfs`, configure `/etc/awanfs/awanfs.env` (`chmod 0600`), and enable 
 
 Register, start, stop, and inspect the native `NT SERVICE\awanfs` Windows Service with `awanfs.exe service install|start|status|stop|uninstall` using [System Services: Windows Service](how-to/services.md#windows-service).
 
+## Homebrew Service
+
+Install the in-repo Homebrew formula ([`packaging/homebrew/awanfs.rb`](../packaging/homebrew/awanfs.rb)), initialize a `0600` config file, and run `brew services start|restart|stop awanfs` using [System Services: Homebrew Service](how-to/services.md#homebrew-service-macos--linux).
+
 ## Self-Update
 
 Check for and install checksum-verified (and optionally Ed25519-verified) standalone binary updates with `awanfs update` using [Upgrade and Roll Back](how-to/upgrade.md).
