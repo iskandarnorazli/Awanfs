@@ -135,6 +135,31 @@ fn probe_dir_supports_direct_io(_base: &Path) -> Result<(), String> {
     Err("AlignedFile::open_direct is only implemented for Linux O_DIRECT and Windows FILE_FLAG_NO_BUFFERING".into())
 }
 
+#[cfg(target_os = "linux")]
+fn direct_io_candidate_dirs() -> Vec<PathBuf> {
+    let mut candidates = vec![std::env::temp_dir()];
+    if let Some(target_tmp) = option_env!("CARGO_TARGET_TMPDIR") {
+        let p = PathBuf::from(target_tmp);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    let manifest_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("tmp");
+    if !candidates.contains(&manifest_tmp) {
+        candidates.push(manifest_tmp);
+    }
+    let var_tmp = PathBuf::from("/var/tmp");
+    if !candidates.contains(&var_tmp) {
+        candidates.push(var_tmp);
+    }
+    candidates
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_io_candidate_dirs() -> Vec<PathBuf> {
+    vec![std::env::temp_dir()]
+}
+
 /// Finds a writable non-tmpfs directory that genuinely supports OS direct I/O, and creates a
 /// unique test directory inside it.
 ///
@@ -142,24 +167,7 @@ fn probe_dir_supports_direct_io(_base: &Path) -> Result<(), String> {
 /// direct I/O so CI can never silently skip this suite. Locally on a tmpfs-only Linux host (or an
 /// unsupported OS), returns `None` after printing the exact probe reasons.
 fn require_direct_io_dir(name: &str) -> Option<PathBuf> {
-    let mut candidates = vec![std::env::temp_dir()];
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(target_tmp) = option_env!("CARGO_TARGET_TMPDIR") {
-            let p = PathBuf::from(target_tmp);
-            if !candidates.contains(&p) {
-                candidates.push(p);
-            }
-        }
-        let manifest_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("tmp");
-        if !candidates.contains(&manifest_tmp) {
-            candidates.push(manifest_tmp);
-        }
-        let var_tmp = PathBuf::from("/var/tmp");
-        if !candidates.contains(&var_tmp) {
-            candidates.push(var_tmp);
-        }
-    }
+    let candidates = direct_io_candidate_dirs();
 
     let mut reasons = Vec::new();
     for base in candidates {
