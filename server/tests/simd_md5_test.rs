@@ -221,6 +221,43 @@ fn differential_mixed_length_lanes_in_same_batch_up_to_2mib() {
 }
 
 #[test]
+fn hash_batch_with_backend_safely_falls_back_for_unsupported_backends() {
+    let mut rng = Rng::new(0x5afe_fa11_bacc);
+    let lens = [0usize, 1, 55, 56, 63, 64, 65, 4096, 65536];
+    let payloads: Vec<Vec<u8>> = lens
+        .iter()
+        .map(|&n| {
+            let mut v = vec![0u8; n];
+            rng.fill_bytes(&mut v);
+            v
+        })
+        .collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(|v| v.as_slice()).collect();
+    let expected: Vec<[u8; 16]> = refs.iter().map(|s| ref_md5(s)).collect();
+
+    // Every enum variant — including non-native / unsupported ISA variants such as
+    // `SimdBackend::Neon` on x86_64 or `SimdBackend::Avx512F16` on non-AVX512 CPUs —
+    // must be safe to call from safe Rust and return bit-exact MD5 digests.
+    let all_variants = [
+        SimdBackend::Scalar,
+        SimdBackend::Sse2,
+        SimdBackend::Avx2,
+        SimdBackend::Avx512Vl4,
+        SimdBackend::Avx512Vl8,
+        SimdBackend::Avx512F16,
+        SimdBackend::Neon,
+    ];
+    for variant in all_variants {
+        let got = hash_batch_with_backend(&refs, variant);
+        assert_eq!(
+            got, expected,
+            "hash_batch_with_backend({:?}) must safely match md-5",
+            variant
+        );
+    }
+}
+
+#[test]
 fn negative_control_bit_flip_in_any_lane_fails_differential_check() {
     let mut rng = Rng::new(0xfeed_face_490);
     let lane_lengths = [

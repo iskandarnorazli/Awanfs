@@ -219,6 +219,19 @@ impl CpuCaps {
             SimdBackend::Scalar
         }
     }
+
+    /// Returns `true` iff the host CPU supports every target feature required by `backend`.
+    fn supports(self, backend: SimdBackend) -> bool {
+        match backend {
+            SimdBackend::Scalar => true,
+            SimdBackend::Sse2 => self.has_sse2,
+            SimdBackend::Avx2 => self.has_avx2,
+            SimdBackend::Avx512Vl4 => self.has_avx512f && self.has_avx512vl,
+            SimdBackend::Avx512Vl8 => self.has_avx2 && self.has_avx512f && self.has_avx512vl,
+            SimdBackend::Avx512F16 => self.has_avx2 && self.has_avx512f,
+            SimdBackend::Neon => self.has_neon,
+        }
+    }
 }
 
 /// Lists every backend supported by the current CPU (used for exhaustive differential testing).
@@ -1095,7 +1108,8 @@ mod neon_kernels {
 
 /// Dispatches `num_blocks` consecutive 64-byte block compressions for `active_count`
 /// lanes (packed in `states[0..active_count]` and `ptrs[0..active_count]`) using `backend`.
-/// Inactive slots in `ptrs` must point to `DUMMY_ZERO_BLOCK`.
+/// Callers must verify `CpuCaps::supports(backend)` before invoking this function;
+/// every active pointer must be valid for `num_blocks * 64` readable bytes.
 fn compress_lanes_with_backend(
     backend: SimdBackend,
     states: &mut [[u32; 4]; MAX_LANES_CAP],
@@ -1105,6 +1119,7 @@ fn compress_lanes_with_backend(
 ) {
     debug_assert!(active_count >= 1 && active_count <= MAX_LANES_CAP);
     debug_assert!(num_blocks >= 1);
+    debug_assert!(CpuCaps::detect().supports(backend));
 
     match backend {
         SimdBackend::Scalar => {
@@ -1280,11 +1295,17 @@ pub fn hash_batch_slices(inputs: &[&[u8]]) -> Vec<[u8; 16]> {
 
 /// Synchronous multi-buffer MD5 over arbitrary slices forced to a specific `SimdBackend`.
 /// Handles arbitrary mixed lengths, zero-length inputs, and dynamic lane refilling.
+/// Safely falls back to `SimdBackend::Scalar` if `backend` is not supported on the host CPU.
 pub fn hash_batch_with_backend(inputs: &[&[u8]], backend: SimdBackend) -> Vec<[u8; 16]> {
     if inputs.is_empty() {
         return Vec::new();
     }
-    let width = backend.max_lanes().clamp(1, MAX_LANES_CAP);
+    let effective = if CpuCaps::detect().supports(backend) {
+        backend
+    } else {
+        SimdBackend::Scalar
+    };
+    let width = effective.max_lanes().clamp(1, MAX_LANES_CAP);
     if width == 1 || inputs.len() == 1 {
         return inputs
             .iter()
@@ -1385,7 +1406,7 @@ pub fn hash_batch_with_backend(inputs: &[&[u8]], backend: SimdBackend) -> Vec<[u
             ptrs[i] = lane.current_ptr();
         }
 
-        compress_lanes_with_backend(backend, &mut states, &ptrs, active_count, step_blocks);
+        compress_lanes_with_backend(effective, &mut states, &ptrs, active_count, step_blocks);
 
         for i in 0..active_count {
             let slot = active_slots[i];
@@ -1468,8 +1489,15 @@ struct BatcherInner {
     pending: VecDeque<LaneJob>,
 }
 
-/// RAII guard tracking PUT requests currently reading their body or hashing their ETag.
-/// Dropped before disk I/O (`store_object`) so disk-bound requests never trigger false batching.
+/// RAII guard tracking concurrent buffered `PutObject` requests in flight.
+///
+/// In the `EXP-490` prototype (`8826c8b`), `ops/object.rs` keeps this guard alive for the
+/// full buffered `put_object` scope (including `store_object`) so single-core Tokio runtimes
+/// still observe concurrent PUTs whose bodies arrive in a single socket read. Note that this
+/// also lets disk-waiting PUTs inflate `inflight_puts` for small (`4 KiB`) payloads, which
+/// contributes to the `4 KiB` overhead noted in `measurements/2026-12-25-simd-md5-experiment.md`;
+/// a production PR should drop the guard before `store_object` alongside raising
+/// `DEFAULT_MIN_BATCH_BYTES`.
 pub struct PutInflightGuard<'a> {
     batcher: &'a SimdMd5Batcher,
 }
@@ -1651,7 +1679,7 @@ impl SimdMd5Batcher {
         })
     }
 
-    /// Marks the start of a PUT request's body-read + MD5-hash window.
+    /// Marks a concurrent buffered `PutObject` request in flight until the returned guard drops.
     #[inline]
     pub fn enter_inflight_put(&self) -> PutInflightGuard<'_> {
         self.inflight_puts.fetch_add(1, Ordering::Relaxed);
