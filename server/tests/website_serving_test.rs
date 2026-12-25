@@ -154,8 +154,9 @@ async fn put_public_read_policy(c: &reqwest::Client, s3: &str, bucket: &str) {
 
 async fn raw_http_request(addr: SocketAddr, raw: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
+    let _ = stream.set_nodelay(true);
     stream.write_all(raw.as_bytes()).await.unwrap();
-    stream.shutdown().await.unwrap();
+    let _ = stream.flush().await;
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
         .await
