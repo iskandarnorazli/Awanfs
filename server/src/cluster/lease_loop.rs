@@ -117,7 +117,7 @@ pub fn spawn_cluster_loops(
             .map(|(&id, addr)| (id, BasicNode { addr: addr.clone() }))
             .collect();
 
-        let tick_ms = (cfg.lease_ms / 4).clamp(150, 1_500);
+        let tick_ms = (cfg.lease_ms / 6).clamp(100, 400);
         let renew_margin_ms = (cfg.lease_ms / 2).max(500);
         let repair_interval = Duration::from_millis(cfg.lease_ms.max(1_000));
         let mut last_repair = Instant::now() - repair_interval;

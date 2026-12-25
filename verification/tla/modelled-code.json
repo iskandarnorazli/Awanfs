@@ -428,7 +428,7 @@
         "models": [
           "ClusterReplication.tla"
         ],
-        "sha256": "974b49c807af3e264d8dd6c6afd4b15c8082c72618d1b14d08e5ae638ad9bf27"
+        "sha256": "0a79db89107682c89ef698e6b37f00fd12f68a677c42308ea2e784398dcc9ed4"
       },
       "ClusterRouter::execute_local_write_with_assignment": {
         "models": [

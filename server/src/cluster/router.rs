@@ -1782,12 +1782,23 @@ impl ClusterRouter {
             epoch: new_assignment.epoch,
         };
         let mut fenced_followers: Vec<(NodeId, String, u64)> = Vec::new();
-        for (peer_id, peer_addr, peer_seq, _) in &reachable_peers {
+        for (peer_id, peer_addr, pre_seq, _) in &reachable_peers {
             if let Ok(FenceEpochResponse::Fenced { .. }) =
                 send_fence_epoch_with_auth(peer_addr, &fence_req, &self.rpc_auth).await
             {
                 fenced_count += 1;
-                fenced_followers.push((*peer_id, peer_addr.clone(), *peer_seq));
+                let post_seq = send_replica_status_with_auth(
+                    peer_addr,
+                    &ReplicaStatusRequest {
+                        partition,
+                        since_seq: u64::MAX,
+                    },
+                    &self.rpc_auth,
+                )
+                .await
+                .map(|s| s.applied_seq)
+                .unwrap_or(*pre_seq);
+                fenced_followers.push((*peer_id, peer_addr.clone(), post_seq));
             }
         }
 
@@ -1799,6 +1810,18 @@ impl ClusterRouter {
                     new_assignment.epoch
                 ),
             });
+        }
+
+        // 3b. Post-fence quorum reconciliation: now that a majority is fenced at
+        // `new_assignment.epoch`, no older leader can ever commit another write. If any
+        // fenced peer committed writes between step 1 and fencing (applied_seq > local_seq),
+        // pull its sealed AWN3 volumes before accepting writes at the new epoch.
+        let (_, cur_local_seq, _, _, _) = self.replica_store.partition_watermark(partition);
+        if let Some((_, best_addr, best_seq)) = fenced_followers.iter().max_by_key(|(_, _, s)| *s) {
+            if *best_seq > cur_local_seq {
+                self.pull_sealed_into_local(partition, best_addr, new_assignment.epoch)
+                    .await?;
+            }
         }
 
         // 4. Reconcile any lagging fenced follower via append-needle tail or install-sealed.

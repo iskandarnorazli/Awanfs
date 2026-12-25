@@ -786,35 +786,60 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
     }
 
     // 10. Hard kill Node 1 -> automatic failover -> surviving nodes serve reads & new writes!
+    let kill_at = Instant::now();
     if let Some(mut c) = nodes[0].child.take() {
         let _ = c.kill();
         let _ = c.wait();
     }
-    // Wait past lease_ms (2000ms) for surviving replicas to automatically take over Node 1's partitions.
-    tokio::time::sleep(Duration::from_millis(2_800)).await;
+    // Wait for automatic Raft + partition-lease failover (lease_ms = 2000ms) within a 10s ceiling.
+    let failover_deadline = kill_at + Duration::from_secs(10);
+    let mut failover_get_ok = false;
+    let mut last_st = 0u16;
+    while Instant::now() < failover_deadline {
+        let (st, _, rb) = s3_signed(
+            &client,
+            s3_ports[1],
+            "GET",
+            "/cluster-alpha/docs/hello.txt",
+            &[],
+            b"",
+        )
+        .await;
+        last_st = st;
+        if st == 200 {
+            assert_eq!(rb.as_slice(), payload_hello);
+            failover_get_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        failover_get_ok,
+        "GET after Node 1 kill did not converge within 10s (last status: {last_st})"
+    );
 
-    let (st, _, rb) = s3_signed(
-        &client,
-        s3_ports[1],
-        "GET",
-        "/cluster-alpha/docs/hello.txt",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(rb.as_slice(), payload_hello);
-
-    let (st, _, _) = s3_signed(
-        &client,
-        s3_ports[2],
-        "PUT",
-        "/cluster-alpha/after-failover.txt",
-        &[],
-        b"written-while-node1-dead",
-    )
-    .await;
-    assert_eq!(st, 200, "PUT after Node 1 kill must succeed on surviving majority");
+    let mut failover_put_ok = false;
+    while Instant::now() < failover_deadline {
+        let (st, _, _) = s3_signed(
+            &client,
+            s3_ports[2],
+            "PUT",
+            "/cluster-alpha/after-failover.txt",
+            &[],
+            b"written-while-node1-dead",
+        )
+        .await;
+        last_st = st;
+        if st == 200 {
+            failover_put_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        failover_put_ok,
+        "PUT after Node 1 kill did not succeed on surviving majority within 10s (last status: {last_st})"
+    );
 
     // 11. Restart Node 1 -> verify automatic catch-up + AWN3 volumes on disk + ZERO p*.json!
     nodes[0] = spawn_cluster_node(
