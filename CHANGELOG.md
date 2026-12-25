@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Added
 - Add reusable external async sink module (`server/src/sink.rs`) supporting atomic NDJSON file append (`file://`/`file:`), HMAC-SHA256 signed HTTP/HTTPS webhooks with TLS/mTLS and static + connection-time anti-SSRF validation, mTLS RFC 5424 Syslog over RFC 5425 octet-counting (`syslog+tls://`), bounded non-blocking backpressure (plus opt-in `DeliveryMode::StrictFailClosed` for `#901`), static + runtime secret redaction (`Authorization`, `X-Amz-Signature`, `X-Amz-Security-Token`, SSE-C customer keys), and `awanfs_sink_*` Prometheus metrics (`delivered`, `dropped`, `errors`, `queue_lag`, `queue_lag_high_water`), wired into `awanfs` via `--event-sink` (`AWANFS_EVENT_SINK`), `--event-sink-hmac-secret`, `--event-sink-ca`/`--event-sink-cert`/`--event-sink-key`, and `--event-sink-queue-size` subscribing to `S3ServiceState::subscribe_events` (`EventBus`) (#870).
 
+### Fixed
+- Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security
