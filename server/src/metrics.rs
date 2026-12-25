@@ -66,7 +66,7 @@ impl SinkMetrics {
     }
 
     pub fn record_enqueued(&self) {
-        let cur = self.queue_lag.fetch_add(1, Ordering::Relaxed) + 1;
+        let cur = self.queue_lag.fetch_add(1, Ordering::AcqRel) + 1;
         let mut prev = self.queue_lag_high_water.load(Ordering::Relaxed);
         while cur > prev {
             match self.queue_lag_high_water.compare_exchange_weak(
@@ -82,13 +82,13 @@ impl SinkMetrics {
     }
 
     pub fn record_dequeued(&self) {
-        let mut cur = self.queue_lag.load(Ordering::Relaxed);
+        let mut cur = self.queue_lag.load(Ordering::Acquire);
         while cur > 0 {
             match self.queue_lag.compare_exchange_weak(
                 cur,
                 cur - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             ) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,

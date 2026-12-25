@@ -16,7 +16,7 @@ use crate::metrics::SinkMetrics;
 use crate::profile::Profile;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_rustls::TlsConnector;
 
 /// Default bounded async queue depth for external sinks.
@@ -41,6 +41,12 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum serialized single record payload size (1 MiB).
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+/// Maximum webhook HTTP response body bytes drained before closing (64 KiB).
+pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
+/// Initial retry backoff in `DeliveryMode::StrictFailClosed` when a collector fails.
+const STRICT_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+/// Maximum retry backoff in `DeliveryMode::StrictFailClosed`.
+const STRICT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// Default RFC 5424 PRI for commit events (`local0.info` = 16 * 8 + 6 = 134).
 pub const DEFAULT_SYSLOG_PRI: u8 = 134;
 /// Default RFC 5425 TLS Syslog port.
@@ -410,7 +416,8 @@ fn parse_host_port(authority: &str, default_port: u16, flag_name: &str) -> Resul
 }
 
 /// Returns `true` when `ip` is blocked by anti-SSRF policy (cloud metadata / link-local /
-/// unspecified / multicast / broadcast, including IPv4-mapped IPv6 encodings).
+/// RFC 1122 0.0.0.0/8 / unspecified / multicast / broadcast, including IPv4-mapped IPv6 and
+/// NAT64 `64:ff9b::/96` encodings).
 pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     let canonical = match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -421,7 +428,7 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     };
     match canonical {
         IpAddr::V4(v4) => {
-            v4.is_unspecified()
+            v4.octets()[0] == 0 // RFC 1122 0.0.0.0/8 ("this host on this network", incl. 0.0.0.0 & 0.0.0.1)
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_multicast()
@@ -430,6 +437,24 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
+            // RFC 6052 well-known NAT64 prefix 64:ff9b::/96 wrapping a blocked IPv4 address.
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                if is_blocked_ssrf_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             let is_aws_imds_v6 = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
             v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds_v6
@@ -817,7 +842,7 @@ fn redact_key_sep_value(input: &str, needle_lower: &str, header_colon: bool) -> 
             while i < bytes.len() {
                 let b = bytes[i];
                 let stop = if header_colon {
-                    b == b'\r' || b == b'\n' || b == b'"' || b == b'\'' || b == b';'
+                    b == b'\r' || b == b'\n' || b == b'"' || b == b'\''
                 } else {
                     b == b'&'
                         || b == b' '
@@ -1052,8 +1077,13 @@ where
         .map_err(|e| format!("webhook request failed: {}", e))?;
 
     let status = resp.status();
-    // Drain bounded response body so HTTP/1.1 closes cleanly without RST.
-    let _ = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect()).await;
+    // Drain at most MAX_WEBHOOK_RESPONSE_BYTES (64 KiB) so HTTP/1.1 closes cleanly without
+    // allowing a misbehaving or malicious webhook server to cause unbounded heap allocation.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        Limited::new(resp.into_body(), MAX_WEBHOOK_RESPONSE_BYTES).collect(),
+    )
+    .await;
     conn_task.abort();
 
     if status.is_success() {
@@ -1241,6 +1271,7 @@ pub struct AsyncSink {
     tx: parking_lot::Mutex<Option<mpsc::Sender<SinkRecord>>>,
     metrics: Arc<SinkMetrics>,
     degraded: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
     worker: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -1304,26 +1335,48 @@ impl AsyncSink {
 
         let (tx, mut rx) = mpsc::channel::<SinkRecord>(cfg.queue_capacity);
         let degraded = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
         let worker_metrics = Arc::clone(&metrics);
         let worker_degraded = Arc::clone(&degraded);
+        let worker_shutdown = Arc::clone(&shutdown_notify);
+        let worker_mode = cfg.delivery_mode;
         let sink_name = cfg.name.clone();
 
         let worker = tokio::spawn(async move {
             let mut last_err_log: Option<std::time::Instant> = None;
             while let Some(record) = rx.recv().await {
                 worker_metrics.record_dequeued();
-                match transport.deliver(&record, clock.as_ref()).await {
-                    Ok(()) => {
-                        worker_metrics.record_delivered();
-                        worker_degraded.store(false, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        worker_metrics.record_error();
-                        worker_degraded.store(true, Ordering::Relaxed);
-                        let now = std::time::Instant::now();
-                        if last_err_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
-                            eprintln!("sink[{}]: delivery failed: {}", sink_name, e);
-                            last_err_log = Some(now);
+                let mut backoff = STRICT_RETRY_INITIAL_BACKOFF;
+                loop {
+                    match transport.deliver(&record, clock.as_ref()).await {
+                        Ok(()) => {
+                            worker_metrics.record_delivered();
+                            worker_degraded.store(false, Ordering::Release);
+                            break;
+                        }
+                        Err(e) => {
+                            worker_metrics.record_error();
+                            worker_degraded.store(true, Ordering::Release);
+                            let now = std::time::Instant::now();
+                            if last_err_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
+                                eprintln!("sink[{}]: delivery failed: {}", sink_name, e);
+                                last_err_log = Some(now);
+                            }
+                            if worker_mode != DeliveryMode::StrictFailClosed {
+                                break;
+                            }
+                            // In StrictFailClosed mode, keep retrying the failed record with
+                            // bounded exponential backoff so a transient collector outage
+                            // automatically recovers once the collector returns (exiting promptly
+                            // on shutdown).
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {
+                                    backoff = (backoff * 2).min(STRICT_RETRY_MAX_BACKOFF);
+                                }
+                                _ = worker_shutdown.notified() => {
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -1336,6 +1389,7 @@ impl AsyncSink {
             tx: parking_lot::Mutex::new(Some(tx)),
             metrics,
             degraded,
+            shutdown_notify,
             worker: parking_lot::Mutex::new(Some(worker)),
         }))
     }
@@ -1353,14 +1407,18 @@ impl AsyncSink {
     }
 
     pub fn is_degraded(&self) -> bool {
-        self.degraded.load(Ordering::Relaxed)
+        self.degraded.load(Ordering::Acquire)
     }
 
     /// Enqueues an already-redacted [`SinkRecord`] without blocking.
     ///
+    /// Uses `try_reserve()` and increments `queue_lag` *before* `permit.send(record)` so
+    /// `record_enqueued` strictly happens-before the worker's `record_dequeued`, preventing
+    /// any monotonic lag drift race and guaranteeing exact high-water tracking.
+    ///
     /// In [`DeliveryMode::BoundedDrop`], drops on full queue (incrementing `dropped`).
-    /// In [`DeliveryMode::StrictFailClosed`], returns `Err(SinkEmitError::DeliveryDegraded)` when
-    /// the last delivery failed, or `Err(SinkEmitError::QueueFull)` when the bounded queue is full.
+    /// In [`DeliveryMode::StrictFailClosed`], returns `Err(SinkEmitError::DeliveryDegraded)` while
+    /// the worker is retrying a failed delivery, or `Err(SinkEmitError::QueueFull)` when full.
     pub fn try_emit(&self, record: SinkRecord) -> Result<(), SinkEmitError> {
         if self.delivery_mode == DeliveryMode::StrictFailClosed && self.is_degraded() {
             self.metrics.record_dropped();
@@ -1371,20 +1429,22 @@ impl AsyncSink {
             self.metrics.record_dropped();
             return Err(SinkEmitError::Closed);
         };
-        match tx.try_send(record) {
-            Ok(()) => {
+        let res = match tx.try_reserve() {
+            Ok(permit) => {
                 self.metrics.record_enqueued();
+                permit.send(record);
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(())) => {
                 self.metrics.record_dropped();
                 Err(SinkEmitError::QueueFull)
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::error::TrySendError::Closed(())) => {
                 self.metrics.record_dropped();
                 Err(SinkEmitError::Closed)
             }
-        }
+        };
+        res
     }
 
     /// Serializes `record` through [`serialize_redacted_ndjson`] (enforcing static + runtime secret
@@ -1407,6 +1467,7 @@ impl AsyncSink {
     /// Closes the queue and waits up to `timeout` for queued records to drain before aborting.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
         self.tx.lock().take();
+        self.shutdown_notify.notify_one();
         let handle = self.worker.lock().take();
         let Some(handle) = handle else {
             return true;
@@ -1577,6 +1638,8 @@ mod tests {
             "169.254.169.254",
             "169.254.0.1",
             "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
             "255.255.255.255",
             "224.0.0.1",
             "100.100.100.200",
@@ -1585,12 +1648,23 @@ mod tests {
             "ff02::1",
             "::ffff:169.254.169.254",
             "::ffff:0.0.0.0",
+            "::ffff:0.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::0.0.0.1",
+            "64:ff9b::100.100.100.200",
             "fd00:ec2::254",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(is_blocked_ssrf_ip(ip), "expected SSRF block for {}", blocked);
         }
-        for allowed in ["127.0.0.1", "::1", "10.0.0.5", "192.168.1.10", "93.184.216.34"] {
+        for allowed in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "192.168.1.10",
+            "93.184.216.34",
+            "64:ff9b::93.184.216.34",
+        ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_blocked_ssrf_ip(ip), "expected allowed IP {}", allowed);
         }
@@ -1609,7 +1683,7 @@ mod tests {
             "X-Amz-Signature": "presigned-sig-secret",
             "nested": {
                 "uri": "/bkt/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc123def&X-Amz-Security-Token=tok999&foo=bar",
-                "raw_hdr": "Authorization: Bearer supersecretjwt\nx-amz-server-side-encryption-customer-key: SECRETKEYBASE64"
+                "raw_hdr": "Authorization: Bearer supersecretjwt;semicolon_tail_secret\nX-Amz-Security-Token: part1;part2_secret\nx-amz-server-side-encryption-customer-key: SECRETKEYBASE64"
             }
         });
         redact_json_value(&mut val);
@@ -1620,6 +1694,9 @@ mod tests {
         assert!(!out.contains("abc123def"), "query X-Amz-Signature leaked: {}", out);
         assert!(!out.contains("tok999"), "query X-Amz-Security-Token leaked: {}", out);
         assert!(!out.contains("supersecretjwt"), "Bearer token leaked: {}", out);
+        assert!(!out.contains("semicolon_tail_secret"), "semicolon tail in Authorization leaked: {}", out);
+        assert!(!out.contains("part1"), "X-Amz-Security-Token header part1 leaked: {}", out);
+        assert!(!out.contains("part2_secret"), "X-Amz-Security-Token header semicolon tail leaked: {}", out);
         assert!(!out.contains("SECRETKEYBASE64"), "inline SSE-C key leaked: {}", out);
         // Non-secret S3 fields remain intact.
         assert_eq!(val["bucket"], "my-bucket");
@@ -1693,14 +1770,53 @@ mod tests {
         let _ = sink.shutdown(Duration::from_millis(50)).await;
     }
 
-    #[tokio::test]
-    async fn strict_fail_closed_mode_reports_delivery_degraded_after_sink_error() {
-        // Bind then drop listener so connect fails immediately with connection refused.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap();
-        drop(listener);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_fail_closed_mode_degrades_then_recovers_when_collector_returns() {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioExecutor;
 
-        let target = SinkTarget::parse(&format!("http://{}/audit", dead_addr)).unwrap();
+        let healthy = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h_srv = Arc::clone(&healthy);
+        let r_srv = Arc::clone(&received);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&h_srv);
+                let r = Arc::clone(&r_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let h = Arc::clone(&h);
+                        let r = Arc::clone(&r);
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            if h.load(Ordering::Acquire) {
+                                r.lock().push(String::from_utf8_lossy(&body).into_owned());
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(b"ok")))
+                                        .unwrap(),
+                                )
+                            } else {
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                                        .body(Full::new(Bytes::from_static(b"down")))
+                                        .unwrap(),
+                                )
+                            }
+                        }
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let target = SinkTarget::parse(&format!("http://{}/audit", addr)).unwrap();
         let mut cfg = SinkConfig::new("security_audit", "--security-audit-sink", target);
         cfg.queue_capacity = 8;
         cfg.delivery_mode = DeliveryMode::StrictFailClosed;
@@ -1709,6 +1825,7 @@ mod tests {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
         let sink = AsyncSink::start(validated, Arc::clone(&metrics), clock).unwrap();
 
+        // 1. Emit while collector returns 500 -> transitions to degraded; subsequent emits fail closed.
         assert_eq!(
             sink.emit_serializable(&serde_json::json!({"event": "first"}), "security-audit", Some(84)),
             Ok(())
@@ -1724,6 +1841,116 @@ mod tests {
             sink.emit_serializable(&serde_json::json!({"event": "second"}), "security-audit", Some(84)),
             Err(SinkEmitError::DeliveryDegraded)
         );
-        let _ = sink.shutdown(Duration::from_millis(100)).await;
+
+        // 2. Collector comes back online -> worker retries "first" and automatically clears degraded.
+        healthy.store(true, Ordering::Release);
+        for _ in 0..100 {
+            if !sink.is_degraded() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!sink.is_degraded(), "sink must recover once collector returns");
+        assert_eq!(metrics.delivered(), 1);
+
+        // 3. New emits succeed cleanly after recovery.
+        assert_eq!(
+            sink.emit_serializable(&serde_json::json!({"event": "third"}), "security-audit", Some(84)),
+            Ok(())
+        );
+        assert!(sink.shutdown(Duration::from_secs(3)).await);
+        assert_eq!(metrics.delivered(), 2);
+        assert_eq!(metrics.queue_lag(), 0);
+        let got = received.lock().clone();
+        assert_eq!(got.len(), 2);
+        assert!(got[0].contains("\"first\""));
+        assert!(got[1].contains("\"third\""));
+        srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_lag_never_drifts_under_concurrent_emit_and_drain() {
+        let dir = std::env::temp_dir().join(format!(
+            "awanfs_sink_lag_race_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lag.ndjson");
+        let target = SinkTarget::NdjsonFile { path: path.clone() };
+        let mut cfg = SinkConfig::new("event", "--event-sink", target);
+        cfg.queue_capacity = 512;
+        let validated = cfg.validate(Profile::Default).unwrap();
+        let metrics = Arc::new(SinkMetrics::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+        let sink = AsyncSink::start(validated, Arc::clone(&metrics), clock).unwrap();
+
+        let total = 200u64;
+        let mut tasks = Vec::new();
+        for t in 0..4u64 {
+            let s = Arc::clone(&sink);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..(total / 4) {
+                    s.emit_serializable(&serde_json::json!({"t": t, "i": i}), "commit-event", None)
+                        .expect("queue has room");
+                    if i % 5 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(sink.shutdown(Duration::from_secs(5)).await);
+        assert_eq!(metrics.delivered(), total);
+        assert_eq!(metrics.dropped(), 0);
+        assert_eq!(metrics.queue_lag(), 0, "queue_lag must return to exact 0 after drain");
+        assert!(metrics.queue_lag_high_water() <= 512);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webhook_response_drain_caps_oversized_response_body() {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioExecutor;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    // Return a 2 MiB body (32x larger than MAX_WEBHOOK_RESPONSE_BYTES = 64 KiB).
+                    let big = Bytes::from(vec![b'X'; 2 * 1024 * 1024]);
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::OK)
+                            .body(Full::new(big))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+
+        let target = SinkTarget::parse(&format!("http://{}/big", addr)).unwrap();
+        let cfg = SinkConfig::new("event", "--event-sink", target);
+        let validated = cfg.validate(Profile::Default).unwrap();
+        let metrics = Arc::new(SinkMetrics::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000_000));
+        let sink = AsyncSink::start(validated, Arc::clone(&metrics), clock).unwrap();
+
+        assert_eq!(
+            sink.emit_serializable(&serde_json::json!({"ok": true}), "commit-event", None),
+            Ok(())
+        );
+        assert!(sink.shutdown(Duration::from_secs(5)).await);
+        assert_eq!(metrics.delivered(), 1);
+        assert_eq!(metrics.errors(), 0);
+        assert_eq!(metrics.queue_lag(), 0);
+        srv_task.abort();
     }
 }
