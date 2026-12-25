@@ -2673,7 +2673,12 @@ env = ["AWAN_DIRECT_IO"]
 default = "off"
 feature = "volume-format"
 what = "1 forces O_DIRECT / FILE_FLAG_NO_BUFFERING on volume files"
-untested = "no test sets it yet (#903); volume tests run with buffered files"
+test = [
+  "server/tests/direct_io_e2e_test.rs::direct_io_alignment_and_fallback_negative_controls",
+  "server/tests/direct_io_e2e_test.rs::direct_io_volume_manager_put_get_restart_and_crc_corruption",
+  "server/tests/direct_io_e2e_test.rs::direct_io_s3_http_put_get_range_restart_and_crc_e2e",
+  "server/tests/direct_io_e2e_test.rs::direct_io_binary_process_crash_and_restart_e2e",
+]
 internal = "a measurement switch, not an operator setting"
 
 [[setting]]
