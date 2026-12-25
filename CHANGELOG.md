@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Added
 - Add opt-in dedicated `--website-listen <addr:port>` (`AWANFS_WEBSITE_LISTEN`) plain-HTTP static website listener backed by persisted `?website` bucket configurations, supporting virtual-host (`<bucket>.s3-website.<host>`, `<bucket>.s3-website-<region>.<host>`, `<bucket>.localhost`) and path-style (`/<bucket>/<key>`) routing, `IndexDocument`, `ErrorDocument`, `RedirectAllRequestsTo`, `RoutingRules` (`301`/`307`), `x-amz-website-redirect-location`, `Range` GET, strict `GET`/`HEAD`-only (`405 Method Not Allowed` with `Allow: GET, HEAD` otherwise), Public Access Block (`restrict_public_buckets` / `ignore_public_acls`) and anonymous public-read enforcement (fail-closed `403` on private buckets), malformed Host/traversal/backslash/NTFS-ADS (`::$DATA`)/CRLF injection blocking, and disabled-by-default behavior with explicit opt-in warning under `--profile production` (#904).
 
+### Fixed
+- Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security
