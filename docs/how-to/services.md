@@ -141,3 +141,31 @@ What `service install` sets up automatically:
 - **Uninstall:** `service uninstall` stops and removes the SCM registration while leaving `--data-dir` and logs intact.
 
 On Linux and macOS, `awanfs service ...` prints `awanfs service is only supported on Windows` and exits `2`.
+
+## Homebrew Service (macOS & Linux)
+
+When installed from [`packaging/homebrew/awanfs.rb`](../../packaging/homebrew/awanfs.rb) (see [Install with Homebrew](../quickstart.md#install-with-homebrew-macos-apple-silicon--linux)), the formula ships a `service` block managed by `brew services` (`launchd` on macOS, `systemd` on Linux).
+
+### 1. Generate the `0600` configuration file
+
+Because `awanfs` refuses to start without credentials, generate `$(brew --prefix)/etc/awanfs/awanfs.toml` with owner-only permissions before starting the service:
+
+```bash norun: requires Homebrew installation of awanfs and writes secret config under Homebrew prefix
+mkdir -p "$(brew --prefix)/etc/awanfs"
+awanfs init-config > "$(brew --prefix)/etc/awanfs/awanfs.toml"
+chmod 600 "$(brew --prefix)/etc/awanfs/awanfs.toml"
+awanfs check-config --config "$(brew --prefix)/etc/awanfs/awanfs.toml"
+```
+
+### 2. Start, inspect, and stop with `brew services`
+
+The Homebrew service runs `$(brew --prefix)/opt/awanfs/bin/awanfs --port 9000 --data-dir $(brew --prefix)/var/awanfs --config $(brew --prefix)/etc/awanfs/awanfs.toml` and writes logs to `$(brew --prefix)/var/log/awanfs.log`:
+
+```bash norun: manages background AwanFS daemon via brew services
+brew services start awanfs
+curl -sf http://127.0.0.1:9000/_awanfs/health/ready
+brew services info awanfs
+brew services restart awanfs
+brew services stop awanfs
+```
+
