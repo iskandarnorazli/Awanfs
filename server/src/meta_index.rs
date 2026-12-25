@@ -212,8 +212,12 @@ pub struct StorageEngine {
     pub slab_bytes: usize,
     pub spill_index: Option<SpillIndex>,
     /// Active upfront slot reservations for unindexed keys (`spill_index.is_none()`), keyed by
-    /// `(bucket_id, key) -> refcount`.
-    reserved_keys: HashMap<(u32, Vec<u8>), usize>,
+    /// `(bucket_id, key) -> (generation, refcount)`.
+    reserved_keys: HashMap<(u32, Vec<u8>), (u64, usize)>,
+    /// Monotonic generation counter for `reserved_keys` entries (`0` is reserved for unreserved
+    /// guards) so a stale `CapacityReservation` invalidated by a concurrent commit can never
+    /// drop or share a newer writer's reservation (#849).
+    next_reservation_gen: u64,
     /// Tombstoned SoA row indices available for reuse without growing `table` (#849).
     free_rows: Vec<usize>,
     /// Live UTF-8 key bytes currently referenced by active rows in `key_arena` (#849).
@@ -228,6 +232,7 @@ pub struct CapacityReservation {
     bucket_id: u32,
     key: Vec<u8>,
     reserved: bool,
+    generation: u64,
 }
 
 impl std::fmt::Debug for CapacityReservation {
@@ -236,6 +241,7 @@ impl std::fmt::Debug for CapacityReservation {
             .field("bucket_id", &self.bucket_id)
             .field("key_len", &self.key.len())
             .field("reserved", &self.reserved)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -260,15 +266,18 @@ impl CapacityReservation {
                     bucket_id,
                     key: Vec::new(),
                     reserved: false,
+                    generation: 0,
                 });
             }
         }
-        let reserved = engine.write().try_reserve_slot(bucket_id, key)?;
+        let gen_opt = engine.write().try_reserve_slot_gen(bucket_id, key)?;
+        let reserved = gen_opt.is_some();
         Ok(Self {
             engine: reserved.then(|| Arc::clone(engine)),
             bucket_id,
             key: if reserved { key.to_vec() } else { Vec::new() },
             reserved,
+            generation: gen_opt.unwrap_or(0),
         })
     }
 
@@ -280,89 +289,56 @@ impl CapacityReservation {
         bucket_id: u32,
         key: &[u8],
     ) -> Result<(), i32> {
-        if self.reserved {
-            enum Action {
-                Ok,
-                Reacquire,
-                Err(i32),
-            }
-            let action = {
-                let guard = engine.read();
-                match guard.buckets.get(&bucket_id) {
-                    None => Action::Err(ERR_BUCKET_NOT_FOUND),
-                    Some(bucket) => {
-                        if bucket.key_index.contains_key(key) || guard.spill_index.is_some() {
-                            Action::Ok
-                        } else {
-                            let key_reserved = guard
-                                .reserved_keys
-                                .keys()
-                                .any(|(b, k)| *b == bucket_id && k.as_slice() == key);
-                            if key_reserved {
-                                match guard.has_room_with_reserved(bucket_id, key) {
-                                    Ok(()) => Action::Ok,
-                                    Err(e) => Action::Err(e),
-                                }
-                            } else {
-                                // A concurrent writer committed `key` (consuming the shared
-                                // reservation) and `key` was later deleted. Re-reserve a free
-                                // slot if available, otherwise report ERR_CAPACITY.
-                                Action::Reacquire
-                            }
-                        }
-                    }
-                }
-            };
-            match action {
-                Action::Ok => return Ok(()),
-                Action::Err(e) => {
-                    if let Some(eng) = self.engine.take() {
-                        eng.write().release_slot(self.bucket_id, &self.key);
-                    }
-                    self.reserved = false;
-                    return Err(e);
-                }
-                Action::Reacquire => {
-                    let res = engine.write().try_reserve_slot(bucket_id, key);
-                    match res {
-                        Ok(reserved) => {
-                            if reserved {
-                                self.engine = Some(Arc::clone(engine));
-                                self.bucket_id = bucket_id;
-                                self.key = key.to_vec();
-                                self.reserved = true;
-                            } else {
-                                self.engine = None;
-                                self.reserved = false;
-                            }
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            if let Some(eng) = self.engine.take() {
-                                eng.write().release_slot(self.bucket_id, &self.key);
-                            }
-                            self.reserved = false;
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        }
         {
             let guard = engine.read();
-            let bucket = guard.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
-            if guard.spill_index.is_some() || bucket.key_index.contains_key(key) {
-                return Ok(());
+            if let Some(bucket) = guard.buckets.get(&bucket_id) {
+                if guard.spill_index.is_some() || bucket.key_index.contains_key(key) {
+                    return Ok(());
+                }
+                if self.reserved
+                    && self.bucket_id == bucket_id
+                    && self.key.as_slice() == key
+                    && guard.has_active_reservation_gen(bucket_id, key, self.generation)
+                    && guard.has_room_with_reserved(bucket_id, key).is_ok()
+                {
+                    return Ok(());
+                }
+            } else if !self.reserved {
+                return Err(ERR_BUCKET_NOT_FOUND);
             }
         }
-        let reserved = engine.write().try_reserve_slot(bucket_id, key)?;
-        if reserved {
-            self.engine = Some(Arc::clone(engine));
-            self.bucket_id = bucket_id;
-            self.key = key.to_vec();
-            self.reserved = true;
+        let mut guard = engine.write();
+        if self.reserved {
+            let same_key = self.bucket_id == bucket_id && self.key.as_slice() == key;
+            if same_key && guard.has_active_reservation_gen(bucket_id, key, self.generation) {
+                match guard.has_room_with_reserved(bucket_id, key) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        guard.release_slot_gen(self.bucket_id, &self.key, self.generation);
+                        self.engine = None;
+                        self.reserved = false;
+                        self.generation = 0;
+                        return Err(e);
+                    }
+                }
+            }
+            guard.release_slot_gen(self.bucket_id, &self.key, self.generation);
+            self.engine = None;
+            self.reserved = false;
+            self.generation = 0;
         }
-        Ok(())
+        match guard.try_reserve_slot_gen(bucket_id, key) {
+            Ok(Some(generation)) => {
+                self.engine = Some(Arc::clone(engine));
+                self.bucket_id = bucket_id;
+                self.key = key.to_vec();
+                self.reserved = true;
+                self.generation = generation;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn is_reserved_for(&self, bucket_id: u32, key: &[u8]) -> bool {
@@ -372,9 +348,10 @@ impl CapacityReservation {
     /// Releases this reservation while the caller already holds `&mut StorageEngine`.
     pub(crate) fn release_in(&mut self, engine: &mut StorageEngine) {
         if self.reserved {
-            engine.release_slot(self.bucket_id, &self.key);
+            engine.release_slot_gen(self.bucket_id, &self.key, self.generation);
             self.engine = None;
             self.reserved = false;
+            self.generation = 0;
         }
     }
 
@@ -413,9 +390,12 @@ impl Drop for CapacityReservation {
     fn drop(&mut self) {
         if self.reserved {
             if let Some(engine) = self.engine.take() {
-                engine.write().release_slot(self.bucket_id, &self.key);
+                engine
+                    .write()
+                    .release_slot_gen(self.bucket_id, &self.key, self.generation);
             }
             self.reserved = false;
+            self.generation = 0;
         }
     }
 }
@@ -443,6 +423,7 @@ impl StorageEngine {
             slab_bytes,
             spill_index: None,
             reserved_keys: HashMap::new(),
+            next_reservation_gen: 1,
             free_rows: Vec::new(),
             live_key_bytes: 0,
             dead_key_bytes: 0,
@@ -622,24 +603,59 @@ impl StorageEngine {
             .count()
     }
 
-    pub fn try_reserve_slot(&mut self, bucket_id: u32, key: &[u8]) -> Result<bool, i32> {
+    fn has_active_reservation_gen(&self, bucket_id: u32, key: &[u8], generation: u64) -> bool {
+        generation != 0
+            && !self.reserved_keys.is_empty()
+            && self
+                .reserved_keys
+                .iter()
+                .any(|((b, k), &(g, _))| *b == bucket_id && k.as_slice() == key && g == generation)
+    }
+
+    fn try_reserve_slot_gen(&mut self, bucket_id: u32, key: &[u8]) -> Result<Option<u64>, i32> {
         if key.is_empty() || key.len() > 1024 {
             return Err(ERR_INVALID_ARG);
         }
         let bucket = self.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
         if self.spill_index.is_some() || bucket.key_index.contains_key(key) {
-            return Ok(false);
+            return Ok(None);
         }
         let map_key = (bucket_id, key.to_vec());
-        if let Some(count) = self.reserved_keys.get_mut(&map_key) {
+        if let Some((generation, count)) = self.reserved_keys.get_mut(&map_key) {
             *count += 1;
-            return Ok(true);
+            return Ok(Some(*generation));
         }
         if self.live_rows().saturating_add(self.reserved_slots_in_use()) >= self.max_objects {
             return Err(ERR_CAPACITY);
         }
-        self.reserved_keys.insert(map_key, 1);
-        Ok(true)
+        let generation = self.next_reservation_gen;
+        self.next_reservation_gen = self.next_reservation_gen.wrapping_add(1).max(1);
+        self.reserved_keys.insert(map_key, (generation, 1));
+        Ok(Some(generation))
+    }
+
+    fn release_slot_gen(&mut self, bucket_id: u32, key: &[u8], generation: u64) {
+        if self.reserved_keys.is_empty() || generation == 0 {
+            return;
+        }
+        let map_key = (bucket_id, key.to_vec());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.reserved_keys.entry(map_key)
+        {
+            let (active_gen, count) = entry.get_mut();
+            if *active_gen != generation {
+                return;
+            }
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                entry.remove();
+            }
+        }
+    }
+
+    pub fn try_reserve_slot(&mut self, bucket_id: u32, key: &[u8]) -> Result<bool, i32> {
+        self.try_reserve_slot_gen(bucket_id, key).map(|g| g.is_some())
     }
 
     pub fn release_slot(&mut self, bucket_id: u32, key: &[u8]) {
@@ -647,11 +663,14 @@ impl StorageEngine {
             return;
         }
         let map_key = (bucket_id, key.to_vec());
-        if let Some(count) = self.reserved_keys.get_mut(&map_key) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.reserved_keys.entry(map_key)
+        {
+            let (_, count) = entry.get_mut();
             if *count > 1 {
                 *count -= 1;
             } else {
-                self.reserved_keys.remove(&map_key);
+                entry.remove();
             }
         }
     }
@@ -1196,6 +1215,94 @@ mod tests {
 
         assert_eq!(r_stream.ensure_room(&engine, b_id, b"k1").unwrap_err(), ERR_CAPACITY);
         assert!(engine.read().reserved_keys.is_empty());
+    }
+
+    #[test]
+    fn stale_capacity_reservation_cannot_steal_newer_writers_slot() {
+        // Case 1: stale drop(r_a) after r_b commits k1 and k1 is deleted must NOT delete
+        // newer writer r_c's active reservation on k1.
+        {
+            let engine = Arc::new(RwLock::new(StorageEngine::new(2, 4096, 4096)));
+            let b_id = engine.write().create_bucket("gen-drop-bkt").unwrap();
+            engine.write().put_object_at(b_id, b"k0", 4096, 1, 0, 0, 0, 0, 1).unwrap();
+
+            let r_a = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            let r_b = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_b.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
+            engine.write().delete_object(b_id, b"k1").unwrap();
+
+            let r_c = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k2", 12288, 1, 0, 0, 0, 0, 3).unwrap_err(),
+                ERR_CAPACITY
+            );
+
+            // Dropping stale r_a must leave r_c's reservation intact.
+            drop(r_a);
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k2", 12288, 1, 0, 0, 0, 0, 4).unwrap_err(),
+                ERR_CAPACITY,
+                "stale drop(r_a) must not clear r_c's active reservation"
+            );
+            assert_eq!(
+                CapacityReservation::acquire(&engine, b_id, b"k2").unwrap_err(),
+                ERR_CAPACITY
+            );
+            r_c.commit_put_at(&engine, b_id, b"k1", 16384, 3, 0, 0, 0, 0, 5)
+                .expect("r_c must still commit into its reserved slot");
+            assert!(engine.read().reserved_keys.is_empty());
+        }
+
+        // Case 2: stale r_a.ensure_room while r_c holds k1 must join r_c's generation
+        // (incrementing refcount) so dropping r_a still leaves r_c protected.
+        {
+            let engine = Arc::new(RwLock::new(StorageEngine::new(2, 4096, 4096)));
+            let b_id = engine.write().create_bucket("gen-ensure-bkt").unwrap();
+            engine.write().put_object_at(b_id, b"k0", 4096, 1, 0, 0, 0, 0, 1).unwrap();
+
+            let mut r_a = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            let r_b = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_b.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
+            engine.write().delete_object(b_id, b"k1").unwrap();
+
+            let r_c = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_a.ensure_room(&engine, b_id, b"k1")
+                .expect("r_a joining r_c's live reservation for k1 should succeed");
+
+            drop(r_a);
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k2", 12288, 1, 0, 0, 0, 0, 4).unwrap_err(),
+                ERR_CAPACITY,
+                "dropping r_a after ensure_room must not wipe out r_c's reservation"
+            );
+            r_c.commit_put_at(&engine, b_id, b"k1", 16384, 3, 0, 0, 0, 0, 5)
+                .expect("r_c must commit cleanly after r_a drops");
+            assert!(engine.read().reserved_keys.is_empty());
+        }
+
+        // Case 3: stale r_a.ensure_room failing because r_c reserved a different key k2
+        // must return ERR_CAPACITY without touching r_c's reservation.
+        {
+            let engine = Arc::new(RwLock::new(StorageEngine::new(2, 4096, 4096)));
+            let b_id = engine.write().create_bucket("gen-other-bkt").unwrap();
+            engine.write().put_object_at(b_id, b"k0", 4096, 1, 0, 0, 0, 0, 1).unwrap();
+
+            let mut r_a = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            let r_b = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_b.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
+            engine.write().delete_object(b_id, b"k1").unwrap();
+
+            let r_c = CapacityReservation::acquire(&engine, b_id, b"k2").unwrap();
+            assert_eq!(r_a.ensure_room(&engine, b_id, b"k1").unwrap_err(), ERR_CAPACITY);
+            drop(r_a);
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k3", 12288, 1, 0, 0, 0, 0, 3).unwrap_err(),
+                ERR_CAPACITY
+            );
+            r_c.commit_put_at(&engine, b_id, b"k2", 16384, 4, 0, 0, 0, 0, 4)
+                .expect("r_c on k2 must remain protected");
+            assert!(engine.read().reserved_keys.is_empty());
+        }
     }
 
     #[test]
