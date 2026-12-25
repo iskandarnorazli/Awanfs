@@ -228,6 +228,20 @@ def check_all(root=ROOT):
                 f".github/workflows/security.yml: paths lists 'server/tests/{extra}.rs' which is not run by tsan"
             )
 
+    # 6. Homebrew formula <-> homebrew.yml parity when packaging/homebrew/awanfs.rb exists (#658).
+    brew_formula = os.path.join(root, "packaging", "homebrew", "awanfs.rb")
+    brew_wf = os.path.join(root, ".github", "workflows", "homebrew.yml")
+    if os.path.isfile(brew_formula):
+        if not os.path.isfile(brew_wf):
+            problems.append(".github/workflows/homebrew.yml: workflow file missing for packaging/homebrew/awanfs.rb")
+        else:
+            brew_text = _read(brew_wf)
+            for needle in ("macos-latest", "packaging/homebrew/**", "brew audit --strict", "brew test"):
+                if needle not in brew_text:
+                    problems.append(
+                        f".github/workflows/homebrew.yml: missing required Homebrew gate token '{needle}'"
+                    )
+
     return problems
 
 
