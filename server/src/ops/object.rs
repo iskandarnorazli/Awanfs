@@ -2900,6 +2900,7 @@ where
         }
         return Ok(after_late_failure(key, late, answer));
     }
+    let _put_hash_guard = state.md5_batcher.enter_inflight_put();
     let (raw_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_OBJECT_BODY + CHUNK_FRAMING_SLACK, expected_len.map(|n| n as u64), state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
@@ -2991,9 +2992,9 @@ where
     }
 
     let payload_len = decoded_bytes.len() as u64;
-    let mut digest = crate::digest::StreamingDigest::new_md5_only();
-    digest.update(&decoded_bytes);
-    let (etag_hi, etag_lo, etag_hex, raw_md5, _) = digest.finalize();
+    let raw_md5 = state.md5_batcher.hash_bytes(&decoded_bytes).await;
+    let (etag_hi, etag_lo) = super::md5_halves(&raw_md5);
+    let etag_hex = crate::s3_api::md5_to_etag_hex(etag_hi, etag_lo);
 
     if let Some(ref content_md5) = content_md5_hdr {
         let expected_b64 = crate::digest::base64_encode(&raw_md5);

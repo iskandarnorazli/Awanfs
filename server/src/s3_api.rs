@@ -842,6 +842,8 @@ pub struct S3ServiceState {
     pool_write_ts: Arc<AtomicU64>,
     /// Centralized DNS-rebinding `Host`/`:authority` + `Origin` guard for `/_awanfs/*` admin routes.
     pub admin_hostcheck: Arc<crate::hostcheck::HostCheck>,
+    /// Multi-buffer SIMD MD5 batcher for concurrent PUT ETags (EXP-490).
+    pub md5_batcher: Arc<crate::simd_md5::SimdMd5Batcher>,
 }
 
 #[inline]
@@ -1192,6 +1194,7 @@ impl S3ServiceState {
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            md5_batcher: crate::simd_md5::SimdMd5Batcher::new(),
         }
     }
 
@@ -1931,6 +1934,7 @@ impl S3ServiceState {
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            md5_batcher: crate::simd_md5::SimdMd5Batcher::new(),
         })
     }
 
@@ -6886,6 +6890,7 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     state.bucket_config_metrics.render(&mut out);
     state.events.render_metrics(&mut out);
     state.clock_guard.render_metrics(&mut out);
+    state.md5_batcher.render_metrics(&mut out);
     {
         let mut total_objects = 0u64;
         let mut total_bytes = 0u64;

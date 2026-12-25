@@ -420,6 +420,19 @@ WORK_COUNTERS: Tuple[str, ...] = (
     "awanfs_peak_inflight_bytes",
 )
 
+SIMD_MD5_COUNTERS: Tuple[str, ...] = (
+    "awanfs_md5_simd_max_lanes",
+    "awanfs_md5_scalar_jobs_total",
+    "awanfs_md5_simd_jobs_total",
+    "awanfs_md5_simd_batches_total",
+    "awanfs_md5_simd_batch_lanes_total",
+    "awanfs_md5_simd_blocks_total",
+    "awanfs_md5_simd_batches_4_total",
+    "awanfs_md5_simd_batches_8_total",
+    "awanfs_md5_simd_batches_16_total",
+)
+_SCRAPED_COUNTERS: Tuple[str, ...] = WORK_COUNTERS + SIMD_MD5_COUNTERS
+
 
 def parse_awanfs_metrics(text: str) -> Dict[str, float]:
     """The WORK_COUNTERS values in Prometheus text from `/_awanfs/metrics`."""
@@ -429,7 +442,7 @@ def parse_awanfs_metrics(text: str) -> Dict[str, float]:
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) < 2 or parts[0] not in WORK_COUNTERS:
+        if len(parts) < 2 or parts[0] not in _SCRAPED_COUNTERS:
             continue
         try:
             out[parts[0]] = float(parts[1])
@@ -3708,6 +3721,22 @@ def measure_server_matrix_for_cores(
                         after = scrape_awanfs_metrics("127.0.0.1", port)
                         if before is not None and after is not None and pt.measured:
                             pt.work = phase_work(before, after, elapsed, pt.ops_per_sec)
+                            if "awanfs_md5_simd_batches_total" in after:
+                                d_simd = int(max(0.0, after.get("awanfs_md5_simd_jobs_total", 0.0) - before.get("awanfs_md5_simd_jobs_total", 0.0)))
+                                d_scalar = int(max(0.0, after.get("awanfs_md5_scalar_jobs_total", 0.0) - before.get("awanfs_md5_scalar_jobs_total", 0.0)))
+                                d_batches = int(max(0.0, after.get("awanfs_md5_simd_batches_total", 0.0) - before.get("awanfs_md5_simd_batches_total", 0.0)))
+                                d_lanes = max(0.0, after.get("awanfs_md5_simd_batch_lanes_total", 0.0) - before.get("awanfs_md5_simd_batch_lanes_total", 0.0))
+                                d_b4 = int(max(0.0, after.get("awanfs_md5_simd_batches_4_total", 0.0) - before.get("awanfs_md5_simd_batches_4_total", 0.0)))
+                                d_b8 = int(max(0.0, after.get("awanfs_md5_simd_batches_8_total", 0.0) - before.get("awanfs_md5_simd_batches_8_total", 0.0)))
+                                d_b16 = int(max(0.0, after.get("awanfs_md5_simd_batches_16_total", 0.0) - before.get("awanfs_md5_simd_batches_16_total", 0.0)))
+                                max_l = int(after.get("awanfs_md5_simd_max_lanes", 0.0))
+                                avg_l = (d_lanes / d_batches) if d_batches > 0 else 0.0
+                                print(
+                                    f"      [simd-md5] {server_name} N={n_cores} {pat} {format_size(sz)} c={c}: "
+                                    f"max_lanes={max_l} simd_jobs={d_simd} scalar_jobs={d_scalar} "
+                                    f"batches={d_batches} (4L={d_b4},8L={d_b8},16L={d_b16}) avg_lanes={avg_l:.2f}",
+                                    flush=True,
+                                )
                     out[(pat, sz, c)] = pt
                     if sample_here and pt.thread_cpu:
                         _log_thread_samples(server_name, n_cores, c, pt.thread_cpu, pt.wall_sec)
