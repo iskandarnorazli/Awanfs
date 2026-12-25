@@ -7125,6 +7125,9 @@ pub async fn handle_s3_request(
         }
     }
     let role = req.extensions().get::<crate::reactor::ConnectionInfo>().map(|c| c.role).unwrap_or_default();
+    if role == crate::reactor::ListenerRole::WebsiteOnly {
+        return handle_website_listener_request(state, req).await;
+    }
     let admin_path = req.uri().path().starts_with(ADMIN_PREFIX);
     match (role, admin_path) {
         // #631 / H6: with --admin-listen the S3 listeners never serve admin endpoints (fall
@@ -7388,6 +7391,74 @@ async fn handle_s3_inner(
         Err(resp) => return Ok(resp),
     };
     crate::ops::execute(state, validated).await
+}
+
+async fn handle_website_listener_request(
+    state: Arc<S3ServiceState>,
+    req: Request<hyper::body::Incoming>,
+) -> Result<Response<ResponseBody>, hyper::Error> {
+    let started = std::time::Instant::now();
+    let method = req.method().clone();
+    let is_head = method == Method::HEAD;
+    let op = match method {
+        Method::GET => "GetObject",
+        Method::HEAD => "HeadObject",
+        _ => "Other",
+    };
+    let cors_origin = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let request_id = crate::request_log::new_request_id();
+    let (outcome_res, _err, authz_reason) = crate::request_log::with_request_id(
+        request_id.clone(),
+        crate::ops::website::handle_website_request(Arc::clone(&state), req),
+    )
+    .await;
+    let outcome = outcome_res?;
+    let mut resp = outcome.response;
+    if matches!(method, Method::GET | Method::HEAD) && !outcome.bucket.is_empty() {
+        if let Some(ref origin) = cors_origin {
+            let b_id = state.engine.read().lookup_bucket(&outcome.bucket).ok();
+            let cfg = b_id.and_then(|id| state.bucket_config_reader.load_bucket(id));
+            if let Some(rules) = cfg
+                .as_ref()
+                .and_then(|c| c.get(crate::bucket_config::ConfigKind::Cors))
+                .and_then(|p| p.parsed.as_ref())
+                .and_then(|a| a.downcast_ref::<Vec<crate::cors::CorsRule>>())
+            {
+                if let Some(answer) = crate::cors::match_actual(rules, origin, method.as_str()) {
+                    crate::ops::cors::apply_cors_headers(resp.headers_mut(), &answer, false);
+                }
+            }
+        }
+    }
+    if let Ok(v) = hyper::header::HeaderValue::from_str(&request_id) {
+        resp.headers_mut().insert("x-amz-request-id", v);
+    }
+    let bytes_out = if is_head { 0 } else { content_length(resp.headers()) };
+    let elapsed = started.elapsed();
+    state
+        .metrics
+        .record(op, resp.status().as_u16(), elapsed.as_secs_f64(), 0, bytes_out);
+    let sink = state.access_log.read().clone();
+    if let Some(sink) = sink {
+        let rec = crate::request_log::RequestRecord {
+            request_id: &request_id,
+            method: method.as_str(),
+            operation: op,
+            bucket: &outcome.bucket,
+            key: &outcome.key,
+            status: resp.status().as_u16(),
+            bytes_in: 0,
+            bytes_out,
+            duration_us: elapsed.as_micros() as u64,
+            authz_reason,
+        };
+        sink(&rec.to_json_at((state.clock.now_ns() / 1_000_000) as u128));
+    }
+    Ok(resp)
 }
 
 #[cfg(kani)]

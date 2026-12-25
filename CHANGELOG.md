@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Add opt-in dedicated `--website-listen <addr:port>` (`AWANFS_WEBSITE_LISTEN`) plain-HTTP static website listener backed by persisted `?website` bucket configurations, supporting virtual-host (`<bucket>.s3-website.<host>`, `<bucket>.s3-website-<region>.<host>`, `<bucket>.localhost`) and path-style (`/<bucket>/<key>`) routing, `IndexDocument`, `ErrorDocument`, `RedirectAllRequestsTo`, `RoutingRules` (`301`/`307`), `x-amz-website-redirect-location`, `Range` GET, strict `GET`/`HEAD`-only (`405 Method Not Allowed` with `Allow: GET, HEAD` otherwise), Public Access Block (`restrict_public_buckets` / `ignore_public_acls`) and anonymous public-read enforcement (fail-closed `403` on private buckets), malformed Host/traversal/backslash/NTFS-ADS (`::$DATA`)/CRLF injection blocking, and disabled-by-default behavior with explicit opt-in warning under `--profile production` (#904).
 - Add in-repo Homebrew formula (`packaging/homebrew/awanfs.rb`) for checksum-verified macOS Apple Silicon and Linux static `musl` release binaries (with offline vendored source fallback on Intel Macs), `brew services` daemon definition, start/health/stop `brew test`, `macos-latest` CI workflow (`.github/workflows/homebrew.yml`), and Homebrew install/service docs (#658).
 
 ### Fixed
