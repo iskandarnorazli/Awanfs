@@ -72,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        os: [ ubuntu-latest ]
     defaults:
       run:
         shell: bash
@@ -175,6 +175,7 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
+          AWAN_SENDFILE_MIN: 1MiB
         run: |
           mkdir -p "$RUNNER_TEMP/core_scaling"
           cores_arg="${{ inputs.cores }}"
@@ -196,7 +197,7 @@ jobs:
             )
             if [ -n "${{ inputs.build_b_ref }}" ]; then
               exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
-              extra_args+=(--server-bin-b "$RUNNER_TEMP/build_b/awanfs$exe")
+              extra_args+=(--servers AwanFS --server-bin-b "$RUNNER_TEMP/build_b/awanfs$exe")
             fi
           fi
           exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"

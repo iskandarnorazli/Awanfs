@@ -163,6 +163,9 @@ class PointResult:
     client_procs: Optional[int] = None
     concurrency: Optional[int] = None
     work: Optional[PhaseWork] = None
+    rss_mib: Optional[float] = None
+    sendfile_hits: Optional[float] = None
+    sendfile_mib: Optional[float] = None
 
     @property
     def measured(self) -> bool:
@@ -1119,6 +1122,27 @@ def process_cpu_times_total(pid: int) -> Tuple[float, float]:
         return 0.0, 0.0
 
 
+def process_rss_mib(pid: Optional[int]) -> Optional[float]:
+    """Returns current resident set size (MiB) for `pid` (psutil rss / Linux VmRSS)."""
+    if not pid:
+        return None
+    try:
+        import psutil  # type: ignore
+        return float(psutil.Process(pid).memory_info().rss) / float(MIB)
+    except Exception:
+        pass
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+    except OSError:
+        pass
+    return None
+
+
 def sum_processes_cpu_times(pids: Sequence[int]) -> Tuple[float, float]:
     """Sums `(user_s, system_s)` across distinct process IDs."""
     total_user = 0.0
@@ -1180,6 +1204,12 @@ def aggregate_runs(run_points: Sequence[PointResult]) -> PointResult:
     cli_cores_vals = [p.client_cores_given for p in measured if p.client_cores_given is not None]
     cli_procs_vals = [p.client_procs for p in measured if p.client_procs is not None]
     conc_vals = [p.concurrency for p in measured if p.concurrency is not None]
+    rss_vals = [p.rss_mib for p in measured if p.rss_mib is not None]
+    rss_med = statistics.median(rss_vals) if rss_vals else None
+    sf_hits_vals = [p.sendfile_hits for p in measured if p.sendfile_hits is not None]
+    sf_hits_med = statistics.median(sf_hits_vals) if sf_hits_vals else None
+    sf_mib_vals = [p.sendfile_mib for p in measured if p.sendfile_mib is not None]
+    sf_mib_med = statistics.median(sf_mib_vals) if sf_mib_vals else None
 
     thread_candidates = [p for p in measured if p.thread_cpu]
     rep = min(
@@ -1204,6 +1234,9 @@ def aggregate_runs(run_points: Sequence[PointResult]) -> PointResult:
         client_procs=cli_procs_vals[0] if cli_procs_vals else None,
         concurrency=conc_vals[0] if conc_vals else None,
         work=_median_work(measured),
+        rss_mib=rss_med,
+        sendfile_hits=sf_hits_med,
+        sendfile_mib=sf_mib_med,
     )
 
 
@@ -1662,6 +1695,17 @@ def _spawn_pinned_stdio(
     return proc
 
 
+def _warp_objects_for_size(size_bytes: int, concurrency: int) -> int:
+    """Bound warp object count on >1 MiB payloads so prepare/GET phases do not fill runner disk."""
+    if size_bytes <= 1 * MIB:
+        return max(256, concurrency * 4)
+    if size_bytes <= 16 * MIB:
+        return max(8, min(16, max(8, concurrency)))
+    if size_bytes <= 64 * MIB:
+        return 4
+    return 2
+
+
 def _run_warp_phase_with_cpu(
     warp_bin: str,
     host: str,
@@ -1688,6 +1732,9 @@ def _run_warp_phase_with_cpu(
     size_str = f"{size // MIB}MiB" if (size >= MIB and size % MIB == 0) else (
         f"{size // KIB}KiB" if (size >= KIB and size % KIB == 0) else f"{size}B"
     )
+    eff_objects = objects if (objects and objects > 0) else (
+        _warp_objects_for_size(size, concurrency) if size > MIB else objects
+    )
     with tempfile.NamedTemporaryFile(prefix="cs_warp_out_", suffix=".json", delete=False, dir=data_root) as tf:
         out_path = tf.name
     with tempfile.NamedTemporaryFile(prefix="cs_warp_err_", suffix=".log", delete=False, dir=data_root) as ef:
@@ -1703,7 +1750,7 @@ def _run_warp_phase_with_cpu(
         concurrent=concurrency,
         duration_sec=duration_sec,
         obj_size=size_str,
-        objects=objects,
+        objects=eff_objects,
         get_distrib=get_distrib,
         put_distrib=put_distrib,
         benchdata_path=bench_prefix,
@@ -1779,6 +1826,7 @@ def _start_awanfs(
     env = None
     if auth is not None:
         env = dict(os.environ, AWANFS_ACCESS_KEY=auth.access_key, AWANFS_SECRET_KEY=auth.secret_key)
+        env.setdefault("AWAN_SENDFILE_MIN", "1MiB")
     else:
         argv.append("--allow-anonymous")
     if memory_budget:
@@ -3703,11 +3751,22 @@ def measure_server_matrix_for_cores(
                             cli_cores=cli_cores,
                             data_root=data_root,
                         )
+                    pt.rss_mib = process_rss_mib(proc.pid)
                     if scrape_work:
                         elapsed = time.monotonic() - t0
                         after = scrape_awanfs_metrics("127.0.0.1", port)
                         if before is not None and after is not None and pt.measured:
                             pt.work = phase_work(before, after, elapsed, pt.ops_per_sec)
+                            pt.sendfile_hits = max(
+                                0.0,
+                                after.get("awanfs_sendfile_hits_total", 0.0)
+                                - before.get("awanfs_sendfile_hits_total", 0.0),
+                            )
+                            pt.sendfile_mib = max(
+                                0.0,
+                                after.get("awanfs_sendfile_bytes_total", 0.0)
+                                - before.get("awanfs_sendfile_bytes_total", 0.0),
+                            ) / float(MIB)
                     out[(pat, sz, c)] = pt
                     if sample_here and pt.thread_cpu:
                         _log_thread_samples(server_name, n_cores, c, pt.thread_cpu, pt.wall_sec)
@@ -4092,6 +4151,7 @@ def render_matrix_report(
     lines.extend(_render_work_lines(results, patterns, sizes, cores, concurrencies, durability, fast_sizes, put_pat))
     if BUILD_B in servers:
         lines.extend(_render_build_comparison_lines(results, patterns, sizes, cores, concurrencies, builds))
+        lines.extend(_render_sendfile_ab_lines(results, patterns, sizes, cores, concurrencies))
 
     if chart_paths:
         lines.extend(["", "## Charts", ""])
@@ -4111,6 +4171,66 @@ def _file_sha256(path: Optional[str]) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()[:12]
+
+
+def _render_sendfile_ab_lines(
+    results: Dict[str, Dict[int, Dict[str, Dict[int, Dict[int, PointResult]]]]],
+    patterns: Sequence[str],
+    sizes: Sequence[int],
+    cores: Sequence[int],
+    concurrencies: Sequence[int],
+) -> List[str]:
+    """Build A vs Build B detail table with MiB/s, P50/P99, CPU %, RSS, and sendfile counters (#767)."""
+    rows: List[str] = []
+    any_extra = False
+
+    def fmt_opt(val: Optional[float], fmt: str = "{:.1f}", suffix: str = "") -> str:
+        return (fmt.format(val) + suffix) if val is not None else "-"
+
+    for pat in patterns:
+        for sz in sizes:
+            for n in cores:
+                for c in concurrencies:
+                    pa = results.get(pat, {}).get(sz, {}).get("AwanFS", {}).get(n, {}).get(c)
+                    pb = results.get(pat, {}).get(sz, {}).get(BUILD_B, {}).get(n, {}).get(c)
+                    lbl = row_size_label(pat, sz)
+                    if not (pa and pa.measured and pb and pb.measured):
+                        continue
+                    if (
+                        pa.rss_mib is not None
+                        or pb.rss_mib is not None
+                        or pa.sendfile_hits is not None
+                        or pb.sendfile_hits is not None
+                    ):
+                        any_extra = True
+                    a_mib = pa.mib_per_sec
+                    b_mib = pb.mib_per_sec
+                    delta = (
+                        f"{(a_mib / b_mib - 1.0) * 100.0:+.1f}%"
+                        if (a_mib is not None and b_mib is not None and b_mib > 0)
+                        else "-"
+                    )
+                    rows.append(
+                        f"| {pat} | {lbl} | {n} | {c} | "
+                        f"{fmt_opt(a_mib, '{:,.1f}')} | {fmt_opt(b_mib, '{:,.1f}')} | {delta} | "
+                        f"{pa.p50_ms:.2f} | {pb.p50_ms:.2f} | {pa.p99_ms:.2f} | {pb.p99_ms:.2f} | "
+                        f"{fmt_opt(pa.cpu_pct, '{:.1f}', '%')} | {fmt_opt(pb.cpu_pct, '{:.1f}', '%')} | "
+                        f"{fmt_opt(pa.rss_mib, '{:.1f}')} | {fmt_opt(pb.rss_mib, '{:.1f}')} | "
+                        f"{fmt_opt(pa.sendfile_hits, '{:,.0f}')} | {fmt_opt(pa.sendfile_mib, '{:,.1f}')} | "
+                        f"{fmt_opt(pb.sendfile_hits, '{:,.0f}')} |"
+                    )
+    if not any_extra or not rows:
+        return []
+    return [
+        "",
+        "## Build A vs Build B Detail: Throughput, Latency, CPU, RSS & Sendfile Counters (#767)",
+        "",
+        "`A vs B` is `(A_MiB_s / B_MiB_s - 1) * 100%` (positive = Build A faster than Build B `main`).",
+        "",
+        "| Pattern | Size | Cores | Concurrency | A MiB/s | B MiB/s | A vs B | A P50 (ms) | B P50 (ms) | A P99 (ms) | B P99 (ms) | A CPU % | B CPU % | A RSS (MiB) | B RSS (MiB) | A sendfile hits | A sendfile MiB | B sendfile hits |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        *rows,
+    ]
 
 
 def _render_build_comparison_lines(

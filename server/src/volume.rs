@@ -2456,6 +2456,19 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         Ok((local + header.payload_start() as u64, header.payload_size, header.payload_crc32c))
     }
 
+    /// Like `payload_extent_with_crc`, reading the 64-byte needle header through the page-cache
+    /// handle into a stack buffer (avoiding a 4096B aligned heap allocation) for Linux
+    /// `sendfile(2)` GETs (#767). Verifies needle magic, header CRC32C, and `bucket_id`.
+    pub fn payload_extent_cached(&self, bucket_id: u32, local: u64) -> Result<(u64, u64, u32), VolumeError> {
+        let mut hdr_bytes = [0u8; 64];
+        self.read_cached(local, &mut hdr_bytes)?;
+        let header = NeedleHeader::decode(&hdr_bytes)?;
+        if header.bucket_id != bucket_id as u16 {
+            return Err(VolumeError::CorruptIndex);
+        }
+        Ok((local + header.payload_start() as u64, header.payload_size, header.payload_crc32c))
+    }
+
     /// A positioned read of `buf.len()` bytes at `offset` through the page cache: any offset
     /// and length. Repeat reads of a hot object come from memory, and the pages do not count
     /// in the RSS as mapped pages do (#155).

@@ -126,12 +126,449 @@ impl ConnActivity {
 /// that streams slowly (waiting on the read budget, say) never counts as idle.
 struct InFlight(Arc<ConnActivity>);
 
+/// Pinned volume file extent handed from `get_or_head_object` to the Linux plain-HTTP/1.1
+/// reactor for zero-copy `sendfile(2)` transmission (#767).
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct SendfileSpec {
+    pub file: Arc<crate::vfile::DiskFile>,
+    pub offset: u64,
+    pub len: u64,
+    pub work: Arc<crate::work::WorkCounters>,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_sendfile {
+    use super::InFlight;
+    use bytes::Buf;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
+    use tokio::net::TcpStream;
+
+    /// Maximum bytes passed to a single `sendfile(2)` syscall (8 MiB): keeps syscall overhead
+    /// minimal while letting kernel TCP send-buffer backpressure (`EAGAIN`) and Tokio's
+    /// `poll_write_ready` coop budget share cores fairly across concurrent GETs.
+    const SENDFILE_MAX_CHUNK: usize = 8 * 1024 * 1024;
+
+    /// Globally unique sentinel address used solely inside `ReactorData::Sendfile` so
+    /// `SendfileIo::poll_write_vectored` can distinguish the zero-copy body marker from real
+    /// header/payload slices without ever copying or writing the sentinel byte to the socket.
+    static SENDFILE_SENTINEL: [u8; 1] = [0u8];
+
+    pub(super) struct SendfileTransfer {
+        pub(super) file: Arc<crate::vfile::DiskFile>,
+        pub(super) offset: u64,
+        pub(super) remaining: u64,
+        pub(super) bytes_sent: u64,
+        pub(super) work: Arc<crate::work::WorkCounters>,
+        pub(super) _in_flight: InFlight,
+    }
+
+    #[derive(Default)]
+    pub(super) struct SendfileSlot {
+        pending: parking_lot::Mutex<Option<SendfileTransfer>>,
+    }
+
+    impl SendfileSlot {
+        pub(super) fn install(&self, transfer: SendfileTransfer) -> bool {
+            let mut guard = self.pending.lock();
+            if guard.is_some() {
+                return false;
+            }
+            *guard = Some(transfer);
+            true
+        }
+
+        pub(super) fn take(&self) -> Option<SendfileTransfer> {
+            self.pending.lock().take()
+        }
+
+        pub(super) fn clear(&self) {
+            *self.pending.lock() = None;
+        }
+    }
+
+    /// Data buffer yielded by `InFlightBody` on Linux: either regular `Bytes` or a zero-copy
+    /// `sendfile(2)` length placeholder driven by `SendfileIo`.
+    pub(super) enum ReactorData {
+        Bytes(bytes::Bytes),
+        Sendfile {
+            remaining: usize,
+            slot: Arc<SendfileSlot>,
+        },
+    }
+
+    impl Drop for ReactorData {
+        fn drop(&mut self) {
+            if let ReactorData::Sendfile { remaining, slot } = self {
+                if *remaining > 0 {
+                    slot.clear();
+                }
+            }
+        }
+    }
+
+    impl Buf for ReactorData {
+        #[inline]
+        fn remaining(&self) -> usize {
+            match self {
+                ReactorData::Bytes(b) => b.remaining(),
+                ReactorData::Sendfile { remaining, .. } => *remaining,
+            }
+        }
+
+        #[inline]
+        fn chunk(&self) -> &[u8] {
+            match self {
+                ReactorData::Bytes(b) => b.chunk(),
+                ReactorData::Sendfile { remaining, .. } => {
+                    if *remaining > 0 {
+                        &SENDFILE_SENTINEL
+                    } else {
+                        &[]
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn advance(&mut self, cnt: usize) {
+            match self {
+                ReactorData::Bytes(b) => b.advance(cnt),
+                ReactorData::Sendfile { remaining, .. } => {
+                    assert!(cnt <= *remaining, "ReactorData::Sendfile advance past remaining");
+                    *remaining -= cnt;
+                }
+            }
+        }
+
+        #[inline]
+        fn chunks_vectored<'a>(&'a self, dst: &mut [io::IoSlice<'a>]) -> usize {
+            match self {
+                ReactorData::Bytes(b) => b.chunks_vectored(dst),
+                ReactorData::Sendfile { remaining, .. } => {
+                    if *remaining > 0 && !dst.is_empty() {
+                        dst[0] = io::IoSlice::new(&SENDFILE_SENTINEL);
+                        1
+                    } else {
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) struct SendfileBody {
+        pending: Option<(super::SendfileSpec, Arc<SendfileSlot>, InFlight)>,
+        remaining: u64,
+    }
+
+    impl SendfileBody {
+        pub(super) fn new(
+            spec: super::SendfileSpec,
+            slot: Arc<SendfileSlot>,
+            in_flight: InFlight,
+        ) -> Self {
+            let remaining = spec.len;
+            Self {
+                pending: Some((spec, slot, in_flight)),
+                remaining,
+            }
+        }
+    }
+
+    impl hyper::body::Body for SendfileBody {
+        type Data = ReactorData;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            let Some((spec, slot, in_flight)) = self.pending.take() else {
+                return Poll::Ready(None);
+            };
+            let len = spec.len;
+            let len_usize = match usize::try_from(len) {
+                Ok(n) => n,
+                Err(_) => {
+                    return Poll::Ready(Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "sendfile extent exceeds usize",
+                    ))));
+                }
+            };
+            if !slot.install(SendfileTransfer {
+                file: spec.file,
+                offset: spec.offset,
+                remaining: len,
+                bytes_sent: 0,
+                work: spec.work,
+                _in_flight: in_flight,
+            }) {
+                return Poll::Ready(Some(Err(io::Error::other(
+                    "concurrent sendfile transfer on single HTTP/1.1 connection",
+                ))));
+            }
+            self.remaining = 0;
+            Poll::Ready(Some(Ok(hyper::body::Frame::data(ReactorData::Sendfile {
+                remaining: len_usize,
+                slot,
+            }))))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.pending.is_none()
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            hyper::body::SizeHint::with_exact(self.remaining)
+        }
+    }
+
+    pub(super) enum ReactorBody {
+        Normal {
+            inner: crate::s3_api::ResponseBody,
+            _in_flight: InFlight,
+        },
+        Sendfile(SendfileBody),
+    }
+
+    /// Plain-TCP socket wrapper that intercepts `SENDFILE_SENTINEL` placeholders emitted by
+    /// `hyper` HTTP/1.1 `WriteStrategy::Queue` (strictly after all response header bytes have
+    /// been written) and streams the pinned volume file extent directly via Linux `sendfile(2)`.
+    pub(super) struct SendfileIo {
+        stream: TcpStream,
+        slot: Arc<SendfileSlot>,
+        active: Option<SendfileTransfer>,
+    }
+
+    impl SendfileIo {
+        pub(super) fn new(stream: TcpStream, slot: Arc<SendfileSlot>) -> Self {
+            Self {
+                stream,
+                slot,
+                active: None,
+            }
+        }
+
+        fn poll_sendfile(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+            if self.active.is_none() {
+                self.active = self.slot.take();
+                if self.active.is_none() {
+                    return Poll::Ready(Err(io::Error::other("missing sendfile transfer descriptor")));
+                }
+            }
+            let sock_fd = self.stream.as_raw_fd();
+            loop {
+                match self.stream.poll_write_ready(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => {
+                        self.finish_aborted();
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+                let transfer = self.active.as_mut().expect("active sendfile transfer");
+                let file_fd = transfer.file.cached_file().as_raw_fd();
+                let mut off = match libc::off_t::try_from(transfer.offset) {
+                    Ok(o) => o,
+                    Err(_) => {
+                        self.finish_aborted();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "sendfile offset exceeds off_t",
+                        )));
+                    }
+                };
+                let chunk = usize::try_from(transfer.remaining)
+                    .unwrap_or(SENDFILE_MAX_CHUNK)
+                    .min(SENDFILE_MAX_CHUNK);
+                let res = self.stream.try_io(Interest::WRITABLE, || loop {
+                    // SAFETY: `sock_fd` belongs to `self.stream`, `file_fd` is pinned by
+                    // `transfer.file: Arc<DiskFile>` for the entire syscall, `off` is a valid
+                    // stack `libc::off_t`, and `chunk > 0`.
+                    let n = unsafe { libc::sendfile(sock_fd, file_fd, &mut off, chunk) };
+                    if n >= 0 {
+                        return Ok(n as usize);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                });
+                match res {
+                    Ok(0) => {
+                        self.finish_aborted();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "sendfile returned 0 before extent end",
+                        )));
+                    }
+                    Ok(n) => {
+                        transfer.offset += n as u64;
+                        transfer.remaining -= n as u64;
+                        transfer.bytes_sent += n as u64;
+                        if transfer.remaining == 0 {
+                            let done = self.active.take().unwrap();
+                            done.work.record_sendfile(done.bytes_sent);
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        continue;
+                    }
+                    Err(e) => {
+                        self.finish_aborted();
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        }
+
+        fn finish_aborted(&mut self) {
+            if let Some(aborted) = self.active.take() {
+                if aborted.bytes_sent > 0 {
+                    aborted.work.record_sendfile_partial(aborted.bytes_sent);
+                }
+            }
+        }
+    }
+
+    impl Drop for SendfileIo {
+        fn drop(&mut self) {
+            self.finish_aborted();
+            self.slot.clear();
+        }
+    }
+
+    impl AsyncRead for SendfileIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for SendfileIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = &mut *self;
+            if std::ptr::eq(data.as_ptr(), SENDFILE_SENTINEL.as_ptr()) {
+                return this.poll_sendfile(cx);
+            }
+            this.finish_aborted();
+            Pin::new(&mut this.stream).poll_write(cx, data)
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let this = &mut *self;
+            let sentinel_pos = bufs
+                .iter()
+                .position(|s| std::ptr::eq(s.as_ptr(), SENDFILE_SENTINEL.as_ptr()));
+            match sentinel_pos {
+                None => {
+                    this.finish_aborted();
+                    Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+                }
+                Some(0) => this.poll_sendfile(cx),
+                Some(idx) => {
+                    this.finish_aborted();
+                    Pin::new(&mut this.stream).poll_write_vectored(cx, &bufs[..idx])
+                }
+            }
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            // Always true so hyper HTTP/1.1 uses WriteStrategy::Queue and never flattens
+            // `ReactorData::Sendfile` into its headers buffer.
+            true
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.finish_aborted();
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+}
+
 /// A response body that holds its request's [`InFlight`] until the body ends (#499).
+#[cfg(target_os = "linux")]
+struct InFlightBody {
+    inner: linux_sendfile::ReactorBody,
+}
+
+#[cfg(target_os = "linux")]
+impl hyper::body::Body for InFlightBody {
+    type Data = linux_sendfile::ReactorData;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match &mut self.inner {
+            linux_sendfile::ReactorBody::Normal { inner, .. } => {
+                match Pin::new(inner).poll_frame(cx) {
+                    Poll::Ready(Some(Ok(frame))) => {
+                        let mapped = match frame.into_data() {
+                            Ok(data) => hyper::body::Frame::data(linux_sendfile::ReactorData::Bytes(data)),
+                            Err(frame) => match frame.into_trailers() {
+                                Ok(t) => hyper::body::Frame::trailers(t),
+                                Err(_) => return Poll::Ready(None),
+                            },
+                        };
+                        Poll::Ready(Some(Ok(mapped)))
+                    }
+                    Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            linux_sendfile::ReactorBody::Sendfile(sf) => Pin::new(sf).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.inner {
+            linux_sendfile::ReactorBody::Normal { inner, .. } => inner.is_end_stream(),
+            linux_sendfile::ReactorBody::Sendfile(sf) => sf.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match &self.inner {
+            linux_sendfile::ReactorBody::Normal { inner, .. } => inner.size_hint(),
+            linux_sendfile::ReactorBody::Sendfile(sf) => sf.size_hint(),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 struct InFlightBody {
     inner: crate::s3_api::ResponseBody,
     _in_flight: InFlight,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl hyper::body::Body for InFlightBody {
     type Data = bytes::Bytes;
     type Error = std::io::Error;
@@ -315,6 +752,8 @@ pub struct ConnectionInfo {
     pub tls: bool,
     pub allow_ssec_over_http: bool,
     pub role: ListenerRole,
+    /// True on Linux plain-HTTP TCP connections backed by `SendfileIo` (#767).
+    pub sendfile_capable: bool,
 }
 
 /// Options for starting the S3 HTTP/HTTPS reactor (#543).
@@ -452,46 +891,124 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             last_logged = None;
                             let _ = stream.set_nodelay(true);
                             let state_clone = Arc::clone(&state);
-                            let conn_info = ConnectionInfo { tls: is_tls, allow_ssec_over_http, role };
-                            let activity = Arc::new(ConnActivity::default());
-                            let stream = IdleIo::new(stream, Arc::clone(&activity), state.header_idle_timeout());
-                            // The service is made once the connection's client certificate, if
-                            // any, is known (#360): a verified one rides on every request.
-                            let make_service = move |client_cert: Option<crate::tls::ClientCert>| {
-                                service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                    req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
-                                    req.extensions_mut().insert(conn_info);
-                                    if let Some(cc) = &client_cert {
-                                        req.extensions_mut().insert(cc.clone());
-                                    }
-                                    let in_flight = activity.begin();
-                                    let fut = handle_s3_request(Arc::clone(&state_clone), req);
-                                    async move {
-                                        let resp = fut.await?;
-                                        Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
-                                    }
-                                })
+                            let sendfile_capable = cfg!(target_os = "linux") && !is_tls;
+                            let conn_info = ConnectionInfo {
+                                tls: is_tls,
+                                allow_ssec_over_http,
+                                role,
+                                sendfile_capable,
                             };
+                            let activity = Arc::new(ConnActivity::default());
+                            let idle_timeout = state.header_idle_timeout();
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
                             let acceptor = acceptor.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
+                                #[cfg(target_os = "linux")]
                                 match acceptor {
                                     Some(acc) => {
+                                        let stream = IdleIo::new(stream, Arc::clone(&activity), idle_timeout);
                                         // A failed handshake (untrusted client, plain HTTP on the
                                         // TLS port) closes just that connection.
                                         let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
                                         let Ok(Ok(tls_stream)) = handshake.await else { return };
                                         let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
-                                        let service = make_service(client_cert);
+                                        let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                            req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
+                                            req.extensions_mut().insert(conn_info);
+                                            if let Some(cc) = &client_cert {
+                                                req.extensions_mut().insert(cc.clone());
+                                            }
+                                            let in_flight = activity.begin();
+                                            let fut = handle_s3_request(Arc::clone(&state_clone), req);
+                                            async move {
+                                                let resp = fut.await?;
+                                                Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody {
+                                                    inner: linux_sendfile::ReactorBody::Normal { inner, _in_flight: in_flight },
+                                                }))
+                                            }
+                                        });
                                         let conn = builder.serve_connection(TokioIo::new(tls_stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
                                     }
                                     None => {
-                                        let service = make_service(None);
+                                        let sf_slot = Arc::new(linux_sendfile::SendfileSlot::default());
+                                        let sf_io = linux_sendfile::SendfileIo::new(stream, Arc::clone(&sf_slot));
+                                        let stream = IdleIo::new(sf_io, Arc::clone(&activity), idle_timeout);
+                                        let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                            req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
+                                            req.extensions_mut().insert(conn_info);
+                                            let is_http11 = req.version() == hyper::Version::HTTP_11;
+                                            let in_flight = activity.begin();
+                                            let sf_slot_req = Arc::clone(&sf_slot);
+                                            let fut = handle_s3_request(Arc::clone(&state_clone), req);
+                                            async move {
+                                                let mut resp = fut.await?;
+                                                let sf_spec = if is_http11 {
+                                                    resp.extensions_mut().remove::<SendfileSpec>()
+                                                } else {
+                                                    let _ = resp.extensions_mut().remove::<SendfileSpec>();
+                                                    None
+                                                };
+                                                if let Some(spec) = sf_spec {
+                                                    let header_len_ok = resp
+                                                        .headers()
+                                                        .get(hyper::header::CONTENT_LENGTH)
+                                                        .and_then(|v| v.to_str().ok())
+                                                        .and_then(|v| v.parse::<u64>().ok())
+                                                        == Some(spec.len);
+                                                    if header_len_ok {
+                                                        let (parts, _empty) = resp.into_parts();
+                                                        let body = InFlightBody {
+                                                            inner: linux_sendfile::ReactorBody::Sendfile(
+                                                                linux_sendfile::SendfileBody::new(spec, sf_slot_req, in_flight),
+                                                            ),
+                                                        };
+                                                        return Ok::<_, hyper::Error>(hyper::Response::from_parts(parts, body));
+                                                    }
+                                                }
+                                                Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody {
+                                                    inner: linux_sendfile::ReactorBody::Normal { inner, _in_flight: in_flight },
+                                                }))
+                                            }
+                                        });
                                         let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
                                         let _ = watcher.watch(conn).await;
+                                    }
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    let stream = IdleIo::new(stream, Arc::clone(&activity), idle_timeout);
+                                    let make_service = move |client_cert: Option<crate::tls::ClientCert>| {
+                                        service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                            req.extensions_mut().insert(crate::s3_api::RemoteAddr(remote_addr));
+                                            req.extensions_mut().insert(conn_info);
+                                            if let Some(cc) = &client_cert {
+                                                req.extensions_mut().insert(cc.clone());
+                                            }
+                                            let in_flight = activity.begin();
+                                            let fut = handle_s3_request(Arc::clone(&state_clone), req);
+                                            async move {
+                                                let resp = fut.await?;
+                                                Ok::<_, hyper::Error>(resp.map(|inner| InFlightBody { inner, _in_flight: in_flight }))
+                                            }
+                                        })
+                                    };
+                                    match acceptor {
+                                        Some(acc) => {
+                                            let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
+                                            let Ok(Ok(tls_stream)) = handshake.await else { return };
+                                            let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
+                                            let service = make_service(client_cert);
+                                            let conn = builder.serve_connection(TokioIo::new(tls_stream), service).into_owned();
+                                            let _ = watcher.watch(conn).await;
+                                        }
+                                        None => {
+                                            let service = make_service(None);
+                                            let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
+                                            let _ = watcher.watch(conn).await;
+                                        }
                                     }
                                 }
                             });
@@ -594,6 +1111,14 @@ mod tests {
     #[test]
     fn a_response_body_keeps_its_request_in_flight_until_dropped() {
         let activity = Arc::new(ConnActivity::default());
+        #[cfg(target_os = "linux")]
+        let body = InFlightBody {
+            inner: linux_sendfile::ReactorBody::Normal {
+                inner: crate::s3_api::full_body(bytes::Bytes::from_static(b"x")),
+                _in_flight: activity.begin(),
+            },
+        };
+        #[cfg(not(target_os = "linux"))]
         let body = InFlightBody {
             inner: crate::s3_api::full_body(bytes::Bytes::from_static(b"x")),
             _in_flight: activity.begin(),

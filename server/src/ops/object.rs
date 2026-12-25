@@ -955,7 +955,10 @@ fn version_get_response(
     part_num: Option<u32>,
     headers: &HeaderMap,
     overrides: &ResponseOverrides<'_>,
+    allow_sendfile: bool,
 ) -> Response<ResponseBody> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = allow_sendfile;
     let read_sse = match crate::sse::parse_read_sse_headers(headers) {
         Ok(s) => s,
         Err(e) => return sse_error_response(e, key, head),
@@ -1346,6 +1349,63 @@ fn version_get_response(
                         .header(CONTENT_LENGTH, v.size.to_string())
                         .body(body)
                         .or_500();
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if allow_sendfile && !head && !is_compressed && !is_multipart && stored_sse.is_none() {
+        let what = format!("{}/{}", bucket, key);
+        if let Some(h) = range {
+            match parse_range_header(h, v.size) {
+                Ok(Some(r)) => {
+                    let len = r.end - r.start + 1;
+                    match state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, r.start, len) {
+                        Ok(Some(spec)) => {
+                            let mut resp = builder
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
+                                .header(CONTENT_LENGTH, len.to_string())
+                                .body(empty_body())
+                                .or_500();
+                            resp.extensions_mut().insert(spec);
+                            return resp;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return internal_error_response(key, &format!("could not read the version: {:?}", e));
+                        }
+                    }
+                }
+                Err(()) => {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(CONTENT_TYPE, "application/xml")
+                        .header(CONTENT_RANGE, format!("bytes */{}", v.size))
+                        .body(full_body(Bytes::from(s3_error_xml(
+                            "InvalidRange",
+                            "The requested range cannot be satisfied.",
+                            key,
+                            "req-range-err",
+                        ))))
+                        .or_500();
+                }
+                Ok(None) => {}
+            }
+        } else {
+            match state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, 0, v.size) {
+                Ok(Some(spec)) => {
+                    let mut resp = with_checksum_headers(builder, &view.attrs, cksum_mode)
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, v.size.to_string())
+                        .body(empty_body())
+                        .or_500();
+                    resp.extensions_mut().insert(spec);
+                    return resp;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return internal_error_response(key, &format!("could not read the version: {:?}", e));
                 }
             }
         }
@@ -3209,7 +3269,10 @@ pub async fn get_or_head_object(
     headers: &HeaderMap,
     is_head: bool,
     is_anon_with_auth: bool,
+    allow_sendfile: bool,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = allow_sendfile;
     let read_sse_key = match crate::sse::parse_read_sse_headers(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
@@ -3251,7 +3314,7 @@ pub async fn get_or_head_object(
     let vid = query_map.get("versionId").map(|s| s.as_str());
     if vid.is_some() || state.versions.read().has(b_id, key) {
         let range = headers.get("Range").and_then(|v| v.to_str().ok());
-        return Ok(version_get_response(&state, b_id, bucket, key, vid, is_head, range, part_num, headers, &overrides));
+        return Ok(version_get_response(&state, b_id, bucket, key, vid, is_head, range, part_num, headers, &overrides, allow_sendfile));
     }
     let (meta, is_multipart) = {
         let engine = state.engine.read();
@@ -3531,6 +3594,35 @@ pub async fn get_or_head_object(
                         }
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if allow_sendfile && !is_head && !is_compressed && !is_multipart && stored_sse.is_none() {
+                    let len = range.end - range.start + 1;
+                    let what = format!("{}/{}", bucket, key);
+                    match state.try_sendfile_spec(b_id, &what, meta.vol_offset, meta.size, range.start, len) {
+                        Ok(Some(spec)) => {
+                            let mut resp = with_expiration_header(
+                                with_tagging_count(
+                                    Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .with_object_metadata(&view, &overrides)
+                                        .header(ETAG, etag_val)
+                                        .header(ACCEPT_RANGES, "bytes")
+                                        .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
+                                        .header(CONTENT_LENGTH, u64_header_value(len))
+                                        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
+                                    tag_count,
+                                ),
+                                exp_hdr.as_deref(),
+                            )
+                            .body(empty_body())
+                            .or_500();
+                            resp.extensions_mut().insert(spec);
+                            return Ok(resp);
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
+                    }
+                }
                 if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {
                     let len = range.end - range.start + 1;
                     let what = format!("{}/{}", bucket, key);
@@ -3782,6 +3874,38 @@ pub async fn get_or_head_object(
             .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
             .body(ChunksBody(chunks).boxed())
             .or_500());
+    }
+
+    #[cfg(target_os = "linux")]
+    if allow_sendfile && !is_head && !is_compressed && !is_multipart && stored_sse.is_none() {
+        let what = format!("{}/{}", bucket, key);
+        match state.try_sendfile_spec(b_id, &what, meta.vol_offset, meta.size, 0, meta.size) {
+            Ok(Some(spec)) => {
+                let mut resp = with_expiration_header(
+                    with_tagging_count(
+                        with_checksum_headers(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .with_object_metadata(&view, &overrides)
+                                .header(ETAG, etag_val)
+                                .header(ACCEPT_RANGES, "bytes")
+                                .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
+                            &view.attrs,
+                            cksum_mode,
+                        ),
+                        tag_count,
+                    ),
+                    exp_hdr.as_deref(),
+                )
+                .body(empty_body())
+                .or_500();
+                resp.extensions_mut().insert(spec);
+                return Ok(resp);
+            }
+            Ok(None) => {}
+            Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
+        }
     }
 
     if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {

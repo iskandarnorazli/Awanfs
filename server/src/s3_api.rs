@@ -350,6 +350,30 @@ impl hyper::body::Body for EcStreamBody {
 /// one is not checksummed (#155, decision 46). It is the largest payload the cache holds.
 pub const VERIFY_WHILE_SENDING_MIN: u64 = 4 * 1024 * 1024;
 
+/// Default minimum GET transfer size for Linux `sendfile(2)` zero-copy (`u64::MAX` = disabled by
+/// default to preserve Decision 46 read CRC32C verification unless opted in, #767).
+pub const DEFAULT_SENDFILE_MIN: u64 = u64::MAX;
+
+/// Parses `AWAN_SENDFILE_MIN` (e.g. `1MiB`, `16MiB`, `off`) or `AWAN_SENDFILE=1` (defaults to 1 MiB).
+pub fn sendfile_min_from_env() -> u64 {
+    if let Ok(raw) = std::env::var("AWAN_SENDFILE_MIN") {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s == "0" {
+            return u64::MAX;
+        }
+        if let Some(n) = crate::memory::parse_size(s) {
+            return n.max(crate::volume::SECTOR_SIZE as u64);
+        }
+    }
+    if let Ok(raw) = std::env::var("AWAN_SENDFILE") {
+        let s = raw.trim();
+        if s == "1" || s.eq_ignore_ascii_case("true") {
+            return 1 << 20;
+        }
+    }
+    DEFAULT_SENDFILE_MIN
+}
+
 /// PUT bodies above this size are written to the volume as they arrive instead of being held
 /// in memory (#36). Smaller ones are collected, and cached after the write.
 pub const STREAM_PUT_MIN: u64 = 4 * 1024 * 1024;
@@ -761,6 +785,10 @@ pub struct S3ServiceState {
     /// GETs of at least this many bytes are read with direct I/O; smaller ones through the
     /// page cache (owner decision 1C, 2026-11-15, #155). `AWAN_DIRECT_READ_MIN`.
     pub direct_read_min: AtomicU64,
+    /// Eligible plain-HTTP/1.1 Linux GET/Range responses of at least this many bytes use
+    /// `sendfile(2)` zero-copy (`u64::MAX` = disabled by default to preserve Decision 46; #767).
+    /// Set via `AWAN_SENDFILE_MIN` (e.g. `1MiB`) or `AWAN_SENDFILE=1`.
+    pub sendfile_min: AtomicU64,
     /// Streamed PUTs in flight, and what was appended for their keys meanwhile (#154).
     pub streams: Arc<StreamsInFlight>,
     /// Streamed PUTs written a second time because their key was written or deleted while
@@ -1150,6 +1178,7 @@ impl S3ServiceState {
             key_locks: Arc::new((0..256).map(|_| tokio::sync::Mutex::new(())).collect()),
             read_checksum_failures: Arc::new(AtomicU64::new(0)),
             direct_read_min: AtomicU64::new(crate::stream_read::direct_read_min_from_env()),
+            sendfile_min: AtomicU64::new(sendfile_min_from_env()),
             streams: Arc::new(StreamsInFlight::default()),
             stream_relocations: Arc::new(AtomicU64::new(0)),
             auth: crate::auth::AuthConfig::open(),
@@ -1893,6 +1922,7 @@ impl S3ServiceState {
             key_locks: Arc::new((0..256).map(|_| tokio::sync::Mutex::new(())).collect()),
             read_checksum_failures: Arc::new(AtomicU64::new(0)),
             direct_read_min: AtomicU64::new(crate::stream_read::direct_read_min_from_env()),
+            sendfile_min: AtomicU64::new(sendfile_min_from_env()),
             streams: Arc::new(StreamsInFlight::default()),
             stream_relocations: Arc::new(AtomicU64::new(0)),
             auth: crate::auth::AuthConfig::open(),
@@ -5766,6 +5796,62 @@ impl S3ServiceState {
         })
     }
 
+    /// Evaluates strict eligibility for the Linux `sendfile(2)` zero-copy fast path (#767).
+    /// Returns `Ok(Some(spec))` with a pinned `Arc<DiskFile>` after verifying the 64-byte needle
+    /// header CRC32C, magic, bucket id, and payload bounds; returns `Ok(None)` when ineligible
+    /// (disabled, below threshold, direct-read override, non-Linux, or scrub-marked bad); returns
+    /// `Err(e)` when the needle header itself is corrupt or unreadable.
+    #[cfg(target_os = "linux")]
+    pub fn try_sendfile_spec(
+        &self,
+        b_id: u32,
+        what: &str,
+        vol_offset: u64,
+        size: u64,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<crate::reactor::SendfileSpec>, VolumeError> {
+        let min = self.sendfile_min.load(Ordering::Relaxed);
+        if len == 0 || len < min || len >= self.direct_read_min.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if usize::try_from(len).is_err() {
+            return Ok(None);
+        }
+        if vol_offset == 0 || start.checked_add(len).is_none_or(|end| end > size) {
+            return Err(VolumeError::CorruptIndex);
+        }
+        let (vm, local) = self.volume_for(vol_offset)?;
+        if self.scrub.is_bad(vm.id(), local) {
+            return Ok(None);
+        }
+        let (payload_at, stored, _expected_crc) = match vm.payload_extent_cached(b_id, local) {
+            Ok(x) => x,
+            Err(e) => {
+                self.record_read_corruption(vol_offset, what, &e);
+                return Err(e);
+            }
+        };
+        if stored != size {
+            return Err(VolumeError::CorruptIndex);
+        }
+        let Some(file_offset) = payload_at.checked_add(start) else {
+            return Err(VolumeError::CorruptIndex);
+        };
+        let Some(file_end) = file_offset.checked_add(len) else {
+            return Err(VolumeError::CorruptIndex);
+        };
+        if libc::off_t::try_from(file_offset).is_err() || libc::off_t::try_from(file_end).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(crate::reactor::SendfileSpec {
+            file: vm.file(),
+            offset: file_offset,
+            len,
+            work: Arc::clone(&self.work),
+        }))
+    }
+
     /// A body that sends `len` bytes from payload offset `start` of a large object with
     /// positioned reads (`stream_read`, #155), checking the payload CRC when `verify` (a full
     /// GET). The header is read and checked against the index now, before any response
@@ -6988,6 +7074,8 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
         ("awanfs_disk_reads_total", "counter", "Disk read calls (not mmap page faults).", w.disk_reads),
         ("awanfs_payload_copies_total", "counter", "Copies of payload bytes into server buffers.", w.payload_copies),
         ("awanfs_payload_copy_bytes_total", "counter", "Payload bytes copied.", w.payload_copy_bytes),
+        ("awanfs_sendfile_hits_total", "counter", "Completed GET responses served via Linux sendfile(2) zero-copy (#767).", state.work.sendfile_hits()),
+        ("awanfs_sendfile_bytes_total", "counter", "Payload bytes transmitted via Linux sendfile(2) zero-copy (#767).", state.work.sendfile_bytes()),
         ("awanfs_inflight_bytes", "gauge", "Bytes currently held in memory by in-flight requests.", state.work.inflight_bytes()),
         ("awanfs_peak_inflight_bytes", "gauge", "Peak bytes held in memory concurrently by in-flight requests.", state.work.peak_inflight_bytes()),
         ("awanfs_ready", "gauge", "1 when /_awanfs/health/ready answers 200.", state.readiness().is_none() as u64),

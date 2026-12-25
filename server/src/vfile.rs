@@ -101,6 +101,12 @@ impl DiskFile {
         &self.main
     }
 
+    /// Read-only buffered handle (without `O_DIRECT`) for positioned page-cache reads and Linux
+    /// `sendfile(2)` zero-copy transmission (#767).
+    pub fn cached_file(&self) -> &File {
+        &self.cached
+    }
+
     /// The same as the trait's, callable without importing `VolFile`: code that held the
     /// volume's `AlignedFile` before the seam (tests among it) keeps working unchanged.
     pub fn write_aligned_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
