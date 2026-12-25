@@ -212,8 +212,18 @@ pub struct StorageEngine {
     pub slab_bytes: usize,
     pub spill_index: Option<SpillIndex>,
     /// Active upfront slot reservations for unindexed keys (`spill_index.is_none()`), keyed by
-    /// `(bucket_id, key) -> refcount`.
-    reserved_keys: HashMap<(u32, Vec<u8>), usize>,
+    /// `(bucket_id, key) -> (generation, refcount)`.
+    reserved_keys: HashMap<(u32, Vec<u8>), (u64, usize)>,
+    /// Monotonic generation counter for `reserved_keys` entries (`0` is reserved for unreserved
+    /// guards) so a stale `CapacityReservation` invalidated by a concurrent commit can never
+    /// drop or share a newer writer's reservation (#849).
+    next_reservation_gen: u64,
+    /// Tombstoned SoA row indices available for reuse without growing `table` (#849).
+    free_rows: Vec<usize>,
+    /// Live UTF-8 key bytes currently referenced by active rows in `key_arena` (#849).
+    live_key_bytes: usize,
+    /// Dead UTF-8 key bytes left in `key_arena` by deleted rows awaiting compaction (#849).
+    dead_key_bytes: usize,
 }
 
 /// RAII capacity guard holding a slot in `StorageEngine::reserved_keys` until committed or dropped.
@@ -222,6 +232,7 @@ pub struct CapacityReservation {
     bucket_id: u32,
     key: Vec<u8>,
     reserved: bool,
+    generation: u64,
 }
 
 impl std::fmt::Debug for CapacityReservation {
@@ -230,6 +241,7 @@ impl std::fmt::Debug for CapacityReservation {
             .field("bucket_id", &self.bucket_id)
             .field("key_len", &self.key.len())
             .field("reserved", &self.reserved)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -254,15 +266,18 @@ impl CapacityReservation {
                     bucket_id,
                     key: Vec::new(),
                     reserved: false,
+                    generation: 0,
                 });
             }
         }
-        let reserved = engine.write().try_reserve_slot(bucket_id, key)?;
+        let gen_opt = engine.write().try_reserve_slot_gen(bucket_id, key)?;
+        let reserved = gen_opt.is_some();
         Ok(Self {
             engine: reserved.then(|| Arc::clone(engine)),
             bucket_id,
             key: if reserved { key.to_vec() } else { Vec::new() },
             reserved,
+            generation: gen_opt.unwrap_or(0),
         })
     }
 
@@ -274,32 +289,56 @@ impl CapacityReservation {
         bucket_id: u32,
         key: &[u8],
     ) -> Result<(), i32> {
-        if self.reserved {
-            let res = engine.read().has_room_with_reserved(bucket_id, key);
-            if res.is_ok() {
-                return Ok(());
-            }
-            if let Some(eng) = self.engine.take() {
-                eng.write().release_slot(self.bucket_id, &self.key);
-            }
-            self.reserved = false;
-            return res;
-        }
         {
             let guard = engine.read();
-            let bucket = guard.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
-            if guard.spill_index.is_some() || bucket.key_index.contains_key(key) {
-                return Ok(());
+            if let Some(bucket) = guard.buckets.get(&bucket_id) {
+                if guard.spill_index.is_some() || bucket.key_index.contains_key(key) {
+                    return Ok(());
+                }
+                if self.reserved
+                    && self.bucket_id == bucket_id
+                    && self.key.as_slice() == key
+                    && guard.has_active_reservation_gen(bucket_id, key, self.generation)
+                    && guard.has_room_with_reserved(bucket_id, key).is_ok()
+                {
+                    return Ok(());
+                }
+            } else if !self.reserved {
+                return Err(ERR_BUCKET_NOT_FOUND);
             }
         }
-        let reserved = engine.write().try_reserve_slot(bucket_id, key)?;
-        if reserved {
-            self.engine = Some(Arc::clone(engine));
-            self.bucket_id = bucket_id;
-            self.key = key.to_vec();
-            self.reserved = true;
+        let mut guard = engine.write();
+        if self.reserved {
+            let same_key = self.bucket_id == bucket_id && self.key.as_slice() == key;
+            if same_key && guard.has_active_reservation_gen(bucket_id, key, self.generation) {
+                match guard.has_room_with_reserved(bucket_id, key) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        guard.release_slot_gen(self.bucket_id, &self.key, self.generation);
+                        self.engine = None;
+                        self.reserved = false;
+                        self.generation = 0;
+                        return Err(e);
+                    }
+                }
+            }
+            guard.release_slot_gen(self.bucket_id, &self.key, self.generation);
+            self.engine = None;
+            self.reserved = false;
+            self.generation = 0;
         }
-        Ok(())
+        match guard.try_reserve_slot_gen(bucket_id, key) {
+            Ok(Some(generation)) => {
+                self.engine = Some(Arc::clone(engine));
+                self.bucket_id = bucket_id;
+                self.key = key.to_vec();
+                self.reserved = true;
+                self.generation = generation;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn is_reserved_for(&self, bucket_id: u32, key: &[u8]) -> bool {
@@ -309,9 +348,10 @@ impl CapacityReservation {
     /// Releases this reservation while the caller already holds `&mut StorageEngine`.
     pub(crate) fn release_in(&mut self, engine: &mut StorageEngine) {
         if self.reserved {
-            engine.release_slot(self.bucket_id, &self.key);
+            engine.release_slot_gen(self.bucket_id, &self.key, self.generation);
             self.engine = None;
             self.reserved = false;
+            self.generation = 0;
         }
     }
 
@@ -350,9 +390,12 @@ impl Drop for CapacityReservation {
     fn drop(&mut self) {
         if self.reserved {
             if let Some(engine) = self.engine.take() {
-                engine.write().release_slot(self.bucket_id, &self.key);
+                engine
+                    .write()
+                    .release_slot_gen(self.bucket_id, &self.key, self.generation);
             }
             self.reserved = false;
+            self.generation = 0;
         }
     }
 }
@@ -380,6 +423,10 @@ impl StorageEngine {
             slab_bytes,
             spill_index: None,
             reserved_keys: HashMap::new(),
+            next_reservation_gen: 1,
+            free_rows: Vec::new(),
+            live_key_bytes: 0,
+            dead_key_bytes: 0,
         }
     }
 
@@ -500,6 +547,51 @@ impl StorageEngine {
         Err(ERR_NOT_FOUND)
     }
 
+    #[inline]
+    fn live_rows(&self) -> usize {
+        self.table.key_hashes.len().saturating_sub(self.free_rows.len())
+    }
+
+    fn remove_hash_slot(&mut self, bucket_id: u32, key_hash: u64, row_idx: usize) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.hash_slots.entry((bucket_id, key_hash))
+        {
+            let slots = entry.get_mut();
+            if let Some(pos) = slots.iter().position(|&idx| idx == row_idx) {
+                slots.swap_remove(pos);
+            }
+            if slots.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn compact_key_arena(&mut self) {
+        if self.live_key_bytes == 0 {
+            if self.key_arena.capacity() > 64 * 1024 {
+                self.key_arena = Vec::new();
+            } else {
+                self.key_arena.clear();
+            }
+            self.dead_key_bytes = 0;
+            return;
+        }
+        let mut new_arena = Vec::with_capacity(self.live_key_bytes);
+        for bucket in self.buckets.values() {
+            if bucket.key_index.is_empty() {
+                continue;
+            }
+            for (key, &row_idx) in &bucket.key_index {
+                let new_offset = new_arena.len();
+                new_arena.extend_from_slice(key);
+                self.table.key_slices[row_idx] = pack_key_slice(new_offset, key.len() as u16);
+            }
+        }
+        debug_assert_eq!(new_arena.len(), self.live_key_bytes);
+        self.key_arena = new_arena;
+        self.dead_key_bytes = 0;
+    }
+
     fn reserved_slots_in_use(&self) -> usize {
         self.reserved_keys
             .keys()
@@ -511,24 +603,59 @@ impl StorageEngine {
             .count()
     }
 
-    pub fn try_reserve_slot(&mut self, bucket_id: u32, key: &[u8]) -> Result<bool, i32> {
+    fn has_active_reservation_gen(&self, bucket_id: u32, key: &[u8], generation: u64) -> bool {
+        generation != 0
+            && !self.reserved_keys.is_empty()
+            && self
+                .reserved_keys
+                .iter()
+                .any(|((b, k), &(g, _))| *b == bucket_id && k.as_slice() == key && g == generation)
+    }
+
+    fn try_reserve_slot_gen(&mut self, bucket_id: u32, key: &[u8]) -> Result<Option<u64>, i32> {
         if key.is_empty() || key.len() > 1024 {
             return Err(ERR_INVALID_ARG);
         }
         let bucket = self.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
         if self.spill_index.is_some() || bucket.key_index.contains_key(key) {
-            return Ok(false);
+            return Ok(None);
         }
         let map_key = (bucket_id, key.to_vec());
-        if let Some(count) = self.reserved_keys.get_mut(&map_key) {
+        if let Some((generation, count)) = self.reserved_keys.get_mut(&map_key) {
             *count += 1;
-            return Ok(true);
+            return Ok(Some(*generation));
         }
-        if self.table.key_hashes.len() + self.reserved_slots_in_use() >= self.max_objects {
+        if self.live_rows().saturating_add(self.reserved_slots_in_use()) >= self.max_objects {
             return Err(ERR_CAPACITY);
         }
-        self.reserved_keys.insert(map_key, 1);
-        Ok(true)
+        let generation = self.next_reservation_gen;
+        self.next_reservation_gen = self.next_reservation_gen.wrapping_add(1).max(1);
+        self.reserved_keys.insert(map_key, (generation, 1));
+        Ok(Some(generation))
+    }
+
+    fn release_slot_gen(&mut self, bucket_id: u32, key: &[u8], generation: u64) {
+        if self.reserved_keys.is_empty() || generation == 0 {
+            return;
+        }
+        let map_key = (bucket_id, key.to_vec());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.reserved_keys.entry(map_key)
+        {
+            let (active_gen, count) = entry.get_mut();
+            if *active_gen != generation {
+                return;
+            }
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                entry.remove();
+            }
+        }
+    }
+
+    pub fn try_reserve_slot(&mut self, bucket_id: u32, key: &[u8]) -> Result<bool, i32> {
+        self.try_reserve_slot_gen(bucket_id, key).map(|g| g.is_some())
     }
 
     pub fn release_slot(&mut self, bucket_id: u32, key: &[u8]) {
@@ -536,21 +663,34 @@ impl StorageEngine {
             return;
         }
         let map_key = (bucket_id, key.to_vec());
-        if let Some(count) = self.reserved_keys.get_mut(&map_key) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.reserved_keys.entry(map_key)
+        {
+            let (_, count) = entry.get_mut();
             if *count > 1 {
                 *count -= 1;
             } else {
-                self.reserved_keys.remove(&map_key);
+                entry.remove();
             }
         }
     }
 
     pub(crate) fn has_room_with_reserved(&self, bucket_id: u32, key: &[u8]) -> Result<(), i32> {
         let bucket = self.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
-        if bucket.key_index.contains_key(key)
-            || self.spill_index.is_some()
-            || (self.table.key_hashes.len() < self.max_objects
-                && self.table.key_hashes.len() + self.reserved_slots_in_use() <= self.max_objects)
+        if bucket.key_index.contains_key(key) || self.spill_index.is_some() {
+            return Ok(());
+        }
+        let live = self.live_rows();
+        let key_reserved = !self.reserved_keys.is_empty()
+            && self
+                .reserved_keys
+                .keys()
+                .any(|(b, k)| *b == bucket_id && k.as_slice() == key);
+        if live < self.max_objects
+            && live
+                .saturating_add(self.reserved_slots_in_use())
+                .saturating_add(usize::from(!key_reserved))
+                <= self.max_objects
         {
             Ok(())
         } else {
@@ -562,19 +702,7 @@ impl StorageEngine {
     /// has room. Accounts for upfront `reserved_keys` slots so concurrent writers cannot steal
     /// the last row (#40, #356).
     pub fn has_room_for(&self, bucket_id: u32, key: &[u8]) -> Result<(), i32> {
-        let bucket = self.buckets.get(&bucket_id).ok_or(ERR_BUCKET_NOT_FOUND)?;
-        if bucket.key_index.contains_key(key) || self.spill_index.is_some() {
-            return Ok(());
-        }
-        if self.table.key_hashes.len() + self.reserved_slots_in_use() < self.max_objects
-            || (self.table.key_hashes.len() < self.max_objects
-                && !self.reserved_keys.is_empty()
-                && self.reserved_keys.keys().any(|(b, k)| *b == bucket_id && k.as_slice() == key))
-        {
-            Ok(())
-        } else {
-            Err(ERR_CAPACITY)
-        }
+        self.has_room_with_reserved(bucket_id, key)
     }
 
     #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
@@ -667,6 +795,10 @@ impl StorageEngine {
                 key_slice: old_meta.key_slice,
             };
             self.table.update(row_idx, &meta);
+            if old_meta.key_hash != key_hash {
+                self.remove_hash_slot(bucket_id, old_meta.key_hash, row_idx);
+                self.hash_slots.entry((bucket_id, key_hash)).or_default().push(row_idx);
+            }
             let bucket = self.buckets.get_mut(&bucket_id).expect("bucket checked");
             if was_live {
                 bucket.current_bytes = bucket.current_bytes.saturating_sub(old_meta.size) + size;
@@ -677,11 +809,13 @@ impl StorageEngine {
             return Ok(());
         }
 
-        // Past the in-memory rows, every key that is not in them goes to the spill index. The
-        // table never shrinks (a delete leaves its row), so a key in the spill index cannot later
-        // get a row in memory: no set of spilled keys is needed (#208).
+        // Past the live in-memory rows (`max_objects`), keys go to the spill index. When
+        // tombstoned hot slots are later reclaimed via `free_rows`, any spilled key overwritten
+        // into a hot slot is removed from `spill_index` first so hot and spill stay strictly
+        // disjoint without maintaining an in-memory set of spilled keys (#208, #849).
+        let live_rows = self.live_rows();
         if let Some(ref spill) = self.spill_index {
-            if self.table.key_hashes.len() >= self.max_objects {
+            if live_rows >= self.max_objects {
                 let meta = ObjectMeta {
                     key_hash,
                     bucket_flags,
@@ -713,23 +847,45 @@ impl StorageEngine {
             }
         }
 
-        if self.table.key_hashes.len() >= self.max_objects {
-            return Err(ERR_CAPACITY);
-        }
-        if !self.reserved_keys.is_empty() {
-            let reserved = self.reserved_slots_in_use();
-            let key_reserved = self
-                .reserved_keys
-                .keys()
-                .any(|(b, k)| *b == bucket_id && k.as_slice() == key);
-            if self.table.key_hashes.len() + reserved + usize::from(!key_reserved) > self.max_objects {
+        if self.spill_index.is_none() {
+            if live_rows >= self.max_objects {
                 return Err(ERR_CAPACITY);
+            }
+            if !self.reserved_keys.is_empty() {
+                let reserved = self.reserved_slots_in_use();
+                let key_reserved = self
+                    .reserved_keys
+                    .keys()
+                    .any(|(b, k)| *b == bucket_id && k.as_slice() == key);
+                if live_rows
+                    .saturating_add(reserved)
+                    .saturating_add(usize::from(!key_reserved))
+                    > self.max_objects
+                {
+                    return Err(ERR_CAPACITY);
+                }
+            }
+        }
+
+        // Preserve strict disjointness between the hot table and `spill_index`: if `key`
+        // previously spilled while the hot table was full, tombstone it in `spill_index`
+        // before promoting it into a hot row slot (#849).
+        let mut promoted_prev_live_size: Option<u64> = None;
+        if let Some(ref spill) = self.spill_index {
+            if spill.get(bucket_id, key).map_err(|_| ERR_SPILL)?.is_some() {
+                if let Some(prev) = spill.delete_returning(bucket_id, key).map_err(|_| ERR_SPILL)? {
+                    let f = unpack_flags(prev.bucket_flags);
+                    if f & FLAG_ACTIVE != 0 && f & FLAG_TOMBSTONE == 0 {
+                        promoted_prev_live_size = Some(prev.size);
+                    }
+                }
             }
         }
 
         let arena_offset = self.key_arena.len();
         self.key_arena.extend_from_slice(key);
         let key_slice = pack_key_slice(arena_offset, key.len() as u16);
+        self.live_key_bytes += key.len();
 
         let meta = ObjectMeta {
             key_hash,
@@ -742,12 +898,27 @@ impl StorageEngine {
             key_slice,
         };
 
-        let row_idx = self.table.push(&meta);
+        let row_idx = if let Some(reclaimed) = self.free_rows.pop() {
+            self.table.update(reclaimed, &meta);
+            reclaimed
+        } else {
+            self.table.push(&meta)
+        };
         let bucket = self.buckets.get_mut(&bucket_id).expect("bucket checked");
         bucket.key_index.insert(key.to_vec(), row_idx);
-        bucket.current_objects += 1;
-        bucket.current_bytes += size;
+        match promoted_prev_live_size {
+            Some(old_sz) => {
+                bucket.current_bytes = bucket.current_bytes.saturating_sub(old_sz) + size;
+            }
+            None => {
+                bucket.current_objects += 1;
+                bucket.current_bytes += size;
+            }
+        }
         self.hash_slots.entry((bucket_id, key_hash)).or_default().push(row_idx);
+        if !self.reserved_keys.is_empty() {
+            self.reserved_keys.remove(&(bucket_id, key.to_vec()));
+        }
         Ok(())
     }
 
@@ -813,9 +984,19 @@ impl StorageEngine {
             } else {
                 0
             };
+            let old_hash = meta.key_hash;
+            let (_, old_key_len) = unpack_key_slice(meta.key_slice);
             let part_count = unpack_part_count(meta.bucket_flags);
             meta.bucket_flags = pack_bucket_flags(bucket_id, part_count, FLAG_TOMBSTONE);
+            meta.key_slice = 0;
             self.table.update(row_idx, &meta);
+            self.remove_hash_slot(bucket_id, old_hash, row_idx);
+            self.free_rows.push(row_idx);
+            self.live_key_bytes = self.live_key_bytes.saturating_sub(old_key_len);
+            self.dead_key_bytes += old_key_len;
+            if self.dead_key_bytes > self.live_key_bytes.saturating_mul(2) {
+                self.compact_key_arena();
+            }
             in_memory_deleted_size = Some(old_sz);
         }
 
@@ -1027,8 +1208,578 @@ mod tests {
         let r_buf = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
         r_buf.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
         engine.write().delete_object(b_id, b"k1").unwrap();
+        // #849 (owner decision Option A:
+        // https://github.com/iskandarnorazli/Awanfs/issues/849#issuecomment-8069455504):
+        // deleting k1 reclaims its slot, so fill the freed slot before asserting ERR_CAPACITY.
+        engine.write().put_object_at(b_id, b"filler", 12288, 1, 0, 0, 0, 0, 3).unwrap();
 
         assert_eq!(r_stream.ensure_room(&engine, b_id, b"k1").unwrap_err(), ERR_CAPACITY);
         assert!(engine.read().reserved_keys.is_empty());
+    }
+
+    #[test]
+    fn stale_capacity_reservation_cannot_steal_newer_writers_slot() {
+        // Case 1: stale drop(r_a) after r_b commits k1 and k1 is deleted must NOT delete
+        // newer writer r_c's active reservation on k1.
+        {
+            let engine = Arc::new(RwLock::new(StorageEngine::new(2, 4096, 4096)));
+            let b_id = engine.write().create_bucket("gen-drop-bkt").unwrap();
+            engine.write().put_object_at(b_id, b"k0", 4096, 1, 0, 0, 0, 0, 1).unwrap();
+
+            let r_a = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            let r_b = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_b.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
+            engine.write().delete_object(b_id, b"k1").unwrap();
+
+            let r_c = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k2", 12288, 1, 0, 0, 0, 0, 3).unwrap_err(),
+                ERR_CAPACITY
+            );
+
+            // Dropping stale r_a must leave r_c's reservation intact.
+            drop(r_a);
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k2", 12288, 1, 0, 0, 0, 0, 4).unwrap_err(),
+                ERR_CAPACITY,
+                "stale drop(r_a) must not clear r_c's active reservation"
+            );
+            assert_eq!(
+                CapacityReservation::acquire(&engine, b_id, b"k2").unwrap_err(),
+                ERR_CAPACITY
+            );
+            r_c.commit_put_at(&engine, b_id, b"k1", 16384, 3, 0, 0, 0, 0, 5)
+                .expect("r_c must still commit into its reserved slot");
+            assert!(engine.read().reserved_keys.is_empty());
+        }
+
+        // Case 2: stale r_a.ensure_room while r_c holds k1 must join r_c's generation
+        // (incrementing refcount) so dropping r_a still leaves r_c protected.
+        {
+            let engine = Arc::new(RwLock::new(StorageEngine::new(2, 4096, 4096)));
+            let b_id = engine.write().create_bucket("gen-ensure-bkt").unwrap();
+            engine.write().put_object_at(b_id, b"k0", 4096, 1, 0, 0, 0, 0, 1).unwrap();
+
+            let mut r_a = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            let r_b = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_b.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
+            engine.write().delete_object(b_id, b"k1").unwrap();
+
+            let r_c = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_a.ensure_room(&engine, b_id, b"k1")
+                .expect("r_a joining r_c's live reservation for k1 should succeed");
+
+            drop(r_a);
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k2", 12288, 1, 0, 0, 0, 0, 4).unwrap_err(),
+                ERR_CAPACITY,
+                "dropping r_a after ensure_room must not wipe out r_c's reservation"
+            );
+            r_c.commit_put_at(&engine, b_id, b"k1", 16384, 3, 0, 0, 0, 0, 5)
+                .expect("r_c must commit cleanly after r_a drops");
+            assert!(engine.read().reserved_keys.is_empty());
+        }
+
+        // Case 3: stale r_a.ensure_room failing because r_c reserved a different key k2
+        // must return ERR_CAPACITY without touching r_c's reservation.
+        {
+            let engine = Arc::new(RwLock::new(StorageEngine::new(2, 4096, 4096)));
+            let b_id = engine.write().create_bucket("gen-other-bkt").unwrap();
+            engine.write().put_object_at(b_id, b"k0", 4096, 1, 0, 0, 0, 0, 1).unwrap();
+
+            let mut r_a = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            let r_b = CapacityReservation::acquire(&engine, b_id, b"k1").unwrap();
+            r_b.commit_put_at(&engine, b_id, b"k1", 8192, 2, 0, 0, 0, 0, 2).unwrap();
+            engine.write().delete_object(b_id, b"k1").unwrap();
+
+            let r_c = CapacityReservation::acquire(&engine, b_id, b"k2").unwrap();
+            assert_eq!(r_a.ensure_room(&engine, b_id, b"k1").unwrap_err(), ERR_CAPACITY);
+            drop(r_a);
+            assert_eq!(
+                engine.write().put_object_at(b_id, b"k3", 12288, 1, 0, 0, 0, 0, 3).unwrap_err(),
+                ERR_CAPACITY
+            );
+            r_c.commit_put_at(&engine, b_id, b"k2", 16384, 4, 0, 0, 0, 0, 4)
+                .expect("r_c on k2 must remain protected");
+            assert!(engine.read().reserved_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn delete_reclaims_row_slots_and_allows_churn_past_max_objects() {
+        let engine = Arc::new(RwLock::new(StorageEngine::new(4, 4096, 4096)));
+        let b_id = engine.write().create_bucket("reclaim-bkt").unwrap();
+
+        for i in 0..4u64 {
+            let key = format!("init-{}", i);
+            engine
+                .write()
+                .put_object_at(b_id, key.as_bytes(), (i + 1) * 4096, 100 + i, 1, i, 0, 0, i + 1)
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .write()
+                .put_object_at(b_id, b"overflow", 99 * 4096, 10, 1, 99, 0, 0, 10)
+                .unwrap_err(),
+            ERR_CAPACITY
+        );
+        assert_eq!(
+            CapacityReservation::acquire(&engine, b_id, b"overflow").unwrap_err(),
+            ERR_CAPACITY
+        );
+
+        let mut live_keys: Vec<(String, u64, u64)> = (0..4u64)
+            .map(|i| (format!("init-{}", i), (i + 1) * 4096, 100 + i))
+            .collect();
+
+        for round in 0..500u64 {
+            let victim = live_keys.remove(0);
+            engine.write().delete_object(b_id, victim.0.as_bytes()).unwrap();
+            assert_eq!(
+                engine.read().get_object(b_id, victim.0.as_bytes()).unwrap_err(),
+                ERR_NOT_FOUND
+            );
+
+            let new_key = format!("churn-{:04}", round);
+            let new_off = (round + 100) * 4096;
+            let new_sz = 200 + (round % 50);
+            if round % 5 == 0 {
+                let res = CapacityReservation::acquire(&engine, b_id, new_key.as_bytes())
+                    .expect("freed slot must be reservable");
+                res.commit_put_at(&engine, b_id, new_key.as_bytes(), new_off, new_sz, 2, round, 0, 0, round + 10)
+                    .expect("committing into reclaimed slot must succeed");
+            } else {
+                engine
+                    .write()
+                    .put_object_at(b_id, new_key.as_bytes(), new_off, new_sz, 2, round, 0, 0, round + 10)
+                    .expect("putting into reclaimed slot must succeed past max_objects");
+            }
+            live_keys.push((new_key, new_off, new_sz));
+
+            let guard = engine.read();
+            assert!(
+                guard.table.key_hashes.len() <= 4,
+                "table grew past max_objects: {}",
+                guard.table.key_hashes.len()
+            );
+            let expected_bytes: u64 = live_keys.iter().map(|(_, _, s)| *s).sum();
+            assert_eq!(
+                guard.bucket_usage(b_id),
+                Some(BucketUsage {
+                    objects: 4,
+                    bytes: expected_bytes,
+                })
+            );
+        }
+
+        // Every surviving key reads back cleanly and deleting all allows bucket deletion.
+        for (k, off, sz) in &live_keys {
+            let meta = engine.read().get_object(b_id, k.as_bytes()).unwrap();
+            assert_eq!((meta.vol_offset, meta.size), (*off, *sz));
+        }
+        for (k, _, _) in &live_keys {
+            engine.write().delete_object(b_id, k.as_bytes()).unwrap();
+        }
+        assert_eq!(
+            engine.read().bucket_usage(b_id),
+            Some(BucketUsage { objects: 0, bytes: 0 })
+        );
+        engine.write().delete_bucket(b_id).unwrap();
+        assert!(engine.read().table.key_hashes.len() <= 4);
+    }
+
+    #[test]
+    fn delete_cleans_hash_slots_and_prevents_probe_chain_degradation() {
+        // Large max_objects isolates hash_slots cleanliness from slot capacity limits.
+        let mut engine = StorageEngine::new(1024, 65536, 4096);
+        let b_id = engine.create_bucket("hash-clean-bkt").unwrap();
+
+        // Part 1: unique hashes across put/delete churn must leave zero stale entries.
+        for i in 0..4u64 {
+            let k = format!("keep-{}", i);
+            engine.put_object_at(b_id, k.as_bytes(), (i + 1) * 4096, 10, 0, i, 0, 0, 1).unwrap();
+        }
+        for i in 0..200u64 {
+            let k = format!("ephemeral-{:04}", i);
+            engine.put_object_at(b_id, k.as_bytes(), (i + 10) * 4096, 10, 0, i, 0, 0, 2).unwrap();
+            engine.delete_object(b_id, k.as_bytes()).unwrap();
+        }
+        let total_slot_refs: usize = engine.hash_slots.values().map(Vec::len).sum();
+        assert_eq!(total_slot_refs, 4, "hash_slots retained tombstoned row indices");
+        assert!(
+            engine.hash_slots.len() <= 4,
+            "hash_slots leaked empty buckets: {}",
+            engine.hash_slots.len()
+        );
+
+        // Part 2: forced hash collisions must remove deleted rows from the collision chain.
+        let forced_hash = 0xCAFE_BABE_1234_5678u64;
+        for i in 0..6u64 {
+            let k = format!("collide-{}", i);
+            engine
+                .put_object_with_hash_at(b_id, k.as_bytes(), forced_hash, (i + 1) * 4096, 50 + i, 0, i, 0, 0, 3)
+                .unwrap();
+        }
+        assert_eq!(engine.hash_slots.get(&(b_id, forced_hash)).map(Vec::len), Some(6));
+
+        for i in [0u64, 2, 3, 5] {
+            let k = format!("collide-{}", i);
+            engine.delete_object(b_id, k.as_bytes()).unwrap();
+        }
+        assert_eq!(
+            engine.hash_slots.get(&(b_id, forced_hash)).map(Vec::len),
+            Some(2),
+            "collision chain retained tombstones after delete_object"
+        );
+
+        for round in 0..100u64 {
+            let k = format!("collide-churn-{}", round);
+            engine
+                .put_object_with_hash_at(b_id, k.as_bytes(), forced_hash, (round + 100) * 4096, 77, 0, round, 0, 0, 4)
+                .unwrap();
+            assert_eq!(engine.hash_slots.get(&(b_id, forced_hash)).map(Vec::len), Some(3));
+            engine.delete_object(b_id, k.as_bytes()).unwrap();
+            assert_eq!(engine.hash_slots.get(&(b_id, forced_hash)).map(Vec::len), Some(2));
+        }
+
+        // Surviving colliding keys still resolve accurately.
+        for i in [1u64, 4] {
+            let k = format!("collide-{}", i);
+            let m = engine.get_object_with_hash(b_id, k.as_bytes(), forced_hash).unwrap();
+            assert_eq!(m.size, 50 + i);
+            assert_eq!(m.etag_lo, i);
+        }
+
+        // Removing the last colliding keys removes the hash_slots map entry completely.
+        engine.delete_object(b_id, b"collide-1").unwrap();
+        engine.delete_object(b_id, b"collide-4").unwrap();
+        assert!(
+            !engine.hash_slots.contains_key(&(b_id, forced_hash)),
+            "empty collision bucket was not removed from hash_slots"
+        );
+
+        // Part 3: reusing a reclaimed row with a different hash must never leave a stale
+        // reference under the old hash.
+        let mut small = StorageEngine::new(2, 4096, 4096);
+        let sb = small.create_bucket("reuse-hash-bkt").unwrap();
+        small
+            .put_object_with_hash_at(sb, b"old-key", forced_hash, 4096, 10, 0, 1, 0, 0, 1)
+            .unwrap();
+        small.delete_object(sb, b"old-key").unwrap();
+        let other_hash = 0x1111_2222_3333_4444u64;
+        small
+            .put_object_with_hash_at(sb, b"new-key", other_hash, 8192, 20, 0, 2, 0, 0, 2)
+            .unwrap();
+        assert!(!small.hash_slots.contains_key(&(sb, forced_hash)));
+        assert_eq!(small.hash_slots.get(&(sb, other_hash)).map(Vec::len), Some(1));
+        assert_eq!(small.get_object_with_hash(sb, b"old-key", forced_hash).unwrap_err(), ERR_NOT_FOUND);
+        assert_eq!(small.get_object_with_hash(sb, b"new-key", other_hash).unwrap().size, 20);
+    }
+
+    #[test]
+    fn key_arena_compacts_past_2x_dead_bytes_and_bounds_memory_under_churn() {
+        // Part 1: exact > 2x threshold check (independent of max_objects).
+        let mut engine = StorageEngine::new(1024, 256, 4096);
+        let b_id = engine.create_bucket("arena-threshold-bkt").unwrap();
+
+        let anchor = vec![b'a'; 100];
+        engine.put_object_at(b_id, &anchor, 4096, 111, 1, 1, 0, 0, 1).unwrap();
+        assert_eq!(engine.key_arena.len(), 100);
+
+        // 100 dead <= 2 * 100 live -> no compaction yet.
+        let d1 = vec![b'b'; 100];
+        engine.put_object_at(b_id, &d1, 8192, 222, 1, 2, 0, 0, 2).unwrap();
+        engine.delete_object(b_id, &d1).unwrap();
+        assert_eq!(engine.key_arena.len(), 200);
+
+        // 200 dead <= 2 * 100 live -> still no compaction (threshold is strictly > 2x).
+        let d2 = vec![b'c'; 100];
+        engine.put_object_at(b_id, &d2, 12288, 333, 1, 3, 0, 0, 3).unwrap();
+        engine.delete_object(b_id, &d2).unwrap();
+        assert_eq!(engine.key_arena.len(), 300);
+
+        // 201 dead > 2 * 100 live -> compaction triggers and shrinks arena to exact live bytes.
+        engine.put_object_at(b_id, b"x", 16384, 444, 1, 4, 0, 0, 4).unwrap();
+        engine.delete_object(b_id, b"x").unwrap();
+        assert_eq!(
+            engine.key_arena.len(),
+            100,
+            "key_arena did not compact when dead bytes (201) exceeded 2x live bytes (200)"
+        );
+        let anchor_meta = engine.get_object(b_id, &anchor).unwrap();
+        assert_eq!((anchor_meta.vol_offset, anchor_meta.size), (4096, 111));
+
+        // Part 2: sustained churn across two buckets keeps key_arena length & capacity bounded.
+        let mut churn = StorageEngine::new(16, 256, 4096);
+        let b1 = churn.create_bucket("arena-churn-1").unwrap();
+        let b2 = churn.create_bucket("arena-churn-2").unwrap();
+
+        let mut live: Vec<(u32, Vec<u8>, u64)> = Vec::new();
+        for i in 0..10u64 {
+            let b = if i % 2 == 0 { b1 } else { b2 };
+            let mut k = format!("live-{:02}-", i).into_bytes();
+            k.resize(100, b'L');
+            churn.put_object_at(b, &k, (i + 1) * 4096, 500 + i, 0, i, 0, 0, 1).unwrap();
+            live.push((b, k, 500 + i));
+        }
+
+        // Generate 100,000 bytes of dead keys while keeping 1,000 live key bytes.
+        let mut peak_arena_len = churn.key_arena.len();
+        for round in 0..500u64 {
+            let b = if round % 2 == 0 { b1 } else { b2 };
+            let mut k = format!("dead-{:04}-", round).into_bytes();
+            k.resize(200, b'D');
+            churn.put_object_at(b, &k, (round + 100) * 4096, 99, 0, round, 0, 0, 2).unwrap();
+            peak_arena_len = peak_arena_len.max(churn.key_arena.len());
+            churn.delete_object(b, &k).unwrap();
+            assert!(
+                churn.key_arena.len() <= 3_000,
+                "after delete round {}, key_arena.len() = {} exceeded 3x live bytes (3000)",
+                round,
+                churn.key_arena.len()
+            );
+        }
+        assert!(
+            peak_arena_len <= 3_200,
+            "peak key_arena.len() = {} grew unbounded under 100KB churn",
+            peak_arena_len
+        );
+        assert!(
+            churn.key_arena.capacity() <= 8_192,
+            "key_arena.capacity() = {} stayed unbounded after compaction",
+            churn.key_arena.capacity()
+        );
+        assert!(churn.table.key_hashes.len() <= 16);
+
+        for (b, k, sz) in &live {
+            let m = churn.get_object(*b, k).unwrap();
+            assert_eq!(m.size, *sz);
+        }
+
+        // Deleting all live keys compacts arena down to 0 bytes.
+        for (b, k, _) in &live {
+            churn.delete_object(*b, k).unwrap();
+        }
+        assert_eq!(churn.key_arena.len(), 0);
+        churn.put_object_at(b1, b"after-empty", 4096, 42, 0, 7, 0, 0, 3).unwrap();
+        assert_eq!(churn.get_object(b1, b"after-empty").unwrap().size, 42);
+    }
+
+    #[test]
+    fn spill_index_strict_disjointness_across_delete_reclaim_compact_and_overwrite() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "awanfs_meta_disjoint_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spill = SpillIndex::open_with_cache_size(&dir, 256 << 10).unwrap();
+
+        let mut engine = StorageEngine::new(8, 256, 4096);
+        engine.attach_spill_index(spill.clone());
+        let b1 = engine.create_bucket("disjoint-b1").unwrap();
+        let b2 = engine.create_bucket("disjoint-b2").unwrap();
+
+        let mut oracle: BTreeMap<(u32, Vec<u8>), (u64, u64)> = BTreeMap::new();
+        let assert_invariants = |eng: &StorageEngine,
+                                 sp: &SpillIndex,
+                                 ora: &BTreeMap<(u32, Vec<u8>), (u64, u64)>,
+                                 step: &str| {
+            assert!(
+                eng.table.key_hashes.len() <= eng.max_objects,
+                "{}: table len {} > max_objects {}",
+                step,
+                eng.table.key_hashes.len(),
+                eng.max_objects
+            );
+            let hot_count: usize = eng.buckets.values().map(|b| b.key_index.len()).sum();
+            let slot_refs: usize = eng.hash_slots.values().map(Vec::len).sum();
+            assert_eq!(slot_refs, hot_count, "{}: hash_slots refs != hot count", step);
+
+            // Strict disjointness: no key in hot table may also be live in spill_index.
+            for (&bid, bucket) in &eng.buckets {
+                for key in bucket.key_index.keys() {
+                    let in_spill = sp.get(bid, key).unwrap();
+                    assert_eq!(
+                        in_spill,
+                        None,
+                        "{}: key {:?} in bucket {} exists in BOTH hot table and spill_index",
+                        step,
+                        String::from_utf8_lossy(key),
+                        bid
+                    );
+                }
+            }
+
+            // Oracle parity across get_object, paginated try_list_keys, try_scan_objects, and usage.
+            for bid in [b1, b2] {
+                let want: Vec<(Vec<u8>, (u64, u64))> = ora
+                    .iter()
+                    .filter(|((b, _), _)| *b == bid)
+                    .map(|((_, k), v)| (k.clone(), *v))
+                    .collect();
+
+                let mut listed: Vec<(Vec<u8>, (u64, u64))> = Vec::new();
+                let mut cursor: Vec<u8> = Vec::new();
+                loop {
+                    let page = eng.try_list_keys(bid, b"", &cursor, 3).unwrap();
+                    if page.is_empty() {
+                        break;
+                    }
+                    for (k, m) in &page {
+                        listed.push((k.clone(), (m.vol_offset, m.size)));
+                    }
+                    cursor = page.last().unwrap().0.clone();
+                }
+                assert_eq!(listed, want, "{}: try_list_keys mismatch in bucket {}", step, bid);
+
+                let mut out = vec![ObjectMeta::default(); want.len() + 4];
+                let scanned = eng.try_scan_objects(bid, b"", b"", out.len(), &mut out).unwrap();
+                assert_eq!(scanned, want.len(), "{}: try_scan_objects count mismatch", step);
+                for (idx, (_, (off, sz))) in want.iter().enumerate() {
+                    assert_eq!(
+                        (out[idx].vol_offset, out[idx].size),
+                        (*off, *sz),
+                        "{}: try_scan_objects row {} mismatch",
+                        step,
+                        idx
+                    );
+                }
+
+                let want_bytes: u64 = want.iter().map(|(_, (_, sz))| *sz).sum();
+                assert_eq!(
+                    eng.bucket_usage(bid),
+                    Some(BucketUsage {
+                        objects: want.len() as u64,
+                        bytes: want_bytes,
+                    }),
+                    "{}: bucket_usage mismatch in bucket {}",
+                    step,
+                    bid
+                );
+            }
+        };
+
+        // Phase 1: fill hot table (8 keys), spill 8 keys, flush segments, delete hot keys,
+        // overwrite spilled key (promotes to reclaimed hot slot and tombstones in spill),
+        // delete promoted key (must NOT resurrect old spilled row), and compact key_arena.
+        for i in 0..8u64 {
+            let k = format!("hot-{:02}", i).into_bytes();
+            engine.put_object_at(b1, &k, (i + 1) * 4096, 100 + i, 1, i, 0, 0, 1).unwrap();
+            oracle.insert((b1, k), ((i + 1) * 4096, 100 + i));
+        }
+        for i in 0..8u64 {
+            let k = format!("spilled-{:02}", i).into_bytes();
+            engine.put_object_at(b1, &k, (i + 20) * 4096, 200 + i, 2, i, 0, 0, 2).unwrap();
+            oracle.insert((b1, k), ((i + 20) * 4096, 200 + i));
+        }
+        spill.flush().unwrap();
+        assert_invariants(&engine, &spill, &oracle, "initial-spill");
+
+        // Delete 4 hot keys -> frees 4 hot slots.
+        for i in 0..4u64 {
+            let k = format!("hot-{:02}", i).into_bytes();
+            engine.delete_object(b1, &k).unwrap();
+            oracle.remove(&(b1, k));
+        }
+        assert_invariants(&engine, &spill, &oracle, "after-hot-delete");
+
+        // Overwrite spilled-00 while hot slots are free -> promoted to hot & removed from spill.
+        engine.put_object_at(b1, b"spilled-00", 999 * 4096, 777, 3, 99, 0, 0, 3).unwrap();
+        oracle.insert((b1, b"spilled-00".to_vec()), (999 * 4096, 777));
+        assert!(
+            engine.buckets[&b1].key_index.contains_key(b"spilled-00".as_ref()),
+            "overwriting spilled-00 with reclaimed hot slots available must populate hot table"
+        );
+        assert_eq!(
+            spill.get(b1, b"spilled-00").unwrap(),
+            None,
+            "promoted spilled-00 must be removed from spill_index to preserve disjointness"
+        );
+        assert_invariants(&engine, &spill, &oracle, "after-spill-promotion");
+
+        // Deleting promoted spilled-00 must NOT resurrect the older flushed spill entry.
+        engine.delete_object(b1, b"spilled-00").unwrap();
+        oracle.remove(&(b1, b"spilled-00".to_vec()));
+        assert_eq!(engine.get_object(b1, b"spilled-00").unwrap_err(), ERR_NOT_FOUND);
+        assert_invariants(&engine, &spill, &oracle, "after-promoted-delete");
+
+        // Trigger key_arena compaction while spilled keys remain live.
+        for round in 0..30u64 {
+            let mut k = format!("arena-churn-{:03}-", round).into_bytes();
+            k.resize(120, b'C');
+            engine.put_object_at(b2, &k, (round + 500) * 4096, 55, 4, round, 0, 0, 4).unwrap();
+            engine.delete_object(b2, &k).unwrap();
+        }
+        assert!(
+            engine.key_arena.len() <= 512,
+            "key_arena did not compact under spill+churn: len={}",
+            engine.key_arena.len()
+        );
+        assert_invariants(&engine, &spill, &oracle, "after-arena-compaction");
+
+        // Update offset on both a hot key and a spilled key.
+        engine.update_object_offset(b1, b"hot-05", 8888 * 4096).unwrap();
+        oracle.get_mut(&(b1, b"hot-05".to_vec())).unwrap().0 = 8888 * 4096;
+        engine.update_object_offset(b1, b"spilled-05", 7777 * 4096).unwrap();
+        oracle.get_mut(&(b1, b"spilled-05".to_vec())).unwrap().0 = 7777 * 4096;
+        assert_invariants(&engine, &spill, &oracle, "after-offset-updates");
+
+        // Phase 2: deterministic randomized churn across hot + spill + compaction.
+        let mut seed: u64 = 0x8490_DEAD_BEEF_CAFE;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let key_pool: Vec<Vec<u8>> = (0..24usize)
+            .map(|i| {
+                let mut k = format!("k{:02}-", i).into_bytes();
+                k.resize(12 + (i % 5) * 16, b'x');
+                k
+            })
+            .collect();
+
+        for step in 0..800u64 {
+            let bid = if next_u64() & 1 == 0 { b1 } else { b2 };
+            let k = &key_pool[(next_u64() as usize) % key_pool.len()];
+            match next_u64() % 10 {
+                0..=5 => {
+                    let off = (step + 10_000) * 4096;
+                    let sz = (next_u64() % 1000) + 1;
+                    engine.put_object_at(bid, k, off, sz, 5, step, 0, 0, step + 10).unwrap();
+                    oracle.insert((bid, k.clone()), (off, sz));
+                }
+                6..=8 => {
+                    let res = engine.delete_object(bid, k);
+                    let existed = oracle.remove(&(bid, k.clone())).is_some();
+                    if existed {
+                        assert_eq!(res, Ok(()));
+                    } else {
+                        assert_eq!(res, Err(ERR_NOT_FOUND));
+                    }
+                }
+                _ => {
+                    let got = engine.get_object(bid, k);
+                    match oracle.get(&(bid, k.clone())) {
+                        Some(&(off, sz)) => {
+                            let m = got.unwrap();
+                            assert_eq!((m.vol_offset, m.size), (off, sz));
+                        }
+                        None => assert_eq!(got, Err(ERR_NOT_FOUND)),
+                    }
+                }
+            }
+            if step % 80 == 79 {
+                spill.flush().unwrap();
+                assert_invariants(&engine, &spill, &oracle, &format!("rand-step-{}", step));
+            }
+        }
+        assert_invariants(&engine, &spill, &oracle, "rand-final");
+
+        drop(engine);
+        drop(spill);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

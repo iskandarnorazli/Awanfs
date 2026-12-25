@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Added
 - Add in-repo Homebrew formula (`packaging/homebrew/awanfs.rb`) for checksum-verified macOS Apple Silicon and Linux static `musl` release binaries (with offline vendored source fallback on Intel Macs), `brew services` daemon definition, start/health/stop `brew test`, `macos-latest` CI workflow (`.github/workflows/homebrew.yml`), and Homebrew install/service docs (#658).
 
+### Fixed
+- Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security
