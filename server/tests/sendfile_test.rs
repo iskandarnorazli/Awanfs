@@ -574,12 +574,41 @@ async fn sendfile_falls_back_on_small_head_ssec_compressed_multipart_tls_h2c_and
             .status(),
         StatusCode::OK
     );
+    // 5. Multipart 10 MiB object (2 x 5 MiB parts): uses multi-extent sendfile on Linux
+    //    for both full GET and cross-part Range GET >= 1 MiB.
     let h0 = state.work.sendfile_hits();
+    let b0 = state.work.sendfile_bytes();
     let got_mp = c.get(format!("{}/plain-bkt/mp", url)).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(got_mp.len(), 10 * MIB);
     assert!(got_mp[..5 * MIB] == p1[..]);
     assert!(got_mp[5 * MIB..] == p2[..]);
-    assert_eq!(state.work.sendfile_hits(), h0, "multipart object must not use sendfile");
+    let mp_range = c
+        .get(format!("{}/plain-bkt/mp", url))
+        .header("range", format!("bytes={}-{}", 4 * MIB + 123, 6 * MIB + 122))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mp_range.status(), StatusCode::PARTIAL_CONTENT);
+    let got_mp_r = mp_range.bytes().await.unwrap();
+    assert_eq!(got_mp_r.len(), 2 * MIB);
+    let mut expected_mp_r = Vec::with_capacity(2 * MIB);
+    expected_mp_r.extend_from_slice(&p1[4 * MIB + 123..]);
+    expected_mp_r.extend_from_slice(&p2[..MIB + 123]);
+    assert!(got_mp_r[..] == expected_mp_r[..], "cross-part multipart range must be byte-exact");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            state.work.sendfile_hits() - h0,
+            2,
+            "multipart full GET and cross-part >=1MiB range GET must use multi-extent sendfile"
+        );
+        assert_eq!(
+            state.work.sendfile_bytes() - b0,
+            (12 * MIB) as u64,
+            "multipart sendfile bytes must match exact 10MiB + 2MiB transmitted"
+        );
+    }
+    let _ = (h0, b0);
 
     // 6. HTTP/2 (h2c prior knowledge) over plain TCP falls back cleanly
     let h2c = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();

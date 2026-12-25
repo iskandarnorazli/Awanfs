@@ -1354,13 +1354,24 @@ fn version_get_response(
         }
     }
     #[cfg(target_os = "linux")]
-    if allow_sendfile && !head && !is_compressed && !is_multipart && stored_sse.is_none() {
+    if allow_sendfile && !head && !is_compressed && stored_sse.is_none() {
         let what = format!("{}/{}", bucket, key);
         if let Some(h) = range {
             match parse_range_header(h, v.size) {
                 Ok(Some(r)) => {
                     let len = r.end - r.start + 1;
-                    match state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, r.start, len) {
+                    let spec_res = if is_multipart {
+                        match state
+                            .manifest_extents(b_id, v.vol_offset)
+                            .or_else(|| state.multipart.get_completed_extents(b_id, key))
+                        {
+                            Some(extents) => state.try_multipart_sendfile_spec(b_id, &what, &extents, r.start, len),
+                            None => return internal_error_response(key, "the multipart object's part list is missing"),
+                        }
+                    } else {
+                        state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, r.start, len)
+                    };
+                    match spec_res {
                         Ok(Some(spec)) => {
                             let mut resp = builder
                                 .status(StatusCode::PARTIAL_CONTENT)
@@ -1393,7 +1404,18 @@ fn version_get_response(
                 Ok(None) => {}
             }
         } else {
-            match state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, 0, v.size) {
+            let spec_res = if is_multipart {
+                match state
+                    .manifest_extents(b_id, v.vol_offset)
+                    .or_else(|| state.multipart.get_completed_extents(b_id, key))
+                {
+                    Some(extents) => state.try_multipart_sendfile_spec(b_id, &what, &extents, 0, v.size),
+                    None => return internal_error_response(key, "the multipart object's part list is missing"),
+                }
+            } else {
+                state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, 0, v.size)
+            };
+            match spec_res {
                 Ok(Some(spec)) => {
                     let mut resp = with_checksum_headers(builder, &view.attrs, cksum_mode)
                         .status(StatusCode::OK)
@@ -3595,10 +3617,18 @@ pub async fn get_or_head_object(
                     }
                 }
                 #[cfg(target_os = "linux")]
-                if allow_sendfile && !is_head && !is_compressed && !is_multipart && stored_sse.is_none() {
+                if allow_sendfile && !is_head && !is_compressed && stored_sse.is_none() {
                     let len = range.end - range.start + 1;
                     let what = format!("{}/{}", bucket, key);
-                    match state.try_sendfile_spec(b_id, &what, meta.vol_offset, meta.size, range.start, len) {
+                    let spec_res = if is_multipart {
+                        match state.multipart.get_completed_extents(b_id, key) {
+                            Some(extents) => state.try_multipart_sendfile_spec(b_id, &what, &extents, range.start, len),
+                            None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
+                        }
+                    } else {
+                        state.try_sendfile_spec(b_id, &what, meta.vol_offset, meta.size, range.start, len)
+                    };
+                    match spec_res {
                         Ok(Some(spec)) => {
                             let mut resp = with_expiration_header(
                                 with_tagging_count(
@@ -3837,6 +3867,37 @@ pub async fn get_or_head_object(
             Some(e) => e,
             None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
         };
+        #[cfg(target_os = "linux")]
+        if allow_sendfile && !is_compressed && stored_sse.is_none() {
+            let what = format!("{}/{}", bucket, key);
+            match state.try_multipart_sendfile_spec(b_id, &what, &extents, 0, meta.size) {
+                Ok(Some(spec)) => {
+                    let mut resp = with_expiration_header(
+                        with_tagging_count(
+                            with_checksum_headers(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .with_object_metadata(&view, &overrides)
+                                    .header(ETAG, etag_val)
+                                    .header(ACCEPT_RANGES, "bytes")
+                                    .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
+                                &view.attrs,
+                                cksum_mode,
+                            ),
+                            tag_count,
+                        ),
+                        exp_hdr.as_deref(),
+                    )
+                    .body(empty_body())
+                    .or_500();
+                    resp.extensions_mut().insert(spec);
+                    return Ok(resp);
+                }
+                Ok(None) => {}
+                Err(e) => return Ok(internal_error_response(key, &format!("could not read a part: {:?}", e))),
+            }
+        }
         if meta.size > VERIFY_WHILE_SENDING_MIN {
             // Parts read from their files, not their mappings (#155 requirement 5).
             let body = match state.multipart_body(b_id, format!("{}/{}", bucket, key), &extents, 0, meta.size, true) {

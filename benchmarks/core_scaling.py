@@ -421,6 +421,8 @@ WORK_COUNTERS: Tuple[str, ...] = (
     "awanfs_disk_write_bytes_total",
     "awanfs_disk_writes_total",
     "awanfs_peak_inflight_bytes",
+    "awanfs_sendfile_hits_total",
+    "awanfs_sendfile_bytes_total",
 )
 
 

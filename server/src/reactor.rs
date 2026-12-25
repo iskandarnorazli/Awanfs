@@ -126,28 +126,57 @@ impl ConnActivity {
 /// that streams slowly (waiting on the read budget, say) never counts as idle.
 struct InFlight(Arc<ConnActivity>);
 
-/// Pinned volume file extent handed from `get_or_head_object` to the Linux plain-HTTP/1.1
-/// reactor for zero-copy `sendfile(2)` transmission (#767).
+/// Pinned file handle backing a Linux `sendfile(2)` extent (#767).
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub enum SendfileFd {
+    /// Volume data file's read-only buffered handle (`DiskFile::cached_file()`).
+    Volume(Arc<crate::vfile::DiskFile>),
+    /// Staged multipart part file handle.
+    File(Arc<std::fs::File>),
+}
+
+/// One contiguous byte extent inside a pinned file handle for Linux `sendfile(2)` (#767).
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct SendfileExtent {
+    pub fd: SendfileFd,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Pinned file extent(s) handed from `get_or_head_object` to the Linux plain-HTTP/1.1
+/// reactor for zero-copy `sendfile(2)` transmission (#767). Single-part needles use one extent;
+/// unencrypted uncompressed multipart objects use one extent per touched part.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct SendfileSpec {
-    pub file: Arc<crate::vfile::DiskFile>,
-    pub offset: u64,
+    pub extents: Vec<SendfileExtent>,
     pub len: u64,
     pub work: Arc<crate::work::WorkCounters>,
 }
 
 #[cfg(target_os = "linux")]
 mod linux_sendfile {
-    use super::InFlight;
+    use super::{InFlight, SendfileExtent, SendfileFd};
     use bytes::Buf;
     use std::io;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
     use tokio::net::TcpStream;
+
+    impl SendfileFd {
+        #[inline]
+        fn as_raw_fd(&self) -> RawFd {
+            match self {
+                SendfileFd::Volume(f) => f.cached_file().as_raw_fd(),
+                SendfileFd::File(f) => f.as_raw_fd(),
+            }
+        }
+    }
 
     /// Maximum bytes passed to a single `sendfile(2)` syscall (8 MiB): keeps syscall overhead
     /// minimal while letting kernel TCP send-buffer backpressure (`EAGAIN`) and Tokio's
@@ -160,8 +189,8 @@ mod linux_sendfile {
     static SENDFILE_SENTINEL: [u8; 1] = [0u8];
 
     pub(super) struct SendfileTransfer {
-        pub(super) file: Arc<crate::vfile::DiskFile>,
-        pub(super) offset: u64,
+        pub(super) extents: Vec<SendfileExtent>,
+        pub(super) cur: usize,
         pub(super) remaining: u64,
         pub(super) bytes_sent: u64,
         pub(super) work: Arc<crate::work::WorkCounters>,
@@ -303,8 +332,8 @@ mod linux_sendfile {
                 }
             };
             if !slot.install(SendfileTransfer {
-                file: spec.file,
-                offset: spec.offset,
+                extents: spec.extents,
+                cur: 0,
                 remaining: len,
                 bytes_sent: 0,
                 work: spec.work,
@@ -340,7 +369,7 @@ mod linux_sendfile {
 
     /// Plain-TCP socket wrapper that intercepts `SENDFILE_SENTINEL` placeholders emitted by
     /// `hyper` HTTP/1.1 `WriteStrategy::Queue` (strictly after all response header bytes have
-    /// been written) and streams the pinned volume file extent directly via Linux `sendfile(2)`.
+    /// been written) and streams the pinned file extent(s) directly via Linux `sendfile(2)`.
     pub(super) struct SendfileIo {
         stream: TcpStream,
         slot: Arc<SendfileSlot>,
@@ -374,8 +403,18 @@ mod linux_sendfile {
                     Poll::Pending => return Poll::Pending,
                 }
                 let transfer = self.active.as_mut().expect("active sendfile transfer");
-                let file_fd = transfer.file.cached_file().as_raw_fd();
-                let mut off = match libc::off_t::try_from(transfer.offset) {
+                while transfer.cur < transfer.extents.len() && transfer.extents[transfer.cur].len == 0 {
+                    transfer.cur += 1;
+                }
+                let Some(ext) = transfer.extents.get_mut(transfer.cur) else {
+                    self.finish_aborted();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "sendfile extents exhausted before Content-Length",
+                    )));
+                };
+                let file_fd = ext.fd.as_raw_fd();
+                let mut off = match libc::off_t::try_from(ext.offset) {
                     Ok(o) => o,
                     Err(_) => {
                         self.finish_aborted();
@@ -385,13 +424,13 @@ mod linux_sendfile {
                         )));
                     }
                 };
-                let chunk = usize::try_from(transfer.remaining)
+                let chunk = usize::try_from(ext.len.min(transfer.remaining))
                     .unwrap_or(SENDFILE_MAX_CHUNK)
                     .min(SENDFILE_MAX_CHUNK);
                 let res = self.stream.try_io(Interest::WRITABLE, || loop {
                     // SAFETY: `sock_fd` belongs to `self.stream`, `file_fd` is pinned by
-                    // `transfer.file: Arc<DiskFile>` for the entire syscall, `off` is a valid
-                    // stack `libc::off_t`, and `chunk > 0`.
+                    // `ext.fd` (`Arc<DiskFile>` or `Arc<File>`) for the entire syscall, `off` is
+                    // a valid stack `libc::off_t`, and `chunk > 0`.
                     let n = unsafe { libc::sendfile(sock_fd, file_fd, &mut off, chunk) };
                     if n >= 0 {
                         return Ok(n as usize);
@@ -411,9 +450,13 @@ mod linux_sendfile {
                         )));
                     }
                     Ok(n) => {
-                        transfer.offset += n as u64;
+                        ext.offset += n as u64;
+                        ext.len -= n as u64;
                         transfer.remaining -= n as u64;
                         transfer.bytes_sent += n as u64;
+                        if ext.len == 0 {
+                            transfer.cur += 1;
+                        }
                         if transfer.remaining == 0 {
                             let done = self.active.take().unwrap();
                             done.work.record_sendfile(done.bytes_sent);

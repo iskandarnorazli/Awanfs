@@ -5845,8 +5845,105 @@ impl S3ServiceState {
             return Ok(None);
         }
         Ok(Some(crate::reactor::SendfileSpec {
-            file: vm.file(),
-            offset: file_offset,
+            extents: vec![crate::reactor::SendfileExtent {
+                fd: crate::reactor::SendfileFd::Volume(vm.file()),
+                offset: file_offset,
+                len,
+            }],
+            len,
+            work: Arc::clone(&self.work),
+        }))
+    }
+
+    /// Evaluates strict eligibility for multi-extent Linux `sendfile(2)` over an unencrypted,
+    /// uncompressed multipart object (`warp` / `minio-go` / `aws-cli` upload >16 MiB objects as
+    /// multipart, #767). Pins every touched part file / volume fd before response headers are sent.
+    #[cfg(target_os = "linux")]
+    pub fn try_multipart_sendfile_spec(
+        &self,
+        b_id: u32,
+        what: &str,
+        extents: &[crate::multipart::PartExtent],
+        start: u64,
+        len: u64,
+    ) -> Result<Option<crate::reactor::SendfileSpec>, VolumeError> {
+        let min = self.sendfile_min.load(Ordering::Relaxed);
+        if len == 0 || len < min || len >= self.direct_read_min.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if usize::try_from(len).is_err() {
+            return Ok(None);
+        }
+        let Some(end) = start.checked_add(len) else {
+            return Err(VolumeError::CorruptIndex);
+        };
+        let mut out = Vec::with_capacity(extents.len());
+        let mut covered = 0u64;
+        for ext in extents {
+            let p_start = ext.cumulative_end.saturating_sub(ext.part_size);
+            let lo = start.max(p_start);
+            let hi = end.min(ext.cumulative_end);
+            if lo >= hi {
+                continue;
+            }
+            let in_part = lo - p_start;
+            let seg_len = hi - lo;
+            match &ext.staged_path {
+                Some(path) => {
+                    let file = std::fs::File::open(path)?;
+                    if file.metadata()?.len() < ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let Some(file_end) = in_part.checked_add(seg_len) else {
+                        return Err(VolumeError::CorruptIndex);
+                    };
+                    if libc::off_t::try_from(in_part).is_err() || libc::off_t::try_from(file_end).is_err() {
+                        return Ok(None);
+                    }
+                    out.push(crate::reactor::SendfileExtent {
+                        fd: crate::reactor::SendfileFd::File(Arc::new(file)),
+                        offset: in_part,
+                        len: seg_len,
+                    });
+                }
+                None => {
+                    let (vm, local) = self.volume_for(ext.vol_offset)?;
+                    if self.scrub.is_bad(vm.id(), local) {
+                        return Ok(None);
+                    }
+                    let (payload_at, stored, _expected_crc) = match vm.payload_extent_cached(b_id, local) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            self.record_read_corruption(ext.vol_offset, what, &e);
+                            return Err(e);
+                        }
+                    };
+                    if stored != ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let Some(file_offset) = payload_at.checked_add(in_part) else {
+                        return Err(VolumeError::CorruptIndex);
+                    };
+                    let Some(file_end) = file_offset.checked_add(seg_len) else {
+                        return Err(VolumeError::CorruptIndex);
+                    };
+                    if libc::off_t::try_from(file_offset).is_err() || libc::off_t::try_from(file_end).is_err() {
+                        return Ok(None);
+                    }
+                    out.push(crate::reactor::SendfileExtent {
+                        fd: crate::reactor::SendfileFd::Volume(vm.file()),
+                        offset: file_offset,
+                        len: seg_len,
+                    });
+                }
+            }
+            covered = covered.saturating_add(seg_len);
+        }
+        if covered != len || out.is_empty() {
+            return Err(VolumeError::CorruptIndex);
+        }
+        Ok(Some(crate::reactor::SendfileSpec {
+            extents: out,
             len,
             work: Arc::clone(&self.work),
         }))
