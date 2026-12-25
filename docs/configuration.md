@@ -57,6 +57,7 @@ For SSE-S3 and SSE-KMS key files, rotation, health/metrics endpoints, and loggin
 
 - `--region <name>` (or `AWANFS_REGION`, default `us-east-1`) is the region GetBucketLocation answers and CreateBucket's LocationConstraint must match.
 - `--default-bucket-ownership` (or `AWANFS_DEFAULT_BUCKET_OWNERSHIP`) sets the default Object Ownership Controls setting (default `BucketOwnerEnforced`).
+- `--etag-mode md5|write-unique` (or `AWANFS_ETAG_MODE`, default `md5`) selects how object ETags are derived on write; `write-unique` derives strong RFC 9110 opaque per-write ETags incorporating a monotonic write generation and 128-bit CSPRNG salt to prevent `A -> B -> A` `If-Match` CAS collisions on identical payloads (#898).
 - `--allow-small-parts` accepts multipart parts under 5 MiB before the last one (off by default; for benchmarks).
 - The per-request log on stderr (one JSON line per request) is on by default; `AWANFS_LOG=off` turns it off.
 - `--per-bucket-metrics` (or `AWANFS_PER_BUCKET_METRICS=1`) keeps the `awanfs_bucket_*` gauges above 1000 buckets, where they stop by default.
