@@ -211,11 +211,14 @@ pub async fn create_multipart_upload(
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
     let bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
-    let sse_attr = match crate::sse::resolve_write_sse(
+    let init_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
+    let sse_attr = match crate::sse::resolve_write_sse_v3(
         &write_sse_req,
         bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &init_ctx,
+        true,
         true,
         0,
     ) {
@@ -412,16 +415,23 @@ pub async fn upload_part(
         let _ = recycle_tx.try_send(crate::work::InflightBuf::with_capacity(&state.work, PART_COALESCE));
         let mp_for_task = Arc::clone(&state.multipart);
         let uid_for_task = upload_id.to_string();
-        let dek_for_task = upload_sse.as_ref().map(|(_, d)| d.clone());
+        let upload_b_id = state.multipart.upload_bucket_id(upload_id).unwrap_or(0);
+        let key_for_task = key.to_string();
+        let sse_for_task = upload_sse.as_ref().map(|(a, d)| (a.clone(), d.clone()));
         let mut writer_task = Some(tokio::task::spawn_blocking(
             move || -> Result<Option<std::path::PathBuf>, (&'static str, String)> {
-                let mut enc_writer = match dek_for_task {
-                    Some(ref dek) => {
-                        let part_prefix = crate::sse::random_bytes::<4>()
-                            .map_err(|e| ("InternalError", format!("SSE-C init failed: {}", e)))?;
+                let mut enc_writer = match sse_for_task {
+                    Some((ref attr, ref dek)) => {
+                        let part_prefix = crate::sse::random_bytes::<8>()
+                            .map_err(|e| ("InternalError", format!("SSE init failed: {}", e)))?;
+                        let chunk_ctx = crate::sse::SseObjectContextOwned {
+                            bucket_id: upload_b_id,
+                            key: key_for_task,
+                            version_id: attr.chunk_aad_version_id(0),
+                        };
                         Some(
-                            crate::sse::Awe1EncryptWriter::new(dek, part_prefix, part_num, len)
-                                .map_err(|e| ("InternalError", format!("SSE-C init failed: {}", e)))?,
+                            crate::sse::Awe2EncryptWriter::new(dek, chunk_ctx, part_prefix, part_num, len)
+                                .map_err(|e| ("InternalError", format!("SSE init failed: {}", e)))?,
                         )
                     }
                     None => None,
@@ -938,14 +948,21 @@ pub async fn upload_part(
         }
     }
     let (hi, lo, hex, raw_md5, write_bytes) = if let Some((ref attr, ref dek)) = upload_sse {
-        let part_prefix = match crate::sse::random_bytes::<4>() {
+        let upload_b_id = state.multipart.upload_bucket_id(upload_id).unwrap_or(0);
+        let chunk_ctx = crate::sse::SseObjectContext::new(
+            upload_b_id,
+            key,
+            attr.chunk_aad_version_id(0),
+        );
+        let part_prefix = match crate::sse::random_bytes::<8>() {
             Ok(p) => p,
             Err(e) => return Ok(internal_error_response(key, &format!("SSE init failed: {}", e))),
         };
-        let (ct, _) = match crate::sse::encrypt_full(dek, part_prefix, part_num, &decoded_bytes) {
-            Ok(r) => r,
-            Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
-        };
+        let (ct, _) =
+            match crate::sse::encrypt_full_awe2(dek, &chunk_ctx, part_prefix, part_num, &decoded_bytes) {
+                Ok(r) => r,
+                Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
+            };
         let (hi, lo, hex, raw_md5) = if attr.uses_opaque_etag() {
             let raw_md5 = crate::sse::ssec_part_etag(dek, part_num, &decoded_bytes);
             let (hi, lo) = super::md5_halves(&raw_md5);
@@ -1161,14 +1178,14 @@ pub async fn complete_multipart_upload(
                     let state_c = Arc::clone(&state);
                     let extents_c = extents.clone();
                     let key_c = key.to_string();
-                    let dek_c = complete_sse.as_ref().map(|(_, d)| d.clone());
+                    let sse_c = complete_sse.as_ref().map(|(a, d)| (a.clone(), d.clone()));
                     let res = tokio::task::spawn_blocking(move || -> Result<String, crate::volume::VolumeError> {
                         let budget_guard = stream_guard;
                         let mut full_hasher = crate::checksum::Checksum::new(alg);
                         let chunk_len = crate::stream_read::read_chunk();
                         let mut buf = vec![0u8; chunk_len];
                         for (idx, ext) in extents_c.iter().enumerate() {
-                            if let Some(ref dek) = dek_c {
+                            if let Some((ref sse_attr, ref dek)) = sse_c {
                                 let actual_pn = crate::sse::part_number_from_staged_path(
                                     ext.staged_path.as_deref(),
                                     (idx + 1) as u32,
@@ -1176,8 +1193,10 @@ pub async fn complete_multipart_upload(
                                 state_c.hash_encrypted_part_streaming(
                                     b_id,
                                     &key_c,
+                                    0,
                                     ext,
                                     actual_pn,
+                                    sse_attr,
                                     dek,
                                     &budget_guard,
                                     &mut full_hasher,
@@ -1264,7 +1283,7 @@ pub async fn complete_multipart_upload(
                     attrs.set(crate::attrs::TAG_TAGGING, &crate::attrs::encode_tags(tag_set));
                 }
             }
-            let attrs_bytes = match attrs.encode() {
+            let mut attrs_bytes = match attrs.encode() {
                 Ok(b) => b,
                 Err(_) => {
                     return Ok(bad_request(
@@ -1287,6 +1306,33 @@ pub async fn complete_multipart_upload(
                 Ok(r) => r,
                 Err(code) => return Ok(engine_error_response(code, key)),
             };
+            let stamp = state.version_stamp(b_id, key);
+            let final_version_id = super::object::effective_version_id_for_stamp(stamp);
+            if let Some((ref sse_attr, ref dek)) = complete_sse {
+                let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
+                let final_sse = match sse_attr.rebind_for_commit(
+                    dek,
+                    &req_sse,
+                    state.sse_master_key.as_deref(),
+                    state.sse_kms_store.as_deref(),
+                    &final_ctx,
+                    total_size,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(sse_error_response(e, key, false)),
+                };
+                attrs.set_sse(&final_sse);
+                attrs_bytes = match attrs.encode() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return Ok(bad_request(
+                            "MetadataTooLarge",
+                            "Your metadata headers exceed the maximum allowed metadata size.",
+                            key,
+                        ));
+                    }
+                };
+            }
             let complete_claim = match state.multipart.try_claim_complete(upload_id) {
                 Ok(c) => c,
                 Err(code) => {
@@ -1305,7 +1351,6 @@ pub async fn complete_multipart_upload(
                 .get_object(b_id, key.as_bytes())
                 .ok()
                 .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
-            let stamp = state.version_stamp(b_id, key);
             let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
             let mp_flags = AWAN_FLAG_ACTIVE | AWAN_FLAG_MULTIPART | attrs_flag | stamp.map_or(0, |s| s.0);
             let ec_vid = crate::ops::object::ec_version_id_for_stamp(stamp);
@@ -1647,7 +1692,7 @@ pub async fn upload_part_copy(
         (src_b_id, src_meta)
     };
 
-    let (src_vol_offset, src_flags, src_size, src_facts, copied_vid, version_opt, src_view) = match (&src_vid, &src_meta) {
+    let (src_vol_offset, src_flags, src_size, src_version_id, src_facts, copied_vid, version_opt, src_view) = match (&src_vid, &src_meta) {
         (Some(vid), _) => {
             let Some(id) = crate::versions::parse_id(vid) else {
                 return Ok(no_such_version(src_key, false));
@@ -1670,7 +1715,7 @@ pub async fn upload_part_copy(
             let view = state
                 .object_view_for(src_b_id, src_key, v.id(), v.vol_offset, v.flags)
                 .map(|vw| vw.attrs);
-            (v.vol_offset, v.flags, v.size, facts, Some(vid_str), Some(v), view)
+            (v.vol_offset, v.flags, v.size, v.id(), facts, Some(vid_str), Some(v), view)
         }
         (None, Some(m)) => {
             let flags = unpack_flags(m.bucket_flags);
@@ -1687,7 +1732,7 @@ pub async fn upload_part_copy(
             let view = state
                 .object_view_for(src_b_id, src_key, target_vid, m.vol_offset, flags)
                 .map(|vw| vw.attrs);
-            (m.vol_offset, flags, m.size, facts, None, None, view)
+            (m.vol_offset, flags, m.size, target_vid, facts, None, None, view)
         }
         (None, None) => unreachable!(),
     };
@@ -1699,11 +1744,13 @@ pub async fn upload_part_copy(
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
-    let src_dek = match crate::sse::authorize_read_sse(
+    let src_ctx = crate::sse::SseObjectContext::new(src_b_id, src_key, src_version_id);
+    let src_dek = match crate::sse::authorize_read_sse_with_context(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &src_ctx,
     ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
@@ -1752,7 +1799,17 @@ pub async fn upload_part_copy(
             Some((s, e)) => (s, e - s + 1),
             None => (0, src_size),
         };
-        match state.read_encrypted_object_range(src_b_id, src_key, src_vol_offset, src_flags, ss, sdek, start, len) {
+        match state.read_encrypted_object_range(
+            src_b_id,
+            src_key,
+            src_version_id,
+            src_vol_offset,
+            src_flags,
+            ss,
+            sdek,
+            start,
+            len,
+        ) {
             Ok(b) => b,
             Err(e) => return Ok(internal_error_response(key, &format!("could not read the copy source: {:?}", e))),
         }
@@ -1782,11 +1839,17 @@ pub async fn upload_part_copy(
     let part_slice: &[u8] = &part_bytes[..];
 
     let (hi, lo, hex, raw_md5, write_slice) = if let Some((ref dattr, ref ddek)) = dst_upload_sse {
-        let part_prefix = match crate::sse::random_bytes::<4>() {
+        let dst_b_id = state.multipart.upload_bucket_id(upload_id).unwrap_or(0);
+        let dst_chunk_ctx = crate::sse::SseObjectContext::new(
+            dst_b_id,
+            key,
+            dattr.chunk_aad_version_id(0),
+        );
+        let part_prefix = match crate::sse::random_bytes::<8>() {
             Ok(p) => p,
             Err(e) => return Ok(internal_error_response(key, &format!("SSE init failed: {}", e))),
         };
-        let (ct, _) = match crate::sse::encrypt_full(ddek, part_prefix, part_num, part_slice) {
+        let (ct, _) = match crate::sse::encrypt_full_awe2(ddek, &dst_chunk_ctx, part_prefix, part_num, part_slice) {
             Ok(r) => r,
             Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
         };
