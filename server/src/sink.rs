@@ -1085,7 +1085,7 @@ enum TransportState {
         host: String,
         port: u16,
         tls: Arc<rustls::ClientConfig>,
-        stream: Option<tokio_rustls::client::TlsStream<TcpStream>>,
+        stream: Option<Box<tokio_rustls::client::TlsStream<TcpStream>>>,
         hostname: String,
         app_name: String,
         default_pri: u8,
@@ -1204,7 +1204,7 @@ impl TransportState {
                                 .await
                                 .map_err(|_| format!("syslog TLS handshake timed out with {}", host))?
                                 .map_err(|e| format!("syslog TLS handshake failed with {}: {}", host, e))?;
-                        *stream = Some(tls_stream);
+                        *stream = Some(Box::new(tls_stream));
                     }
                     let s = stream.as_mut().expect("just connected");
                     let write_res = tokio::time::timeout(*io_timeout, async {
@@ -1438,7 +1438,8 @@ impl EventBusSinkHandle {
     /// within `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
         self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.bridge.lock().take() {
+        let join = self.bridge.lock().take();
+        if let Some(join) = join {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = join.join();
             })

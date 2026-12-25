@@ -263,14 +263,13 @@ fn verify_hmac_sha256(secret: &str, body: &[u8], header: &str) -> bool {
     hex_sig == expected
 }
 
-async fn start_webhook_receiver(
-    response_status: hyper::StatusCode,
-) -> (
-    String,
-    Arc<Mutex<Vec<(HashMap<String, String>, Vec<u8>)>>>,
-) {
-    let received: Arc<Mutex<Vec<(HashMap<String, String>, Vec<u8>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+type WebhookCapture = Arc<Mutex<Vec<(HashMap<String, String>, Vec<u8>)>>>;
+type MtlsWebhookCapture = Arc<Mutex<Vec<(Vec<String>, HashMap<String, String>, Vec<u8>)>>>;
+type SyslogCapture = Arc<Mutex<Vec<(Vec<String>, String)>>>;
+type InvalidConfigCase<'a> = (Vec<String>, Vec<(&'a str, &'a str)>, &'a str);
+
+async fn start_webhook_receiver(response_status: hyper::StatusCode) -> (String, WebhookCapture) {
+    let received: WebhookCapture = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let store = Arc::clone(&received);
@@ -466,9 +465,18 @@ async fn binary_event_sink_delivers_ordered_commits_to_ndjson_file_and_webhook()
         }
         assert_ordered_commit_events(&records, "sink-file-bkt", &req_ids);
 
-        let (st, _, metrics_body) = raw_http(srv.addr, "GET", "/_awanfs/metrics", &[], &[]).await;
-        assert_eq!(st, 200);
-        let metrics_text = String::from_utf8_lossy(&metrics_body);
+        let mut metrics_text = String::new();
+        for _ in 0..100 {
+            let (st, _, metrics_body) = raw_http(srv.addr, "GET", "/_awanfs/metrics", &[], &[]).await;
+            assert_eq!(st, 200);
+            metrics_text = String::from_utf8_lossy(&metrics_body).into_owned();
+            if parse_metric_value(&metrics_text, "awanfs_sink_events_delivered_total{sink=\"event\"}")
+                == Some(5)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(
             parse_metric_value(&metrics_text, "awanfs_sink_events_delivered_total{sink=\"event\"}"),
             Some(5),
@@ -552,9 +560,18 @@ async fn binary_event_sink_delivers_ordered_commits_to_ndjson_file_and_webhook()
         }
         assert_ordered_commit_events(&records, "sink-hook-bkt", &req_ids);
 
-        let (st, _, metrics_body) = raw_http(srv.addr, "GET", "/_awanfs/metrics", &[], &[]).await;
-        assert_eq!(st, 200);
-        let metrics_text = String::from_utf8_lossy(&metrics_body);
+        let mut metrics_text = String::new();
+        for _ in 0..100 {
+            let (st, _, metrics_body) = raw_http(srv.addr, "GET", "/_awanfs/metrics", &[], &[]).await;
+            assert_eq!(st, 200);
+            metrics_text = String::from_utf8_lossy(&metrics_body).into_owned();
+            if parse_metric_value(&metrics_text, "awanfs_sink_events_delivered_total{sink=\"event\"}")
+                == Some(5)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(
             parse_metric_value(&metrics_text, "awanfs_sink_events_delivered_total{sink=\"event\"}"),
             Some(5),
@@ -708,7 +725,7 @@ fn binary_event_sink_fails_closed_on_invalid_config() {
     let server_cert = mtls_fixture("server.pem");
     let server_key = copy_private_key(&dir, &mtls_fixture("server.key"), "srv.key");
 
-    let cases: Vec<(Vec<String>, Vec<(&str, &str)>, &str)> = vec![
+    let cases: Vec<InvalidConfigCase<'_>> = vec![
         (
             vec!["--allow-anonymous".into(), "--event-sink".into(), "ftp://example.com/events".into()],
             vec![],
@@ -896,8 +913,7 @@ async fn binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hook_addr = listener.local_addr().unwrap();
 
-        let received: Arc<Mutex<Vec<(Vec<String>, HashMap<String, String>, Vec<u8>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let received: MtlsWebhookCapture = Arc::new(Mutex::new(Vec::new()));
         let store = Arc::clone(&received);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
@@ -996,7 +1012,7 @@ async fn binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let syslog_addr = listener.local_addr().unwrap();
 
-        let frames: Arc<Mutex<Vec<(Vec<String>, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames: SyslogCapture = Arc::new(Mutex::new(Vec::new()));
         let store = Arc::clone(&frames);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
@@ -1017,10 +1033,7 @@ async fn binary_event_sink_https_mtls_and_syslog_tls_delivery_and_redaction() {
                             Ok(n) => {
                                 buf.extend_from_slice(&tmp[..n]);
                                 // Parse RFC 5425 octet-counted frames: `<len> <msg>`
-                                loop {
-                                    let Some(sp) = buf.iter().position(|&b| b == b' ') else {
-                                        break;
-                                    };
+                                while let Some(sp) = buf.iter().position(|&b| b == b' ') {
                                     let len: usize = std::str::from_utf8(&buf[..sp])
                                         .unwrap()
                                         .parse()
