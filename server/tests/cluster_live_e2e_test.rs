@@ -791,10 +791,12 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         let _ = c.kill();
         let _ = c.wait();
     }
-    // Wait for automatic Raft + partition-lease failover (lease_ms = 2000ms) within a 10s ceiling.
-    let failover_deadline = kill_at + Duration::from_secs(10);
+    // Wait for automatic Raft + partition-lease failover (lease_ms = 2000ms) within a 20s ceiling
+    // (gives Windows loopback SYN retry headroom if killed Node 1 was also Raft leader).
+    let failover_deadline = kill_at + Duration::from_secs(20);
     let mut failover_get_ok = false;
     let mut last_st = 0u16;
+    let mut last_body = String::new();
     while Instant::now() < failover_deadline {
         let (st, _, rb) = s3_signed(
             &client,
@@ -811,16 +813,17 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
             failover_get_ok = true;
             break;
         }
+        last_body = String::from_utf8_lossy(&rb).to_string();
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     assert!(
         failover_get_ok,
-        "GET after Node 1 kill did not converge within 10s (last status: {last_st})"
+        "GET after Node 1 kill did not converge within 20s (last status: {last_st}, body: {last_body})"
     );
 
     let mut failover_put_ok = false;
     while Instant::now() < failover_deadline {
-        let (st, _, _) = s3_signed(
+        let (st, _, rb) = s3_signed(
             &client,
             s3_ports[2],
             "PUT",
@@ -834,11 +837,12 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
             failover_put_ok = true;
             break;
         }
+        last_body = String::from_utf8_lossy(&rb).to_string();
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     assert!(
         failover_put_ok,
-        "PUT after Node 1 kill did not succeed on surviving majority within 10s (last status: {last_st})"
+        "PUT after Node 1 kill did not succeed on surviving majority within 20s (last status: {last_st}, body: {last_body})"
     );
 
     // 11. Restart Node 1 -> verify automatic catch-up + AWN3 volumes on disk + ZERO p*.json!

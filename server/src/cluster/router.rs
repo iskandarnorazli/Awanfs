@@ -1674,8 +1674,10 @@ impl ClusterRouter {
         let quorum = assignment.replicas.len() / 2 + 1;
         let (local_epoch, local_seq, _, _, _) = self.replica_store.partition_watermark(partition);
 
-        // 1. Query surviving peers for their replica watermark.
-        let mut reachable_peers: Vec<(NodeId, String, u64, Epoch)> = Vec::new();
+        // 1. Query surviving peers in parallel (bounded per-peer timeout prevents Windows
+        // dead-port SYN retry stalls from delaying failover across partitions).
+        let peer_probe_timeout = Duration::from_millis(1_500);
+        let mut status_set = tokio::task::JoinSet::new();
         for &peer_id in &assignment.replicas {
             if peer_id == self.node_id {
                 continue;
@@ -1683,17 +1685,30 @@ impl ClusterRouter {
             let Some(peer_addr) = snap.nodes.get(&peer_id).map(|n| n.addr.clone()) else {
                 continue;
             };
-            if let Ok(status) = send_replica_status_with_auth(
-                &peer_addr,
-                &ReplicaStatusRequest {
-                    partition,
-                    since_seq: u64::MAX,
-                },
-                &self.rpc_auth,
-            )
-            .await
-            {
-                reachable_peers.push((peer_id, peer_addr, status.applied_seq, status.max_seen_epoch));
+            let rpc_auth = self.rpc_auth.clone();
+            status_set.spawn(async move {
+                let res = tokio::time::timeout(
+                    peer_probe_timeout,
+                    send_replica_status_with_auth(
+                        &peer_addr,
+                        &ReplicaStatusRequest {
+                            partition,
+                            since_seq: u64::MAX,
+                        },
+                        &rpc_auth,
+                    ),
+                )
+                .await;
+                match res {
+                    Ok(Ok(status)) => Some((peer_id, peer_addr, status.applied_seq, status.max_seen_epoch)),
+                    _ => None,
+                }
+            });
+        }
+        let mut reachable_peers: Vec<(NodeId, String, u64, Epoch)> = Vec::new();
+        while let Some(res) = status_set.join_next().await {
+            if let Ok(Some(item)) = res {
+                reachable_peers.push(item);
             }
         }
 
@@ -1770,37 +1785,59 @@ impl ClusterRouter {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // 3. Fence local store and reachable followers at `new_assignment.epoch`.
+        // 3. Fence local store and reachable followers in parallel at `new_assignment.epoch`.
         self.replica_store
             .fence_epoch(partition, new_assignment.epoch)
             .map_err(map_replication_error)?;
 
-        let mut fenced_count = 1usize;
         let fence_req = FenceEpochRequest {
             protocol_version: CLUSTER_PROTOCOL_VERSION,
             partition,
             epoch: new_assignment.epoch,
         };
-        let mut fenced_followers: Vec<(NodeId, String, u64)> = Vec::new();
+        let mut fence_set = tokio::task::JoinSet::new();
         for (peer_id, peer_addr, pre_seq, _) in &reachable_peers {
-            if let Ok(FenceEpochResponse::Fenced { .. }) =
-                send_fence_epoch_with_auth(peer_addr, &fence_req, &self.rpc_auth).await
-            {
-                fenced_count += 1;
-                let post_seq = send_replica_status_with_auth(
-                    peer_addr,
-                    &ReplicaStatusRequest {
-                        partition,
-                        since_seq: u64::MAX,
-                    },
-                    &self.rpc_auth,
+            let pid = *peer_id;
+            let paddr = peer_addr.clone();
+            let pseq = *pre_seq;
+            let req = fence_req.clone();
+            let rpc_auth = self.rpc_auth.clone();
+            fence_set.spawn(async move {
+                let fenced = tokio::time::timeout(
+                    peer_probe_timeout,
+                    send_fence_epoch_with_auth(&paddr, &req, &rpc_auth),
                 )
-                .await
-                .map(|s| s.applied_seq)
-                .unwrap_or(*pre_seq);
-                fenced_followers.push((*peer_id, peer_addr.clone(), post_seq));
+                .await;
+                if let Ok(Ok(FenceEpochResponse::Fenced { .. })) = fenced {
+                    let post_seq = tokio::time::timeout(
+                        peer_probe_timeout,
+                        send_replica_status_with_auth(
+                            &paddr,
+                            &ReplicaStatusRequest {
+                                partition,
+                                since_seq: u64::MAX,
+                            },
+                            &rpc_auth,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|s| s.applied_seq)
+                    .unwrap_or(pseq);
+                    Some((pid, paddr, post_seq))
+                } else {
+                    None
+                }
+            });
+        }
+        let mut fenced_followers: Vec<(NodeId, String, u64)> = Vec::new();
+        while let Some(res) = fence_set.join_next().await {
+            if let Ok(Some(item)) = res {
+                fenced_followers.push(item);
             }
         }
+        let fenced_count = 1usize + fenced_followers.len();
 
         if fenced_count < quorum {
             return Err(RouterError::FailoverFailed {

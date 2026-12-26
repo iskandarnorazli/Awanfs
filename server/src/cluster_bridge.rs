@@ -1923,13 +1923,17 @@ impl ClusterS3Bridge {
                 .map(|def| crate::object_lock::compute_default_retention(def, now_sec))
         });
         if let Some(ret) = eff_retention {
-            if ret.retain_until_epoch <= now_sec {
-                return s3_err(
-                    StatusCode::BAD_REQUEST,
-                    "InvalidArgument",
-                    "The retain until date must be in the future!",
-                    path,
-                );
+            if let Err(r) = lock_step_with_clock(
+                crate::fsm::Lock::default(),
+                LockEvent::PutRetention {
+                    mode: ret.mode,
+                    until: ret.retain_until_epoch,
+                    bypass_governance: false,
+                },
+                now_sec,
+                self.clock_guard.is_frozen(),
+            ) {
+                return s3_err(StatusCode::BAD_REQUEST, r.code, r.why, path);
             }
             attrs.set_retention(Some(&ret));
         }

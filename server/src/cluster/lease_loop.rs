@@ -203,6 +203,7 @@ pub fn spawn_cluster_loops(
 
                 // 4. Renew active leases & acquire unled/expired partitions for which self is a replica.
                 let snap = node.read_state().await;
+                let mut failover_parts = Vec::new();
                 for (&partition, assign) in &snap.partitions {
                     if *shutdown_rx.borrow() {
                         break;
@@ -225,10 +226,7 @@ pub fn spawn_cluster_loops(
                                 })
                                 .await;
                         } else if now_ms >= assign.lease_expires_ms {
-                            let _ = node
-                                .router()
-                                .failover_partition(partition, now_ms, cfg.lease_ms)
-                                .await;
+                            failover_parts.push(partition);
                         }
                     } else if assign.leader.is_none() || now_ms >= assign.lease_expires_ms {
                         let rank = assign
@@ -259,13 +257,21 @@ pub fn spawn_cluster_loops(
                                         .fence_epoch(partition, new_a.epoch);
                                 }
                             } else {
-                                let _ = node
-                                    .router()
-                                    .failover_partition(partition, now_ms, cfg.lease_ms)
-                                    .await;
+                                failover_parts.push(partition);
                             }
                         }
                     }
+                }
+                if !failover_parts.is_empty() {
+                    let mut set = tokio::task::JoinSet::new();
+                    for p in failover_parts {
+                        let n = Arc::clone(&node);
+                        let lms = cfg.lease_ms;
+                        set.spawn(async move {
+                            let _ = n.router().failover_partition(p, now_ms, lms).await;
+                        });
+                    }
+                    while set.join_next().await.is_some() {}
                 }
 
                 // 5. Periodic leader-driven anti-entropy catch-up repair.
