@@ -1118,6 +1118,101 @@ pub async fn complete_multipart_upload(
         }
     }
 
+    if let Some(pending) = state.multipart.get_pending_notary_complete(upload_id) {
+        if pending.bucket == bucket && pending.key == key {
+            let _key_guard = state.lock_key(pending.b_id, &pending.key).await;
+            if let Some(cached) = state.multipart.get_completed_result(upload_id) {
+                let xml = complete_multipart_upload_result_xml_with_checksum(
+                    &cached.bucket,
+                    &cached.key,
+                    &cached.composite_etag,
+                    &cached.location,
+                    cached.checksum.as_ref().map(|(a, ct, v)| (*a, ct.as_str(), v.as_str())),
+                );
+                let mut resp = with_sse_header_pairs(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/xml")
+                        .header(ETAG, format!("\"{}\"", cached.composite_etag)),
+                    &cached.sse_headers,
+                );
+                if let Some(ref v) = cached.version_id {
+                    resp = resp.header("x-amz-version-id", v.as_str());
+                }
+                if let Some((alg, ref ct, ref val)) = cached.checksum {
+                    resp = resp
+                        .header(alg.header_name(), val.as_str())
+                        .header("x-amz-checksum-type", ct.as_str());
+                }
+                for (k, v) in &cached.notary_headers {
+                    resp = resp.header(*k, v.as_str());
+                }
+                return Ok(resp.body(full_body(Bytes::from(xml))).or_500());
+            }
+            if state.sample_clock().1 {
+                return Ok(crate::s3_api::clock_guard_frozen_response(key));
+            }
+            let _notary_flight = state.begin_notary_write_flight();
+            let notary_headers = match state.issue_object_notary_receipt_for_commit(
+                pending.b_id,
+                &pending.bucket,
+                &pending.key,
+                pending.committed_vid_u64,
+                &pending.plain_sha256,
+                pending.total_size,
+                &pending.attrs,
+                pending.manifest_vol_id,
+                pending.manifest_local_off,
+                pending.manifest_crc32c,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("multipart object committed on disk, but WORM notary receipt retry failed: {}", e),
+                    ));
+                }
+            };
+            let result = crate::multipart::CompletedUploadResult {
+                bucket: pending.bucket.clone(),
+                key: pending.key.clone(),
+                composite_etag: pending.composite_etag.clone(),
+                location: pending.location.clone(),
+                version_id: pending.version_id.clone(),
+                checksum: pending.checksum.clone(),
+                sse_headers: pending.sse_headers.clone(),
+                notary_headers: notary_headers.clone(),
+            };
+            state.multipart.promote_pending_notary_complete(upload_id, result.clone());
+            let xml = complete_multipart_upload_result_xml_with_checksum(
+                &result.bucket,
+                &result.key,
+                &result.composite_etag,
+                &result.location,
+                result.checksum.as_ref().map(|(a, ct, v)| (*a, ct.as_str(), v.as_str())),
+            );
+            let mut resp = with_sse_header_pairs(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .header(ETAG, format!("\"{}\"", result.composite_etag)),
+                &result.sse_headers,
+            );
+            if let Some(ref v) = result.version_id {
+                resp = resp.header("x-amz-version-id", v.as_str());
+            }
+            if let Some((alg, ref ct, ref val)) = result.checksum {
+                resp = resp
+                    .header(alg.header_name(), val.as_str())
+                    .header("x-amz-checksum-type", ct.as_str());
+            }
+            for (k, v) in notary_headers {
+                resp = resp.header(k, v);
+            }
+            return Ok(resp.body(full_body(Bytes::from(xml))).or_500());
+        }
+    }
+
     let complete_sse = match state.multipart.check_upload_sse(
         upload_id,
         crate::multipart::UploadSseOp::Complete,
@@ -1562,6 +1657,26 @@ pub async fn complete_multipart_upload(
                 ) {
                     Ok(h) => h,
                     Err(e) => {
+                        state.multipart.record_pending_notary_complete(
+                            upload_id,
+                            crate::multipart::PendingNotaryComplete {
+                                b_id,
+                                bucket: bucket.to_string(),
+                                key: key.to_string(),
+                                composite_etag: composite_etag.clone(),
+                                location: location.clone(),
+                                version_id: version_id.clone(),
+                                committed_vid_u64,
+                                plain_sha256: sha_hex.clone(),
+                                total_size,
+                                attrs: attrs.clone(),
+                                manifest_vol_id: vol_id,
+                                manifest_local_off: local_off,
+                                manifest_crc32c: crc,
+                                checksum: final_cksum.clone(),
+                                sse_headers: sse_headers.clone(),
+                            },
+                        );
                         return Ok(internal_error_response(
                             key,
                             &format!("multipart object committed on disk, but WORM notary receipt failed: {}", e),

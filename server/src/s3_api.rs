@@ -2053,8 +2053,17 @@ impl S3ServiceState {
             return Ok(hasher.finalize().into());
         }
         if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
-            let plain = self.read_object_bytes(b_id, key, vol_offset, size, flags)?;
-            hasher.update(&plain);
+            let (vm, local) = self.volume_for(vol_offset)?;
+            let reader = vm.open_needle_payload_reader(b_id, local)?;
+            let mut dec = zstd::stream::read::Decoder::new(reader).map_err(VolumeError::Io)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = dec.read(&mut buf).map_err(VolumeError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
             return Ok(hasher.finalize().into());
         }
         let (vm, local) = self.volume_for(vol_offset)?;
@@ -5630,7 +5639,7 @@ impl S3ServiceState {
     /// Validates an object lock transition through `fsm::lock_step` under the per-key lock and
     /// atomically appends the corresponding `0x200` attribute-update needle (`#120`).
     pub async fn update_object_lock(
-        &self,
+        self: &Arc<Self>,
         b_id: u32,
         key: &str,
         vid: Option<&str>,
@@ -5643,11 +5652,12 @@ impl S3ServiceState {
     }
 
     /// Like [`Self::update_object_lock`], also enforcing WORM notary invariants (`ClockGuardFrozen`
-    /// fail-closed, post-hoc SSE-C refusal, Case 1 verified receipt reuse / Case 2 plaintext
-    /// stream-hash, and updated detached receipt issuance for `PutObjectRetention` and
+    /// fail-closed, post-hoc SSE-C refusal, Case 1 verified receipt reuse / Case 2 non-blocking
+    /// `spawn_blocking` plaintext stream-hash outside `_key_guard` with post-hash target & clock
+    /// re-check, and updated detached receipt issuance for `PutObjectRetention` and
     /// `PutObjectLegalHold` on `COMPLIANCE` objects, #900).
     pub async fn update_object_lock_with_notary(
-        &self,
+        self: &Arc<Self>,
         b_id: u32,
         key: &str,
         vid: Option<&str>,
@@ -5671,258 +5681,322 @@ impl S3ServiceState {
             }
             crate::fsm::LockEvent::PutLegalHold { .. } => crate::attrs::AttrGroup::LegalHold,
         };
-        let _key_guard = self.lock_key(b_id, key).await;
-        let (key_state, target_vid, resp_vid, base_upper_ns, dm_info, target_loc) =
-            self.resolve_attr_target_locked(b_id, key, vid)?;
 
-        // Refuse missing target or delete marker via `fsm::key_step` before loading view.
-        if let Err(refusal) = crate::fsm::key_step(
-            key_state.clone(),
-            crate::fsm::KeyRecord::AttrUpdate {
-                target_version_id: target_vid,
-                group,
-                created_at_ns: base_upper_ns.saturating_add(1),
-                vol_offset: 1,
-                total_len: 1,
-            },
-        ) {
-            return Err(SetAttrError::Refused {
-                refusal,
-                delete_marker: dm_info,
-            });
+        #[cfg(feature = "worm-notary")]
+        struct Case2HashedTarget {
+            target_vid: u64,
+            vol_offset: u64,
+            flags: u16,
+            payload_sha256: String,
+            payload_size: u64,
+            base_vol_id: u32,
+            base_offset: u64,
+            base_crc: u32,
         }
+        #[cfg(feature = "worm-notary")]
+        let mut cached_case2: Option<Case2HashedTarget> = None;
+        #[cfg(feature = "worm-notary")]
+        let mut case2_attempts: u8 = 0;
 
-        let Some((vol_offset, flags)) = target_loc else {
-            return Err(SetAttrError::Refused {
-                refusal: crate::fsm::NO_SUCH_KEY,
-                delete_marker: dm_info,
-            });
-        };
-        let view = self
-            .object_view_for(b_id, key, target_vid, vol_offset, flags)
-            .map_err(|e| SetAttrError::Internal {
-                detail: format!("could not read the object's lock state: {:?}", e),
+        #[cfg_attr(not(feature = "worm-notary"), allow(clippy::never_loop))]
+        loop {
+            let key_guard = self.lock_key(b_id, key).await;
+            let (key_state, target_vid, resp_vid, base_upper_ns, dm_info, target_loc) =
+                self.resolve_attr_target_locked(b_id, key, vid)?;
+
+            // Refuse missing target or delete marker via `fsm::key_step` before loading view.
+            if let Err(refusal) = crate::fsm::key_step(
+                key_state.clone(),
+                crate::fsm::KeyRecord::AttrUpdate {
+                    target_version_id: target_vid,
+                    group,
+                    created_at_ns: base_upper_ns.saturating_add(1),
+                    vol_offset: 1,
+                    total_len: 1,
+                },
+            ) {
+                return Err(SetAttrError::Refused {
+                    refusal,
+                    delete_marker: dm_info,
+                });
+            }
+
+            let Some((vol_offset, flags)) = target_loc else {
+                return Err(SetAttrError::Refused {
+                    refusal: crate::fsm::NO_SUCH_KEY,
+                    delete_marker: dm_info,
+                });
+            };
+            let view = self
+                .object_view_for(b_id, key, target_vid, vol_offset, flags)
+                .map_err(|e| SetAttrError::Internal {
+                    detail: format!("could not read the object's lock state: {:?}", e),
+                    after_record: false,
+                })?;
+            let current_lock = view.attrs.lock_state().map_err(|e| SetAttrError::Internal {
+                detail: format!("corrupt lock attribute: {:?}", e),
                 after_record: false,
             })?;
-        let current_lock = view.attrs.lock_state().map_err(|e| SetAttrError::Internal {
-            detail: format!("corrupt lock attribute: {:?}", e),
-            after_record: false,
-        })?;
-        let (now_ns, clock_frozen) = self.sample_clock();
-        let now_sec = now_ns / 1_000_000_000;
-        if let Err(refusal) =
-            crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
-        {
-            return Err(SetAttrError::Refused {
-                refusal,
-                delete_marker: dm_info,
-            });
-        }
+            let (now_ns, clock_frozen) = self.sample_clock();
+            let now_sec = now_ns / 1_000_000_000;
+            if let Err(refusal) =
+                crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
+            {
+                return Err(SetAttrError::Refused {
+                    refusal,
+                    delete_marker: dm_info,
+                });
+            }
 
-        // Pre-commit WORM notary preparation (when --worm-notary-key is active and resulting
-        // lock state has COMPLIANCE retention, #900).
-        #[cfg(feature = "worm-notary")]
-        let pending_notary_claim: Option<(String, crate::notary::ObjectComplianceClaim)> =
-            if let Some(ref notary) = self.notary {
-                let effective_retention = match event {
-                    crate::fsm::LockEvent::PutRetention { .. } => retention.cloned(),
-                    crate::fsm::LockEvent::ClearRetention { .. } => None,
-                    crate::fsm::LockEvent::PutLegalHold { .. } => {
-                        view.attrs.retention().map_err(|e| SetAttrError::Internal {
-                            detail: format!("corrupt retention attribute: {:?}", e),
-                            after_record: false,
-                        })?
-                    }
-                };
-                if let Some(eff_ret) = effective_retention.filter(|r| r.mode == crate::fsm::RetentionMode::Compliance) {
-                    if clock_frozen {
-                        return Err(SetAttrError::Refused {
-                            refusal: CLOCK_FROZEN_REFUSAL,
-                            delete_marker: None,
-                        });
-                    }
-                    let effective_legal_hold = match event {
-                        crate::fsm::LockEvent::PutLegalHold { on } => on,
-                        _ => view.attrs.legal_hold().ok().flatten().unwrap_or(false),
+            // Pre-commit WORM notary preparation (when --worm-notary-key is active and resulting
+            // lock state has COMPLIANCE retention, #900).
+            #[cfg(feature = "worm-notary")]
+            let pending_notary_claim: Option<(String, crate::notary::ObjectComplianceClaim)> =
+                if let Some(ref notary) = self.notary {
+                    let effective_retention = match event {
+                        crate::fsm::LockEvent::PutRetention { .. } => retention.cloned(),
+                        crate::fsm::LockEvent::ClearRetention { .. } => None,
+                        crate::fsm::LockEvent::PutLegalHold { .. } => {
+                            view.attrs.retention().map_err(|e| SetAttrError::Internal {
+                                detail: format!("corrupt retention attribute: {:?}", e),
+                                after_record: false,
+                            })?
+                        }
                     };
-                    let bucket_name = self
-                        .engine
-                        .read()
-                        .buckets
-                        .get(&b_id)
-                        .map(|e| e.name.clone())
-                        .ok_or_else(|| SetAttrError::Internal {
-                            detail: "bucket vanished during lock update".to_string(),
-                            after_record: false,
-                        })?;
-                    let retain_until_ns = eff_ret
-                        .retain_until_epoch
-                        .checked_mul(1_000_000_000)
-                        .ok_or_else(|| SetAttrError::Internal {
-                            detail: "retain_until_epoch overflow".to_string(),
-                            after_record: false,
-                        })?;
-
-                    // Case 1: Reuse verified payload_sha256 + base needle provenance if already notarized.
-                    let existing = notary
-                        .read_latest_verified_object_receipt(b_id, key, target_vid)
-                        .map_err(|e| SetAttrError::Internal {
-                            detail: e,
-                            after_record: false,
-                        })?;
-
-                    let (payload_sha256, payload_size, base_vol_id, base_offset, base_crc) =
-                        if let Some(prev_obj) = existing.and_then(|r| r.object) {
-                            (
-                                prev_obj.payload_sha256,
-                                prev_obj.payload_size,
-                                prev_obj.volume_id,
-                                prev_obj.needle_offset,
-                                prev_obj.needle_payload_crc32c,
-                            )
-                        } else {
-                            // Case 2: Un-notarized object being upgraded to COMPLIANCE.
-                            // Fail closed for SSE-C (no customer key available on PutObjectRetention).
-                            let stored_sse = view.attrs.sse().map_err(|e| SetAttrError::Internal {
-                                detail: format!("corrupt SSE attribute: {:?}", e),
-                                after_record: false,
-                            })?;
-                            if matches!(stored_sse, Some(crate::sse::SseAttr::SseC { .. })) {
-                                return Err(SetAttrError::Refused {
-                                    refusal: SSEC_UPGRADE_REFUSAL,
-                                    delete_marker: None,
-                                });
-                            }
-                            let read_dek = crate::sse::authorize_read_sse(
-                                stored_sse.as_ref(),
-                                None,
-                                self.sse_master_key.as_deref(),
-                                self.sse_kms_store.as_deref(),
-                            )
-                            .map_err(|e| SetAttrError::Internal {
-                                detail: format!("cannot unwrap server-side SSE key for notary hashing: {:?}", e),
-                                after_record: false,
-                            })?;
-                            let obj_size = {
-                                let vs = self.versions.read();
-                                if vs.has(b_id, key) {
-                                    vs.find(b_id, key, target_vid).map(|v| v.size)
-                                } else {
-                                    self.engine.read().get_object(b_id, key.as_bytes()).ok().map(|m| m.size)
-                                }
-                            }
+                    if let Some(eff_ret) = effective_retention.filter(|r| r.mode == crate::fsm::RetentionMode::Compliance) {
+                        if clock_frozen {
+                            return Err(SetAttrError::Refused {
+                                refusal: CLOCK_FROZEN_REFUSAL,
+                                delete_marker: None,
+                            });
+                        }
+                        let effective_legal_hold = match event {
+                            crate::fsm::LockEvent::PutLegalHold { on } => on,
+                            _ => view.attrs.legal_hold().ok().flatten().unwrap_or(false),
+                        };
+                        let bucket_name = self
+                            .engine
+                            .read()
+                            .buckets
+                            .get(&b_id)
+                            .map(|e| e.name.clone())
                             .ok_or_else(|| SetAttrError::Internal {
-                                detail: "could not determine object size for notary hashing".to_string(),
+                                detail: "bucket vanished during lock update".to_string(),
                                 after_record: false,
                             })?;
-                            let sse_pair = stored_sse.as_ref().zip(read_dek.as_ref());
-                            let digest = self
-                                .stream_sha256_object_plaintext(b_id, key, vol_offset, obj_size, flags, sse_pair)
+                        let retain_until_ns = eff_ret
+                            .retain_until_epoch
+                            .checked_mul(1_000_000_000)
+                            .ok_or_else(|| SetAttrError::Internal {
+                                detail: "retain_until_epoch overflow".to_string(),
+                                after_record: false,
+                            })?;
+
+                        // Case 1: Reuse verified payload_sha256 + base needle provenance if already notarized.
+                        let existing = notary
+                            .read_latest_verified_object_receipt(b_id, key, target_vid)
+                            .map_err(|e| SetAttrError::Internal {
+                                detail: e,
+                                after_record: false,
+                            })?;
+
+                        let (payload_sha256, payload_size, base_vol_id, base_offset, base_crc) =
+                            if let Some(prev_obj) = existing.and_then(|r| r.object) {
+                                (
+                                    prev_obj.payload_sha256,
+                                    prev_obj.payload_size,
+                                    prev_obj.volume_id,
+                                    prev_obj.needle_offset,
+                                    prev_obj.needle_payload_crc32c,
+                                )
+                            } else if let Some(hit) = cached_case2
+                                .take()
+                                .filter(|c| c.target_vid == target_vid && c.vol_offset == vol_offset && c.flags == flags)
+                            {
+                                (
+                                    hit.payload_sha256,
+                                    hit.payload_size,
+                                    hit.base_vol_id,
+                                    hit.base_offset,
+                                    hit.base_crc,
+                                )
+                            } else {
+                                // Case 2: Un-notarized object being upgraded to COMPLIANCE.
+                                // Fail closed for SSE-C (no customer key available on PutObjectRetention).
+                                let stored_sse = view.attrs.sse().map_err(|e| SetAttrError::Internal {
+                                    detail: format!("corrupt SSE attribute: {:?}", e),
+                                    after_record: false,
+                                })?;
+                                if matches!(stored_sse, Some(crate::sse::SseAttr::SseC { .. })) {
+                                    return Err(SetAttrError::Refused {
+                                        refusal: SSEC_UPGRADE_REFUSAL,
+                                        delete_marker: None,
+                                    });
+                                }
+                                let read_dek = crate::sse::authorize_read_sse(
+                                    stored_sse.as_ref(),
+                                    None,
+                                    self.sse_master_key.as_deref(),
+                                    self.sse_kms_store.as_deref(),
+                                )
+                                .map_err(|e| SetAttrError::Internal {
+                                    detail: format!("cannot unwrap server-side SSE key for notary hashing: {:?}", e),
+                                    after_record: false,
+                                })?;
+                                let obj_size = {
+                                    let vs = self.versions.read();
+                                    if vs.has(b_id, key) {
+                                        vs.find(b_id, key, target_vid).map(|v| v.size)
+                                    } else {
+                                        self.engine.read().get_object(b_id, key.as_bytes()).ok().map(|m| m.size)
+                                    }
+                                }
+                                .ok_or_else(|| SetAttrError::Internal {
+                                    detail: "could not determine object size for notary hashing".to_string(),
+                                    after_record: false,
+                                })?;
+                                let (base_vol_id, base_offset, base_crc) = self
+                                    .needle_provenance(b_id, vol_offset)
+                                    .map_err(|e| SetAttrError::Internal {
+                                        detail: format!("could not read base needle provenance: {:?}", e),
+                                        after_record: false,
+                                    })?;
+
+                                case2_attempts += 1;
+                                if case2_attempts > 2 {
+                                    return Err(SetAttrError::Internal {
+                                        detail: "object changed repeatedly while streaming plaintext SHA-256 for WORM notary".to_string(),
+                                        after_record: false,
+                                    });
+                                }
+
+                                // Release per-key lock BEFORE offloading disk I/O + decryption + SHA-256
+                                // onto Tokio's blocking pool so worker threads and concurrent keys are
+                                // never stalled, then re-acquire and re-validate target + ClockGuard.
+                                drop(key_guard);
+                                let st_bg = Arc::clone(self);
+                                let key_bg = key.to_string();
+                                let digest = tokio::task::spawn_blocking(move || {
+                                    let sse_pair = stored_sse.as_ref().zip(read_dek.as_ref());
+                                    st_bg.stream_sha256_object_plaintext(
+                                        b_id,
+                                        &key_bg,
+                                        vol_offset,
+                                        obj_size,
+                                        flags,
+                                        sse_pair,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| SetAttrError::Internal {
+                                    detail: format!("notary plaintext hashing task failed: {}", e),
+                                    after_record: false,
+                                })?
                                 .map_err(|e| SetAttrError::Internal {
                                     detail: format!("could not hash object plaintext for notary receipt: {:?}", e),
                                     after_record: false,
                                 })?;
-                            let (base_vol_id, base_offset, base_crc) = self
-                                .needle_provenance(b_id, vol_offset)
-                                .map_err(|e| SetAttrError::Internal {
-                                    detail: format!("could not read base needle provenance: {:?}", e),
-                                    after_record: false,
-                                })?;
-                            (
-                                crate::notary::hex_lower(&digest),
-                                obj_size,
-                                base_vol_id,
-                                base_offset,
-                                base_crc,
-                            )
-                        };
 
-                    Some((
-                        bucket_name.clone(),
-                        crate::notary::ObjectComplianceClaim {
-                            bucket: bucket_name,
-                            key: key.to_string(),
-                            version_id: crate::versions::id_string(target_vid),
-                            version_id_u64: target_vid,
-                            payload_sha256,
-                            payload_size,
-                            retain_until_ns,
-                            retain_until_iso8601: eff_ret.retain_until_date,
-                            lock_mode: "COMPLIANCE".to_string(),
-                            legal_hold: effective_legal_hold,
-                            volume_id: base_vol_id,
-                            needle_offset: base_offset,
-                            needle_payload_crc32c: base_crc,
-                        },
-                    ))
+                                cached_case2 = Some(Case2HashedTarget {
+                                    target_vid,
+                                    vol_offset,
+                                    flags,
+                                    payload_sha256: crate::notary::hex_lower(&digest),
+                                    payload_size: obj_size,
+                                    base_vol_id,
+                                    base_offset,
+                                    base_crc,
+                                });
+                                continue;
+                            };
+
+                        Some((
+                            bucket_name.clone(),
+                            crate::notary::ObjectComplianceClaim {
+                                bucket: bucket_name,
+                                key: key.to_string(),
+                                version_id: crate::versions::id_string(target_vid),
+                                version_id_u64: target_vid,
+                                payload_sha256,
+                                payload_size,
+                                retain_until_ns,
+                                retain_until_iso8601: eff_ret.retain_until_date,
+                                lock_mode: "COMPLIANCE".to_string(),
+                                legal_hold: effective_legal_hold,
+                                volume_id: base_vol_id,
+                                needle_offset: base_offset,
+                                needle_payload_crc32c: base_crc,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
+                };
+            #[cfg(not(feature = "worm-notary"))]
+            let _ = (&CLOCK_FROZEN_REFUSAL, &SSEC_UPGRADE_REFUSAL);
+
+            #[cfg(feature = "worm-notary")]
+            let _notary_flight = if pending_notary_claim.is_some() {
+                self.begin_notary_write_flight()
             } else {
                 None
             };
-        #[cfg(not(feature = "worm-notary"))]
-        let _ = (&CLOCK_FROZEN_REFUSAL, &SSEC_UPGRADE_REFUSAL);
 
-        #[cfg(feature = "worm-notary")]
-        let _notary_flight = if pending_notary_claim.is_some() {
-            self.begin_notary_write_flight()
-        } else {
-            None
-        };
-
-        let mut update_attrs = crate::attrs::Attrs::new();
-        match event {
-            crate::fsm::LockEvent::PutRetention { .. } => update_attrs.set_retention(retention),
-            crate::fsm::LockEvent::ClearRetention { .. } => update_attrs.set_retention(None),
-            crate::fsm::LockEvent::PutLegalHold { on } => update_attrs.set_legal_hold(on),
-        }
-        let outcome = self
-            .set_attribute_group_locked(
-                b_id,
-                key,
-                key_state,
-                target_vid,
-                resp_vid,
-                base_upper_ns,
-                dm_info,
-                update_attrs,
-            )
-            .await?;
-
-        #[cfg(feature = "worm-notary")]
-        let notary_headers = if let (Some(ref notary), Some((bucket_name, claim))) =
-            (&self.notary, pending_notary_claim)
-        {
-            let vol_id = claim.volume_id;
-            let (issued_at_wall_ns, _) = self.sample_clock();
-            let cp = self.clock_guard.current_checkpoint_snapshot(&*self.clock);
-            match notary.issue_and_persist_object_receipt(b_id, issued_at_wall_ns, claim, &cp) {
-                Ok(receipt) => crate::notary::WormNotary::response_headers(&receipt),
-                Err(e) => {
-                    self.metrics.record_notary_unattested_compliance();
-                    notary.mark_volume_unattested(vol_id);
-                    eprintln!(
-                        "{{\"level\":\"ERROR\",\"event\":\"notary_receipt_persist_failed\",\"bucket\":{:?},\"key\":{:?},\"version_id\":{:?},\"volume_id\":{},\"error\":{:?}}}",
-                        bucket_name,
-                        key,
-                        crate::versions::id_string(target_vid),
-                        vol_id,
-                        e
-                    );
-                    return Err(SetAttrError::Internal {
-                        detail: format!("lock updated on disk, but WORM notary receipt persistence failed: {}", e),
-                        after_record: true,
-                    });
-                }
+            let mut update_attrs = crate::attrs::Attrs::new();
+            match event {
+                crate::fsm::LockEvent::PutRetention { .. } => update_attrs.set_retention(retention),
+                crate::fsm::LockEvent::ClearRetention { .. } => update_attrs.set_retention(None),
+                crate::fsm::LockEvent::PutLegalHold { on } => update_attrs.set_legal_hold(on),
             }
-        } else {
-            Vec::new()
-        };
-        #[cfg(not(feature = "worm-notary"))]
-        let notary_headers: Vec<(&'static str, String)> = Vec::new();
+            let outcome = self
+                .set_attribute_group_locked(
+                    b_id,
+                    key,
+                    key_state,
+                    target_vid,
+                    resp_vid,
+                    base_upper_ns,
+                    dm_info,
+                    update_attrs,
+                )
+                .await?;
 
-        Ok((outcome, notary_headers))
+            #[cfg(feature = "worm-notary")]
+            let notary_headers = if let (Some(ref notary), Some((bucket_name, claim))) =
+                (&self.notary, pending_notary_claim)
+            {
+                let vol_id = claim.volume_id;
+                let (issued_at_wall_ns, _) = self.sample_clock();
+                let cp = self.clock_guard.current_checkpoint_snapshot(&*self.clock);
+                match notary.issue_and_persist_object_receipt(b_id, issued_at_wall_ns, claim, &cp) {
+                    Ok(receipt) => crate::notary::WormNotary::response_headers(&receipt),
+                    Err(e) => {
+                        self.metrics.record_notary_unattested_compliance();
+                        notary.mark_volume_unattested(vol_id);
+                        eprintln!(
+                            "{{\"level\":\"ERROR\",\"event\":\"notary_receipt_persist_failed\",\"bucket\":{:?},\"key\":{:?},\"version_id\":{:?},\"volume_id\":{},\"error\":{:?}}}",
+                            bucket_name,
+                            key,
+                            crate::versions::id_string(target_vid),
+                            vol_id,
+                            e
+                        );
+                        return Err(SetAttrError::Internal {
+                            detail: format!("lock updated on disk, but WORM notary receipt persistence failed: {}", e),
+                            after_record: true,
+                        });
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(feature = "worm-notary"))]
+            let notary_headers: Vec<(&'static str, String)> = Vec::new();
+            drop(key_guard);
+            return Ok((outcome, notary_headers));
+        }
     }
 
     pub(crate) fn resolve_attr_target_locked(

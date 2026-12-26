@@ -79,6 +79,28 @@ pub struct CompletedUploadResult {
     pub notary_headers: Vec<(&'static str, String)>,
 }
 
+/// Post-commit multipart upload metadata retained when detached WORM notary receipt persistence
+/// failed (e.g. `ENOSPC`) after the `AWNMPU1` manifest committed, enabling an idempotent
+/// `CompleteMultipartUpload` retry to lazily issue the receipt and promote to `completed_results` (#900).
+#[derive(Clone, Debug)]
+pub struct PendingNotaryComplete {
+    pub b_id: u32,
+    pub bucket: String,
+    pub key: String,
+    pub composite_etag: String,
+    pub location: String,
+    pub version_id: Option<String>,
+    pub committed_vid_u64: u64,
+    pub plain_sha256: String,
+    pub total_size: u64,
+    pub attrs: crate::attrs::Attrs,
+    pub manifest_vol_id: u32,
+    pub manifest_local_off: u64,
+    pub manifest_crc32c: u32,
+    pub checksum: Option<(crate::checksum::ChecksumAlgorithm, String, String)>,
+    pub sse_headers: Vec<(&'static str, String)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadSseOp {
     UploadPart,
@@ -91,6 +113,8 @@ pub struct MultipartManager {
     pub upload_states: RwLock<HashMap<String, crate::fsm::UploadState>>,
     /// Cached result for idempotent CompleteMultipartUpload (#111).
     pub completed_results: RwLock<HashMap<String, CompletedUploadResult>>,
+    /// Post-commit uploads awaiting lazy WORM notary receipt retry after persistence failure (#900).
+    pub pending_notary_completes: RwLock<HashMap<String, PendingNotaryComplete>>,
     /// Completed multipart extents: (bucket_id, key) -> Vec<PartExtent>
     pub completed_extents: RwLock<BTreeMap<(u32, String), Vec<PartExtent>>>,
     pub next_upload_id: RwLock<u64>,
@@ -154,6 +178,7 @@ impl MultipartManager {
             uploads: RwLock::new(BTreeMap::new()),
             upload_states: RwLock::new(HashMap::new()),
             completed_results: RwLock::new(HashMap::new()),
+            pending_notary_completes: RwLock::new(HashMap::new()),
             completed_extents: RwLock::new(BTreeMap::new()),
             next_upload_id: RwLock::new(next_id),
             enforce_min_part_size: AtomicBool::new(false),
@@ -495,6 +520,13 @@ impl MultipartManager {
                 Err("NoSuchUpload")
             };
         }
+        if let Some(p) = self.pending_notary_completes.read().get(upload_id) {
+            return if p.bucket == bucket && p.key == key {
+                Ok(())
+            } else {
+                Err("NoSuchUpload")
+            };
+        }
         Err("NoSuchUpload")
     }
 
@@ -760,6 +792,27 @@ impl MultipartManager {
         } else {
             None
         }
+    }
+
+    pub fn record_pending_notary_complete(&self, upload_id: &str, pending: PendingNotaryComplete) {
+        self.pending_notary_completes
+            .write()
+            .insert(upload_id.to_string(), pending);
+    }
+
+    pub fn get_pending_notary_complete(&self, upload_id: &str) -> Option<PendingNotaryComplete> {
+        let st = self.upload_states.read().get(upload_id).copied()?;
+        if st != crate::fsm::UploadState::Completed {
+            return None;
+        }
+        self.pending_notary_completes.read().get(upload_id).cloned()
+    }
+
+    pub fn promote_pending_notary_complete(&self, upload_id: &str, result: CompletedUploadResult) {
+        self.completed_results
+            .write()
+            .insert(upload_id.to_string(), result);
+        self.pending_notary_completes.write().remove(upload_id);
     }
 
     pub fn get_completed_extents(&self, bucket_id: u32, key: &str) -> Option<Vec<PartExtent>> {

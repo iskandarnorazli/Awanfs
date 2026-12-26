@@ -194,6 +194,13 @@ pub struct NotaryPrivateKeyFile {
     pub mldsa65_seed_b64: String,
 }
 
+impl Drop for NotaryPrivateKeyFile {
+    fn drop(&mut self) {
+        crate::sse::zeroize_string(&mut self.ed25519_seed_b64);
+        crate::sse::zeroize_string(&mut self.mldsa65_seed_b64);
+    }
+}
+
 /// Public key bundle stored at `notary-pubkey.json` and embedded in `GET /_awanfs/notary/pubkey`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1499,6 +1506,7 @@ pub struct WormNotary {
     notary_dir: PathBuf,
     signer: Arc<NotarySigner>,
     index_lock: Mutex<()>,
+    volume_root_seal_lock: Mutex<()>,
     in_flight_writes: std::sync::atomic::AtomicUsize,
     in_flight_by_volume: Mutex<HashMap<u32, usize>>,
     in_flight_notify: Notify,
@@ -1529,12 +1537,13 @@ impl WormNotary {
             notary_dir,
             signer,
             index_lock: Mutex::new(()),
+            volume_root_seal_lock: Mutex::new(()),
             in_flight_writes: std::sync::atomic::AtomicUsize::new(0),
             in_flight_by_volume: Mutex::new(HashMap::new()),
             in_flight_notify: Notify::new(),
             unattested_volumes: Mutex::new(HashSet::new()),
             pending_volume_roots: Mutex::new(BTreeMap::new()),
-                    fail_next_write: AtomicBool::new(false),
+            fail_next_write: AtomicBool::new(false),
         };
         store.reconcile_latest_hints_on_boot();
         Ok(store)
@@ -1580,7 +1589,11 @@ impl WormNotary {
 
     pub async fn wait_volume_drained(&self, volume_id: u32) {
         loop {
+            // Register in Tokio's Notify waiter queue BEFORE checking counters so a concurrent
+            // `notify_waiters()` from `Drop` can never be lost between the check and `.await`.
             let notified = self.in_flight_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let vol_busy = self
                 .in_flight_by_volume
                 .lock()
@@ -1986,6 +1999,7 @@ impl WormNotary {
         issued_at_wall_ns: u64,
         checkpoint: &ClockCheckpoint,
     ) -> Result<Option<NotaryReceipt>, String> {
+        let _seal_guard = self.volume_root_seal_lock.lock();
         let root_path = self.volume_root_receipt_path(volume_id);
         if root_path.exists() {
             self.pending_volume_roots.lock().remove(&volume_id);
@@ -2361,6 +2375,34 @@ mod tests {
         let got: NotaryReceipt = serde_json::from_slice(&got_bytes).unwrap();
         assert_eq!(got.receipt_id, r2.receipt_id);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_volume_drained_never_loses_wakeup_on_concurrent_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "awanfs_notary_wait_wakeup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let signer = Arc::new(NotarySigner::from_seeds([0x55u8; 32], [0x66u8; 32]).unwrap());
+        let store = Arc::new(WormNotary::open(&dir, signer).unwrap());
+
+        for _ in 0..200 {
+            let fg = store.begin_write_flight();
+            let store_c = Arc::clone(&store);
+            let waiter = tokio::spawn(async move {
+                store_c.wait_volume_drained(1).await;
+            });
+            // Drop flight guard concurrently while waiter checks counters and awaits Notify.
+            tokio::task::yield_now().await;
+            drop(fg);
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("wait_volume_drained must never lose wakeup and deadlock")
+                .unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

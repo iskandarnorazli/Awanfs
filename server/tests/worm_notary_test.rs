@@ -408,7 +408,9 @@ mod notary_enabled {
         let pub_key = dir.join("notary.pub.json");
         assert_eq!(run_keygen(&priv_key, &pub_key, false).status.code(), Some(0));
 
-        // Write IAM config with a denied user.
+        // Write IAM config with a denied user and a GetObject-only user (no GetObjectVersion).
+        const GET_OBJ_ONLY_AK: &str = "AKGETOBJONLY00000001";
+        const GET_OBJ_ONLY_SK: &str = "getobj-only-secret-key-0123456789abcd";
         let iam_cfg = dir.join("iam.toml");
         std::fs::write(
             &iam_cfg,
@@ -420,6 +422,13 @@ account = "root"
 access_key = "{DENIED_AK}"
 secret_key = "{DENIED_SK}"
 policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
+
+[[users]]
+name = "getobj_only"
+account = "root"
+access_key = "{GET_OBJ_ONLY_AK}"
+secret_key = "{GET_OBJ_ONLY_SK}"
+policy = '{{"Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}}]}}'
 "#
             ),
         )
@@ -1211,6 +1220,38 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
         .await
         .unwrap();
         assert_eq!(r_denied.status(), StatusCode::FORBIDDEN);
+        // GetObject-only user -> 200 without versionId, 403 AccessDenied WITH versionId (requires s3:GetObjectVersion)
+        let r_go_ok = sign_request(
+            &c,
+            &host,
+            Method::GET,
+            "/wormbkt/small.bin",
+            "notary-receipt",
+            &[],
+            Vec::new(),
+            GET_OBJ_ONLY_AK,
+            GET_OBJ_ONLY_SK,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_go_ok.status(), StatusCode::OK);
+        let r_go_ver_denied = sign_request(
+            &c,
+            &host,
+            Method::GET,
+            "/wormbkt/small.bin",
+            &format!("notary-receipt&versionId={put_vid}"),
+            &[],
+            Vec::new(),
+            GET_OBJ_ONLY_AK,
+            GET_OBJ_ONLY_SK,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_go_ver_denied.status(), StatusCode::FORBIDDEN);
+        assert!(r_go_ver_denied.text().await.unwrap().contains("<Code>AccessDenied</Code>"));
         // Missing key -> 404 NoSuchKey
         let r_nokey = sign_request(
             &c,
@@ -1446,7 +1487,8 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
         let base = format!("http://{}", handle.local_addr);
         let c = reqwest::Client::new();
 
-        // Create Object-Lock bucket and seed one unlocked object before freezing.
+        // Create Object-Lock bucket, seed one unlocked object, one COMPLIANCE object (for LegalHold),
+        // and one staged COMPLIANCE multipart upload BEFORE freezing.
         assert_eq!(
             c.put(format!("{base}/freezebkt"))
                 .header("x-amz-bucket-object-lock-enabled", "true")
@@ -1459,6 +1501,55 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
         assert_eq!(
             c.put(format!("{base}/freezebkt/seed"))
                 .body("seed-bytes")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            c.put(format!("{base}/freezebkt/comp-existing"))
+                .header("content-md5", md5_b64(b"existing-compliance"))
+                .header("x-amz-object-lock-mode", "COMPLIANCE")
+                .header("x-amz-object-lock-retain-until-date", "2035-01-01T00:00:00Z")
+                .body("existing-compliance")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let init_xml = c
+            .post(format!("{base}/freezebkt/blocked-mpu?uploads"))
+            .header("x-amz-object-lock-mode", "COMPLIANCE")
+            .header("x-amz-object-lock-retain-until-date", "2035-01-01T00:00:00Z")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let freeze_uid = init_xml
+            .split("<UploadId>")
+            .nth(1)
+            .unwrap()
+            .split("</UploadId>")
+            .next()
+            .unwrap()
+            .to_string();
+        let p_resp = c
+            .put(format!("{base}/freezebkt/blocked-mpu?partNumber=1&uploadId={freeze_uid}"))
+            .body("single-part-body")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p_resp.status(), StatusCode::OK);
+        let p_etag = p_resp.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        // Configure default COMPLIANCE retention on bucket for PostObject test.
+        let def_xml = "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>";
+        assert_eq!(
+            c.put(format!("{base}/freezebkt?object-lock"))
+                .body(def_xml)
                 .send()
                 .await
                 .unwrap()
@@ -1512,6 +1603,65 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
             .unwrap();
         assert_eq!(r_ret.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(r_ret.text().await.unwrap().contains("<Code>ClockGuardFrozen</Code>"));
+
+        // 3b. PutObjectLegalHold on existing COMPLIANCE object -> 503 ClockGuardFrozen.
+        let r_lh = c
+            .put(format!("{base}/freezebkt/comp-existing?legal-hold"))
+            .body("<LegalHold><Status>ON</Status></LegalHold>")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_lh.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r_lh.text().await.unwrap().contains("<Code>ClockGuardFrozen</Code>"));
+
+        // 3c. CompleteMultipartUpload with COMPLIANCE -> 503 ClockGuardFrozen, zero object committed.
+        let cmp_xml = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{p_etag}</ETag></Part></CompleteMultipartUpload>"
+        );
+        let r_mpu = c
+            .post(format!("{base}/freezebkt/blocked-mpu?uploadId={freeze_uid}"))
+            .body(cmp_xml)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_mpu.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r_mpu.text().await.unwrap().contains("<Code>ClockGuardFrozen</Code>"));
+        assert_eq!(
+            c.head(format!("{base}/freezebkt/blocked-mpu")).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 3d. PostObject on default-COMPLIANCE bucket -> 503 ClockGuardFrozen, zero object committed.
+        let boundary = "----freeze-post-boundary";
+        let post_payload = b"blocked post payload";
+        let mut post_ck = s3_server::checksum::Checksum::new(s3_server::checksum::ChecksumAlgorithm::Sha256);
+        post_ck.update(post_payload);
+        let post_sha256_b64 = post_ck.finish_base64();
+        let mut form_body = Vec::new();
+        form_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nblocked-post\r\n").as_bytes(),
+        );
+        form_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"x-amz-checksum-sha256\"\r\n\r\n{post_sha256_b64}\r\n").as_bytes(),
+        );
+        form_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blocked-post\"\r\n\r\n").as_bytes(),
+        );
+        form_body.extend_from_slice(post_payload);
+        form_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let r_post = c
+            .post(format!("{base}/freezebkt"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(form_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_post.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r_post.text().await.unwrap().contains("<Code>ClockGuardFrozen</Code>"));
+        assert_eq!(
+            c.head(format!("{base}/freezebkt/blocked-post")).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
 
         // 4. Mid-stream ClockGuard freeze during > 4 MiB streamed PutObject:
         //    Reset clock first so request passes pre-write check, then freeze halfway through streaming!
@@ -1787,8 +1937,9 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
         let signer = Arc::new(NotarySigner::from_file(&priv_key).unwrap());
         let notary = Arc::new(WormNotary::open(&data_dir, signer).unwrap());
         let mut state = S3ServiceState::try_with_data_dir(&data_dir).unwrap();
-        state.set_notary(notary);
-        let handle = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::new(state))
+        state.set_notary(Arc::clone(&notary));
+        let state = Arc::new(state);
+        let handle = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state))
             .await
             .unwrap();
         let base = format!("http://{}", handle.local_addr);
@@ -1874,6 +2025,153 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
         let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
         assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_RECEIPT_SCHEMA")));
 
+        // 5b. 1-bit mutations inside signed object_compliance JSON fields:
+        // - retain_until_ns mutated without matching ISO 8601 -> ERR_RECEIPT_SCHEMA
+        let mut mut_ret_mismatch = good.clone();
+        mut_ret_mismatch.object.as_mut().unwrap().retain_until_ns += 1_000_000_000;
+        let p = dir.join("mut_ret_mismatch.json");
+        std::fs::write(&p, serde_json::to_vec(&mut_ret_mismatch).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_RECEIPT_SCHEMA")));
+
+        // - retain_until_ns AND retain_until_iso8601 both shifted +1s -> ERR_ED25519_INVALID
+        let mut mut_ret_both = good.clone();
+        mut_ret_both.object.as_mut().unwrap().retain_until_ns += 1_000_000_000;
+        mut_ret_both.object.as_mut().unwrap().retain_until_iso8601 = "2035-01-01T00:00:01Z".to_string();
+        let p = dir.join("mut_ret_both.json");
+        std::fs::write(&p, serde_json::to_vec(&mut_ret_both).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - object.bucket mutated -> ERR_ED25519_INVALID
+        let mut mut_bkt = good.clone();
+        mut_bkt.object.as_mut().unwrap().bucket = "other-bkt".to_string();
+        let p = dir.join("mut_bkt.json");
+        std::fs::write(&p, serde_json::to_vec(&mut_bkt).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - object.key mutated -> ERR_ED25519_INVALID
+        let mut mut_key = good.clone();
+        mut_key.object.as_mut().unwrap().key = "item2.dat".to_string();
+        let p = dir.join("mut_key.json");
+        std::fs::write(&p, serde_json::to_vec(&mut_key).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - forged object.version_id string not matching version_id_u64 -> ERR_RECEIPT_SCHEMA
+        let mut mut_vid = good.clone();
+        mut_vid.object.as_mut().unwrap().version_id = "forged-version-id".to_string();
+        let p = dir.join("mut_vid.json");
+        std::fs::write(&p, serde_json::to_vec(&mut_vid).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_RECEIPT_SCHEMA")));
+
+        // 5c. 1-bit mutations on a real sealed_volume_root receipt:
+        let _ = state.perform_online_compaction().await.unwrap();
+        let vol1_root_path = notary.volume_root_receipt_path(1);
+        for _ in 0..50 {
+            if vol1_root_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(vol1_root_path.exists(), "volume_0001.receipt.json must exist");
+        let vol_good: NotaryReceipt =
+            serde_json::from_slice(&std::fs::read(&vol1_root_path).unwrap()).unwrap();
+
+        // - merkle_root_sha256 mutated -> ERR_ED25519_INVALID
+        let mut v_mut_merkle = vol_good.clone();
+        let mut mbytes = decode_hex_lower_exact(&v_mut_merkle.sealed_volume.as_ref().unwrap().merkle_root_sha256, 32).unwrap();
+        mbytes[0] ^= 0x01;
+        v_mut_merkle.sealed_volume.as_mut().unwrap().merkle_root_sha256 = hex_lower(&mbytes);
+        let p = dir.join("vol_mut_merkle.json");
+        std::fs::write(&p, serde_json::to_vec(&v_mut_merkle).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - volume_committed_end mutated -> ERR_ED25519_INVALID
+        let mut v_mut_end = vol_good.clone();
+        v_mut_end.sealed_volume.as_mut().unwrap().volume_committed_end ^= 1;
+        let p = dir.join("vol_mut_end.json");
+        std::fs::write(&p, serde_json::to_vec(&v_mut_end).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - receipt_count mutated -> ERR_ED25519_INVALID
+        let mut v_mut_cnt = vol_good.clone();
+        v_mut_cnt.sealed_volume.as_mut().unwrap().receipt_count += 1;
+        let p = dir.join("vol_mut_cnt.json");
+        std::fs::write(&p, serde_json::to_vec(&v_mut_cnt).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - Ed25519 signature bit flip on sealed_volume_root -> ERR_ED25519_INVALID
+        let mut v_bad_ed = vol_good.clone();
+        let mut ved = b64_decode_strict(&v_bad_ed.signatures.ed25519_b64).unwrap();
+        ved[0] ^= 0x01;
+        v_bad_ed.signatures.ed25519_b64 = b64_encode(&ved);
+        let p = dir.join("vol_bad_ed.json");
+        std::fs::write(&p, serde_json::to_vec(&v_bad_ed).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_ED25519_INVALID")));
+
+        // - ML-DSA-65 signature bit flip on sealed_volume_root -> ERR_MLDSA65_INVALID
+        let mut v_bad_ml = vol_good.clone();
+        let mut vml = b64_decode_strict(&v_bad_ml.signatures.mldsa65_b64).unwrap();
+        vml[0] ^= 0x01;
+        v_bad_ml.signatures.mldsa65_b64 = b64_encode(&vml);
+        let p = dir.join("vol_bad_ml.json");
+        std::fs::write(&p, serde_json::to_vec(&v_bad_ml).unwrap()).unwrap();
+        let (code, v) = run_verify_json(&["--receipt", p.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap()]);
+        assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_MLDSA65_INVALID")));
+
+        // 5d. Validly-signed synthetic receipt with clock_checkpoint_anchor.frozen = true -> ERR_CLOCK_FROZEN!
+        {
+            let pkf: s3_server::notary::NotaryPrivateKeyFile =
+                serde_json::from_slice(&std::fs::read(&priv_key).unwrap()).unwrap();
+            let ed_seed = b64_decode_strict(&pkf.ed25519_seed_b64).unwrap();
+            let ml_seed = b64_decode_strict(&pkf.mldsa65_seed_b64).unwrap();
+            let ed_kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&ed_seed).unwrap();
+            let ml_seed_arr = ml_dsa::B32::try_from(ml_seed.as_slice()).unwrap();
+            let ml_sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_seed_arr);
+
+            let mut frozen_rec = good.clone();
+            frozen_rec.clock_checkpoint_anchor.frozen = true;
+            let preimage = s3_server::notary::encode_object_preimage(
+                frozen_rec.schema_version,
+                &frozen_rec.key_id,
+                frozen_rec.issued_at_wall_ns,
+                frozen_rec.object.as_ref().unwrap(),
+                &frozen_rec.clock_checkpoint_anchor,
+            )
+            .unwrap();
+            frozen_rec.receipt_id = sha256_hex(&preimage);
+            let mut ed_msg = Vec::with_capacity(s3_server::notary::ED25519_SIG_DOMAIN_SEP.len() + preimage.len());
+            ed_msg.extend_from_slice(s3_server::notary::ED25519_SIG_DOMAIN_SEP);
+            ed_msg.extend_from_slice(&preimage);
+            let ed_sig = ed_kp.sign(&ed_msg);
+            let ml_sig = ml_sk
+                .sign_deterministic(&preimage, s3_server::notary::MLDSA65_CTX)
+                .unwrap();
+            frozen_rec.signatures.ed25519_b64 = b64_encode(ed_sig.as_ref());
+            frozen_rec.signatures.mldsa65_b64 = b64_encode(ml_sig.encode().as_slice());
+
+            let p = dir.join("frozen_valid_sig.json");
+            std::fs::write(&p, serde_json::to_vec(&frozen_rec).unwrap()).unwrap();
+            let (code, v) = run_verify_json(&[
+                "--receipt",
+                p.to_str().unwrap(),
+                "--pubkey",
+                pub_key.to_str().unwrap(),
+            ]);
+            assert_eq!(
+                (code, v["reason_code"].as_str()),
+                (Some(1), Some("ERR_CLOCK_FROZEN")),
+                "validly-signed receipt with frozen=true must fail with ERR_CLOCK_FROZEN: {v}"
+            );
+        }
+
         // 6. Claim assertion mismatches -> exact ERR_*
         let (code, v) = run_verify_json(&["--receipt", rec_path.to_str().unwrap(), "--pubkey", pub_key.to_str().unwrap(), "--object", bad_obj_path.to_str().unwrap()]);
         assert_eq!((code, v["reason_code"].as_str()), (Some(1), Some("ERR_PAYLOAD_SHA256_MISMATCH")));
@@ -1899,6 +2197,140 @@ policy = '{{"Statement":[{{"Effect":"Deny","Action":"s3:*","Resource":"*"}}]}}'
 
         let (code, v) = run_verify_json(&["--receipt", rec_path.to_str().unwrap()]);
         assert_eq!((code, v["reason_code"].as_str()), (Some(2), Some("ERR_CLI_ARGS")));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn complete_multipart_upload_retry_after_receipt_enospc_lazily_issues_receipt() {
+        let dir = temp_dir("mpu_enospc_retry");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let priv_key = dir.join("notary.key.json");
+        let pub_key = dir.join("notary.pub.json");
+        assert_eq!(run_keygen(&priv_key, &pub_key, false).status.code(), Some(0));
+
+        let signer = Arc::new(NotarySigner::from_file(&priv_key).unwrap());
+        let notary = Arc::new(WormNotary::open(&data_dir, signer).unwrap());
+        let mut state = S3ServiceState::try_with_data_dir(&data_dir).unwrap();
+        state.set_notary(Arc::clone(&notary));
+        let state = Arc::new(state);
+        let handle = start_s3_reactor("127.0.0.1:0".parse().unwrap(), Arc::clone(&state))
+            .await
+            .unwrap();
+        let base = format!("http://{}", handle.local_addr);
+        let c = reqwest::Client::new();
+
+        assert_eq!(
+            c.put(format!("{base}/mpuretry"))
+                .header("x-amz-bucket-object-lock-enabled", "true")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let init_xml = c
+            .post(format!("{base}/mpuretry/retry.bin?uploads"))
+            .header("x-amz-object-lock-mode", "COMPLIANCE")
+            .header("x-amz-object-lock-retain-until-date", "2035-01-01T00:00:00Z")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let uid = init_xml
+            .split("<UploadId>")
+            .nth(1)
+            .unwrap()
+            .split("</UploadId>")
+            .next()
+            .unwrap()
+            .to_string();
+
+        let body = b"multipart payload surviving post-commit receipt retry".to_vec();
+        let p1 = c
+            .put(format!("{base}/mpuretry/retry.bin?partNumber=1&uploadId={uid}"))
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p1.status(), StatusCode::OK);
+        let etag1 = p1.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let cmp_xml = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part></CompleteMultipartUpload>"
+        );
+
+        // 1. First CompleteMultipartUpload suffers post-commit ENOSPC on receipt persistence -> 500 InternalError.
+        notary.set_fail_next_write(true);
+        let r1 = c
+            .post(format!("{base}/mpuretry/retry.bin?uploadId={uid}"))
+            .body(cmp_xml.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(r1.text().await.unwrap().contains("<Code>InternalError</Code>"));
+
+        // 2. Retry same CompleteMultipartUpload -> must NOT 404 NoSuchUpload; lazily issues receipt & returns 200 OK!
+        let r2 = c
+            .post(format!("{base}/mpuretry/retry.bin?uploadId={uid}"))
+            .body(cmp_xml.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let rid2 = r2
+            .headers()
+            .get(HEADER_RECEIPT_ID)
+            .expect("retry must emit x-awanfs-notary-receipt-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // 3. Subsequent idempotent retry returns exact same receipt_id from completed_results cache.
+        let r3 = c
+            .post(format!("{base}/mpuretry/retry.bin?uploadId={uid}"))
+            .body(cmp_xml)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(
+            r3.headers().get(HEADER_RECEIPT_ID).unwrap().to_str().unwrap(),
+            rid2
+        );
+
+        // 4. Offline verify-receipt confirms the lazily-issued receipt matches payload bytes.
+        let rec_bytes = c
+            .get(format!("{base}/mpuretry/retry.bin?notary-receipt"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let rec_p = dir.join("retry.receipt.json");
+        let obj_p = dir.join("retry.bin");
+        std::fs::write(&rec_p, &rec_bytes).unwrap();
+        std::fs::write(&obj_p, &body).unwrap();
+        let (code, v) = run_verify_json(&[
+            "--receipt",
+            rec_p.to_str().unwrap(),
+            "--pubkey",
+            pub_key.to_str().unwrap(),
+            "--object",
+            obj_p.to_str().unwrap(),
+            "--bucket",
+            "mpuretry",
+            "--key",
+            "retry.bin",
+        ]);
+        assert_eq!(code, Some(0), "lazily-issued multipart receipt verify failed: {v}");
+        assert_eq!(v["receipt_id"], serde_json::json!(rid2));
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

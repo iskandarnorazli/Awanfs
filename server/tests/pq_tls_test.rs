@@ -142,7 +142,12 @@ mod pq_enabled {
         addr: SocketAddr,
         cfg: Arc<rustls::ClientConfig>,
         path: &str,
-    ) -> std::io::Result<(Option<rustls::NamedGroup>, rustls::ProtocolVersion, String)> {
+    ) -> std::io::Result<(
+        Option<rustls::NamedGroup>,
+        rustls::ProtocolVersion,
+        Option<rustls::HandshakeKind>,
+        String,
+    )> {
         let tcp = TcpStream::connect(addr).await?;
         let connector = tokio_rustls::TlsConnector::from(cfg);
         let sni = ServerName::try_from("localhost".to_string()).unwrap();
@@ -153,6 +158,7 @@ mod pq_enabled {
             .negotiated_key_exchange_group()
             .map(|g| g.name());
         let ver = tls.get_ref().1.protocol_version().unwrap();
+        let kind = tls.get_ref().1.handshake_kind();
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
             addr.port()
@@ -160,7 +166,7 @@ mod pq_enabled {
         tls.write_all(req.as_bytes()).await?;
         let mut resp = String::new();
         tls.read_to_string(&mut resp).await?;
-        Ok((kx, ver, resp))
+        Ok((kx, ver, kind, resp))
     }
 
     #[tokio::test]
@@ -185,18 +191,34 @@ mod pq_enabled {
         .unwrap();
 
         // 1. PQ-capable client negotiates X25519MLKEM768 (0x11EC) over TLS 1.3.
+        //    Second connection with the same ClientConfig exercises TLS 1.3 resumption
+        //    (positive control proving our client config resumes when tickets are enabled).
         let pq_client = build_client_config(
             &mtls_fixture("server_ca.pem"),
             true,
             &[&rustls::version::TLS13],
             None,
         );
-        let (kx_pq, ver_pq, resp_pq) = https_get(handle.local_addr, pq_client, "/_awanfs/health/live")
-            .await
-            .expect("PQ client must connect");
+        let (kx_pq, ver_pq, kind1, resp_pq) =
+            https_get(handle.local_addr, Arc::clone(&pq_client), "/_awanfs/health/live")
+                .await
+                .expect("PQ client must connect");
         assert_eq!(kx_pq, Some(rustls::NamedGroup::X25519MLKEM768));
         assert_eq!(ver_pq, rustls::ProtocolVersion::TLSv1_3);
+        assert_eq!(kind1, Some(rustls::HandshakeKind::Full));
         assert!(resp_pq.starts_with("HTTP/1.1 200 OK"), "{resp_pq}");
+
+        let (kx_pq2, _, kind2, resp_pq2) =
+            https_get(handle.local_addr, Arc::clone(&pq_client), "/_awanfs/health/live")
+                .await
+                .expect("PQ client second connect");
+        assert_eq!(kx_pq2, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(
+            kind2,
+            Some(rustls::HandshakeKind::Resumed),
+            "positive control: --pq-tls permits TLS 1.3 resumption with shared ClientConfig"
+        );
+        assert!(resp_pq2.starts_with("HTTP/1.1 200 OK"), "{resp_pq2}");
 
         // 2. Classical-only client gracefully falls back to X25519.
         let cl_client = build_client_config(
@@ -205,14 +227,14 @@ mod pq_enabled {
             &[&rustls::version::TLS13],
             None,
         );
-        let (kx_cl, _, resp_cl) = https_get(handle.local_addr, cl_client, "/_awanfs/metrics")
+        let (kx_cl, _, _, resp_cl) = https_get(handle.local_addr, cl_client, "/_awanfs/metrics")
             .await
             .expect("classical client must fall back under --pq-tls");
         assert_eq!(kx_cl, Some(rustls::NamedGroup::X25519));
         assert!(resp_cl.starts_with("HTTP/1.1 200 OK"), "{resp_cl}");
         assert!(
-            resp_cl.contains("awanfs_tls_handshakes_total{kx_group=\"X25519MLKEM768\"} 1"),
-            "metrics must report X25519MLKEM768 handshake: {resp_cl}"
+            resp_cl.contains("awanfs_tls_handshakes_total{kx_group=\"X25519MLKEM768\"} 2"),
+            "metrics must report 2 X25519MLKEM768 handshakes: {resp_cl}"
         );
         assert!(
             resp_cl.contains("awanfs_tls_handshakes_total{kx_group=\"X25519\"} 1"),
@@ -245,7 +267,7 @@ mod pq_enabled {
         .unwrap();
 
         // 1. PQ client succeeds on two consecutive connections with a shared ClientConfig,
-        //    proving every connection performs fresh X25519MLKEM768 KEX (no PSK-only bypass).
+        //    and BOTH MUST be HandshakeKind::Full (proving PSK resumption is truly disabled).
         let pq_client = build_client_config(
             &mtls_fixture("server_ca.pem"),
             true,
@@ -253,12 +275,17 @@ mod pq_enabled {
             None,
         );
         for i in 0..2 {
-            let (kx, ver, resp) =
+            let (kx, ver, kind, resp) =
                 https_get(handle.local_addr, Arc::clone(&pq_client), "/_awanfs/health/live")
                     .await
                     .expect("PQ client must succeed");
             assert_eq!(kx, Some(rustls::NamedGroup::X25519MLKEM768), "conn {i}");
             assert_eq!(ver, rustls::ProtocolVersion::TLSv1_3, "conn {i}");
+            assert_eq!(
+                kind,
+                Some(rustls::HandshakeKind::Full),
+                "conn {i} must perform a Full handshake with PSK resumption disabled"
+            );
             assert!(resp.starts_with("HTTP/1.1 200 OK"), "conn {i}: {resp}");
         }
         assert_eq!(state.metrics.tls_pq_rejected_total(), 0);
@@ -386,7 +413,7 @@ mod pq_enabled {
             &[&rustls::version::TLS13],
             Some((&mtls_fixture("writer.pem"), &mtls_fixture("writer.key"))),
         );
-        let (kx, _, resp) = https_get(handle.local_addr, mtls_pq, "/_awanfs/health/live")
+        let (kx, _, _, resp) = https_get(handle.local_addr, mtls_pq, "/_awanfs/health/live")
             .await
             .expect("PQ + mTLS must succeed");
         assert_eq!(kx, Some(rustls::NamedGroup::X25519MLKEM768));
@@ -492,7 +519,7 @@ mod pq_enabled {
         );
         let mut ready = false;
         for _ in 0..80 {
-            if let Ok((kx, _, resp)) =
+            if let Ok((kx, _, _, resp)) =
                 https_get(adm_addr, Arc::clone(&pq_client), "/_awanfs/health/ready").await
             {
                 if kx == Some(rustls::NamedGroup::X25519MLKEM768)

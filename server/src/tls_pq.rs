@@ -92,11 +92,12 @@ impl SupportedKxGroup for X25519MlKem768Group {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let rng = SystemRandom::new();
 
-        // Generate 64-byte FIPS 203 (d || z) seed and zeroize temporary buffer immediately.
+        // Generate 64-byte FIPS 203 (d || z) seed and zeroize temporary buffers immediately.
         let mut seed_buf = ZeroizeBytes(vec![0u8; 64]);
         fill_random(&rng, &mut seed_buf.0)?;
-        let seed_arr = Seed::try_from(seed_buf.0.as_slice()).map_err(|_| Error::FailedToGetRandomBytes)?;
+        let mut seed_arr = Seed::try_from(seed_buf.0.as_slice()).map_err(|_| Error::FailedToGetRandomBytes)?;
         let dk = DecapsulationKey::<MlKem768>::from_seed(seed_arr);
+        crate::sse::zeroize(seed_arr.as_mut_slice());
         drop(seed_buf);
 
         let x25519_priv = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
@@ -139,18 +140,19 @@ impl SupportedKxGroup for X25519MlKem768Group {
             return Err(INVALID_KEY_SHARE);
         }
 
-        // Generate 32-byte FIPS 203 encapsulation randomness m and zeroize temporary buffer.
+        // Generate 32-byte FIPS 203 encapsulation randomness m and zeroize temporary buffers.
         let mut m_buf = ZeroizeBytes(vec![0u8; 32]);
         fill_random(&rng, &mut m_buf.0)?;
-        let m_arr = B32::try_from(m_buf.0.as_slice()).map_err(|_| Error::FailedToGetRandomBytes)?;
-        let (ct, mlkem_ss) = ek.encapsulate_deterministic(&m_arr);
+        let mut m_arr = B32::try_from(m_buf.0.as_slice()).map_err(|_| Error::FailedToGetRandomBytes)?;
+        let (ct, mut mlkem_ss) = ek.encapsulate_deterministic(&m_arr);
+        crate::sse::zeroize(m_arr.as_mut_slice());
         drop(m_buf);
 
-        let mut combined_secret = ZeroizeBytes(concat_hybrid(mlkem_ss.as_slice(), &x25519_ss.0));
+        let combined_secret = ZeroizeBytes(concat_hybrid(mlkem_ss.as_slice(), &x25519_ss.0));
+        crate::sse::zeroize(mlkem_ss.as_mut_slice());
         debug_assert_eq!(combined_secret.0.len(), HYBRID_SHARED_SECRET_LEN);
         let secret = SharedSecret::from(combined_secret.0.as_slice());
-        // Wipe local copies before returning.
-        combined_secret.0.clear();
+        // Drop ZeroizeBytes with full 64-byte length intact so Drop wipes all secret bytes.
         drop(combined_secret);
         drop(x25519_ss);
 
@@ -193,9 +195,10 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
         }
 
         let ct = Ciphertext::<MlKem768>::try_from(ct_bytes).map_err(|_| INVALID_KEY_SHARE)?;
-        let mlkem_ss = self.dk.decapsulate(&ct);
+        let mut mlkem_ss = self.dk.decapsulate(&ct);
 
         let combined_secret = ZeroizeBytes(concat_hybrid(mlkem_ss.as_slice(), &x25519_ss.0));
+        crate::sse::zeroize(mlkem_ss.as_mut_slice());
         debug_assert_eq!(combined_secret.0.len(), HYBRID_SHARED_SECRET_LEN);
         Ok(SharedSecret::from(combined_secret.0.as_slice()))
     }
