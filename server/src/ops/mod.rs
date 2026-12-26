@@ -957,20 +957,20 @@ pub fn iam_requirements(
     out
 }
 
-pub struct Classified {
+pub struct Classified<B = hyper::body::Incoming> {
     pub op: Operation,
     pub bucket: Option<String>,
     pub key: Option<String>,
     pub query: String,
     pub query_map: HashMap<String, String>,
     pub parts: hyper::http::request::Parts,
-    pub body: hyper::body::Incoming,
+    pub body: B,
     /// PostObject only: the form read by `post_object::read_form` (#119).
     pub form: Option<Box<post_object::PostForm>>,
 }
 
-pub struct Authenticated {
-    pub classified: Classified,
+pub struct Authenticated<B = hyper::body::Incoming> {
+    pub classified: Classified<B>,
     pub principal: Principal,
     pub iam: Option<Arc<Iam>>,
 }
@@ -987,8 +987,8 @@ pub struct CopySourceResolved {
     pub has_version_id: bool,
 }
 
-pub struct Resolved {
-    pub auth: Authenticated,
+pub struct Resolved<B = hyper::body::Incoming> {
+    pub auth: Authenticated<B>,
     pub b_id: Option<u32>,
     pub bucket_cfg: Option<Arc<BucketConfig>>,
     pub object_owner: Option<String>,
@@ -998,17 +998,17 @@ pub struct Resolved {
     pub copy_source: Option<CopySourceResolved>,
 }
 
-pub struct Authorized {
-    pub resolved: Resolved,
+pub struct Authorized<B = hyper::body::Incoming> {
+    pub resolved: Resolved<B>,
     pub bypass_governance: bool,
 }
 
-pub struct Validated {
-    pub authorized: Authorized,
+pub struct Validated<B = hyper::body::Incoming> {
+    pub authorized: Authorized<B>,
 }
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classified, Response<ResponseBody>> {
+pub fn classify_request<B>(req: Request<B>) -> Result<Classified<B>, Response<ResponseBody>> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or("").to_string();
@@ -1069,7 +1069,7 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
 }
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
+pub fn authenticate<B>(state: &S3ServiceState, c: Classified<B>) -> Result<Authenticated<B>, Response<ResponseBody>> {
     let now_sec = state.sample_clock().0 / 1_000_000_000;
     let iam = state.iam.read().as_ref().map(|r| {
         state.sigv4_cache.sync_iam_generation(r.generation());
@@ -1161,7 +1161,7 @@ fn with_client_cert(
 /// Authorization header. A signed form's policy is checked here too, once its signature is
 /// known to be good, so nothing the policy refuses reaches storage.
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
+fn authenticate_form<B>(state: &S3ServiceState, mut c: Classified<B>) -> Result<Authenticated<B>, Response<ResponseBody>> {
     let path = c.parts.uri.path().to_string();
     // Reject stacked/ambiguous credentials: PostObject authenticates via multipart form fields,
     // never alongside an Authorization header or presigned query parameters.
@@ -1354,7 +1354,7 @@ fn bucket_not_found_response(op: Operation, bucket: &str) -> Response<ResponseBo
 }
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-pub fn resolve_bucket(state: &S3ServiceState, a: Authenticated) -> Result<Resolved, Response<ResponseBody>> {
+pub fn resolve_bucket<B>(state: &S3ServiceState, a: Authenticated<B>) -> Result<Resolved<B>, Response<ResponseBody>> {
     let s = spec(a.classified.op);
     if !s.requires_existing_bucket {
         return Ok(Resolved {
@@ -1672,7 +1672,7 @@ fn access_denied_response(path: &str) -> Response<ResponseBody> {
 }
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Response<ResponseBody>> {
+pub fn authorize<B>(state: &S3ServiceState, r: Resolved<B>) -> Result<Authorized<B>, Response<ResponseBody>> {
     let c = &r.auth.classified;
     if c.op == Operation::CorsPreflight {
         record_authz_reason("cors-preflight");
@@ -2432,7 +2432,7 @@ fn has_ssec_header(headers: &HeaderMap, form: Option<&post_object::PostForm>) ->
 }
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
+pub fn validate<B>(a: Authorized<B>) -> Result<Validated<B>, Response<ResponseBody>> {
     let c = &a.resolved.auth.classified;
     if has_ssec_header(&c.parts.headers, c.form.as_deref()) {
         let conn = c

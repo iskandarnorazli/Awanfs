@@ -23,6 +23,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::clock::{Clock, ClockGuard, SystemClock};
+use crate::cluster::partition_store::PartitionStoreConfig;
 use crate::cluster::repair::{
     PartitionConsistencyReport, PartitionRepairResult, RebalanceReport, RepairCoordinator,
     RepairCycleReport, RepairError,
@@ -31,9 +33,12 @@ use crate::cluster::replication::{
     replicate_with_assignment_with_auth, ReplicaStore, ReplicationError, ReplicationOp,
     ReplicationReceipt,
 };
-use crate::cluster::router::{ClusterRequest, ClusterResponse, ClusterRouter, RouterError};
+use crate::cluster::router::{
+    ClusterRequest, ClusterResponse, ClusterRouter, ForwardedS3Handler, RouterError,
+};
 use crate::cluster::rpc::{
-    serve_rpc_with_auth_and_hostcheck, ClusterRpcAuth, HttpNetworkFactory,
+    serve_rpc_tls_with_hostcheck, serve_rpc_with_auth_and_hostcheck, ClusterRpcAuth,
+    HttpNetworkFactory,
 };
 use crate::cluster::state::ClusterState;
 use crate::cluster::types::{
@@ -56,8 +61,15 @@ openraft::declare_raft_types!(
 /// Concrete `openraft::Raft` handle for the cluster control plane.
 pub type ControlRaft = Raft<ControlTypeConfig>;
 
+/// Dependency-inverted sink notified whenever the Raft control-plane state machine applies
+/// log entries or installs a snapshot, keeping S3 bucket/config projections lock-stepped
+/// across every node without `cluster_control` importing `http_s3_router` (#897).
+pub trait BucketProjectionSink: Send + Sync + 'static {
+    fn sync_from_cluster_snapshot(&self, snap: &ClusterSnapshot);
+}
+
 /// Tunable Raft timing and security parameters for the control plane.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ControlPlaneConfig {
     pub heartbeat_interval_ms: u64,
     pub election_timeout_min_ms: u64,
@@ -69,6 +81,26 @@ pub struct ControlPlaneConfig {
     /// accepted in the HTTP `Host` header of internal cluster RPCs alongside IP literals and
     /// `localhost`/`*.localhost`.
     pub allowed_rpc_hosts: Vec<String>,
+    /// Optional per-partition AWN3/rlog/memory-budget settings (`None` uses defaults + env).
+    pub partition_store_config: Option<PartitionStoreConfig>,
+    /// Optional shared server clock for partition volumes and lease checks.
+    pub clock: Option<Arc<dyn Clock>>,
+    /// Optional local forward-clock-jump guard (`ClockGuard`, #800, #873).
+    pub clock_guard: Option<Arc<ClockGuard>>,
+}
+
+impl Debug for ControlPlaneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlPlaneConfig")
+            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("election_timeout_min_ms", &self.election_timeout_min_ms)
+            .field("election_timeout_max_ms", &self.election_timeout_max_ms)
+            .field("snapshot_policy_logs", &self.snapshot_policy_logs)
+            .field("rpc_auth", &self.rpc_auth)
+            .field("allowed_rpc_hosts", &self.allowed_rpc_hosts)
+            .field("partition_store_config", &self.partition_store_config)
+            .finish()
+    }
 }
 
 impl Default for ControlPlaneConfig {
@@ -80,6 +112,9 @@ impl Default for ControlPlaneConfig {
             snapshot_policy_logs: 500,
             rpc_auth: None,
             allowed_rpc_hosts: Vec::new(),
+            partition_store_config: None,
+            clock: None,
+            clock_guard: None,
         }
     }
 }
@@ -265,11 +300,22 @@ struct PersistedSnapshot {
 }
 
 /// File-backed `RaftStateMachine` persisting applied state and snapshots in `<data-dir>/cluster/`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileStateMachine {
     sm_path: PathBuf,
     snap_path: PathBuf,
     inner: Arc<RwLock<StateMachineInner>>,
+    bucket_sink: Arc<std::sync::Mutex<Option<Arc<dyn BucketProjectionSink>>>>,
+    change_tx: Arc<watch::Sender<u64>>,
+}
+
+impl Debug for FileStateMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileStateMachine")
+            .field("sm_path", &self.sm_path)
+            .field("snap_path", &self.snap_path)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -288,6 +334,7 @@ impl FileStateMachine {
         let snap_path = cluster_dir.join("raft_snapshot.json");
         let persisted = read_json_if_exists::<PersistedStateMachine>(&sm_path)?.unwrap_or_default();
         let current_snapshot = read_json_if_exists::<PersistedSnapshot>(&snap_path)?;
+        let (change_tx, _rx) = watch::channel(0u64);
         Ok(Self {
             sm_path,
             snap_path,
@@ -298,7 +345,34 @@ impl FileStateMachine {
                 current_snapshot,
                 snapshot_idx: 0,
             })),
+            bucket_sink: Arc::new(std::sync::Mutex::new(None)),
+            change_tx: Arc::new(change_tx),
         })
+    }
+
+    /// Attach a [`BucketProjectionSink`] and immediately project the current Raft snapshot into it.
+    pub async fn attach_bucket_sink(&self, sink: Arc<dyn BucketProjectionSink>) {
+        let snap = self.read_snapshot().await;
+        sink.sync_from_cluster_snapshot(&snap);
+        *self.bucket_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Subscribe to a monotonic notification counter incremented on every Raft `apply` or `install_snapshot`.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
+    fn notify_snapshot(&self, snap: &ClusterSnapshot) {
+        if let Some(sink) = self
+            .bucket_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            sink.sync_from_cluster_snapshot(snap);
+        }
+        let next = self.change_tx.borrow().wrapping_add(1);
+        let _ = self.change_tx.send(next);
     }
 
     pub async fn read_snapshot(&self) -> ClusterSnapshot {
@@ -382,20 +456,24 @@ impl RaftStateMachine<ControlTypeConfig> for FileStateMachine {
         I: IntoIterator<Item = Entry<ControlTypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let mut guard = self.inner.write().await;
-        let mut responses = Vec::new();
-        for entry in entries {
-            guard.last_applied_log = Some(entry.log_id);
-            match entry.payload {
-                EntryPayload::Blank => responses.push(ControlResponse::Ok),
-                EntryPayload::Normal(cmd) => responses.push(guard.state.apply(cmd)),
-                EntryPayload::Membership(mem) => {
-                    guard.last_membership = StoredMembership::new(Some(entry.log_id), mem);
-                    responses.push(ControlResponse::Ok);
+        let (responses, snap) = {
+            let mut guard = self.inner.write().await;
+            let mut responses = Vec::new();
+            for entry in entries {
+                guard.last_applied_log = Some(entry.log_id);
+                match entry.payload {
+                    EntryPayload::Blank => responses.push(ControlResponse::Ok),
+                    EntryPayload::Normal(cmd) => responses.push(guard.state.apply(cmd)),
+                    EntryPayload::Membership(mem) => {
+                        guard.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                        responses.push(ControlResponse::Ok);
+                    }
                 }
             }
-        }
-        Self::persist_sm(&self.sm_path, &guard).map_err(Self::sm_write_err)?;
+            Self::persist_sm(&self.sm_path, &guard).map_err(Self::sm_write_err)?;
+            (responses, guard.state.snapshot())
+        };
+        self.notify_snapshot(&snap);
         Ok(responses)
     }
 
@@ -422,23 +500,27 @@ impl RaftStateMachine<ControlTypeConfig> for FileStateMachine {
                 openraft::AnyError::new(&e),
             ),
         })?;
-        let mut guard = self.inner.write().await;
-        guard.last_applied_log = meta.last_log_id;
-        guard.last_membership = meta.last_membership.clone();
-        guard.state = ClusterState::from_snapshot(snap);
-        let persisted = PersistedSnapshot {
-            meta: meta.clone(),
-            data,
+        let projected = {
+            let mut guard = self.inner.write().await;
+            guard.last_applied_log = meta.last_log_id;
+            guard.last_membership = meta.last_membership.clone();
+            guard.state = ClusterState::from_snapshot(snap);
+            let persisted = PersistedSnapshot {
+                meta: meta.clone(),
+                data,
+            };
+            atomic_write_json(&self.snap_path, &persisted).map_err(|e| StorageError::IO {
+                source: StorageIOError::new(
+                    ErrorSubject::Snapshot(Some(meta.signature())),
+                    ErrorVerb::Write,
+                    openraft::AnyError::new(&e),
+                ),
+            })?;
+            Self::persist_sm(&self.sm_path, &guard).map_err(Self::sm_write_err)?;
+            guard.current_snapshot = Some(persisted);
+            guard.state.snapshot()
         };
-        atomic_write_json(&self.snap_path, &persisted).map_err(|e| StorageError::IO {
-            source: StorageIOError::new(
-                ErrorSubject::Snapshot(Some(meta.signature())),
-                ErrorVerb::Write,
-                openraft::AnyError::new(&e),
-            ),
-        })?;
-        Self::persist_sm(&self.sm_path, &guard).map_err(Self::sm_write_err)?;
-        guard.current_snapshot = Some(persisted);
+        self.notify_snapshot(&projected);
         Ok(())
     }
 
@@ -500,7 +582,18 @@ impl ControlPlaneNode {
         let cluster_dir = data_dir.join("cluster");
         let log_store = FileLogStore::open(&cluster_dir)?;
         let sm = FileStateMachine::open(&cluster_dir)?;
-        let replica_store = Arc::new(ReplicaStore::open(&cluster_dir)?);
+        let clock: Arc<dyn Clock> = cfg
+            .clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemClock));
+        let replica_store = match cfg.partition_store_config {
+            Some(ps_cfg) => Arc::new(ReplicaStore::open_with_config(
+                &cluster_dir,
+                ps_cfg,
+                Arc::clone(&clock),
+            )?),
+            None => Arc::new(ReplicaStore::open(&cluster_dir)?),
+        };
 
         let raft_cfg = Config {
             cluster_name: "awanfs-control".to_string(),
@@ -521,15 +614,17 @@ impl ControlPlaneNode {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let router = Arc::new(
-            ClusterRouter::new(
-                node_id,
-                raft.clone(),
-                sm.clone(),
-                replica_store.clone(),
-            )
-            .with_rpc_auth(rpc_auth.clone()),
-        );
+        let mut router_builder = ClusterRouter::new(
+            node_id,
+            raft.clone(),
+            sm.clone(),
+            replica_store.clone(),
+        )
+        .with_rpc_auth(rpc_auth.clone());
+        if let Some(guard) = cfg.clock_guard.clone() {
+            router_builder = router_builder.with_clock_guard(Arc::clone(&clock), guard);
+        }
+        let router = Arc::new(router_builder);
         let repair = Arc::new(
             RepairCoordinator::new(
                 node_id,
@@ -544,15 +639,29 @@ impl ControlPlaneNode {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let rpc_handle = tokio::spawn(serve_rpc_with_auth_and_hostcheck(
-            listener,
-            raft.clone(),
-            replica_store.clone(),
-            router.clone(),
-            rpc_auth,
-            hostcheck,
-            shutdown_rx,
-        ));
+        let rpc_handle = if let Some(server_tls) = rpc_auth.server_tls() {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+            tokio::spawn(serve_rpc_tls_with_hostcheck(
+                listener,
+                acceptor,
+                raft.clone(),
+                replica_store.clone(),
+                router.clone(),
+                rpc_auth,
+                hostcheck,
+                shutdown_rx,
+            ))
+        } else {
+            tokio::spawn(serve_rpc_with_auth_and_hostcheck(
+                listener,
+                raft.clone(),
+                replica_store.clone(),
+                router.clone(),
+                rpc_auth,
+                hostcheck,
+                shutdown_rx,
+            ))
+        };
 
         Ok(Self {
             node_id,
@@ -565,6 +674,14 @@ impl ControlPlaneNode {
             shutdown_tx,
             rpc_handle,
         })
+    }
+
+    pub async fn attach_bucket_sink(&self, sink: Arc<dyn BucketProjectionSink>) {
+        self.sm.attach_bucket_sink(sink).await;
+    }
+
+    pub fn set_s3_forward_handler(&self, handler: Arc<dyn ForwardedS3Handler>) {
+        self.router.set_s3_forward_handler(handler);
     }
 
     pub fn node_id(&self) -> NodeId {

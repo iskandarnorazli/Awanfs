@@ -312,6 +312,16 @@ impl<Fs: VolFs> NeedleWriter<Fs> {
         self.written
     }
 
+    /// Running Castagnoli CRC32C of the payload bytes written so far.
+    pub fn crc(&self) -> u32 {
+        self.crc
+    }
+
+    /// Sector-aligned total byte length reserved for this needle.
+    pub fn total_len(&self) -> u64 {
+        self.total_len
+    }
+
     pub fn write(&mut self, data: &[u8]) -> Result<(), VolumeError> {
         self.state = match crate::fsm::needle_step(self.state, crate::fsm::NeedleEvent::Write(data.len() as u64)) {
             Ok(next) => next,
@@ -1924,6 +1934,17 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         }
         let block = self.read_needle_range(offset, &first, header.attrs_start(), header.attrs_len as usize)?;
         crate::attrs::Attrs::decode(&block).map_err(|_| VolumeError::CorruptIndex)
+    }
+
+    /// Raw verified attributes block bytes for the needle at `offset` (empty if `attrs_len == 0`).
+    pub fn read_attrs_raw(&self, offset: u64) -> Result<Vec<u8>, VolumeError> {
+        let (header, first) = self.read_first_sector(offset)?;
+        if header.attrs_len == 0 {
+            return Ok(Vec::new());
+        }
+        let block = self.read_needle_range(offset, &first, header.attrs_start(), header.attrs_len as usize)?;
+        crate::attrs::Attrs::decode(&block).map_err(|_| VolumeError::CorruptIndex)?;
+        Ok(block)
     }
 
     /// The needle's first sector with its header decoded, in one positioned read. A complete

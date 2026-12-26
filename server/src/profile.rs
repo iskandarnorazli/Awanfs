@@ -92,6 +92,18 @@ pub struct StartupFacts<'a> {
     pub has_test_flags: bool,
     /// True when `--allow-ssec-over-http` is set.
     pub allow_ssec_over_http: bool,
+    /// True when `--cluster` multi-node mode is enabled (#897).
+    pub cluster_enabled: bool,
+    /// True when full cluster mTLS + SPIFFE URI SAN identity is configured.
+    pub cluster_has_mtls_spiffe: bool,
+    /// True when `--cluster-auth-token-file` is used (forbidden under `--profile production`).
+    pub cluster_uses_token_auth: bool,
+    /// True when `--cluster-allow-insecure-loopback` is set (forbidden under `--profile production`).
+    pub cluster_insecure_loopback: bool,
+    /// Configured `--cluster-replication-factor` (must be >= 3 in production).
+    pub cluster_replication_factor: usize,
+    /// Number of configured peers in `--cluster-peers` (must be >= 3 in production).
+    pub cluster_peer_count: usize,
 }
 
 pub(crate) fn secret_problem(who: &str, secret: &str) -> Option<String> {
@@ -174,6 +186,29 @@ pub fn production_problems(facts: &StartupFacts) -> Vec<String> {
     if facts.allow_ssec_over_http {
         out.push("--allow-ssec-over-http is forbidden in production".to_string());
     }
+    if facts.cluster_enabled {
+        if facts.cluster_insecure_loopback {
+            out.push("--cluster-allow-insecure-loopback is forbidden in production".to_string());
+        }
+        if facts.cluster_uses_token_auth {
+            out.push("--cluster-auth-token-file is forbidden in production; configure mTLS (--cluster-tls-cert, --cluster-tls-key, --cluster-tls-ca, --cluster-tls-spiffe-id)".to_string());
+        }
+        if !facts.cluster_has_mtls_spiffe {
+            out.push("--cluster requires mTLS with SPIFFE identity in production (--cluster-tls-cert, --cluster-tls-key, --cluster-tls-ca, --cluster-tls-spiffe-id)".to_string());
+        }
+        if facts.cluster_replication_factor < 3 {
+            out.push(format!(
+                "--cluster-replication-factor {} is below 3 (production cluster requires replication factor >= 3)",
+                facts.cluster_replication_factor
+            ));
+        }
+        if facts.cluster_peer_count < 3 {
+            out.push(format!(
+                "--cluster-peers lists {} peer(s); production cluster requires at least 3 peers",
+                facts.cluster_peer_count
+            ));
+        }
+    }
     out
 }
 
@@ -196,12 +231,28 @@ mod tests {
             admin_listen: Some("127.0.0.1:9001"),
             has_test_flags: false,
             allow_ssec_over_http: false,
+            cluster_enabled: false,
+            cluster_has_mtls_spiffe: false,
+            cluster_uses_token_auth: false,
+            cluster_insecure_loopback: false,
+            cluster_replication_factor: 3,
+            cluster_peer_count: 3,
         }
     }
 
     #[test]
     fn a_safe_configuration_has_no_problems() {
         assert_eq!(production_problems(&safe()), Vec::<String>::new());
+        assert_eq!(
+            production_problems(&StartupFacts {
+                cluster_enabled: true,
+                cluster_has_mtls_spiffe: true,
+                cluster_replication_factor: 3,
+                cluster_peer_count: 3,
+                ..safe()
+            }),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -217,6 +268,16 @@ mod tests {
         assert!(one(StartupFacts { root_secret: Some("short"), ..safe() }).contains("AWANFS_SECRET_KEY"));
         assert!(one(StartupFacts { user_secrets: vec![("bob", "minioadmin")], ..safe() }).contains("user bob"));
         assert!(one(StartupFacts { durability_fast: true, ..safe() }).contains("--durability fast"));
+        assert!(
+            one(StartupFacts {
+                cluster_enabled: true,
+                cluster_has_mtls_spiffe: true,
+                cluster_replication_factor: 2,
+                cluster_peer_count: 3,
+                ..safe()
+            })
+            .contains("--cluster-replication-factor")
+        );
     }
 
     #[test]

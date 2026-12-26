@@ -13,6 +13,7 @@ A release's date is the day its tag is pushed.
 ## [Unreleased]
 
 ### Added
+- Replace the in-memory `p<id>.json` multi-node cluster replica prototype with per-partition `FORMAT_VERSION = 3` (`AWN3`) volumes + `.idx` journals (`server/src/cluster/partition_store.rs`), a bounded CRC32C-checksummed binary `.rlog` replication metadata journal + atomic two-slot `repl_meta.{0,1}` (`server/src/cluster/rlog.rs`), streaming binary `AWNA` `POST /cluster/replication/append-needle` and sealed-volume `volume-chunk` / `install-sealed` catch-up with atomic `data_gen` cutover (`fsm::sealed_catchup_step`, `fsm::replica_log_step`), Raft-replicated bucket DDL with two-phase `DeleteBucket`, reloadable peer mTLS + SPIFFE URI SAN identity (`ClusterRpcAuth::MtlsSpiffe`), automatic bootstrap/lease/failover/repair loops (`server/src/cluster/lease_loop.rs`), live S3-to-Cluster bridge (`server/src/cluster_bridge.rs`), and full `--cluster` CLI / `check-config` / `--profile production` / `--sandbox` support behind `--features cluster` (#897).
 - Add in-repo Homebrew formula (`packaging/homebrew/awanfs.rb`) for checksum-verified macOS Apple Silicon and Linux static `musl` release binaries (with offline vendored source fallback on Intel Macs), `brew services` daemon definition, start/health/stop `brew test`, `macos-latest` CI workflow (`.github/workflows/homebrew.yml`), and Homebrew install/service docs (#658).
 
 ### Fixed

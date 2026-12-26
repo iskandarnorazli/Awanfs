@@ -414,3 +414,304 @@ pub fn client_cert_of(conn: &rustls::ServerConnection) -> Option<ClientCert> {
     let leaf = conn.peer_certificates()?.first()?;
     Some(ClientCert { uris: cert_uris(leaf.as_ref()).into() })
 }
+
+/// SPIFFE URI SAN identity matcher for mTLS peer authentication (#360, #897).
+///
+/// Prefix-confusion guard:
+/// - If `pattern` ends with `'/'`, requires a URI SAN with `uri.starts_with(pattern)` AND
+///   `uri.len() > pattern.len()` (matches any workload directly or deeper under that prefix).
+/// - If `pattern` does NOT end with `'/'`, requires exact equality `uri == pattern` (preventing
+///   `spiffe://trust/ns/prod/sa/node` from matching `spiffe://trust/ns/prod/sa/node-evil`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpiffeSanMatcher {
+    pattern: String,
+    is_prefix: bool,
+}
+
+impl SpiffeSanMatcher {
+    pub fn parse(pattern: impl Into<String>) -> Result<Self, String> {
+        let pattern = pattern.into();
+        if !pattern.starts_with("spiffe://") {
+            return Err(format!(
+                "SPIFFE matcher must start with \"spiffe://\", got {:?}",
+                pattern
+            ));
+        }
+        if pattern.len() <= "spiffe://".len()
+            || pattern.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(format!("invalid SPIFFE URI pattern {:?}", pattern));
+        }
+        let is_prefix = pattern.ends_with('/');
+        Ok(Self { pattern, is_prefix })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches_uri(&self, uri: &str) -> bool {
+        if self.is_prefix {
+            uri.starts_with(&self.pattern) && uri.len() > self.pattern.len()
+        } else {
+            uri == self.pattern
+        }
+    }
+
+    pub fn matches_uris(&self, uris: &[String]) -> bool {
+        uris.iter().any(|u| self.matches_uri(u))
+    }
+}
+
+impl rustls::client::ResolvesClientCert for ReloadingCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+fn load_roots_with_stamp(path: &Path) -> Result<(Arc<RootCertStore>, FileStamp), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {}", path.display(), e))?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let mut pem = Vec::new();
+    file.read_to_end(&mut pem)
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    let mut roots = RootCertStore::empty();
+    let mut n = 0usize;
+    for c in CertificateDer::pem_slice_iter(&pem) {
+        let c = c.map_err(|e| format!("{}: {}", path.display(), e))?;
+        roots.add(c).map_err(|e| format!("{}: {}", path.display(), e))?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err(format!("{}: no certificate in the file", path.display()));
+    }
+    Ok((Arc::new(roots), stamp))
+}
+
+/// Hot-reloading server CA verifier for outbound mTLS peer connections (#360, #897, shared with #899).
+///
+/// Verifies the peer's X.509 certificate chain against the reloaded CA bundle AND (when
+/// `spiffe_matcher` is set) enforces `SpiffeSanMatcher` on the peer's URI SANs without requiring
+/// DNS/IP SANs — enabling SPIFFE-only peer certs over numeric-IP addresses inside `--sandbox`.
+pub struct ReloadingServerCa {
+    path: PathBuf,
+    spiffe_matcher: Option<SpiffeSanMatcher>,
+    roots: RwLock<Arc<RootCertStore>>,
+    standard_verifier: RwLock<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+    stamp: RwLock<Option<FileStamp>>,
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for ReloadingServerCa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingServerCa")
+            .field("path", &self.path)
+            .field("spiffe_matcher", &self.spiffe_matcher)
+            .finish()
+    }
+}
+
+impl ReloadingServerCa {
+    pub fn open(
+        path: &Path,
+        spiffe_matcher: Option<SpiffeSanMatcher>,
+    ) -> Result<Arc<Self>, String> {
+        let (roots, stamp) = load_roots_with_stamp(path)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let supported = provider.signature_verification_algorithms;
+        let standard_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&roots),
+            provider,
+        )
+        .build()
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+        Ok(Arc::new(Self {
+            path: path.to_path_buf(),
+            spiffe_matcher,
+            roots: RwLock::new(roots),
+            standard_verifier: RwLock::new(standard_verifier),
+            stamp: RwLock::new(Some(stamp)),
+            supported,
+        }))
+    }
+
+    pub fn from_pem(
+        ca_pem: &[u8],
+        spiffe_matcher: Option<SpiffeSanMatcher>,
+    ) -> Result<Arc<Self>, String> {
+        let mut roots = RootCertStore::empty();
+        let mut n = 0usize;
+        for c in CertificateDer::pem_slice_iter(ca_pem) {
+            let c = c.map_err(|e| format!("server CA PEM: {}", e))?;
+            roots.add(c).map_err(|e| format!("server CA PEM: {}", e))?;
+            n += 1;
+        }
+        if n == 0 {
+            return Err("server CA PEM: no certificate in input".to_string());
+        }
+        let roots = Arc::new(roots);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let supported = provider.signature_verification_algorithms;
+        let standard_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&roots),
+            provider,
+        )
+        .build()
+        .map_err(|e| format!("server CA PEM: {}", e))?;
+        Ok(Arc::new(Self {
+            path: PathBuf::new(),
+            spiffe_matcher,
+            roots: RwLock::new(roots),
+            standard_verifier: RwLock::new(standard_verifier),
+            stamp: RwLock::new(None),
+            supported,
+        }))
+    }
+}
+
+impl Reloadable for ReloadingServerCa {
+    fn reload(&self) -> Result<bool, String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        let (roots, stamp) = load_roots_with_stamp(&self.path)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let standard_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&roots),
+            provider,
+        )
+        .build()
+        .map_err(|e| format!("{}: {}", self.path.display(), e))?;
+        *self.roots.write().unwrap_or_else(|e| e.into_inner()) = roots;
+        *self
+            .standard_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = standard_verifier;
+        *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+        Ok(true)
+    }
+
+    fn reload_if_changed(&self) -> Result<bool, String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        let now = FileStamp::for_path(&self.path);
+        if now.is_some() && now == *self.stamp.read().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(false);
+        }
+        self.reload()
+    }
+
+    fn what(&self) -> &'static str {
+        "cluster server CA"
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for ReloadingServerCa {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &rustls_pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Some(ref matcher) = self.spiffe_matcher {
+            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+            let roots = Arc::clone(&self.roots.read().unwrap_or_else(|e| e.into_inner()));
+            rustls::client::verify_server_cert_signed_by_trust_anchor(
+                &parsed,
+                &roots,
+                intermediates,
+                now,
+                self.supported.all,
+            )?;
+            let uris = cert_uris(end_entity.as_ref());
+            if !matcher.matches_uris(&uris) {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            let v = Arc::clone(
+                &self
+                    .standard_verifier
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// Builds a hot-reloading outbound mTLS [`rustls::ClientConfig`] presenting `cert` and verifying
+/// peer server certificates against `server_ca` (shared between `#897` cluster RPC and `#899`).
+pub fn client_config_mtls(
+    cert: Arc<ReloadingCert>,
+    server_ca: Arc<ReloadingServerCa>,
+) -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(server_ca)
+        .with_client_cert_resolver(cert);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+#[cfg(test)]
+mod spiffe_tests {
+    use super::*;
+
+    #[test]
+    fn spiffe_matcher_enforces_exact_vs_prefix_boundary() {
+        let exact = SpiffeSanMatcher::parse("spiffe://cluster.local/ns/prod/sa/node").unwrap();
+        assert!(exact.matches_uri("spiffe://cluster.local/ns/prod/sa/node"));
+        assert!(!exact.matches_uri("spiffe://cluster.local/ns/prod/sa/node-evil"));
+        assert!(!exact.matches_uri("spiffe://cluster.local/ns/prod/sa/node/sub"));
+
+        let prefix = SpiffeSanMatcher::parse("spiffe://cluster.local/ns/prod/sa/").unwrap();
+        assert!(prefix.matches_uri("spiffe://cluster.local/ns/prod/sa/node-1"));
+        assert!(prefix.matches_uri("spiffe://cluster.local/ns/prod/sa/node-2"));
+        assert!(!prefix.matches_uri("spiffe://cluster.local/ns/prod/sa/"));
+        assert!(!prefix.matches_uri("spiffe://cluster.local/ns/evil/sa/node-1"));
+
+        let err = SpiffeSanMatcher::parse("https://not-spiffe.example").expect_err("must require spiffe://");
+        assert!(err.contains("spiffe://"), "got: {err}");
+    }
+}
+

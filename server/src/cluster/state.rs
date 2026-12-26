@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::bucket_config::ConfigKind;
 use crate::cluster::types::{
     ClusterSnapshot, ControlCommand, ControlError, ControlResponse, NodeId, NodeInfo, NodeStatus,
-    PartitionAssignment, PartitionId,
+    PartitionAssignment, PartitionId, ReplicatedBucketRecord, CLUSTER_SNAPSHOT_VERSION,
 };
-use crate::fsm::{partition_lease_step, PartitionLeaseEvent, PartitionLeaseState};
+use crate::fsm::{partition_lease_step, versioning_step, PartitionLeaseEvent, PartitionLeaseState};
+use crate::versions::Versioning;
 
 /// Deterministic rendezvous score for `(partition, node_id)`.
 fn placement_score(partition: PartitionId, node_id: NodeId) -> u64 {
@@ -92,11 +94,25 @@ pub fn assign_partitions(
 }
 
 /// Deterministic control-plane state machine applied identically on every Raft member.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterState {
     pub nodes: BTreeMap<NodeId, NodeInfo>,
     pub partitions: BTreeMap<PartitionId, PartitionAssignment>,
     pub replication_factor: usize,
+    pub next_bucket_id: u32,
+    pub buckets: BTreeMap<u16, ReplicatedBucketRecord>,
+}
+
+impl Default for ClusterState {
+    fn default() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            partitions: BTreeMap::new(),
+            replication_factor: 0,
+            next_bucket_id: 1,
+            buckets: BTreeMap::new(),
+        }
+    }
 }
 
 fn is_valid_node_addr(addr: &str) -> bool {
@@ -118,17 +134,23 @@ fn is_valid_node_addr(addr: &str) -> bool {
 impl ClusterState {
     pub fn snapshot(&self) -> ClusterSnapshot {
         ClusterSnapshot {
+            snapshot_version: CLUSTER_SNAPSHOT_VERSION,
             nodes: self.nodes.clone(),
             partitions: self.partitions.clone(),
             replication_factor: self.replication_factor,
+            next_bucket_id: self.next_bucket_id.max(1),
+            buckets: self.buckets.clone(),
         }
     }
 
     pub fn from_snapshot(snap: ClusterSnapshot) -> Self {
+        let max_existing = snap.buckets.keys().copied().max().map_or(0, u32::from);
         Self {
             nodes: snap.nodes,
             partitions: snap.partitions,
             replication_factor: snap.replication_factor,
+            next_bucket_id: snap.next_bucket_id.max(max_existing.saturating_add(1)).max(1),
+            buckets: snap.buckets,
         }
     }
 
@@ -413,6 +435,169 @@ impl ClusterState {
                     }),
                 }
             }
+            ControlCommand::CreateBucket {
+                name,
+                owner,
+                namespace,
+                created_ns,
+            } => {
+                if let Err(r) = crate::names::validate_bucket_name(&name) {
+                    return ControlResponse::Rejected(ControlError {
+                        code: r.code.to_string(),
+                        message: r.why.to_string(),
+                    });
+                }
+                if let Some(existing) = self
+                    .buckets
+                    .values()
+                    .find(|b| b.namespace == namespace && b.name == name)
+                {
+                    let code = if existing.owner == owner {
+                        "BucketAlreadyOwnedByYou"
+                    } else {
+                        "BucketAlreadyExists"
+                    };
+                    return ControlResponse::Rejected(ControlError {
+                        code: code.to_string(),
+                        message: format!("bucket {name:?} already exists"),
+                    });
+                }
+                if self.next_bucket_id == 0 || self.next_bucket_id > u32::from(u16::MAX) {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "TooManyBuckets".to_string(),
+                        message: "cluster bucket ID space exhausted (max 65535)".to_string(),
+                    });
+                }
+                let bucket_id = self.next_bucket_id as u16;
+                self.next_bucket_id = self.next_bucket_id.saturating_add(1);
+                let rec = ReplicatedBucketRecord {
+                    bucket_id,
+                    name,
+                    owner,
+                    namespace,
+                    created_ns,
+                    deleting: false,
+                    versioning: String::new(),
+                    configs: BTreeMap::new(),
+                };
+                self.buckets.insert(bucket_id, rec.clone());
+                ControlResponse::BucketCreated(rec)
+            }
+            ControlCommand::BeginDeleteBucket { bucket_id } => {
+                let Some(rec) = self.buckets.get_mut(&bucket_id) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchBucket".to_string(),
+                        message: format!("bucket_id {bucket_id} does not exist"),
+                    });
+                };
+                rec.deleting = true;
+                ControlResponse::BucketUpdated(rec.clone())
+            }
+            ControlCommand::AbortDeleteBucket { bucket_id } => {
+                let Some(rec) = self.buckets.get_mut(&bucket_id) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchBucket".to_string(),
+                        message: format!("bucket_id {bucket_id} does not exist"),
+                    });
+                };
+                rec.deleting = false;
+                ControlResponse::BucketUpdated(rec.clone())
+            }
+            ControlCommand::FinalizeDeleteBucket { bucket_id } => {
+                let Some(rec) = self.buckets.get(&bucket_id) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchBucket".to_string(),
+                        message: format!("bucket_id {bucket_id} does not exist"),
+                    });
+                };
+                if !rec.deleting {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidBucketState".to_string(),
+                        message: "FinalizeDeleteBucket requires BeginDeleteBucket first".to_string(),
+                    });
+                }
+                self.buckets.remove(&bucket_id);
+                ControlResponse::Ok
+            }
+            ControlCommand::SetBucketVersioning { bucket_id, status } => {
+                let Some(rec) = self.buckets.get_mut(&bucket_id) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchBucket".to_string(),
+                        message: format!("bucket_id {bucket_id} does not exist"),
+                    });
+                };
+                let cur = Versioning::parse(&rec.versioning).unwrap_or(Versioning::Unset);
+                let Some(req) = Versioning::parse(&status) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "MalformedXML".to_string(),
+                        message: format!("invalid versioning status {status:?}"),
+                    });
+                };
+                let object_lock = rec.configs.contains_key("object-lock");
+                match versioning_step(cur, req, object_lock) {
+                    Ok(next) => {
+                        rec.versioning = next.as_str().to_string();
+                        ControlResponse::BucketUpdated(rec.clone())
+                    }
+                    Err(refusal) => ControlResponse::Rejected(ControlError {
+                        code: refusal.code.to_string(),
+                        message: refusal.why.to_string(),
+                    }),
+                }
+            }
+            ControlCommand::SetBucketConfig {
+                bucket_id,
+                kind,
+                bytes,
+            } => {
+                let Some(parsed_kind) = ConfigKind::parse(&kind) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidArgument".to_string(),
+                        message: format!("unknown bucket config kind {kind:?}"),
+                    });
+                };
+                let max_bytes = match parsed_kind {
+                    ConfigKind::Policy => 20 * 1024,
+                    _ => 64 * 1024,
+                };
+                if bytes.len() > max_bytes {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "MalformedPolicy".to_string(),
+                        message: format!("config {kind} exceeds max size {max_bytes}"),
+                    });
+                }
+                let Some(rec) = self.buckets.get_mut(&bucket_id) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchBucket".to_string(),
+                        message: format!("bucket_id {bucket_id} does not exist"),
+                    });
+                };
+                if parsed_kind == ConfigKind::ObjectLock && rec.versioning != "Enabled" {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidBucketState".to_string(),
+                        message: "Object Lock requires bucket versioning to be Enabled".to_string(),
+                    });
+                }
+                rec.configs.insert(kind, bytes);
+                ControlResponse::BucketUpdated(rec.clone())
+            }
+            ControlCommand::DeleteBucketConfig { bucket_id, kind } => {
+                if ConfigKind::parse(&kind).is_none() {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "InvalidArgument".to_string(),
+                        message: format!("unknown bucket config kind {kind:?}"),
+                    });
+                }
+                let Some(rec) = self.buckets.get_mut(&bucket_id) else {
+                    return ControlResponse::Rejected(ControlError {
+                        code: "NoSuchBucket".to_string(),
+                        message: format!("bucket_id {bucket_id} does not exist"),
+                    });
+                };
+                rec.configs.remove(&kind);
+                ControlResponse::BucketUpdated(rec.clone())
+            }
+            ControlCommand::SyncCatalog => ControlResponse::Snapshot(Box::new(self.snapshot())),
         }
     }
 }
@@ -464,5 +649,76 @@ mod tests {
             assert!(!a.replicas.contains(&2));
             assert_eq!(a.replicas.len(), 3);
         }
+    }
+
+    #[test]
+    fn raft_bucket_ddl_monotonic_ids_two_phase_delete_and_exhaustion() {
+        let mut cs = ClusterState::default();
+        let b1 = match cs.apply(ControlCommand::CreateBucket {
+            name: "alpha-bucket".into(),
+            owner: "root".into(),
+            namespace: String::new(),
+            created_ns: 100,
+        }) {
+            ControlResponse::BucketCreated(r) => r,
+            other => panic!("expected BucketCreated, got {other:?}"),
+        };
+        assert_eq!(b1.bucket_id, 1);
+
+        // FinalizeDeleteBucket without BeginDeleteBucket must be refused.
+        let bad_fin = cs.apply(ControlCommand::FinalizeDeleteBucket { bucket_id: 1 });
+        assert!(matches!(bad_fin, ControlResponse::Rejected(ref e) if e.code == "InvalidBucketState"));
+
+        // Two-phase delete + recreate never reuses bucket_id 1.
+        assert!(matches!(
+            cs.apply(ControlCommand::BeginDeleteBucket { bucket_id: 1 }),
+            ControlResponse::BucketUpdated(ref r) if r.deleting
+        ));
+        assert_eq!(
+            cs.apply(ControlCommand::FinalizeDeleteBucket { bucket_id: 1 }),
+            ControlResponse::Ok
+        );
+        let b2 = match cs.apply(ControlCommand::CreateBucket {
+            name: "alpha-bucket".into(),
+            owner: "root".into(),
+            namespace: String::new(),
+            created_ns: 200,
+        }) {
+            ControlResponse::BucketCreated(r) => r,
+            other => panic!("expected BucketCreated, got {other:?}"),
+        };
+        assert_eq!(b2.bucket_id, 2, "deleted bucket ID must never be reused");
+
+        // Object lock blocks suspending versioning via fsm::versioning_step.
+        assert!(matches!(
+            cs.apply(ControlCommand::SetBucketVersioning {
+                bucket_id: 2,
+                status: "Enabled".into(),
+            }),
+            ControlResponse::BucketUpdated(ref r) if r.versioning == "Enabled"
+        ));
+        assert!(matches!(
+            cs.apply(ControlCommand::SetBucketConfig {
+                bucket_id: 2,
+                kind: "object-lock".into(),
+                bytes: b"<ObjectLockConfiguration/>".to_vec(),
+            }),
+            ControlResponse::BucketUpdated(_)
+        ));
+        let suspend = cs.apply(ControlCommand::SetBucketVersioning {
+            bucket_id: 2,
+            status: "Suspended".into(),
+        });
+        assert!(matches!(suspend, ControlResponse::Rejected(ref e) if e.code == "InvalidBucketState"));
+
+        // Exhaustion past u16::MAX returns TooManyBuckets.
+        cs.next_bucket_id = u32::from(u16::MAX) + 1;
+        let exhausted = cs.apply(ControlCommand::CreateBucket {
+            name: "too-many".into(),
+            owner: "root".into(),
+            namespace: String::new(),
+            created_ns: 300,
+        });
+        assert!(matches!(exhausted, ControlResponse::Rejected(ref e) if e.code == "TooManyBuckets"));
     }
 }
