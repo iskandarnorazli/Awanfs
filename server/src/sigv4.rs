@@ -242,6 +242,171 @@ impl Drop for ZeroizeKey {
     }
 }
 
+/// Pack up to `N * 8` bytes into `[u64; N]` (little-endian, zero-padded).
+#[inline]
+fn pack_u64s<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    let mut buf = [0u8; 32];
+    debug_assert!(N <= 4 && bytes.len() <= N * 8);
+    buf[..bytes.len()].copy_from_slice(bytes);
+    let mut out = [0u64; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().expect("8 bytes"));
+        i += 1;
+    }
+    out
+}
+
+/// Lock-free, all-atomic single-entry fast slot for the hottest SigV4 signing key (#879).
+///
+/// Uses only `AtomicU64`/`AtomicBool` with Acquire/Release ordering (zero `unsafe`, Miri- and
+/// TSan-clean) so multi-core reads (`4c`/`8c`) stay in shared L1 cache with zero `RwLock` atomic
+/// RMWs and zero `HashMap` hashing on hit. All writers serialize under `SigV4KeyCache::cache`'s
+/// write lock; `clear()` and `Drop` explicitly overwrite every tag and key word with `0`.
+struct HotEntry {
+    seq: std::sync::atomic::AtomicU64,
+    valid: std::sync::atomic::AtomicBool,
+    tag: [std::sync::atomic::AtomicU64; 4],
+    key: [std::sync::atomic::AtomicU64; 4],
+    date8: std::sync::atomic::AtomicU64,
+    region_len: std::sync::atomic::AtomicU64,
+    region: [std::sync::atomic::AtomicU64; 4],
+    service_len: std::sync::atomic::AtomicU64,
+    service: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl HotEntry {
+    fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            valid: std::sync::atomic::AtomicBool::new(false),
+            tag: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            key: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            date8: std::sync::atomic::AtomicU64::new(0),
+            region_len: std::sync::atomic::AtomicU64::new(0),
+            region: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            service_len: std::sync::atomic::AtomicU64::new(0),
+            service: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn try_get(
+        &self,
+        secret_tag: &[u8; 32],
+        date_yyyymmdd: &str,
+        region: &str,
+        service: &str,
+    ) -> Option<[u8; 32]> {
+        if date_yyyymmdd.len() != 8 || region.len() > 32 || service.len() > 16 {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 || !self.valid.load(Ordering::Acquire) {
+            return None;
+        }
+        let want_date = u64::from_le_bytes(date_yyyymmdd.as_bytes().try_into().ok()?);
+        if self.date8.load(Ordering::Acquire) != want_date {
+            return None;
+        }
+        if self.service_len.load(Ordering::Acquire) != service.len() as u64
+            || self.region_len.load(Ordering::Acquire) != region.len() as u64
+        {
+            return None;
+        }
+        let want_tag: [u64; 4] = pack_u64s(secret_tag);
+        for i in 0..4 {
+            if self.tag[i].load(Ordering::Acquire) != want_tag[i] {
+                return None;
+            }
+        }
+        let want_svc: [u64; 2] = pack_u64s(service.as_bytes());
+        for i in 0..2 {
+            if self.service[i].load(Ordering::Acquire) != want_svc[i] {
+                return None;
+            }
+        }
+        let want_reg: [u64; 4] = pack_u64s(region.as_bytes());
+        for i in 0..4 {
+            if self.region[i].load(Ordering::Acquire) != want_reg[i] {
+                return None;
+            }
+        }
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            let word = self.key[i].load(Ordering::Acquire);
+            out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let s2 = self.seq.load(Ordering::Acquire);
+        if s1 == s2 {
+            Some(out)
+        } else {
+            crate::sse::zeroize(&mut out);
+            None
+        }
+    }
+
+    /// Caller must hold `SigV4KeyCache::cache`'s write lock.
+    fn store(
+        &self,
+        secret_tag: &[u8; 32],
+        date_yyyymmdd: &str,
+        region: &str,
+        service: &str,
+        signing_key: &[u8; 32],
+    ) {
+        if date_yyyymmdd.len() != 8 || region.len() > 32 || service.len() > 16 {
+            return;
+        }
+        let tag_words: [u64; 4] = pack_u64s(secret_tag);
+        let key_words: [u64; 4] = pack_u64s(signing_key);
+        let date_word = u64::from_le_bytes(date_yyyymmdd.as_bytes().try_into().expect("8 bytes"));
+        let reg_words: [u64; 4] = pack_u64s(region.as_bytes());
+        let svc_words: [u64; 2] = pack_u64s(service.as_bytes());
+
+        self.seq.fetch_add(1, Ordering::AcqRel); // odd: write in progress
+        self.valid.store(false, Ordering::Release);
+        for i in 0..4 {
+            self.tag[i].store(tag_words[i], Ordering::Release);
+            self.key[i].store(key_words[i], Ordering::Release);
+            self.region[i].store(reg_words[i], Ordering::Release);
+        }
+        for i in 0..2 {
+            self.service[i].store(svc_words[i], Ordering::Release);
+        }
+        self.date8.store(date_word, Ordering::Release);
+        self.region_len.store(region.len() as u64, Ordering::Release);
+        self.service_len.store(service.len() as u64, Ordering::Release);
+        self.valid.store(true, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::AcqRel); // even: quiescent
+    }
+
+    /// Explicitly wipes every tag, key, and scope word with `0` (called on `clear()` and `Drop`).
+    fn clear(&self) {
+        self.seq.fetch_add(1, Ordering::AcqRel); // odd: clear in progress
+        self.valid.store(false, Ordering::Release);
+        for i in 0..4 {
+            self.tag[i].store(0, Ordering::Release);
+            self.key[i].store(0, Ordering::Release);
+            self.region[i].store(0, Ordering::Release);
+        }
+        for w in &self.service {
+            w.store(0, Ordering::Release);
+        }
+        self.date8.store(0, Ordering::Release);
+        self.region_len.store(0, Ordering::Release);
+        self.service_len.store(0, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::AcqRel); // even: cleared
+    }
+}
+
+impl Drop for HotEntry {
+    fn drop(&mut self) {
+        self.clear();
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
 pub struct SigV4KeyCache {
     max_entries: usize,
     last_iam_gen: std::sync::atomic::AtomicU64,
@@ -250,11 +415,13 @@ pub struct SigV4KeyCache {
     key_derivations: std::sync::atomic::AtomicU64,
     #[cfg(any(test, debug_assertions))]
     inline_tag_ops: std::sync::atomic::AtomicU64,
+    hot: HotEntry,
     cache: RwLock<HashMap<CacheKey, CachedSigningKey>>,
 }
 
 impl Drop for SigV4KeyCache {
     fn drop(&mut self) {
+        self.hot.clear();
         self.cache.get_mut().clear();
     }
 }
@@ -273,6 +440,7 @@ impl SigV4KeyCache {
             key_derivations: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, debug_assertions))]
             inline_tag_ops: std::sync::atomic::AtomicU64::new(0),
+            hot: HotEntry::new(),
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -315,6 +483,7 @@ impl SigV4KeyCache {
     pub fn clear(&self) {
         let mut guard = self.cache.write();
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.hot.clear();
         guard.clear();
     }
 
@@ -329,7 +498,7 @@ impl SigV4KeyCache {
     }
 
     /// Looks up or derives the SigV4 signing key using a precomputed per-process salted
-    /// `secret_tag` (zero per-request tag computation on cache hit, #879).
+    /// `secret_tag` (zero per-request tag computation and lock-free hot-slot hit, #879).
     pub(crate) fn get_or_derive_with_tag(
         &self,
         secret_tag: &[u8; 32],
@@ -338,6 +507,9 @@ impl SigV4KeyCache {
         region: &str,
         service: &str,
     ) -> [u8; 32] {
+        if let Some(derived) = self.hot.try_get(secret_tag, date_yyyymmdd, region, service) {
+            return derived;
+        }
         let epoch_before = self.clear_epoch.load(Ordering::Acquire);
         let lookup = (secret_tag, date_yyyymmdd, region, service);
         if let Some(derived) = self.cache.read().get(&lookup as &dyn CacheKeyRef) {
@@ -398,9 +570,12 @@ impl SigV4KeyCache {
         if self.clear_epoch.load(Ordering::Acquire) == epoch_before {
             if guard.len() >= self.max_entries && !guard.contains_key(&key) {
                 // Bounded capacity: evict and zeroize prior entries before inserting (#858).
+                self.hot.clear();
                 guard.clear();
             }
             guard.insert(key, CachedSigningKey(k_signing_res));
+            self.hot
+                .store(secret_tag, date_yyyymmdd, region, service, &k_signing_res);
         }
         k_signing_res
     }
@@ -573,14 +748,94 @@ pub fn parse_iso8601_epoch(dt: &str) -> Option<u64> {
     Some(total_secs)
 }
 
-/// Stack-allocated lowercase hex HMAC-SHA256 over multi-slice inputs (zero heap allocations).
-pub(crate) fn hmac_sha256_hex_parts(signing_key: &[u8; 32], parts: &[&[u8]]) -> [u8; 64] {
-    let mut mac = HmacSha256::new_from_slice(signing_key).expect("HMAC takes any key length");
-    for part in parts {
-        mac.update(part);
+/// Hardware-accelerated SHA-256 streaming hasher (`ring::digest::Context` on native targets,
+/// pure-Rust `sha2::Sha256` under Miri) with zero heap allocations (#879).
+pub(crate) struct Sha256Hasher(
+    #[cfg(not(miri))] ring::digest::Context,
+    #[cfg(miri)] Sha256,
+);
+
+impl Sha256Hasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        #[cfg(not(miri))]
+        {
+            Self(ring::digest::Context::new(&ring::digest::SHA256))
+        }
+        #[cfg(miri)]
+        {
+            use sha2::Digest as _;
+            Self(Sha256::new())
+        }
     }
-    let result: [u8; 32] = mac.finalize().into_bytes().into();
-    hex_lower_32(&result)
+
+    #[inline]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        #[cfg(not(miri))]
+        {
+            self.0.update(data);
+        }
+        #[cfg(miri)]
+        {
+            use sha2::Digest as _;
+            self.0.update(data);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        #[cfg(not(miri))]
+        {
+            let d = self.0.finish();
+            d.as_ref().try_into().expect("SHA-256 digest is 32 bytes")
+        }
+        #[cfg(miri)]
+        {
+            use sha2::Digest as _;
+            self.0.finalize().into()
+        }
+    }
+}
+
+/// Hardware-accelerated one-shot SHA-256 (`ring::digest::SHA256` on native targets,
+/// pure-Rust `sha2::Sha256` under Miri) with zero heap allocations (#879).
+#[inline]
+pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    #[cfg(not(miri))]
+    {
+        let d = ring::digest::digest(&ring::digest::SHA256, data);
+        d.as_ref().try_into().expect("SHA-256 digest is 32 bytes")
+    }
+    #[cfg(miri)]
+    {
+        use sha2::Digest as _;
+        Sha256::digest(data).into()
+    }
+}
+
+/// Stack-allocated lowercase hex HMAC-SHA256 over multi-slice inputs (zero heap allocations).
+/// Uses hardware-accelerated `ring::hmac` on native targets and pure-Rust `hmac` under Miri (#879).
+pub(crate) fn hmac_sha256_hex_parts(signing_key: &[u8; 32], parts: &[&[u8]]) -> [u8; 64] {
+    #[cfg(not(miri))]
+    {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, signing_key);
+        let mut ctx = ring::hmac::Context::with_key(&key);
+        for part in parts {
+            ctx.update(part);
+        }
+        let tag = ctx.sign();
+        let result: [u8; 32] = tag.as_ref().try_into().expect("HMAC-SHA256 tag is 32 bytes");
+        hex_lower_32(&result)
+    }
+    #[cfg(miri)]
+    {
+        let mut mac = HmacSha256::new_from_slice(signing_key).expect("HMAC takes any key length");
+        for part in parts {
+            mac.update(part);
+        }
+        let result: [u8; 32] = mac.finalize().into_bytes().into();
+        hex_lower_32(&result)
+    }
 }
 
 /// Cryptographically computes a SigV4 HMAC-SHA256 lowercase hex digest into a stack buffer.
@@ -724,6 +979,61 @@ mod tests {
             "CacheKey(\"<redacted>\", \"20261225\", \"us-east-1\", \"s3\")"
         );
         assert!(!format!("{key:#?}").contains(secret));
+    }
+
+    #[test]
+    fn hot_entry_stores_hits_and_zeroizes_every_word_on_clear() {
+        let hot = HotEntry::new();
+        let tag = compute_secret_tag("hot-entry-secret-879");
+        let sk = [0xA5u8; 32];
+        assert_eq!(hot.try_get(&tag, "20261225", "us-east-1", "s3"), None);
+
+        hot.store(&tag, "20261225", "us-east-1", "s3", &sk);
+        assert_eq!(hot.try_get(&tag, "20261225", "us-east-1", "s3"), Some(sk));
+        // Wrong tag / date / region / service must miss.
+        let other_tag = compute_secret_tag("hot-entry-other-secret-879");
+        assert_eq!(hot.try_get(&other_tag, "20261225", "us-east-1", "s3"), None);
+        assert_eq!(hot.try_get(&tag, "20261226", "us-east-1", "s3"), None);
+        assert_eq!(hot.try_get(&tag, "20261225", "eu-west-1", "s3"), None);
+        assert_eq!(hot.try_get(&tag, "20261225", "us-east-1", "sts"), None);
+
+        hot.clear();
+        assert_eq!(hot.try_get(&tag, "20261225", "us-east-1", "s3"), None);
+        assert_eq!(hot.try_get(&[0u8; 32], "00000000", "", ""), None);
+        assert!(!hot.valid.load(Ordering::Acquire));
+        for w in &hot.tag {
+            assert_eq!(w.load(Ordering::Acquire), 0);
+        }
+        for w in &hot.key {
+            assert_eq!(w.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn ring_sha256_and_hmac_match_pure_rust_reference() {
+        use sha2::Digest as _;
+        let key = [0x42u8; 32];
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 128, 4096] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let ref_hash: [u8; 32] = Sha256::digest(&payload).into();
+            assert_eq!(sha256_digest(&payload), ref_hash);
+
+            let mut h = Sha256Hasher::new();
+            let mid = len / 2;
+            h.update(&payload[..mid]);
+            h.update(&payload[mid..]);
+            assert_eq!(h.finalize(), ref_hash);
+
+            let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+            mac.update(&payload[..mid]);
+            mac.update(&payload[mid..]);
+            let ref_mac: [u8; 32] = mac.finalize().into_bytes().into();
+            let ref_hex = hex_lower_32(&ref_mac);
+            assert_eq!(
+                hmac_sha256_hex_parts(&key, &[&payload[..mid], &payload[mid..]]),
+                ref_hex
+            );
+        }
     }
 }
 

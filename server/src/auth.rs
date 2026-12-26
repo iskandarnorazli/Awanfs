@@ -7,9 +7,8 @@
 //! from the zero-size chunk's signature (owner decision 14, #550).
 
 use crate::iam::{Iam, Principal};
-use crate::sigv4::{parse_iso8601_epoch, SigV4KeyCache};
+use crate::sigv4::{parse_iso8601_epoch, sha256_digest, Sha256Hasher, SigV4KeyCache};
 use hyper::HeaderMap;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 /// Who may call the server. `Debug` never prints the secret key, and the key is wiped when the
@@ -58,7 +57,7 @@ impl AuthConfig {
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(data).into();
+    let digest = sha256_digest(data);
     let hex = crate::sigv4::hex_lower_32(&digest);
     std::str::from_utf8(&hex).expect("hex_lower_32 produces ASCII").to_string()
 }
@@ -138,8 +137,8 @@ fn needs_utf8_header_reading(headers: &HeaderMap, signed_headers_raw: &str) -> b
 
 /// Feeds a single header value with SigV4 `trim_all` (strip leading/trailing `0x20`, collapse
 /// consecutive `' '` runs to one `' '`, preserving HTAB and non-`0x20` bytes) directly into `hasher`.
-fn update_trimmed_header_bytes(hasher: &mut Sha256, raw: &[u8], how: HeaderText) {
-    let feed_ascii_or_utf8_bytes = |h: &mut Sha256, bytes: &[u8]| {
+fn update_trimmed_header_bytes(hasher: &mut Sha256Hasher, raw: &[u8], how: HeaderText) {
+    let feed_ascii_or_utf8_bytes = |h: &mut Sha256Hasher, bytes: &[u8]| {
         let mut start = 0;
         let mut end = bytes.len();
         while start < end && bytes[start] == b' ' {
@@ -196,7 +195,7 @@ fn update_trimmed_header_bytes(hasher: &mut Sha256, raw: &[u8], how: HeaderText)
         } else {
             prev_space = false;
             if b < 0x80 {
-                hasher.update([b]);
+                hasher.update(&[b]);
             } else {
                 let s = (b as char).encode_utf8(&mut tmp);
                 hasher.update(s.as_bytes());
@@ -206,7 +205,7 @@ fn update_trimmed_header_bytes(hasher: &mut Sha256, raw: &[u8], how: HeaderText)
 }
 
 fn hash_canonical_headers(
-    hasher: &mut Sha256,
+    hasher: &mut Sha256Hasher,
     headers: &HeaderMap,
     signed_headers_raw: &str,
     how: HeaderText,
@@ -464,11 +463,18 @@ fn authenticate_inner(
                 if !is_valid_x_amz_content_sha256(sha_val) {
                     return Err("InvalidArgument");
                 }
-                if !signed_headers_contains(signed_headers, "x-amz-content-sha256") {
-                    return Err("AuthorizationHeaderMalformed");
-                }
                 let time_hdr = if matches!(amz_date, Cow::Borrowed(_)) { "x-amz-date" } else { "date" };
-                if !signed_headers_contains(signed_headers, time_hdr) {
+                let (mut has_host, mut has_sha, mut has_time) = (false, false, false);
+                for h in signed_headers.split(';') {
+                    if h == "host" {
+                        has_host = true;
+                    } else if h == "x-amz-content-sha256" {
+                        has_sha = true;
+                    } else if h == time_hdr {
+                        has_time = true;
+                    }
+                }
+                if !has_host || !has_sha || !has_time {
                     return Err("AuthorizationHeaderMalformed");
                 }
                 sha_val
@@ -550,28 +556,31 @@ fn authenticate_inner(
     } else {
         "AuthorizationHeaderMalformed"
     };
-    if p.signed_headers.is_empty() || !signed_headers_contains(p.signed_headers, "host") {
+    if (is_presigned || mode == SigV4Mode::Generic)
+        && (p.signed_headers.is_empty() || !signed_headers_contains(p.signed_headers, "host"))
+    {
         return Err(scope_err);
     }
     if mode == SigV4Mode::S3 {
         // Bind every operation/security-relevant `x-amz-*` and `x-awanfs-*` header present on
         // the wire into SignedHeaders (prevents PickBucket and unsigned control-header injection
         // such as x-amz-copy-source / x-amz-acl / x-amz-object-lock-* / x-amz-sdk-checksum-algorithm
-        // / x-awanfs-durability). Only telemetry-only SDK headers (`x-amz-sdk-invocation-id`,
-        // `x-amz-sdk-request`, `x-amz-user-agent`) and redundant `x-amz-content-sha256` / `x-amz-date`
-        // on presigned URLs are exempted for SDK compatibility.
+        // / x-awanfs-durability). Telemetry-only SDK headers are exempt; `x-amz-content-sha256`
+        // and `x-amz-date` were already verified in `SignedHeaders` for header auth above (and
+        // validated/exempt for presigned URLs).
         for name in headers.keys() {
             let s = name.as_str();
             if !s.starts_with("x-amz-") && !s.starts_with("x-awanfs-") {
                 continue;
             }
-            if matches!(s, "x-amz-sdk-invocation-id" | "x-amz-sdk-request" | "x-amz-user-agent") {
-                continue;
-            }
-            if is_presigned && (s == "x-amz-content-sha256" || s == "x-amz-date") {
-                // On presigned URLs, `x-amz-content-sha256` was already validated above as either
-                // `UNSIGNED-PAYLOAD` or a 64-hex digest (verified against the body by
-                // `payload_hash_ok`), and `X-Amz-Date` is already bound in the signed query.
+            if matches!(
+                s,
+                "x-amz-content-sha256"
+                    | "x-amz-date"
+                    | "x-amz-sdk-invocation-id"
+                    | "x-amz-sdk-request"
+                    | "x-amz-user-agent"
+            ) {
                 continue;
             }
             if !signed_headers_contains(p.signed_headers, s) {
@@ -592,7 +601,7 @@ fn authenticate_inner(
     let path_bytes = if raw_path.is_empty() { b"/" } else { raw_path.as_bytes() };
 
     let verify_reading = |how: HeaderText| -> Result<bool, &'static str> {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(method.as_bytes());
         hasher.update(b"\n");
         hasher.update(path_bytes);
@@ -607,7 +616,7 @@ fn authenticate_inner(
         hasher.update(p.signed_headers.as_bytes());
         hasher.update(b"\n");
         hasher.update(payload_hash.as_bytes());
-        let cr_digest: [u8; 32] = hasher.finalize().into();
+        let cr_digest = hasher.finalize();
         let cr_hex = crate::sigv4::hex_lower_32(&cr_digest);
         let expected = crate::sigv4::hmac_sha256_hex_parts(
             &signing_key.0,
@@ -649,7 +658,7 @@ pub fn payload_hash_ok(headers: &HeaderMap, body: &[u8]) -> bool {
                 | "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
             ) => true,
             Ok(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                let digest: [u8; 32] = Sha256::digest(body).into();
+                let digest = sha256_digest(body);
                 let hex = crate::sigv4::hex_lower_32(&digest);
                 crate::sigv4::constant_time_eq_ascii_ci(&hex, h.as_bytes())
             }
@@ -767,7 +776,7 @@ impl ChunkVerifier {
     /// Checks the next chunk: its signature must be the HMAC of
     /// `AWS4-HMAC-SHA256-PAYLOAD\n<date>\n<scope>\n<previous signature>\n<sha256("")>\n<sha256(data)>`.
     pub fn check(&mut self, cache: &SigV4KeyCache, data: &[u8], signature: Option<&str>) -> bool {
-        let digest: [u8; 32] = Sha256::digest(data).into();
+        let digest = sha256_digest(data);
         let hex = crate::sigv4::hex_lower_32(&digest);
         let s = std::str::from_utf8(&hex).expect("hex_lower_32 produces ASCII");
         self.check_digest(cache, s, signature)
@@ -836,14 +845,14 @@ impl ChunkVerifier {
             return Err("InvalidRequest");
         }
         canonical_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         for (k, v) in canonical_pairs {
             hasher.update(k.as_bytes());
             hasher.update(b":");
             hasher.update(v.as_bytes());
             hasher.update(b"\n");
         }
-        let cr_digest: [u8; 32] = hasher.finalize().into();
+        let cr_digest = hasher.finalize();
         let cr_hex = crate::sigv4::hex_lower_32(&cr_digest);
         let signing_key = crate::sigv4::ZeroizeKey(cache.get_or_derive_with_tag(
             &self.secret_tag,
