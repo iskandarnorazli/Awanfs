@@ -766,6 +766,7 @@ const BUILT_SUBRESOURCES: &[&str] = &[
     "logging",
     "durability",
     "website",
+    "notary-receipt",
 ];
 
 const UNBUILT_S3_SUBRESOURCES: &[&str] = &[
@@ -809,6 +810,20 @@ fn extract_subresources(query: &str) -> Result<(Vec<String>, bool), ClassifyRefu
     }
     subs.sort();
     Ok((subs, is_v2))
+}
+
+/// Returns true iff `query` contains the exact (case-sensitive, percent-decoded) subresource `name`.
+pub(crate) fn has_exact_subresource(query: &str, name: &str) -> bool {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let raw_k = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if percent_decode(raw_k) == name {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn classify(
@@ -914,7 +929,13 @@ pub fn classify(
             }
             (&Method::GET, ["acl"]) | (&Method::GET, ["acl", "versionId"]) => Ok(Operation::GetObjectAcl),
             (&Method::PUT, ["acl"]) | (&Method::PUT, ["acl", "versionId"]) => Ok(Operation::PutObjectAcl),
-                        (&Method::GET, ["versionId"])
+            (&Method::GET, ["notary-receipt"]) | (&Method::GET, ["notary-receipt", "versionId"]) => {
+                Ok(Operation::GetObject)
+            }
+            (_, ["notary-receipt"]) | (_, ["notary-receipt", "versionId"]) => Err(
+                ClassifyRefusal::MethodNotAllowed("The specified method is not allowed against this resource."),
+            ),
+            (&Method::GET, ["versionId"])
             | (&Method::GET, ["partNumber"])
             | (&Method::GET, ["partNumber", "versionId"])
             | (&Method::GET, []) => Ok(Operation::GetObject),
@@ -2656,9 +2677,13 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         }
         Operation::CopyObject => object::copy_object(state, bucket_id!(), bucket, key, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref()).await,
         Operation::GetObject => {
-            let auth_enabled = state.auth.credentials.is_some() || iam.as_deref().is_some_and(|i| !i.is_empty());
-            let is_anon_with_auth = auth_enabled && matches!(principal, Principal::Anonymous);
-            object::get_or_head_object(state, bucket_id!(), bucket, key, &c.query_map, &c.parts.headers, false, is_anon_with_auth).await
+            if has_exact_subresource(&c.query, "notary-receipt") {
+                lock::get_object_notary_receipt(state, bucket_id!(), key, &c.query_map).await
+            } else {
+                let auth_enabled = state.auth.credentials.is_some() || iam.as_deref().is_some_and(|i| !i.is_empty());
+                let is_anon_with_auth = auth_enabled && matches!(principal, Principal::Anonymous);
+                object::get_or_head_object(state, bucket_id!(), bucket, key, &c.query_map, &c.parts.headers, false, is_anon_with_auth).await
+            }
         }
         Operation::GetObjectAttributes => {
             object::get_object_attributes(state, bucket_id!(), bucket, key, &c.query_map, &c.parts.headers).await

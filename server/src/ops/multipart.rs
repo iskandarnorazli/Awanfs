@@ -1111,6 +1111,104 @@ pub async fn complete_multipart_upload(
             if let Some((alg, ref ct, ref val)) = cached.checksum {
                 resp = resp.header(alg.header_name(), val.as_str()).header("x-amz-checksum-type", ct.as_str());
             }
+            for (k, v) in &cached.notary_headers {
+                resp = resp.header(*k, v.as_str());
+            }
+            return Ok(resp.body(full_body(Bytes::from(xml))).or_500());
+        }
+    }
+
+    if let Some(pending) = state.multipart.get_pending_notary_complete(upload_id) {
+        if pending.bucket == bucket && pending.key == key {
+            let _key_guard = state.lock_key(pending.b_id, &pending.key).await;
+            if let Some(cached) = state.multipart.get_completed_result(upload_id) {
+                let xml = complete_multipart_upload_result_xml_with_checksum(
+                    &cached.bucket,
+                    &cached.key,
+                    &cached.composite_etag,
+                    &cached.location,
+                    cached.checksum.as_ref().map(|(a, ct, v)| (*a, ct.as_str(), v.as_str())),
+                );
+                let mut resp = with_sse_header_pairs(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/xml")
+                        .header(ETAG, format!("\"{}\"", cached.composite_etag)),
+                    &cached.sse_headers,
+                );
+                if let Some(ref v) = cached.version_id {
+                    resp = resp.header("x-amz-version-id", v.as_str());
+                }
+                if let Some((alg, ref ct, ref val)) = cached.checksum {
+                    resp = resp
+                        .header(alg.header_name(), val.as_str())
+                        .header("x-amz-checksum-type", ct.as_str());
+                }
+                for (k, v) in &cached.notary_headers {
+                    resp = resp.header(*k, v.as_str());
+                }
+                return Ok(resp.body(full_body(Bytes::from(xml))).or_500());
+            }
+            if state.sample_clock().1 {
+                return Ok(crate::s3_api::clock_guard_frozen_response(key));
+            }
+            let _notary_flight = state.begin_notary_write_flight();
+            let notary_headers = match state.issue_object_notary_receipt_for_commit(
+                pending.b_id,
+                &pending.bucket,
+                &pending.key,
+                pending.committed_vid_u64,
+                &pending.plain_sha256,
+                pending.total_size,
+                &pending.attrs,
+                pending.manifest_vol_id,
+                pending.manifest_local_off,
+                pending.manifest_crc32c,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("multipart object committed on disk, but WORM notary receipt retry failed: {}", e),
+                    ));
+                }
+            };
+            let result = crate::multipart::CompletedUploadResult {
+                bucket: pending.bucket.clone(),
+                key: pending.key.clone(),
+                composite_etag: pending.composite_etag.clone(),
+                location: pending.location.clone(),
+                version_id: pending.version_id.clone(),
+                checksum: pending.checksum.clone(),
+                sse_headers: pending.sse_headers.clone(),
+                notary_headers: notary_headers.clone(),
+            };
+            state.multipart.promote_pending_notary_complete(upload_id, result.clone());
+            let xml = complete_multipart_upload_result_xml_with_checksum(
+                &result.bucket,
+                &result.key,
+                &result.composite_etag,
+                &result.location,
+                result.checksum.as_ref().map(|(a, ct, v)| (*a, ct.as_str(), v.as_str())),
+            );
+            let mut resp = with_sse_header_pairs(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .header(ETAG, format!("\"{}\"", result.composite_etag)),
+                &result.sse_headers,
+            );
+            if let Some(ref v) = result.version_id {
+                resp = resp.header("x-amz-version-id", v.as_str());
+            }
+            if let Some((alg, ref ct, ref val)) = result.checksum {
+                resp = resp
+                    .header(alg.header_name(), val.as_str())
+                    .header("x-amz-checksum-type", ct.as_str());
+            }
+            for (k, v) in notary_headers {
+                resp = resp.header(k, v);
+            }
             return Ok(resp.body(full_body(Bytes::from(xml))).or_500());
         }
     }
@@ -1254,6 +1352,87 @@ pub async fn complete_multipart_upload(
                     attrs.set_retention(Some(&ret));
                 }
             }
+            let mp_is_notarized = state.is_notary_enabled()
+                && attrs
+                    .retention()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+            if mp_is_notarized && state.sample_clock().1 {
+                return Ok(crate::s3_api::clock_guard_frozen_response(key));
+            }
+            let mp_plain_sha256: Option<String> = if mp_is_notarized {
+                let stream_charge = crate::stream_read::read_chunk()
+                    .max(crate::sse::AWE1_CHUNK_STORED + crate::sse::AWE1_CHUNK_PLAIN)
+                    .max(crate::volume::STREAM_CHUNK) as u64;
+                let stream_guard = match state.body_budget.acquire_async(stream_charge).await {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return Ok(crate::s3_api::slow_down_response(
+                            key,
+                            "Please reduce your request rate; in-flight body memory budget exhausted.",
+                        ));
+                    }
+                };
+                let state_c = Arc::clone(&state);
+                let extents_c = extents.clone();
+                let key_c = key.to_string();
+                let dek_c = complete_sse.as_ref().map(|(_, d)| d.clone());
+                let res = tokio::task::spawn_blocking(move || -> Result<String, crate::volume::VolumeError> {
+                    let budget_guard = stream_guard;
+                    let mut full_hasher = crate::checksum::Checksum::new(crate::checksum::ChecksumAlgorithm::Sha256);
+                    let chunk_len = crate::stream_read::read_chunk();
+                    let mut buf = vec![0u8; chunk_len];
+                    for (idx, ext) in extents_c.iter().enumerate() {
+                        if let Some(ref dek) = dek_c {
+                            let actual_pn = crate::sse::part_number_from_staged_path(
+                                ext.staged_path.as_deref(),
+                                (idx + 1) as u32,
+                            );
+                            state_c.hash_encrypted_part_streaming(
+                                b_id,
+                                &key_c,
+                                ext,
+                                actual_pn,
+                                dek,
+                                &budget_guard,
+                                &mut full_hasher,
+                            )?;
+                            continue;
+                        }
+                        if let Some(ref path) = ext.staged_path {
+                            let file = std::fs::File::open(path)?;
+                            let mut pos = 0u64;
+                            while pos < ext.part_size {
+                                let n = (chunk_len as u64).min(ext.part_size - pos) as usize;
+                                state_c.work.disk_read();
+                                crate::direct_io::read_exact_at(&file, pos, &mut buf[..n])?;
+                                full_hasher.update(&buf[..n]);
+                                pos += n as u64;
+                            }
+                        } else {
+                            state_c.hash_part_unmapped_streaming(
+                                b_id,
+                                &key_c,
+                                ext,
+                                &budget_guard,
+                                &mut full_hasher,
+                            )?;
+                        }
+                    }
+                    let b64 = full_hasher.finish_base64();
+                    let raw = crate::checksum::base64_decode(&b64).ok_or(crate::volume::VolumeError::CorruptIndex)?;
+                    Ok(crate::s3_api::hex_lower_bytes(&raw))
+                })
+                .await;
+                match res {
+                    Ok(Ok(hex)) => Some(hex),
+                    Ok(Err(e)) => return Ok(internal_error_response(key, &format!("could not hash multipart plaintext for notary: {:?}", e))),
+                    Err(e) => return Ok(internal_error_response(key, &format!("multipart notary hash task failed: {:?}", e))),
+                }
+            } else {
+                None
+            };
             let part_sizes: Vec<u64> = extents.iter().map(|e| e.part_size).collect();
             attrs.set_part_sizes(&part_sizes);
             if let Some((alg, ref ct, ref val)) = final_cksum {
@@ -1280,6 +1459,14 @@ pub async fn complete_multipart_upload(
             let hi = u64::from_str_radix(hex_prefix.get(0..16).unwrap_or("0"), 16).unwrap_or(0);
             let lo = u64::from_str_radix(hex_prefix.get(16..32).unwrap_or("0"), 16).unwrap_or(0);
             let _key_guard = state.lock_key(b_id, key).await;
+            if mp_is_notarized && state.sample_clock().1 {
+                return Ok(crate::s3_api::clock_guard_frozen_response(key));
+            }
+            let _notary_flight = if mp_is_notarized {
+                state.begin_notary_write_flight()
+            } else {
+                None
+            };
             if let Some(resp) = super::object::check_write_precondition(&state, b_id, key, headers) {
                 return Ok(resp);
             }
@@ -1377,6 +1564,7 @@ pub async fn complete_multipart_upload(
                     .or_500());
             }
             let mut version_id = None;
+            let mut committed_vid_u64 = 0u64;
             if let Some((extra, ts)) = stamp {
                 match finish_version_put(
                     &state,
@@ -1397,6 +1585,7 @@ pub async fn complete_multipart_upload(
                     Ok(v) => {
                         if extra & crate::meta_index::FLAG_NULL_ID == 0 {
                             version_id = Some(v);
+                            committed_vid_u64 = ts;
                         }
                     }
                     Err(r) => return Ok(r),
@@ -1428,6 +1617,76 @@ pub async fn complete_multipart_upload(
                 .map(|(a, _)| a.response_headers())
                 .unwrap_or_default();
             let location = format!("http://127.0.0.1:9000/{}/{}", bucket, key);
+            if let Some(e) = late {
+                state.multipart.record_completed_result(
+                    upload_id,
+                    crate::multipart::CompletedUploadResult {
+                        bucket: bucket.to_string(),
+                        key: key.to_string(),
+                        composite_etag: composite_etag.clone(),
+                        location: location.clone(),
+                        version_id: version_id.clone(),
+                        checksum: final_cksum.clone(),
+                        sse_headers,
+                        notary_headers: Vec::new(),
+                    },
+                );
+                return Ok(internal_error_response(key, &format!("could not record the multipart object: {:?}", e)));
+            }
+            let notary_headers = if let Some(ref sha_hex) = mp_plain_sha256 {
+                let (vol_id, local_off, crc) = match state.needle_provenance(b_id, manifest_offset) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok(internal_error_response(
+                            key,
+                            &format!("could not read multipart manifest provenance for notary: {:?}", e),
+                        ));
+                    }
+                };
+                match state.issue_object_notary_receipt_for_commit(
+                    b_id,
+                    bucket,
+                    key,
+                    committed_vid_u64,
+                    sha_hex,
+                    total_size,
+                    &attrs,
+                    vol_id,
+                    local_off,
+                    crc,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        state.multipart.record_pending_notary_complete(
+                            upload_id,
+                            crate::multipart::PendingNotaryComplete {
+                                b_id,
+                                bucket: bucket.to_string(),
+                                key: key.to_string(),
+                                composite_etag: composite_etag.clone(),
+                                location: location.clone(),
+                                version_id: version_id.clone(),
+                                committed_vid_u64,
+                                plain_sha256: sha_hex.clone(),
+                                total_size,
+                                attrs: attrs.clone(),
+                                manifest_vol_id: vol_id,
+                                manifest_local_off: local_off,
+                                manifest_crc32c: crc,
+                                checksum: final_cksum.clone(),
+                                sse_headers: sse_headers.clone(),
+                            },
+                        );
+                        return Ok(internal_error_response(
+                            key,
+                            &format!("multipart object committed on disk, but WORM notary receipt failed: {}", e),
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
             state.multipart.record_completed_result(
                 upload_id,
                 crate::multipart::CompletedUploadResult {
@@ -1438,11 +1697,9 @@ pub async fn complete_multipart_upload(
                     version_id: version_id.clone(),
                     checksum: final_cksum.clone(),
                     sse_headers,
+                    notary_headers: notary_headers.clone(),
                 },
             );
-            if let Some(e) = late {
-                return Ok(internal_error_response(key, &format!("could not record the multipart object: {:?}", e)));
-            }
             let xml = complete_multipart_upload_result_xml_with_checksum(
                 bucket,
                 key,
@@ -1462,6 +1719,9 @@ pub async fn complete_multipart_upload(
             }
             if let Some((alg, ct, val)) = final_cksum {
                 resp = resp.header(alg.header_name(), val).header("x-amz-checksum-type", ct);
+            }
+            for (k, v) in notary_headers {
+                resp = resp.header(k, v);
             }
             Ok(resp.body(full_body(Bytes::from(xml))).or_500())
         }

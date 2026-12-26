@@ -50,6 +50,16 @@ struct TaskStats {
     sum_us: AtomicU64,
 }
 
+/// Key-exchange group label names reported by `awanfs_tls_handshakes_total` (#900).
+pub const TLS_KX_GROUPS: &[&str] = &[
+    "X25519MLKEM768",
+    "X25519",
+    "secp256r1",
+    "secp384r1",
+    "none",
+    "other",
+];
+
 pub struct Metrics {
     ops: Vec<OpStats>,
     bytes_in: AtomicU64,
@@ -58,6 +68,10 @@ pub struct Metrics {
     durability_writes: [AtomicU64; 3],
     erasure_degraded_reads: AtomicU64,
     erasure_reconstructions: AtomicU64,
+    tls_handshakes: [AtomicU64; 6],
+    tls_pq_rejected_total: AtomicU64,
+    notary_unattested_compliance_total: AtomicU64,
+    notary_pending_volume_roots: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -70,6 +84,10 @@ impl Default for Metrics {
             durability_writes: std::array::from_fn(|_| AtomicU64::new(0)),
             erasure_degraded_reads: AtomicU64::new(0),
             erasure_reconstructions: AtomicU64::new(0),
+            tls_handshakes: std::array::from_fn(|_| AtomicU64::new(0)),
+            tls_pq_rejected_total: AtomicU64::new(0),
+            notary_unattested_compliance_total: AtomicU64::new(0),
+            notary_pending_volume_roots: AtomicU64::new(0),
         }
     }
 }
@@ -128,6 +146,41 @@ impl Metrics {
 
     pub fn erasure_reconstructions(&self) -> u64 {
         self.erasure_reconstructions.load(Ordering::Relaxed)
+    }
+
+    pub fn record_tls_handshake(&self, kx_group: &str) {
+        let idx = TLS_KX_GROUPS
+            .iter()
+            .position(|g| *g == kx_group)
+            .unwrap_or(TLS_KX_GROUPS.len() - 1);
+        self.tls_handshakes[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tls_pq_rejected(&self) {
+        self.tls_pq_rejected_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn tls_pq_rejected_total(&self) -> u64 {
+        self.tls_pq_rejected_total.load(Ordering::Relaxed)
+    }
+
+    pub fn record_notary_unattested_compliance(&self) {
+        self.notary_unattested_compliance_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn notary_unattested_compliance_total(&self) -> u64 {
+        self.notary_unattested_compliance_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn set_notary_pending_volume_roots(&self, count: u64) {
+        self.notary_pending_volume_roots
+            .store(count, Ordering::Relaxed);
+    }
+
+    pub fn notary_pending_volume_roots(&self) -> u64 {
+        self.notary_pending_volume_roots.load(Ordering::Relaxed)
     }
 }
 
@@ -218,6 +271,28 @@ impl Metrics {
             out,
             "# HELP awanfs_erasure_reconstructions_total Erasure-coded stripes reconstructed from parity (#27).\n# TYPE awanfs_erasure_reconstructions_total counter\nawanfs_erasure_reconstructions_total {}",
             self.erasure_reconstructions.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP awanfs_tls_handshakes_total Completed TLS handshakes, by negotiated key-exchange group (#900).\n# TYPE awanfs_tls_handshakes_total counter\n");
+        for (i, group) in TLS_KX_GROUPS.iter().enumerate() {
+            let n = self.tls_handshakes[i].load(Ordering::Relaxed);
+            if n > 0 {
+                let _ = writeln!(out, "awanfs_tls_handshakes_total{{kx_group=\"{}\"}} {}", group, n);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP awanfs_tls_pq_rejected_total TLS connections rejected under --require-pq-tls for failing to negotiate X25519MLKEM768 (#900).\n# TYPE awanfs_tls_pq_rejected_total counter\nawanfs_tls_pq_rejected_total {}",
+            self.tls_pq_rejected_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP awanfs_notary_unattested_compliance_total Committed COMPLIANCE Object-Lock writes whose detached notary receipt failed to persist (#900).\n# TYPE awanfs_notary_unattested_compliance_total counter\nawanfs_notary_unattested_compliance_total {}",
+            self.notary_unattested_compliance_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP awanfs_notary_pending_volume_roots Rolled or sealed volumes waiting for detached sealed_volume_root notary receipt issuance (#900).\n# TYPE awanfs_notary_pending_volume_roots gauge\nawanfs_notary_pending_volume_roots {}",
+            self.notary_pending_volume_roots.load(Ordering::Relaxed)
         );
     }
 }
