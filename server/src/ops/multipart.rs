@@ -1307,6 +1307,16 @@ pub async fn complete_multipart_upload(
                 .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
             let stamp = state.version_stamp(b_id, key);
             let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+            let (hi, lo, composite_etag) = if state.etag_mode == crate::EtagMode::WriteUnique {
+                let (whi, wlo) = match state.finalize_write_etag(b_id, key, created_ns, hi, lo) {
+                    Ok(pair) => pair,
+                    Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+                };
+                let hex = crate::s3_api::md5_to_etag_hex(whi, wlo);
+                (whi, wlo, format!("{}-{}", hex, extents.len()))
+            } else {
+                (hi, lo, composite_etag)
+            };
             let mp_flags = AWAN_FLAG_ACTIVE | AWAN_FLAG_MULTIPART | attrs_flag | stamp.map_or(0, |s| s.0);
             let ec_vid = crate::ops::object::ec_version_id_for_stamp(stamp);
             if let Some(ref pool) = state.pool {

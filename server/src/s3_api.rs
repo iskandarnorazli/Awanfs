@@ -691,6 +691,66 @@ pub fn compute_md5(data: &[u8]) -> (u64, u64, String, [u8; 16]) {
     (hi, lo, hex, bytes)
 }
 
+/// How AwanFS computes ETags on object writes (`--etag-mode` / `AWANFS_ETAG_MODE`, #898).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EtagMode {
+    /// Standard S3 content MD5 ETag (default; preserves full compatibility with S3 clients and Ceph s3-tests).
+    #[default]
+    Md5,
+    /// Derive a strong RFC 9110 write-unique opaque 128-bit ETag per write incorporating a
+    /// monotonic write generation counter and a 128-bit CSPRNG salt, preventing `A -> B -> A`
+    /// `If-Match` CAS collisions when identical payload bytes are rewritten across generations.
+    WriteUnique,
+}
+
+impl EtagMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "md5" => Some(Self::Md5),
+            "write-unique" => Some(Self::WriteUnique),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Md5 => "md5",
+            Self::WriteUnique => "write-unique",
+        }
+    }
+}
+
+/// Pure RFC 9110 write-unique opaque ETag derivation (#898).
+///
+/// Combines a domain separator, `(bucket_id, key)`, a monotonic write generation, the write
+/// timestamp, the base 128-bit content/ciphertext/composite digest, and a 128-bit per-write
+/// CSPRNG salt via SHA-256, taking the first 16 bytes as `(etag_hi, etag_lo)` in big-endian order.
+pub fn derive_write_unique_etag(
+    bucket_id: u32,
+    key: &str,
+    write_gen: u64,
+    created_ns: u64,
+    base_hi: u64,
+    base_lo: u64,
+    salt: &[u8; 16],
+) -> (u64, u64) {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"awanfs-write-unique-etag-v1\0");
+    h.update(bucket_id.to_le_bytes());
+    h.update((key.len() as u64).to_le_bytes());
+    h.update(key.as_bytes());
+    h.update(write_gen.to_le_bytes());
+    h.update(created_ns.to_le_bytes());
+    h.update(base_hi.to_be_bytes());
+    h.update(base_lo.to_be_bytes());
+    h.update(salt);
+    let out = h.finalize();
+    let hi = u64::from_be_bytes([out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]);
+    let lo = u64::from_be_bytes([out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]]);
+    (hi, lo)
+}
+
 pub fn validate_s3_key(key: &str) -> Result<(), crate::error::S3ErrorCode> {
     if key.is_empty() {
         return Err(crate::error::S3ErrorCode::InvalidObjectName);
@@ -842,6 +902,10 @@ pub struct S3ServiceState {
     pool_write_ts: Arc<AtomicU64>,
     /// Centralized DNS-rebinding `Host`/`:authority` + `Origin` guard for `/_awanfs/*` admin routes.
     pub admin_hostcheck: Arc<crate::hostcheck::HostCheck>,
+    /// ETag derivation mode for object writes (`--etag-mode` / `AWANFS_ETAG_MODE`, #898).
+    pub etag_mode: EtagMode,
+    /// Monotonic per-process write counter mixed into `EtagMode::WriteUnique` ETags (#898).
+    etag_write_gen: AtomicU64,
 }
 
 #[inline]
@@ -1192,6 +1256,8 @@ impl S3ServiceState {
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            etag_mode: EtagMode::Md5,
+            etag_write_gen: AtomicU64::new(1),
         }
     }
 
@@ -1931,7 +1997,30 @@ impl S3ServiceState {
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            etag_mode: EtagMode::Md5,
+            etag_write_gen: AtomicU64::new(1),
         })
+    }
+
+    /// Finalizes the 128-bit `(etag_hi, etag_lo)` for an object write (#898).
+    ///
+    /// Under `EtagMode::Md5` (the default), returns `(base_hi, base_lo)` unchanged.
+    /// Under `EtagMode::WriteUnique`, derives a strong RFC 9110 write-unique opaque ETag
+    /// mixing a monotonic write generation counter and a 128-bit CSPRNG salt into `(base_hi, base_lo)`.
+    pub fn finalize_write_etag(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        created_ns: u64,
+        base_hi: u64,
+        base_lo: u64,
+    ) -> Result<(u64, u64), crate::sse::SseError> {
+        if self.etag_mode == EtagMode::Md5 {
+            return Ok((base_hi, base_lo));
+        }
+        let salt = crate::sse::random_bytes::<16>()?;
+        let gen = self.etag_write_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(derive_write_unique_etag(bucket_id, key, gen, created_ns, base_hi, base_lo, &salt))
     }
 
     pub fn header_idle_timeout(&self) -> std::time::Duration {
@@ -3257,6 +3346,14 @@ impl S3ServiceState {
         let stamp = self.version_stamp(b_id, key);
         let flags = AWAN_FLAG_ACTIVE | stamp.map_or(0, |s| s.0);
         let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| self.unversioned_write_ts(b_id, key));
+        let (etag_hi, etag_lo, etag_hex) = if self.etag_mode == EtagMode::WriteUnique {
+            let (hi, lo) = self
+                .finalize_write_etag(b_id, key, created_ns, etag_hi, etag_lo)
+                .map_err(|e| format!("could not derive ETag: {}", e))?;
+            (hi, lo, md5_to_etag_hex(hi, lo))
+        } else {
+            (etag_hi, etag_lo, etag_hex)
+        };
         let (vol_offset, eff_flags) = self
             .store_object(b_id, bucket, key, &attrs, &payload, flags, etag_hi, etag_lo, Some(created_ns))
             .await
@@ -4105,10 +4202,14 @@ impl S3ServiceState {
                     if res.is_ok() && copied != src_size {
                         res = Err(VolumeError::CorruptIndex);
                     }
-                    let raw: [u8; 16] = plain_md5.finalize().into();
-                    let hi = u64::from_be_bytes(raw[0..8].try_into().unwrap());
-                    let lo = u64::from_be_bytes(raw[8..16].try_into().unwrap());
-                    (res, hi, lo)
+                    if state.etag_mode == EtagMode::WriteUnique {
+                        (res, etag_hi, etag_lo)
+                    } else {
+                        let raw: [u8; 16] = plain_md5.finalize().into();
+                        let hi = u64::from_be_bytes(raw[0..8].try_into().unwrap());
+                        let lo = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+                        (res, hi, lo)
+                    }
                 };
 
             copy_res?;
@@ -4556,7 +4657,7 @@ impl S3ServiceState {
                     return Ok(None);
                 }
 
-                let (final_etag_hi, final_etag_lo) = if is_mp {
+                let (final_etag_hi, final_etag_lo) = if is_mp && state.etag_mode == EtagMode::Md5 {
                     let raw: [u8; 16] = plain_md5.finalize().into();
                     (
                         u64::from_be_bytes(raw[0..8].try_into().unwrap()),
@@ -6006,6 +6107,9 @@ impl S3ServiceState {
                     let (hi, lo, _, _, _) = plain_digest.take().expect("plain_digest").finalize();
                     (hi, lo)
                 };
+                let (etag_hi, etag_lo) = state
+                    .finalize_write_etag(dst_b_id, &dst_key_s, created_at, etag_hi, etag_lo)
+                    .map_err(sse_error)?;
 
                 let vm = Arc::clone(writer.volume());
                 let g = global_offset(vm.id(), writer.offset());

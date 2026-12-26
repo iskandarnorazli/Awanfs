@@ -102,6 +102,7 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_MAX_CONNECTIONS",
     "AWANFS_PER_BUCKET_METRICS",
     "AWANFS_DEFAULT_BUCKET_OWNERSHIP",
+    "AWANFS_ETAG_MODE",
 ];
 
 static SERVICE_ARGS: OnceLock<Vec<String>> = OnceLock::new();

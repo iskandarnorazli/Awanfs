@@ -1002,6 +1002,10 @@ server_tests = [
   "server/tests/conditional_writes_test.rs::streamed_put_condition_decided_at_commit_not_body_start",
   "server/tests/conditional_writes_test.rs::conditional_delete_and_delete_objects_by_etag_mtime_size_and_version",
   "server/tests/conditional_writes_test.rs::copy_object_destination_preconditions_evaluated_under_key_lock",
+  "server/tests/etag_mode_test.rs::write_unique_prevents_aba_put_if_match_and_survives_restart_and_compaction",
+  "server/tests/etag_mode_test.rs::write_unique_copy_object_and_multipart_prevent_aba_across_restart_and_compaction",
+  "server/tests/etag_mode_test.rs::cli_and_env_etag_mode_parsing_and_live_binary_e2e",
+  "server/tests/etag_mode_test.rs::etag_mode_parse_derivation_and_twin_surfaces",
 ]
 drive = ["objects", "conditional"]
 fuzz = ["precondition_headers"]
@@ -2846,3 +2850,17 @@ default = "none: only localhost, *.localhost, and literal IP addresses are allow
 feature = "health"
 what = "comma-separated host or leading-wildcard (*.example.internal) patterns allowed in Host and Origin headers on /_awanfs/* endpoints (e.g. awanfs in Docker Compose)"
 test = ["server/src/hostcheck.rs::compose_service_host_allowlist_permits_configured_service_only"]
+
+[[setting]]
+id = "etag-mode"
+flags = ["--etag-mode"]
+env = ["AWANFS_ETAG_MODE"]
+default = "md5"
+feature = "conditional"
+what = "ETag derivation mode on object writes: md5 (standard S3 content MD5) or write-unique (strong RFC 9110 per-write opaque ETags preventing ABA If-Match collisions; #898)"
+test = [
+  "server/tests/etag_mode_test.rs::write_unique_prevents_aba_put_if_match_and_survives_restart_and_compaction",
+  "server/tests/etag_mode_test.rs::write_unique_copy_object_and_multipart_prevent_aba_across_restart_and_compaction",
+  "server/tests/etag_mode_test.rs::cli_and_env_etag_mode_parsing_and_live_binary_e2e",
+  "server/tests/etag_mode_test.rs::etag_mode_parse_derivation_and_twin_surfaces",
+]

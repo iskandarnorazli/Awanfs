@@ -115,6 +115,7 @@ Options:
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
+      --etag-mode <MODE>           ETag derivation mode: md5 (default) or write-unique (opaque per-write ETags preventing ABA If-Match collisions; or AWANFS_ETAG_MODE)
   -V, --version                    Print the version, commit, format and target, and exit
   -h, --help                       Print this help message and exit"
     );
@@ -443,6 +444,7 @@ async fn serve_inner(
     state.sse_kms_store = c.sse_kms_store;
     state.auth = c.auth;
     state.default_bucket_ownership = c.default_bucket_ownership;
+    state.etag_mode = c.etag_mode;
     state.region = o.region.clone();
     if let Some(r) = c.iam {
         let sigv4_cache = Arc::downgrade(&state.sigv4_cache);
@@ -542,6 +544,9 @@ async fn serve_inner(
     s3_server::profile::set_active(profile);
     if allow_ssec_over_http {
         println!("SSE-C over plain HTTP: allowed");
+    }
+    if state.etag_mode == s3_server::EtagMode::WriteUnique {
+        println!("ETag mode: {}", state.etag_mode.as_str());
     }
     if let Some(ref mk) = state.sse_master_key {
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });

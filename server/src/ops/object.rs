@@ -1796,6 +1796,15 @@ pub async fn copy_object(
     let stamp = state.version_stamp(b_id, key);
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+    if state.etag_mode == crate::EtagMode::WriteUnique && !(stream_copy && any_encrypted) {
+        match state.finalize_write_etag(b_id, key, created_ns, dst_etag_hi, dst_etag_lo) {
+            Ok((hi, lo)) => {
+                dst_etag_hi = hi;
+                dst_etag_lo = lo;
+            }
+            Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+        }
+    }
     let dst_ec_vid = ec_version_id_for_stamp(stamp);
     if let Some(ref pool) = state.pool {
         if src_size >= pool.erasure_threshold()
@@ -2740,6 +2749,15 @@ where
         }
         writer.set_flags(flags);
         let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+        let (etag_hi, etag_lo, etag_hex) = if state.etag_mode == crate::EtagMode::WriteUnique {
+            let (hi, lo) = match state.finalize_write_etag(b_id, key, created_ns, etag_hi, etag_lo) {
+                Ok(pair) => pair,
+                Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+            };
+            (hi, lo, md5_to_etag_hex(hi, lo))
+        } else {
+            (etag_hi, etag_lo, etag_hex)
+        };
         if let Some(ref pool) = state.pool {
             if len >= pool.erasure_threshold() && stream_sse_attr.is_none() {
                 let k = pool.erasure_config().data_shards;
@@ -3110,6 +3128,15 @@ where
     let stamp = state.version_stamp(b_id, key);
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+    let (etag_hi, etag_lo, final_etag_hex) = if state.etag_mode == crate::EtagMode::WriteUnique {
+        let (hi, lo) = match state.finalize_write_etag(b_id, key, created_ns, etag_hi, etag_lo) {
+            Ok(pair) => pair,
+            Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+        };
+        (hi, lo, md5_to_etag_hex(hi, lo))
+    } else {
+        (etag_hi, etag_lo, final_etag_hex)
+    };
     let ec_vid = ec_version_id_for_stamp(stamp);
     if let Some(ref pool) = state.pool {
         if payload_len >= pool.erasure_threshold()
