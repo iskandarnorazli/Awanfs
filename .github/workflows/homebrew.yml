@@ -1,0 +1,203 @@
+name: Homebrew formula
+
+# #658 (Option B): Validate packaging/homebrew/awanfs.rb on macos-latest with
+# `brew audit --strict`, `brew install --build-from-source`, `awanfs --version`,
+# `brew test` (start, /_awanfs/health/ready, SIGTERM stop), service plist lint,
+# and negative controls (strict audit + SHA-256 mismatch rejection).
+
+on:
+  pull_request:
+    paths:
+      - "packaging/homebrew/**"
+      - ".github/workflows/homebrew.yml"
+      - "scripts/test_homebrew_formula.py"
+  push:
+    branches: [ "main" ]
+    paths:
+      - "packaging/homebrew/**"
+      - ".github/workflows/homebrew.yml"
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  homebrew-macos:
+    name: Homebrew formula (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Environment and static formula validation
+        run: |
+          set -euo pipefail
+          uname -a
+          brew --version
+          ruby -c packaging/homebrew/awanfs.rb
+          python3 scripts/test_homebrew_formula.py
+
+      - name: Stage formula into local tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          brew untap local/awanfs 2>/dev/null || true
+          brew tap-new --no-git local/awanfs
+          tap_repo="$(brew --repository local/awanfs)"
+          cp packaging/homebrew/awanfs.rb "$tap_repo/Formula/awanfs.rb"
+          if brew commands --quiet | grep -qx "trust"; then
+            brew trust --formula local/awanfs/awanfs
+          fi
+
+      - name: Audit formula (brew audit --strict)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          brew audit --strict local/awanfs/awanfs
+
+      - name: Install formula (brew install --build-from-source)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          brew install --formula --build-from-source local/awanfs/awanfs
+
+      - name: Verify awanfs --version and launchd service definition
+        run: |
+          set -euo pipefail
+          expected_version="$(ruby -ne 'puts Regexp.last_match(1) if %r{/releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/} =~ $_' packaging/homebrew/awanfs.rb | head -n 1)"
+          installed_bin="$(brew --prefix)/bin/awanfs"
+          echo "expected_version=$expected_version installed_bin=$installed_bin"
+          "$installed_bin" --version | tee "$RUNNER_TEMP/awanfs-version.txt"
+          grep -q "^awanfs ${expected_version} (" "$RUNNER_TEMP/awanfs-version.txt"
+          ls -la "$(brew --prefix)/opt/awanfs/"
+          plist="$(ls "$(brew --prefix)/opt/awanfs/"*.plist | head -n 1)"
+          echo "plist=$plist"
+          test -f "$plist"
+          plutil -lint "$plist"
+          grep -q -- "--data-dir" "$plist"
+          grep -q -- "--config" "$plist"
+
+      - name: Run brew test (start, health check, stop)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          brew test local/awanfs/awanfs
+
+      - name: Negative controls (strict audit violation & SHA-256 mismatch fail closed)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          tap_repo="$(brew --repository local/awanfs)"
+
+          # Negative control 1: trailing period in desc must fail `brew audit --strict`.
+          TAP_REPO="$tap_repo" python3 - <<'PY'
+          import os, pathlib, re
+          src = pathlib.Path("packaging/homebrew/awanfs.rb").read_text(encoding="utf-8")
+          bad = src.replace("class Awanfs < Formula", "class AwanfsBadAudit < Formula", 1)
+          bad = re.sub(r'(desc "[^"]+)"', r'\1."', bad, count=1)
+          pathlib.Path(os.environ["TAP_REPO"], "Formula", "awanfs-bad-audit.rb").write_text(bad, encoding="utf-8")
+          PY
+          if brew commands --quiet | grep -qx "trust"; then
+            brew trust --formula local/awanfs/awanfs-bad-audit
+          fi
+          set +e
+          audit_out="$(brew audit --strict local/awanfs/awanfs-bad-audit 2>&1)"
+          audit_rc=$?
+          set -e
+          echo "$audit_out"
+          [ "$audit_rc" -ne 0 ] || { echo "ERROR: expected brew audit --strict to fail on trailing period in desc"; exit 1; }
+          echo "$audit_out" | grep -Eqi "full stop|period|desc"
+          echo "Negative control 1 OK: brew audit --strict rejected bad formula (exit $audit_rc)"
+
+          # Negative control 2: flipped SHA-256 must fail `brew fetch --force`.
+          TAP_REPO="$tap_repo" python3 - <<'PY'
+          import os, pathlib, re
+          src = pathlib.Path("packaging/homebrew/awanfs.rb").read_text(encoding="utf-8")
+          bad = src.replace("class Awanfs < Formula", "class AwanfsBadSha < Formula", 1)
+          def flip(m):
+              h = m.group(1)
+              rep = ("0" if h[0] != "0" else "1") + h[1:]
+              return f'sha256 "{rep}"'
+          bad = re.sub(r'sha256 "([0-9a-f]{64})"', flip, bad)
+          pathlib.Path(os.environ["TAP_REPO"], "Formula", "awanfs-bad-sha.rb").write_text(bad, encoding="utf-8")
+          PY
+          if brew commands --quiet | grep -qx "trust"; then
+            brew trust --formula local/awanfs/awanfs-bad-sha
+          fi
+          set +e
+          sha_out="$(brew fetch --force --build-from-source local/awanfs/awanfs-bad-sha 2>&1)"
+          sha_rc=$?
+          set -e
+          echo "$sha_out"
+          [ "$sha_rc" -ne 0 ] || { echo "ERROR: expected brew fetch to fail on mismatched SHA-256"; exit 1; }
+          echo "$sha_out" | grep -Eqi "sha256|checksum|mismatch"
+          echo "Negative control 2 OK: brew fetch rejected corrupted SHA-256 (exit $sha_rc)"
+
+      - name: Clean up local tap
+        if: always()
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew uninstall --force local/awanfs/awanfs 2>/dev/null || true
+          brew untap local/awanfs 2>/dev/null || true
+
+  homebrew-assets:
+    name: Verify Linux & source formula assets (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Static formula validation
+        run: |
+          set -euo pipefail
+          python3 scripts/test_homebrew_formula.py
+
+      - name: Download and verify all release assets and run Linux x86_64 --version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re, stat, subprocess, tempfile, urllib.request
+          from pathlib import Path
+
+          text = Path("packaging/homebrew/awanfs.rb").read_text(encoding="utf-8")
+          pairs = re.findall(
+              r'url\s+"([^"]+)"(?:\s*,\s*\n?\s*using:\s*:nounzip)?\s*\n\s*sha256\s+"([0-9a-f]{64})"',
+              text,
+              re.MULTILINE,
+          )
+          assert len(pairs) == 4, f"expected 4 url/sha256 pairs, found {len(pairs)}"
+
+          expected_ver = re.search(r"/releases/download/v(\d+\.\d+\.\d+)/", pairs[0][0]).group(1)
+
+          with tempfile.TemporaryDirectory() as td:
+              for url, want_sha in pairs:
+                  name = url.rsplit("/", 1)[-1]
+                  dst = Path(td) / name
+                  print(f"Downloading {url} ...")
+                  urllib.request.urlretrieve(url, dst)
+                  h = hashlib.sha256()
+                  with open(dst, "rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  got = h.hexdigest()
+                  assert got == want_sha, f"{name}: sha256 {got} != formula {want_sha}"
+                  print(f"OK {name}: sha256={got} ({dst.stat().st_size} bytes)")
+                  if name == "awanfs-x86_64-unknown-linux-musl":
+                      dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
+                      out = subprocess.check_output([str(dst), "--version"], text=True).strip()
+                      print(f"Linux x86_64 --version: {out}")
+                      assert out.startswith(f"awanfs {expected_ver} ("), f"unexpected version: {out}"
+          PY

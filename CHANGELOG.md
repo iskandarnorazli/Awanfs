@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Security
 - Add opt-in `--etag-mode md5|write-unique` (`AWANFS_ETAG_MODE`, default `md5`, fail-closed on unknown values): under `write-unique`, derive strong RFC 9110 opaque per-write 128-bit ETags incorporating a monotonic write generation counter and 128-bit CSPRNG salt across `PutObject` (buffered, streamed, and 0-byte), `PostObject`, `CopyObject` (cross-key, same-key metadata replace, streamed, compressed, and encrypted), `CompleteMultipartUpload` (preserving `-<N>` suffix), and internal access log delivery, preventing `A -> B -> A` `If-Match` CAS collisions while persisting identically across volume compaction and server restart with zero on-disk format changes (#898).
 
+### Added
+- Add in-repo Homebrew formula (`packaging/homebrew/awanfs.rb`) for checksum-verified macOS Apple Silicon and Linux static `musl` release binaries (with offline vendored source fallback on Intel Macs), `brew services` daemon definition, start/health/stop `brew test`, `macos-latest` CI workflow (`.github/workflows/homebrew.yml`), and Homebrew install/service docs (#658).
+
 ### Fixed
 - Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
 
