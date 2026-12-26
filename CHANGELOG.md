@@ -15,6 +15,9 @@ A release's date is the day its tag is pushed.
 ### Added
 - Add in-repo Homebrew formula (`packaging/homebrew/awanfs.rb`) for checksum-verified macOS Apple Silicon and Linux static `musl` release binaries (with offline vendored source fallback on Intel Macs), `brew services` daemon definition, start/health/stop `brew test`, `macos-latest` CI workflow (`.github/workflows/homebrew.yml`), and Homebrew install/service docs (#658).
 
+### Changed
+- Eliminate per-request `HMAC-SHA256` secret-tag computation in `SigV4KeyCache::get_or_derive` using a per-process OS-CSPRNG-salted 256-bit dual-keyed SipHash-2-4-128 tag precomputed once per IAM user on load/reload (`Iam::parse`) and per `aws-chunked` stream (`ChunkVerifier`), add a lock-free all-atomic `HotEntry` fast slot zeroized on clear/drop, and accelerate SigV4 SHA-256/HMAC-SHA256 hashing via `ring` (`#[cfg(not(miri))]`) with single-pass `SignedHeaders` verification while preserving all `#858` security invariants (#879).
+
 ### Fixed
 - Reclaim tombstoned in-memory `StorageEngine` row slots (`free_rows`), remove deleted row indices and empty buckets from `hash_slots` on `delete_object`, and compact `key_arena` whenever dead key bytes exceed 2x live bytes while preserving strict disjointness with `spill_index` (#849).
 
