@@ -320,13 +320,16 @@ pub struct ConnectionInfo {
     pub role: ListenerRole,
 }
 
-/// Options for starting the S3 HTTP/HTTPS reactor (#543).
+/// Options for starting the S3 HTTP/HTTPS reactor (#543, #900).
 #[derive(Default)]
 pub struct ReactorConfig {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub max_connections: usize,
     pub allow_ssec_over_http: bool,
     pub role: ListenerRole,
+    /// When true (`--require-pq-tls`), rejects any TLS connection that fails to negotiate
+    /// `X25519MLKEM768` and counts rejections in `awanfs_tls_pq_rejected_total` (#900).
+    pub require_pq_tls: bool,
 }
 
 pub async fn start_s3_reactor(
@@ -360,6 +363,7 @@ pub async fn start_s3_reactor_with_max_connections(
             max_connections,
             allow_ssec_over_http: false,
             role: ListenerRole::All,
+            require_pq_tls: false,
         },
     )
     .await
@@ -399,9 +403,27 @@ pub async fn start_s3_reactor_with_listener_and_max_connections<L: AcceptListene
             max_connections,
             allow_ssec_over_http: false,
             role: ListenerRole::All,
+            require_pq_tls: false,
         },
     )
     .await
+}
+
+/// Returns true when a failed TLS `accept()` error reflects a handshake/version/KEX
+/// incompatibility (classical TLS 1.3, TLS 1.2, malformed KeyShare, TLS alert) rather than
+/// an unrelated transport disconnect (#900).
+fn is_pq_tls_handshake_rejection(err: &io::Error) -> bool {
+    if let Some(rustls_err) = err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+        return matches!(
+            rustls_err,
+            rustls::Error::PeerIncompatible(_)
+                | rustls::Error::InappropriateHandshakeMessage { .. }
+                | rustls::Error::PeerMisbehaved(_)
+                | rustls::Error::AlertReceived(_)
+                | rustls::Error::InvalidMessage(_)
+        );
+    }
+    err.kind() == io::ErrorKind::InvalidData
 }
 
 /// Starts the S3 reactor over an injected `AcceptListener` with explicit [`ReactorConfig`] (#543).
@@ -415,6 +437,7 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
         max_connections,
         allow_ssec_over_http,
         role,
+        require_pq_tls,
     } = config;
     let is_tls = tls.is_some();
     let local_addr = listener.local_addr()?;
@@ -478,14 +501,59 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
                             let acceptor = acceptor.clone();
+                            let state_for_tls = Arc::clone(&state);
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 match acceptor {
                                     Some(acc) => {
                                         // A failed handshake (untrusted client, plain HTTP on the
-                                        // TLS port) closes just that connection.
+                                        // TLS port, or classical client under --require-pq-tls)
+                                        // closes just that connection and emits a security audit
+                                        // event if configured (#900, #901).
                                         let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
-                                        let Ok(Ok(tls_stream)) = handshake.await else { return };
+                                        let tls_stream = match handshake.await {
+                                            Ok(Ok(s)) => s,
+                                            Ok(Err(io_err)) => {
+                                                if require_pq_tls && is_pq_tls_handshake_rejection(&io_err) {
+                                                    state_for_tls.metrics.record_tls_pq_rejected();
+                                                    eprintln!(
+                                                        "{{\"level\":\"WARN\",\"event\":\"tls_pq_rejected\",\"peer\":\"{}\",\"reason\":{:?}}}",
+                                                        remote_addr,
+                                                        io_err.to_string()
+                                                    );
+                                                }
+                                                let ev = crate::security_audit::SecurityAuditEvent::new(
+                                                    crate::security_audit::SecurityAuditCategory::AuthDenial,
+                                                    "mtls_handshake_denied",
+                                                    crate::security_audit::SecurityAuditSeverity::Warning,
+                                                    crate::security_audit::SecurityAuditOutcome::Denied,
+                                                )
+                                                .with_auth_type("mtls_spiffe")
+                                                .with_source_ip(Some(remote_addr.ip().to_string()))
+                                                .with_reason(io_err.to_string());
+                                                state_for_tls.emit_security_audit(ev, &[]);
+                                                return;
+                                            }
+                                            Err(_) => return,
+                                        };
+                                        let negotiated_kx = tls_stream
+                                            .get_ref()
+                                            .1
+                                            .negotiated_key_exchange_group()
+                                            .map(|g| g.name());
+                                        let kx_label = crate::tls::kx_group_label(negotiated_kx);
+                                        state_for_tls.metrics.record_tls_handshake(kx_label);
+                                        if require_pq_tls
+                                            && negotiated_kx != Some(rustls::NamedGroup::X25519MLKEM768)
+                                        {
+                                            state_for_tls.metrics.record_tls_pq_rejected();
+                                            eprintln!(
+                                                "{{\"level\":\"WARN\",\"event\":\"tls_pq_rejected\",\"peer\":\"{}\",\"kx_group\":\"{}\"}}",
+                                                remote_addr,
+                                                kx_label
+                                            );
+                                            return;
+                                        }
                                         let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
                                         let service = make_service(client_cert);
                                         let conn = builder.serve_connection(TokioIo::new(tls_stream), service).into_owned();

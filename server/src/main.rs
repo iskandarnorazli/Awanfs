@@ -59,6 +59,10 @@ Subcommands (first argument only):
   status [--url <URL>] [--json]    Print a one-screen summary from /_awanfs/ endpoints (default URL: http://127.0.0.1:9000)
   inspect-volume <DATA_DIR> [--json]
                                    Inspect a stopped server's data directory strictly read-only
+  notary-keygen --out-private <PATH> --out-public <PATH> [--force]
+                                   Generate a hybrid Ed25519 + ML-DSA-65 WORM notary keypair (requires --features worm-notary)
+  verify-receipt --receipt <FILE> --pubkey <FILE> [OPTIONS]
+                                   Offline verifier for detached hybrid WORM notary receipts (requires --features worm-notary)
   update [--check] [--version <vX.Y.Z>] [--force]
                                    Self-update standalone binary from GitHub Releases (SHA-256 verified)
   service <install|uninstall|start|stop|status> [OPTIONS]
@@ -72,12 +76,14 @@ Options:
       --durability <MODE>          group (default), fast, or strict (or AWANFS_DURABILITY)
       --cert <PATH>                TLS certificate PEM path (or AWANFS_TLS_CERT)
       --key <PATH>                 TLS private key PEM path (or AWANFS_TLS_KEY)
+      --pq-tls                     Prefer hybrid post-quantum TLS 1.3 X25519MLKEM768 with classical fallback (requires --features pq-tls; or AWANFS_PQ_TLS=1)
+      --require-pq-tls             Require TLS 1.3 with X25519MLKEM768 only and disable PSK resumption (requires --features pq-tls; or AWANFS_REQUIRE_PQ_TLS=1)
       --client-ca <PATH>           PEM CAs that sign client certificates; a verified certificate's URI SAN
                                    authenticates as the user whose client_cert_uri matches (or AWANFS_CLIENT_CA)
       --client-cert <MODE>         optional (default) or required: whether clients must present one
                                    (or AWANFS_CLIENT_CERT; needs --client-ca)
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
-      --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub) only on this plain-HTTP address;
+      --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub, notary/pubkey) only on this address;
                                    the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
       --website-listen <ADDR:PORT> Opt-in dedicated plain-HTTP listener serving public static websites from
                                    ?website bucket configs (GET/HEAD only, enforces Public Access Block;
@@ -100,6 +106,24 @@ Options:
       --event-sink-key <PATH>      Client private key PEM for mTLS to https:// or syslog+tls:// --event-sink
                                    (or AWANFS_EVENT_SINK_KEY; goes with --event-sink-cert)
       --event-sink-queue-size <N>  Bounded async queue depth for --event-sink (default: 4096, or AWANFS_EVENT_SINK_QUEUE_SIZE)
+      --security-audit-sink <URI>  External security & compliance audit sink: file:///path (or ndjson+file:///path),
+                                   http(s):// webhook, or syslog+tls://host[:port] RFC 5424 (or AWANFS_SECURITY_AUDIT_SINK)
+      --security-audit-strict      Fail closed (503 ServiceUnavailable) on mutating S3 requests when --security-audit-sink
+                                   is degraded or full, recovering automatically when the collector returns (or AWANFS_SECURITY_AUDIT_STRICT)
+      --security-audit-queue-capacity <N>
+                                   Bounded async queue depth for --security-audit-sink (default: 4096, or AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY)
+      --security-audit-webhook-secret-file <PATH>
+                                   File (chmod 600) holding the HMAC-SHA256 shared secret for HTTP/HTTPS --security-audit-sink
+                                   webhook signing in X-AwanFS-Signature-256 (or AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE)
+      --security-audit-tls-ca-file <PATH>
+                                   PEM CA bundle for verifying https:// or syslog+tls:// --security-audit-sink servers
+                                   (or AWANFS_SECURITY_AUDIT_TLS_CA_FILE)
+      --security-audit-tls-cert-file <PATH>
+                                   Client certificate PEM for mTLS to https:// or syslog+tls:// --security-audit-sink
+                                   (or AWANFS_SECURITY_AUDIT_TLS_CERT_FILE; goes with --security-audit-tls-key-file)
+      --security-audit-tls-key-file <PATH>
+                                   Client private key PEM for mTLS to https:// or syslog+tls:// --security-audit-sink
+                                   (or AWANFS_SECURITY_AUDIT_TLS_KEY_FILE; goes with --security-audit-tls-cert-file)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
       --config <PATH>              TOML config for users/policies/buckets (or AWANFS_CONFIG)
       --memory-budget <SIZE>       Total cache + in-flight body memory budget (or AWANFS_MEMORY_BUDGET)
@@ -124,6 +148,7 @@ Options:
       --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
       --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (one 64-hex/base64 key per line, `#` comments; first wraps new writes; or 32 raw bytes; or AWANFS_SSE_MASTER_KEY_FILE)
       --sse-kms-keys-file <PATH>   TOML SSE-KMS keys file (or AWANFS_SSE_KMS_KEYS_FILE)
+      --worm-notary-key <PATH>     Hybrid Ed25519 + ML-DSA-65 WORM Object-Lock notary private key JSON (requires --features worm-notary and --data-dir; or AWANFS_WORM_NOTARY_KEY)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
@@ -227,6 +252,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         if sub == "inspect-volume" {
             std::process::exit(admin_cli::run_inspect_volume(&argv[1..]));
+        }
+        if sub == "notary-keygen" {
+            std::process::exit(admin_cli::run_notary_keygen(&argv[1..]));
+        }
+        if sub == "verify-receipt" {
+            std::process::exit(admin_cli::run_verify_receipt(&argv[1..]));
         }
         if sub == "update" {
             std::process::exit(update::run(&argv[1..]));
@@ -461,15 +492,15 @@ async fn serve_inner(
     state.default_bucket_ownership = c.default_bucket_ownership;
     state.etag_mode = c.etag_mode;
     state.region = o.region.clone();
-    if let Some(r) = c.iam {
+    let reloading_iam = c.iam;
+    if let Some(ref r) = reloading_iam {
         let sigv4_cache = Arc::downgrade(&state.sigv4_cache);
         r.on_reload(move || {
             if let Some(cache) = sigv4_cache.upgrade() {
                 cache.clear();
             }
         });
-        r.watch(std::time::Duration::from_secs(60));
-        *state.iam.write() = Some(r);
+        *state.iam.write() = Some(Arc::clone(r));
     }
     state.set_durability(durability);
     state.set_body_idle_timeout(o.body_idle_timeout);
@@ -528,13 +559,41 @@ async fn serve_inner(
     }
     // TLS (#30, owner decision 18): loaded and checked by startup::check; reloaded every 60 s.
     // Client certificates (#360): --client-ca verifies them and maps their URI SANs to users.
-    let tls = c.tls.map(|rc| {
-        rc.watch(std::time::Duration::from_secs(60));
-        if let Some(ref ca) = c.client_verifier {
-            s3_server::tls::watch_reloadable(Arc::clone(ca), std::time::Duration::from_secs(60));
+    // Hybrid PQ TLS (#900): --pq-tls prefers X25519MLKEM768; --require-pq-tls enforces TLS 1.3 +
+    // X25519MLKEM768 only and disables PSK-only resumption, including on --admin-listen.
+    let pq_tls_mode = c.pq_tls_mode;
+    let require_pq_tls = pq_tls_mode == s3_server::tls::PqTlsMode::Required;
+    let (tls, admin_tls) = match c.tls {
+        Some(rc) => {
+            rc.watch(std::time::Duration::from_secs(60));
+            if let Some(ref ca) = c.client_verifier {
+                s3_server::tls::watch_reloadable(Arc::clone(ca), std::time::Duration::from_secs(60));
+            }
+            let s3_tls = s3_server::tls::server_config_with_options(
+                Arc::clone(&rc),
+                c.client_verifier,
+                pq_tls_mode,
+            )
+            .map_err(|e| ServeError::exit(2, e))?;
+            let adm_tls = if pq_tls_mode != s3_server::tls::PqTlsMode::Disabled {
+                Some(
+                    s3_server::tls::server_config_with_options(rc, None, pq_tls_mode)
+                        .map_err(|e| ServeError::exit(2, e))?,
+                )
+            } else {
+                None
+            };
+            (Some(s3_tls), adm_tls)
         }
-        s3_server::tls::server_config_with_clients(rc, c.client_verifier)
-    });
+        None => (None, None),
+    };
+    #[cfg(feature = "worm-notary")]
+    if let (Some(signer), Some(data_dir)) = (c.worm_notary_signer, o.data_dir.as_ref()) {
+        let notary = s3_server::notary::WormNotary::open(data_dir, signer)
+            .map_err(|e| ServeError::exit(2, format!("cannot open WORM notary store: {}", e)))?;
+        println!("WORM Object-Lock notary: enabled (key_id={})", notary.signer().key_id());
+        state.set_notary(Arc::new(notary));
+    }
     let https = tls.is_some();
     state.is_https = https;
     let state = Arc::new(state);
@@ -566,13 +625,121 @@ async fn serve_inner(
     if let Some(ref mk) = state.sse_master_key {
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
     }
+    // Build process-wide SecretRegistry for runtime scrubbing on emitted sink records (#901).
+    let secret_registry = Arc::new(s3_server::sink::SecretRegistry::new());
+    if let Some((_, ref sk)) = state.auth.credentials {
+        secret_registry.register(sk);
+    }
+    if let Some(ref r) = reloading_iam {
+        for u in r.current().users() {
+            secret_registry.register(&u.secret);
+        }
+    }
+    if let Some(ref ev_cfg) = c.event_sink {
+        if let Some(ref sec) = ev_cfg.config.hmac_secret {
+            if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                secret_registry.register(s);
+            }
+        }
+    }
+    if let Some(ref aud_cfg) = c.security_audit_sink {
+        if let Some(ref sec) = aud_cfg.config.hmac_secret {
+            if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                secret_registry.register(s);
+            }
+        }
+    }
+    // External security & compliance audit sink (#901, Owner Decision Option A aligned with #870).
+    let security_audit_handle = match c.security_audit_sink {
+        Some(validated) => {
+            let sink_name = validated.config.name.clone();
+            let strict_mode = validated.config.delivery_mode == s3_server::sink::DeliveryMode::StrictFailClosed;
+            let sink_metrics = state.metrics.register_sink(&sink_name);
+            match s3_server::security_audit::SecurityAuditSink::start(
+                validated,
+                sink_metrics,
+                Arc::clone(&state.clock),
+                Arc::clone(&secret_registry),
+            ) {
+                Ok(audit_sink) => {
+                    state.attach_security_audit_sink(Arc::clone(&audit_sink));
+                    println!(
+                        "Security audit sink: enabled (sink={}, mode={})",
+                        sink_name,
+                        if strict_mode { "strict" } else { "bounded-drop" }
+                    );
+                    Some(audit_sink)
+                }
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot start security audit sink: {}", e)));
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(r) = reloading_iam {
+        let weak_state = Arc::downgrade(&state);
+        let reg = Arc::clone(&secret_registry);
+        let r_for_hook = Arc::clone(&r);
+        r.on_reload(move || {
+            let cur = r_for_hook.current();
+            let mut user_count = 0usize;
+            for u in cur.users() {
+                user_count += 1;
+                reg.register(&u.secret);
+            }
+            if let Some(st) = weak_state.upgrade() {
+                if st.has_security_audit() {
+                    let ev = s3_server::security_audit::SecurityAuditEvent::new(
+                        s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                        "iam_config_reloaded",
+                        s3_server::security_audit::SecurityAuditSeverity::Notice,
+                        s3_server::security_audit::SecurityAuditOutcome::Reloaded,
+                    )
+                    .with_detail("user_count", serde_json::json!(user_count))
+                    .with_detail("generation", serde_json::json!(r_for_hook.generation()));
+                    st.emit_security_audit(ev, &[]);
+                }
+            }
+        });
+        r.watch(std::time::Duration::from_secs(60));
+    }
     if let Some(ref ks) = state.sse_kms_store {
+        let weak_state = Arc::downgrade(&state);
+        ks.on_reload(move |res| {
+            let Some(st) = weak_state.upgrade() else {
+                return;
+            };
+            if !st.has_security_audit() {
+                return;
+            }
+            let ev = match res {
+                Ok(key_count) => s3_server::security_audit::SecurityAuditEvent::new(
+                    s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                    "sse_kms_keys_reloaded",
+                    s3_server::security_audit::SecurityAuditSeverity::Notice,
+                    s3_server::security_audit::SecurityAuditOutcome::Reloaded,
+                )
+                .with_detail("key_count", serde_json::json!(key_count))
+                .with_detail("source", serde_json::json!("sse_kms_keys_file")),
+                Err(err) => s3_server::security_audit::SecurityAuditEvent::new(
+                    s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                    "sse_kms_keys_reload_failed",
+                    s3_server::security_audit::SecurityAuditSeverity::Error,
+                    s3_server::security_audit::SecurityAuditOutcome::Failed,
+                )
+                .with_reason(err)
+                .with_detail("source", serde_json::json!("sse_kms_keys_file")),
+            };
+            st.emit_security_audit(ev, &[]);
+        });
         ks.watch(std::time::Duration::from_secs(60));
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());
     }
     // External EventBus commit-event sink (#870, Owner Decision Option A aligned with #901).
     let event_sink_handle = match c.event_sink {
-        Some(validated) => {
+        Some(mut validated) => {
+            validated.config.secret_registry = Some(Arc::clone(&secret_registry));
             let sink_name = validated.config.name.clone();
             let sink_metrics = state.metrics.register_sink(&sink_name);
             let subscriber = state.subscribe_events("event-sink");
@@ -601,6 +768,7 @@ async fn serve_inner(
             max_connections,
             allow_ssec_over_http,
             role: s3_role,
+            require_pq_tls,
         },
     )
     .await?;
@@ -614,20 +782,24 @@ async fn serve_inner(
                     max_connections,
                     allow_ssec_over_http,
                     role: s3_role,
+                    require_pq_tls: false,
                 },
             )
             .await?,
         ),
         _ => None,
     };
+    let admin_https = admin_tls.is_some();
     let admin = match admin_addr {
         Some(a) => Some(
             s3_server::reactor::start_s3_reactor_with_config(
                 a,
                 Arc::clone(&state),
                 s3_server::reactor::ReactorConfig {
+                    tls: admin_tls,
                     max_connections,
                     role: s3_server::reactor::ListenerRole::AdminOnly,
+                    require_pq_tls: admin_https && require_pq_tls,
                     ..Default::default()
                 },
             )
@@ -658,7 +830,11 @@ async fn serve_inner(
     );
     println!("{}", listen_msg);
     if let Some(ref a) = admin {
-        println!("Admin endpoints on http://{}", a.local_addr);
+        println!(
+            "Admin endpoints on {}://{}",
+            if admin_https { "https" } else { "http" },
+            a.local_addr
+        );
     }
     if let Some(ref w) = website {
         println!("Website endpoints on http://{}", w.local_addr);
@@ -698,9 +874,15 @@ async fn serve_inner(
         }
     }
     let _ = state_for_stop.flush_bucket_logs().await;
+    state_for_stop.flush_pending_notary_volume_roots().await;
     if let Some(sink_h) = event_sink_handle {
         if !sink_h.shutdown(std::time::Duration::from_secs(5)).await {
             eprintln!("event sink did not finish flushing within 5 s");
+        }
+    }
+    if let Some(audit_h) = security_audit_handle {
+        if !audit_h.shutdown(std::time::Duration::from_secs(5)).await {
+            eprintln!("security audit sink did not finish flushing within 5 s");
         }
     }
     if let Err(e) = state_for_stop.persist_clock_checkpoint() {

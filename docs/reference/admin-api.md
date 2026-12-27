@@ -18,6 +18,8 @@ The server's own endpoints under /_awanfs/ (#661). They answer GET and HEAD (any
 | `HEAD` | `/_awanfs/metrics` | Prometheus metrics headers only (empty body). | none |
 | `GET` | `/_awanfs/scrub` | The latest background scrub pass (#155, non-waking probe). | none |
 | `HEAD` | `/_awanfs/scrub` | Scrub report headers only (empty body). | none |
+| `GET` | `/_awanfs/notary/pubkey` | Active hybrid Ed25519 + ML-DSA-65 WORM notary public key bundle (#900, non-waking probe). | none |
+| `HEAD` | `/_awanfs/notary/pubkey` | Notary public key headers only (empty body). | none |
 
 ### GET /_awanfs/health/live
 
@@ -93,6 +95,24 @@ Scrub report headers only (empty body).
 | `200` | - | `cache-control` | Scrub report headers (empty body). | - |
 | `403` | - | - | Rejected by DNS-rebinding Host/Origin guard. | - |
 
+### GET /_awanfs/notary/pubkey
+
+Active hybrid Ed25519 + ML-DSA-65 WORM notary public key bundle (#900, non-waking probe).
+
+| Status | Content-Type | Headers | Description | Schema |
+|---|---|---|---|---|
+| `200` | `application/json` | `cache-control` | Returns {"configured":false} when notary is unconfigured or compiled without --features worm-notary, or {"configured":true,...} with the active public key bundle. | [NotaryPubkeyResponse](#notarypubkeyresponse) |
+| `403` | `text/plain; charset=utf-8` | - | Rejected by DNS-rebinding Host/Origin guard. | string |
+
+### HEAD /_awanfs/notary/pubkey
+
+Notary public key headers only (empty body).
+
+| Status | Content-Type | Headers | Description | Schema |
+|---|---|---|---|---|
+| `200` | - | `cache-control` | Notary public key headers (empty body). | - |
+| `403` | - | - | Rejected by DNS-rebinding Host/Origin guard. | - |
+
 ## Schemas
 
 ### ScrubReport
@@ -114,3 +134,14 @@ Scrub report headers only (empty body).
 | `volume_id` | integer (>= 0) | yes | - |
 | `offset` | integer (>= 0) | yes | - |
 | `error` | string | yes | - |
+
+### NotaryPubkeyResponse
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `configured` | any (`False`, `True`) | yes | Whether --worm-notary-key is active on this server. |
+| `schema_version` | integer (>= 1) | no | Notary public key schema version (1). |
+| `alg_suite` | string | no | Hybrid signature algorithm suite (ed25519+ml-dsa-65). |
+| `key_id` | string | no | 16-lowercase-hex deterministic public key fingerprint. |
+| `ed25519_public_key_b64` | string | no | Standard RFC 4648 padded base64 of 32-byte Ed25519 public key. |
+| `mldsa65_public_key_b64` | string | no | Standard RFC 4648 padded base64 of 1952-byte FIPS 204 ML-DSA-65 public key. |

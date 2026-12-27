@@ -127,13 +127,15 @@ async fn fetch_endpoint_https(base_url: &str, path: &str) -> Result<HttpAnswer, 
     for cert in native.certs {
         let _ = roots.add(cert);
     }
-    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("TLS config error: {}", e))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    #[cfg(feature = "pq-tls")]
+    let provider = s3_server::tls_pq::ring_with_x25519mlkem768();
+    #[cfg(not(feature = "pq-tls"))]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {}", e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
     let server_name = rustls_pki_types::ServerName::try_from(host.clone())
         .map_err(|e| format!("invalid TLS host {:?}: {}", host, e))?;
@@ -792,3 +794,284 @@ pub(crate) fn run_inspect_volume(args: &[String]) -> i32 {
     }
     0
 }
+
+fn print_notary_keygen_help() {
+    println!(
+        "Usage: awanfs notary-keygen --out-private <PATH> --out-public <PATH> [--force]\n\n\
+Generates a hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 WORM Object-Lock notary keypair (#900).\n\n\
+Options:\n  \
+--out-private <PATH>  Output path for private key JSON (written atomically with mode 0600 on Unix)\n  \
+--out-public <PATH>   Output path for public key JSON (mode 0644)\n  \
+--force               Overwrite existing output files\n  \
+--help, -h            Print this help message"
+    );
+}
+
+/// `awanfs notary-keygen --out-private <PATH> --out-public <PATH> [--force]` (#900).
+pub fn run_notary_keygen(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_notary_keygen_help();
+        return 0;
+    }
+    #[cfg(not(feature = "worm-notary"))]
+    {
+        let _ = args;
+        eprintln!(
+            "error: notary-keygen requires building awanfs with --features worm-notary"
+        );
+        2
+    }
+    #[cfg(feature = "worm-notary")]
+    {
+        let mut out_private: Option<std::path::PathBuf> = None;
+        let mut out_public: Option<std::path::PathBuf> = None;
+        let mut force = false;
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--out-private" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("error: --out-private requires a path");
+                        return 2;
+                    };
+                    out_private = Some(std::path::PathBuf::from(v));
+                }
+                "--out-public" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("error: --out-public requires a path");
+                        return 2;
+                    };
+                    out_public = Some(std::path::PathBuf::from(v));
+                }
+                "--force" => force = true,
+                other => {
+                    eprintln!("error: unknown argument {:?} for notary-keygen", other);
+                    return 2;
+                }
+            }
+            i += 1;
+        }
+        let (Some(priv_p), Some(pub_p)) = (out_private, out_public) else {
+            eprintln!("error: notary-keygen requires both --out-private <PATH> and --out-public <PATH>");
+            return 2;
+        };
+        match s3_server::notary::generate_keypair_files(&priv_p, &pub_p, force) {
+            Ok(key_id) => {
+                println!(
+                    "generated hybrid ed25519+ml-dsa-65 notary keypair key_id={} private={} public={}",
+                    key_id,
+                    priv_p.display(),
+                    pub_p.display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("error: notary-keygen failed: {}", e);
+                2
+            }
+        }
+    }
+}
+
+fn print_verify_receipt_help() {
+    println!(
+        "Usage: awanfs verify-receipt --receipt <FILE> --pubkey <FILE> [options]\n\n\
+Offline verifier for detached hybrid Ed25519 + ML-DSA-65 WORM notary receipts (#900).\n\n\
+Options:\n  \
+--receipt <FILE>            Path to detached .receipt.json file (required)\n  \
+--pubkey <FILE>             Path to notary-pubkey.json or /_awanfs/notary/pubkey JSON (required)\n  \
+--object <FILE>             Optional local object file to stream-hash and check against payload_sha256\n  \
+--bucket <NAME>             Assert receipt object.bucket matches <NAME>\n  \
+--key <KEY>                 Assert receipt object.key matches <KEY>\n  \
+--version-id <VID>          Assert receipt object.version_id matches <VID>\n  \
+--min-retain-until ISO8601  Assert receipt retention is at least ISO8601 (RFC 3339 UTC)\n  \
+--volume-id <N>             Assert receipt volume_id matches <N>\n  \
+--json                      Emit deterministic JSON result to stdout\n  \
+--help, -h                  Print this help message"
+    );
+}
+
+#[derive(Serialize)]
+struct CliErrorOutcome {
+    ok: bool,
+    reason_code: &'static str,
+    detail: String,
+    receipt_id: Option<String>,
+    key_id: Option<String>,
+}
+
+fn emit_cli_err(json: bool, reason_code: &'static str, detail: impl Into<String>) -> i32 {
+    let detail = detail.into();
+    if json {
+        let out = CliErrorOutcome {
+            ok: false,
+            reason_code,
+            detail,
+            receipt_id: None,
+            key_id: None,
+        };
+        println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string()));
+    } else {
+        eprintln!("{}: {}", reason_code, detail);
+    }
+    2
+}
+
+/// `awanfs verify-receipt --receipt <FILE> --pubkey <FILE> [assertions...] [--json]` (#900).
+pub fn run_verify_receipt(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_verify_receipt_help();
+        return 0;
+    }
+    let json = args.iter().any(|a| a == "--json");
+    #[cfg(not(feature = "worm-notary"))]
+    {
+        emit_cli_err(
+            json,
+            "ERR_FEATURE_DISABLED",
+            "verify-receipt requires building awanfs with --features worm-notary",
+        )
+    }
+    #[cfg(feature = "worm-notary")]
+    {
+        let mut receipt_path: Option<std::path::PathBuf> = None;
+        let mut pubkey_path: Option<std::path::PathBuf> = None;
+        let mut object_path: Option<std::path::PathBuf> = None;
+        let mut bucket: Option<String> = None;
+        let mut key: Option<String> = None;
+        let mut version_id: Option<String> = None;
+        let mut min_retention_floor_ns: Option<u64> = None;
+        let mut volume_id: Option<u32> = None;
+
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--json" => {}
+                "--receipt" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--receipt requires a file path");
+                    };
+                    receipt_path = Some(std::path::PathBuf::from(v));
+                }
+                "--pubkey" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--pubkey requires a file path");
+                    };
+                    pubkey_path = Some(std::path::PathBuf::from(v));
+                }
+                "--object" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--object requires a file path");
+                    };
+                    object_path = Some(std::path::PathBuf::from(v));
+                }
+                "--bucket" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--bucket requires a bucket name");
+                    };
+                    bucket = Some(v.clone());
+                }
+                "--key" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--key requires an object key");
+                    };
+                    key = Some(v.clone());
+                }
+                "--version-id" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--version-id requires a version id");
+                    };
+                    version_id = Some(v.clone());
+                }
+                "--min-retain-until" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(
+                            json,
+                            "ERR_CLI_ARGS",
+                            "--min-retain-until requires an ISO 8601 UTC timestamp",
+                        );
+                    };
+                    let Some((epoch_sec, _)) = s3_server::object_lock::parse_iso8601_z(v) else {
+                        return emit_cli_err(
+                            json,
+                            "ERR_CLI_ARGS",
+                            format!("invalid --min-retain-until ISO 8601 timestamp {:?}", v),
+                        );
+                    };
+                    let Some(ns) = epoch_sec.checked_mul(1_000_000_000) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--min-retain-until timestamp overflow");
+                    };
+                    min_retention_floor_ns = Some(ns);
+                }
+                "--volume-id" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        return emit_cli_err(json, "ERR_CLI_ARGS", "--volume-id requires an integer");
+                    };
+                    match v.parse::<u32>() {
+                        Ok(n) => volume_id = Some(n),
+                        Err(_) => {
+                            return emit_cli_err(
+                                json,
+                                "ERR_CLI_ARGS",
+                                format!("--volume-id must be a non-negative u32, not {:?}", v),
+                            );
+                        }
+                    }
+                }
+                other => {
+                    return emit_cli_err(
+                        json,
+                        "ERR_CLI_ARGS",
+                        format!("unknown argument {:?} for verify-receipt", other),
+                    );
+                }
+            }
+            i += 1;
+        }
+
+        let (Some(rec_p), Some(pub_p)) = (receipt_path, pubkey_path) else {
+            return emit_cli_err(
+                json,
+                "ERR_CLI_ARGS",
+                "verify-receipt requires both --receipt <FILE> and --pubkey <FILE>",
+            );
+        };
+
+        let opts = s3_server::notary::VerifyOptions {
+            object_path: object_path.as_deref(),
+            bucket: bucket.as_deref(),
+            key: key.as_deref(),
+            version_id: version_id.as_deref(),
+            min_retention_floor_ns,
+            volume_id,
+        };
+        let outcome = s3_server::notary::verify_receipt_files(&rec_p, &pub_p, &opts);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else if outcome.ok {
+            println!(
+                "OK: {} (receipt_id={}, key_id={})",
+                outcome.detail,
+                outcome.receipt_id.as_deref().unwrap_or(""),
+                outcome.key_id.as_deref().unwrap_or("")
+            );
+        } else {
+            eprintln!("{}: {}", outcome.reason_code, outcome.detail);
+        }
+        outcome.exit_code()
+    }
+}
+

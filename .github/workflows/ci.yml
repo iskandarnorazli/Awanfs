@@ -32,10 +32,25 @@ jobs:
           "TMP=${{ runner.temp }}"  | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build and test the server
         run: cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
+      - name: Default dependency tree excludes post-quantum crates (#900)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if cargo tree --locked --manifest-path server/Cargo.toml | grep -E '(^| )(ml-kem|ml-dsa|fips204|aws-lc)' ; then
+            echo "ERROR: default feature tree unexpectedly pulled in a PQC or AWS-LC crate" >&2
+            exit 1
+          fi
+      - name: Build and test post-quantum TLS 1.3 and WORM notary (--features pq-tls,worm-notary, #900)
+        run: |
+          cargo test --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --lib -- tls_pq:: notary::
+          cargo test --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --test pq_tls_test --test worm_notary_test --test admin_openapi_test --test v060_security_gates_test
       # #534 and #603: full-crate clippy -D warnings across all targets (and ops/ unwrap/expect deny).
       - name: Clippy (-D warnings across the server crate, #534, #603)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - name: Print CRC32C implementation path
         run: cargo test --locked --manifest-path server/Cargo.toml --test streaming_digest_test test_crc32c_implementation_path -- --nocapture
       - name: Spill index at 1.2M keys, peak RSS at most 200 MB (#13, Linux)
@@ -44,6 +59,19 @@ jobs:
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test metadata_spill_test -- --ignored --nocapture
       - name: Release build
         run: cargo build --locked --release --manifest-path server/Cargo.toml
+      - name: Static aarch64-unknown-linux-musl build with pq-tls,worm-notary (#900)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup target add aarch64-unknown-linux-musl
+          cargo build --locked --release --target aarch64-unknown-linux-musl --features pq-tls,worm-notary --manifest-path server/Cargo.toml
+          file server/target/aarch64-unknown-linux-musl/release/awanfs | grep -E 'statically linked|static-pie linked'
+      - name: Release build on Windows with pq-tls,worm-notary (#900)
+        if: matrix.os == 'windows-latest'
+        run: cargo build --locked --release --features pq-tls,worm-notary --manifest-path server/Cargo.toml
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: warp-smoke-cache
         with:
