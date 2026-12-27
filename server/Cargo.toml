@@ -28,6 +28,10 @@ fault-injection = []
 # External KMS/HSM providers (out-of-process helper RPC + pure-Rust KMIP 2.1, #899).
 # Excluded from default minimal builds until explicitly opted in.
 kms-external = []
+# Hybrid post-quantum TLS 1.3 (X25519MLKEM768) layered over ring (#900).
+pq-tls = ["dep:ml-kem"]
+# Detached hybrid Ed25519 + ML-DSA-65 WORM Object-Lock notary receipts and verify-receipt CLI (#900).
+worm-notary = ["dep:ml-dsa"]
 
 [lib]
 name = "s3_server"
@@ -70,6 +74,9 @@ memmap2 = "0.9"
 x509-parser = { version = "0.18", default-features = false }
 # #799 Step 2: Raft consensus control plane (membership, partition map, leader leases).
 openraft = { version = "0.9", features = ["serde", "storage-v2"], optional = true }
+# #900: opt-in pure-Rust FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65 (default build stays ring-only).
+ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"], optional = true }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

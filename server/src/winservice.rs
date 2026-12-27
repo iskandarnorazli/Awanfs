@@ -57,9 +57,14 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--sse-kms-tls-ca", "AWANFS_SSE_KMS_TLS_CA"),
     ("--sse-kms-tls-cert", "AWANFS_SSE_KMS_TLS_CERT"),
     ("--sse-kms-tls-key", "AWANFS_SSE_KMS_TLS_KEY"),
+    ("--worm-notary-key", "AWANFS_WORM_NOTARY_KEY"),
     ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
     ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
     ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
+    ("--security-audit-webhook-secret-file", "AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE"),
+    ("--security-audit-tls-ca-file", "AWANFS_SECURITY_AUDIT_TLS_CA_FILE"),
+    ("--security-audit-tls-cert-file", "AWANFS_SECURITY_AUDIT_TLS_CERT_FILE"),
+    ("--security-audit-tls-key-file", "AWANFS_SECURITY_AUDIT_TLS_KEY_FILE"),
 ];
 
 const PATH_VALUE_FLAGS: &[&str] = &[
@@ -74,9 +79,14 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--sse-kms-tls-ca",
     "--sse-kms-tls-cert",
     "--sse-kms-tls-key",
+    "--worm-notary-key",
     "--event-sink-ca",
     "--event-sink-cert",
     "--event-sink-key",
+    "--security-audit-webhook-secret-file",
+    "--security-audit-tls-ca-file",
+    "--security-audit-tls-cert-file",
+    "--security-audit-tls-key-file",
     "--access-log",
 ];
 
@@ -92,6 +102,8 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_DURABILITY",
     "AWANFS_TLS_CERT",
     "AWANFS_TLS_KEY",
+    "AWANFS_PQ_TLS",
+    "AWANFS_REQUIRE_PQ_TLS",
     "AWANFS_CLIENT_CA",
     "AWANFS_CLIENT_CERT",
     "AWANFS_ADMIN_LISTEN",
@@ -107,6 +119,13 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_EVENT_SINK_CERT",
     "AWANFS_EVENT_SINK_KEY",
     "AWANFS_EVENT_SINK_QUEUE_SIZE",
+    "AWANFS_SECURITY_AUDIT_SINK",
+    "AWANFS_SECURITY_AUDIT_STRICT",
+    "AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY",
+    "AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE",
+    "AWANFS_SECURITY_AUDIT_TLS_CA_FILE",
+    "AWANFS_SECURITY_AUDIT_TLS_CERT_FILE",
+    "AWANFS_SECURITY_AUDIT_TLS_KEY_FILE",
     "AWANFS_ACCESS_LOG",
     "AWANFS_CONFIG",
     "AWANFS_MEMORY_BUDGET",
@@ -130,10 +149,12 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_SSE_KMS_CACHE_TTL",
     "AWANFS_SSE_KMS_CACHE_MAX_ENTRIES",
     "AWANFS_SSE_KMS_ALLOW_LOCAL_FILE_IN_PRODUCTION",
+    "AWANFS_WORM_NOTARY_KEY",
     "AWANFS_WORKER_THREADS",
     "AWANFS_MAX_CONNECTIONS",
     "AWANFS_PER_BUCKET_METRICS",
     "AWANFS_DEFAULT_BUCKET_OWNERSHIP",
+    "AWANFS_ETAG_MODE",
 ];
 
 static SERVICE_ARGS: OnceLock<Vec<String>> = OnceLock::new();

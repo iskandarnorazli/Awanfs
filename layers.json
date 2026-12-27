@@ -145,10 +145,12 @@
         "server/src/authz.rs",
         "server/src/iam.rs",
         "server/src/kms/**",
+        "server/src/notary.rs",
         "server/src/policy.rs",
         "server/src/sandbox.rs",
         "server/src/sigv4.rs",
-        "server/src/tls.rs"
+        "server/src/tls.rs",
+        "server/src/tls_pq.rs"
       ],
       "forbidden_imports": [
         "http_s3_router",
@@ -170,6 +172,7 @@
         "server/src/reactor.rs",
         "server/src/request_log.rs",
         "server/src/scheduler.rs",
+        "server/src/security_audit.rs",
         "server/src/sink.rs",
         "server/src/trace.rs",
         "server/src/update.rs",

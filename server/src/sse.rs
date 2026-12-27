@@ -838,12 +838,16 @@ impl FileStamp {
     }
 }
 
+/// Callback invoked after every [`SseKmsStore::reload`] attempt (`Ok(key_count)` or `Err(reason)`, `#901`).
+pub type KmsReloadHook = Arc<dyn Fn(Result<usize, &str>) + Send + Sync>;
+
 /// SSE-KMS key store supporting multi-key rotation rings per key ID and live atomic hot-reload
 /// from `--sse-kms-keys-file` (polling + Unix `SIGHUP`, #860).
 pub struct SseKmsStore {
     keys: RwLock<HashMap<String, SseMasterKey>>,
     source_path: Option<PathBuf>,
     stamp: RwLock<Option<FileStamp>>,
+    on_reload_hooks: RwLock<Vec<KmsReloadHook>>,
 }
 
 impl Clone for SseKmsStore {
@@ -852,6 +856,7 @@ impl Clone for SseKmsStore {
             keys: RwLock::new(self.keys.read().clone()),
             source_path: self.source_path.clone(),
             stamp: RwLock::new(*self.stamp.read()),
+            on_reload_hooks: RwLock::new(Vec::new()),
         }
     }
 }
@@ -870,6 +875,7 @@ impl SseKmsStore {
             keys: RwLock::new(keys.into_iter().collect()),
             source_path: None,
             stamp: RwLock::new(None),
+            on_reload_hooks: RwLock::new(Vec::new()),
         }
     }
 
@@ -960,6 +966,7 @@ impl SseKmsStore {
             keys: RwLock::new(out),
             source_path: None,
             stamp: RwLock::new(None),
+            on_reload_hooks: RwLock::new(Vec::new()),
         })
     }
 
@@ -998,7 +1005,13 @@ impl SseKmsStore {
             keys: RwLock::new(keys),
             source_path: Some(path.to_path_buf()),
             stamp: RwLock::new(stamp),
+            on_reload_hooks: RwLock::new(Vec::new()),
         })
+    }
+
+    /// Registers a callback invoked after every [`Self::reload`] attempt (`#901`).
+    pub fn on_reload<F: Fn(Result<usize, &str>) + Send + Sync + 'static>(&self, f: F) {
+        self.on_reload_hooks.write().push(Arc::new(f));
     }
 
     /// Atomically reloads keys from the backing file. Fails closed on I/O, permission, or parse
@@ -1007,10 +1020,24 @@ impl SseKmsStore {
         let Some(ref path) = self.source_path else {
             return Err("SSE-KMS store has no backing file to reload".to_string());
         };
-        let (keys, stamp) = Self::read_file_map(path)?;
-        *self.keys.write() = keys;
-        *self.stamp.write() = stamp;
-        Ok(())
+        let hooks: Vec<KmsReloadHook> = self.on_reload_hooks.read().clone();
+        match Self::read_file_map(path) {
+            Ok((keys, stamp)) => {
+                let count = keys.len();
+                *self.keys.write() = keys;
+                *self.stamp.write() = stamp;
+                for hook in hooks {
+                    hook(Ok(count));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                for hook in hooks {
+                    hook(Err(e.as_str()));
+                }
+                Err(e)
+            }
+        }
     }
 
     fn reload_if_changed(&self) -> Result<bool, String> {
