@@ -94,15 +94,26 @@ pub struct User {
     pub email: Option<String>,
     pub account: String,
     pub secret: String,
+    /// Per-process CSPRNG-salted 256-bit secret tag precomputed once on load/reload (#879).
+    secret_tag: [u8; 32],
     /// The client certificate URI SAN mapped to this user, if any (#360).
     pub client_cert_uri: Option<String>,
     statements: Vec<Statement>,
 }
 
-/// The secret key is wiped when a user is dropped, as `AuthConfig`'s is (#501, #642).
+impl User {
+    /// Precomputed per-process salted secret tag for zero-HMAC `SigV4KeyCache` lookup (#879).
+    #[inline]
+    pub(crate) fn secret_tag(&self) -> &[u8; 32] {
+        &self.secret_tag
+    }
+}
+
+/// The secret key and its salted tag are wiped when a user is dropped (#501, #642, #879).
 impl Drop for User {
     fn drop(&mut self) {
         crate::sse::zeroize_string(&mut self.secret);
+        crate::sse::zeroize(&mut self.secret_tag);
     }
 }
 
@@ -291,6 +302,7 @@ impl Iam {
             if by_name.insert(u.name.clone(), u.access_key.clone()).is_some() {
                 return Err(format!("user name {} is used twice", u.name));
             }
+            let secret_tag = crate::sigv4::compute_secret_tag(&u.secret_key);
             if users
                 .insert(
                     u.access_key.clone(),
@@ -301,6 +313,7 @@ impl Iam {
                         email,
                         account,
                         secret: u.secret_key,
+                        secret_tag,
                         client_cert_uri: u.client_cert_uri,
                         statements,
                     },
