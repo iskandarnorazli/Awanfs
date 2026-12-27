@@ -34,6 +34,19 @@ fn fixture_dir() -> PathBuf {
 }
 
 fn free_port() -> u16 {
+    // Allocate monotonically from 20_000..29_999 (below Linux 32768..60999 and Windows 49152..65535
+    // ephemeral outbound ranges) so parallel E2E tests and outbound HTTP client sockets never collide
+    // with a reserved node S3 or cluster RPC listener port (EADDRINUSE).
+    use std::sync::Mutex;
+    static NEXT_PORT: Mutex<u16> = Mutex::new(20_000);
+    let mut guard = NEXT_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..10_000 {
+        let candidate = *guard;
+        *guard = if candidate >= 29_999 { 20_000 } else { candidate + 1 };
+        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            return candidate;
+        }
+    }
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     l.local_addr().unwrap().port()
 }
