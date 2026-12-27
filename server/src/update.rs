@@ -11,11 +11,11 @@ use hyper::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use ring::digest::{Context as Sha256Context, SHA256};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::RootCertStore;
-use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -683,7 +683,7 @@ impl HttpsClient {
                 .write(true)
                 .open(dest)
                 .map_err(|e| format!("failed to create staging file {}: {}", dest.display(), e))?;
-            let mut hasher = Sha256::new();
+            let mut hasher = Sha256Context::new(&SHA256);
             let mut total = 0usize;
             let deadline = tokio::time::Instant::now() + timeout;
 
@@ -711,7 +711,8 @@ impl HttpsClient {
                 .and_then(|()| file.sync_all())
                 .map_err(|e| format!("failed flushing staging file {}: {}", dest.display(), e))?;
             drop(file);
-            let digest: [u8; 32] = hasher.finalize().into();
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(hasher.finish().as_ref());
             return Ok(digest);
         }
         Err(format!("too many redirects downloading {}", url))
