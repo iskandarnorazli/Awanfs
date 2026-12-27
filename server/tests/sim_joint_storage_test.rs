@@ -750,6 +750,45 @@ fn regression_nightly_seed_882_trailing_gap_replay_from() {
 }
 
 #[test]
+fn regression_issue_919_compact_volume_unsynced_old_id_fuzz_crash() {
+    // Exact 46-byte reproducer from Fuzz sim_joint_storage run 52045161453 / artifact 17950143305 (#919):
+    // Base64: XQEAAAAAABoABAAfBykAACoAAwceBx4D//8AAAQAHwcpAAAqAAMHHgf//wMJAQ==
+    let input: [u8; 46] = [
+        93, 1, 0, 0, 0, 0, 0, 26, 0, 4, 0, 31, 7, 41, 0, 0, 42, 0, 3, 7, 30, 7, 30, 3, 255, 255,
+        0, 0, 4, 0, 31, 7, 41, 0, 0, 42, 0, 3, 7, 30, 7, 255, 255, 3, 9, 1,
+    ];
+    let r1 = s3_server::sim_joint::run_joint_fuzz_input_routed(&input, None)
+        .expect("46-byte #919 reproducer must not diverge on SeededPrefix crash");
+    let r2 = s3_server::sim_joint::run_joint_fuzz_input_routed(&input, None)
+        .expect("46-byte #919 reproducer repeat must not diverge");
+    assert_eq!(r1, r2, "46-byte #919 reproducer must remain deterministic");
+}
+
+#[test]
+fn regression_issue_919_poisoned_old_volume_gap_before_compact() {
+    // Twin case (#919): old volume 1 has a durable Put(0), a Data Write gap, an unjournaled
+    // post-gap Delete(0), and is then poisoned by a Data Sync failure. CompactVolume must NOT
+    // advance MetaStore replay_from past old_id while old_id cannot complete sync_now() (including
+    // journal flush), otherwise reopening old_id stops at the gap while MetaStore has the tombstone.
+    let ops = [
+        JointOp::Put { key: 0, len: 64, fill: 111 },
+        JointOp::Sync,
+        JointOp::Fault { file: JointFileKind::Data, op: SimOp::Write, fault: SimFault::Eio },
+        JointOp::Put { key: 1, len: 64, fill: 222 },
+        JointOp::Delete { key: 0 },
+        JointOp::Fault { file: JointFileKind::Data, op: SimOp::Sync, fault: SimFault::Eio },
+        JointOp::Sync,
+        JointOp::Fault { file: JointFileKind::Manifest, op: SimOp::Sync, fault: SimFault::NoSpace },
+        JointOp::CompactVolume { seal_if_single: true },
+        JointOp::Crash { mode: CrashMode::SeededPrefix },
+    ];
+    for seed in 0..32u64 {
+        run_joint_ops(seed, 32 * 1024, &ops, None)
+            .unwrap_or_else(|e| panic!("seed {} poisoned old_id gap compact diverged: {}", seed, e));
+    }
+}
+
+#[test]
 fn sim_fs_levels_trace_matches_committed_tlc_trace_data() {
     // #807: Emit a deterministic transition trace from real VolumeManager<SimFs> +
     // MetaStore<SimFs> execution and verify it matches verification/tla/LevelsTraceData.tla,
