@@ -407,6 +407,10 @@ pub struct PreparedLeaderNeedle<Fs: VolFs = DiskFs> {
 }
 
 impl<Fs: VolFs> PreparedLeaderNeedle<Fs> {
+    pub fn write_payload(&mut self, chunk: &[u8]) -> Result<(), crate::volume::VolumeError> {
+        self.writer.write(chunk)
+    }
+
     pub fn volume_id(&self) -> u32 {
         self.writer.volume().id()
     }
@@ -735,6 +739,23 @@ fn stage1_replay_volumes<Fs: VolFs>(
                 key_states.insert((b_id, n.key.clone()), next_ks);
             }
             if versioned || versions.has(b32, &n.key) {
+                if versioned && !versions.has(b32, &n.key) {
+                    if let Ok(prev) = engine.get_object(b32, n.key.as_bytes()) {
+                        let null_v = Version {
+                            ts: 0,
+                            modified: prev.created_at.saturating_mul(1_000_000),
+                            null: true,
+                            marker: false,
+                            vol_offset: prev.vol_offset,
+                            size: prev.size,
+                            etag_hi: prev.etag_hi,
+                            etag_lo: prev.etag_lo,
+                            part_count: crate::meta_index::unpack_part_count(prev.bucket_flags),
+                            flags: crate::meta_index::unpack_flags(prev.bucket_flags),
+                        };
+                        let _ = versions.apply(b32, &n.key, VersionEvent::Put(null_v));
+                    }
+                }
                 let v = Version {
                     ts: if versioned { n.created_at_ns } else { 0 },
                     modified: n.created_at_ns,
@@ -1289,6 +1310,46 @@ impl<Fs: VolFs> PartitionStore<Fs> {
         })
     }
 
+    /// Streaming Leader Stage 1 (Finding #4): open an unfinished `NeedleWriter<Fs>` with declared
+    /// `payload_len` without buffering the payload in RAM so callers can stream 64 KiB chunks directly
+    /// into the local needle and follower RPC channels concurrently.
+    pub fn begin_streamed_leader_needle(
+        &mut self,
+        epoch: Epoch,
+        spec: ReplicatedNeedleSpec,
+        payload_len: u64,
+        disable_epoch_fencing: bool,
+    ) -> Result<PreparedLeaderNeedle<Fs>, (u16, String)> {
+        if !disable_epoch_fencing && (epoch == 0 || epoch < self.meta.max_seen_epoch) {
+            return Err((
+                409,
+                format!(
+                    "stale epoch: expected >= {}, got {epoch}",
+                    self.meta.max_seen_epoch
+                ),
+            ));
+        }
+        let seq = self.meta.applied_seq.saturating_add(1);
+        let writer = self
+            .begin_needle_with_rollover(
+                spec.bucket_id,
+                &spec.key,
+                &spec.attrs_raw,
+                payload_len,
+                spec.needle_flags,
+                spec.created_at_ns,
+            )
+            .map_err(|e| (500, e.to_string()))?;
+        Ok(PreparedLeaderNeedle {
+            partition: self.partition_id,
+            epoch,
+            seq,
+            spec,
+            writer,
+            attr_update_payload: None,
+        })
+    }
+
     /// Leader Stage 2a (post-quorum & post-`CheckLeaseOnCommit` success):
     /// 1. `NeedleWriter::finish` + `make_durable_with_mode`
     /// 2. `.rlog` append + sync (+ rotate/prune if over cap)
@@ -1309,7 +1370,7 @@ impl<Fs: VolFs> PartitionStore<Fs> {
             ..
         } = prepared;
 
-        if !disable_epoch_fencing {
+        let (next_epoch, next_seq) = if !disable_epoch_fencing {
             let cur = ReplicaLogState {
                 max_seen_epoch: self.meta.max_seen_epoch,
                 applied_seq: self.meta.applied_seq,
@@ -1324,10 +1385,7 @@ impl<Fs: VolFs> PartitionStore<Fs> {
             )
             .map_err(|r| io::Error::other(format!("commit_leader_needle fsm refused: {}", r.why)))?;
             match decision {
-                ReplicaLogDecision::Applied(next) => {
-                    self.meta.max_seen_epoch = next.max_seen_epoch;
-                    self.meta.applied_seq = next.applied_seq;
-                }
+                ReplicaLogDecision::Applied(next) => (next.max_seen_epoch, next.applied_seq),
                 other => {
                     return Err(io::Error::other(format!(
                         "unexpected leader fsm decision: {other:?}"
@@ -1335,9 +1393,8 @@ impl<Fs: VolFs> PartitionStore<Fs> {
                 }
             }
         } else {
-            self.meta.max_seen_epoch = epoch;
-            self.meta.applied_seq = seq;
-        }
+            (epoch, seq)
+        };
 
         let vm = Arc::clone(writer.volume());
         let loc = writer
@@ -1348,8 +1405,8 @@ impl<Fs: VolFs> PartitionStore<Fs> {
 
         let sync = durability != Durability::Fast;
         self.append_rlog_and_commit_index(
-            epoch,
-            seq,
+            next_epoch,
+            next_seq,
             &spec,
             loc,
             attr_update_payload.as_deref(),
@@ -1492,19 +1549,18 @@ impl<Fs: VolFs> PartitionStore<Fs> {
         vm.make_durable_with_mode(loc.seq, durability)
             .map_err(|e| io::Error::other(format!("follower make_durable: {e}")))?;
 
-        self.meta.max_seen_epoch = if disable_epoch_fencing {
+        let next_epoch = if disable_epoch_fencing {
             epoch
         } else {
             self.meta.max_seen_epoch.max(epoch)
         };
-        self.meta.applied_seq = seq;
 
         let attr_upd = if spec.op_kind == ReplRecordKind::AttrUpdate {
             Some(payload)
         } else {
             None
         };
-        self.append_rlog_and_commit_index(epoch, seq, &spec, loc, attr_upd, sync)?;
+        self.append_rlog_and_commit_index(next_epoch, seq, &spec, loc, attr_upd, sync)?;
         Ok(ApplyNeedleOutcome::Applied { epoch, seq })
     }
 
@@ -1596,14 +1652,13 @@ impl<Fs: VolFs> PartitionStore<Fs> {
         vm.make_durable_with_mode(loc.seq, durability)
             .map_err(|e| io::Error::other(format!("streamed follower make_durable: {e}")))?;
 
-        self.meta.max_seen_epoch = if disable_epoch_fencing {
+        let next_epoch = if disable_epoch_fencing {
             epoch
         } else {
             self.meta.max_seen_epoch.max(epoch)
         };
-        self.meta.applied_seq = seq;
 
-        self.append_rlog_and_commit_index(epoch, seq, &spec, loc, attr_update_payload, sync)?;
+        self.append_rlog_and_commit_index(next_epoch, seq, &spec, loc, attr_update_payload, sync)?;
         Ok(ApplyNeedleOutcome::Applied { epoch, seq })
     }
 
@@ -1684,6 +1739,9 @@ impl<Fs: VolFs> PartitionStore<Fs> {
             key: spec.key.clone(),
         };
         self.rlog.append(rec, sync)?;
+        // Advance durable in-memory watermarks ONLY AFTER finish + make_durable + rlog.append succeed (#897 Finding #6).
+        self.meta.max_seen_epoch = epoch;
+        self.meta.applied_seq = seq;
         self.tail_digests.insert(seq, spec.frame_digest);
         self.recent_locations.insert(seq, (loc.volume_id, loc.offset));
         if self.recent_locations.len() > 256 {
@@ -1757,6 +1815,23 @@ impl<Fs: VolFs> PartitionStore<Fs> {
                 let eff_crc = attrs_effective_crc32c(&base_attrs);
 
                 if versioned || self.versions.has(b32, &spec.key) {
+                    if versioned && !self.versions.has(b32, &spec.key) {
+                        if let Ok(prev) = self.engine.get_object(b32, spec.key.as_bytes()) {
+                            let null_v = Version {
+                                ts: 0,
+                                modified: prev.created_at.saturating_mul(1_000_000),
+                                null: true,
+                                marker: false,
+                                vol_offset: prev.vol_offset,
+                                size: prev.size,
+                                etag_hi: prev.etag_hi,
+                                etag_lo: prev.etag_lo,
+                                part_count: crate::meta_index::unpack_part_count(prev.bucket_flags),
+                                flags: crate::meta_index::unpack_flags(prev.bucket_flags),
+                            };
+                            let _ = self.versions.apply(b32, &spec.key, VersionEvent::Put(null_v));
+                        }
+                    }
                     let v = Version {
                         ts: if versioned { spec.created_at_ns } else { 0 },
                         modified: spec.created_at_ns,
@@ -1826,6 +1901,23 @@ impl<Fs: VolFs> PartitionStore<Fs> {
                     self.digest.remove(b_id, kh, target_vid);
                     sync_engine_from_versions(&mut self.engine, &self.versions, b32, &spec.key);
                 } else if (spec.needle_flags & FLAG_VERSIONED) != 0 {
+                    if !self.versions.has(b32, &spec.key) {
+                        if let Ok(prev) = self.engine.get_object(b32, spec.key.as_bytes()) {
+                            let null_v = Version {
+                                ts: 0,
+                                modified: prev.created_at.saturating_mul(1_000_000),
+                                null: true,
+                                marker: false,
+                                vol_offset: prev.vol_offset,
+                                size: prev.size,
+                                etag_hi: prev.etag_hi,
+                                etag_lo: prev.etag_lo,
+                                part_count: crate::meta_index::unpack_part_count(prev.bucket_flags),
+                                flags: crate::meta_index::unpack_flags(prev.bucket_flags),
+                            };
+                            let _ = self.versions.apply(b32, &spec.key, VersionEvent::Put(null_v));
+                        }
+                    }
                     let is_null = (spec.needle_flags & FLAG_NULL_ID) != 0;
                     let v = Version {
                         ts: spec.created_at_ns,
@@ -2408,6 +2500,12 @@ impl<Fs: VolFs> PartitionStore<Fs> {
         // If active volume has committed needles, seal it and roll to a fresh active volume so
         // every volume in the manifest is immutable during chunk transfer!
         let cur_active = self.active_volume();
+        if cur_active.writers_in_flight() > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot seal active volume while needle writers are in flight",
+            ));
+        }
         if cur_active.committed_end() > crate::volume::SECTOR_SIZE as u64 {
             cur_active
                 .sync_now()

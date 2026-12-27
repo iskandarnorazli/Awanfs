@@ -36,6 +36,13 @@ jobs:
       - name: Clippy (-D warnings across the server crate, #534, #603)
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (--features cluster, -D warnings, #897)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked --features cluster --manifest-path server/Cargo.toml --all-targets -- -D warnings
+      - name: Multi-node cluster tests (--features cluster, #897)
+        run: |
+          cargo test --locked --features cluster --manifest-path server/Cargo.toml --lib cluster::
+          cargo test --locked --features cluster --no-fail-fast --manifest-path server/Cargo.toml --test cluster_control_plane_test --test cluster_dst_test --test cluster_failover_cas_test --test cluster_live_e2e_test --test cluster_repair_rebalance_test --test cluster_replication_test --test cluster_rlog_rss_micro --test cluster_security_hardening_test
       - name: Print CRC32C implementation path
         run: cargo test --locked --manifest-path server/Cargo.toml --test streaming_digest_test test_crc32c_implementation_path -- --nocapture
       - name: Spill index at 1.2M keys, peak RSS at most 200 MB (#13, Linux)
@@ -44,6 +51,29 @@ jobs:
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test metadata_spill_test -- --ignored --nocapture
       - name: Release build
         run: cargo build --locked --release --manifest-path server/Cargo.toml
+      - name: Default build excludes openraft and refuses --cluster* flags with exit 2 (#897)
+        shell: bash
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          if cargo tree --locked --edges normal --manifest-path server/Cargo.toml | grep -q "openraft"; then
+            echo "ERROR: default release dependency graph unexpectedly pulls in openraft" >&2
+            exit 1
+          fi
+          for flag in "--cluster" "--cluster-node-id"; do
+            set +e
+            if [ "$flag" = "--cluster" ]; then
+              "./server/target/release/awanfs$exe" --cluster >/tmp/cluster_flag.out 2>&1
+            else
+              "./server/target/release/awanfs$exe" --cluster-node-id 1 >/tmp/cluster_flag.out 2>&1
+            fi
+            rc=$?
+            set -e
+            if [ "$rc" -ne 2 ]; then
+              echo "ERROR: expected exit 2 for $flag on default build, got $rc" >&2
+              cat /tmp/cluster_flag.out >&2
+              exit 1
+            fi
+          done
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: warp-smoke-cache
         with:

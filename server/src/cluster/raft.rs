@@ -305,6 +305,7 @@ pub struct FileStateMachine {
     sm_path: PathBuf,
     snap_path: PathBuf,
     inner: Arc<RwLock<StateMachineInner>>,
+    latest_snap: Arc<std::sync::RwLock<Arc<ClusterSnapshot>>>,
     bucket_sink: Arc<std::sync::Mutex<Option<Arc<dyn BucketProjectionSink>>>>,
     change_tx: Arc<watch::Sender<u64>>,
 }
@@ -335,6 +336,7 @@ impl FileStateMachine {
         let persisted = read_json_if_exists::<PersistedStateMachine>(&sm_path)?.unwrap_or_default();
         let current_snapshot = read_json_if_exists::<PersistedSnapshot>(&snap_path)?;
         let (change_tx, _rx) = watch::channel(0u64);
+        let initial_snap = Arc::new(persisted.state.clone());
         Ok(Self {
             sm_path,
             snap_path,
@@ -345,6 +347,7 @@ impl FileStateMachine {
                 current_snapshot,
                 snapshot_idx: 0,
             })),
+            latest_snap: Arc::new(std::sync::RwLock::new(initial_snap)),
             bucket_sink: Arc::new(std::sync::Mutex::new(None)),
             change_tx: Arc::new(change_tx),
         })
@@ -362,7 +365,13 @@ impl FileStateMachine {
         self.change_tx.subscribe()
     }
 
+    /// Non-blocking snapshot of the latest applied Raft control-plane state (for live `CheckLeaseOnCommit`).
+    pub fn latest_snapshot(&self) -> Arc<ClusterSnapshot> {
+        Arc::clone(&self.latest_snap.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn notify_snapshot(&self, snap: &ClusterSnapshot) {
+        *self.latest_snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap.clone());
         if let Some(sink) = self
             .bucket_sink
             .lock()

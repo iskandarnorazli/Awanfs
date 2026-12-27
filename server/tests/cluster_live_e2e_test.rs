@@ -213,12 +213,26 @@ async fn s3_signed(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
+    s3_signed_with_wire_body(client, port, method, path_and_query, extra_headers, body, body).await
+}
+
+/// Issue a SigV4-signed HTTP request signing `signed_body` (with exact hex `x-amz-content-sha256`),
+/// while transmitting `wire_body` on the wire (for adversarial wire-tamper negative controls, Finding #2).
+async fn s3_signed_with_wire_body(
+    client: &reqwest::Client,
+    port: u16,
+    method: &str,
+    path_and_query: &str,
+    extra_headers: &[(&str, &str)],
+    signed_body: &[u8],
+    wire_body: &[u8],
+) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
     let (raw_path, raw_query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, q),
         None => (path_and_query, ""),
     };
     let host = format!("127.0.0.1:{port}");
-    let payload_hash = sha256_hex(body);
+    let payload_hash = sha256_hex(signed_body);
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -296,8 +310,8 @@ async fn s3_signed(
         }
     }
     rb = rb.header("authorization", auth_header);
-    if !body.is_empty() {
-        rb = rb.body(body.to_vec());
+    if !wire_body.is_empty() {
+        rb = rb.body(wire_body.to_vec());
     }
     let resp = rb.send().await.expect("send signed S3 request");
     let status = resp.status().as_u16();
@@ -354,6 +368,74 @@ fn assert_no_p_json(root: &Path) {
     walk(root);
 }
 
+/// Inspects every `volume_*.dat` file under `node_dir/cluster/partitions`, asserting:
+/// 1. At least one non-empty volume exists on this node;
+/// 2. Every `.dat` volume starts with valid `SUPERBLOCK_MAGIC` (`0x53555042`) and every non-empty
+///    volume contains valid `NEEDLE_MAGIC` (`0x41574E33` = `"AWN3"`) needles at sector 1;
+/// 3. If `forbidden_plaintext` is `Some(needle)`, those plaintext bytes NEVER appear raw on disk!
+fn assert_node_volumes_awn3_and_no_plaintext(
+    node_dir: &Path,
+    forbidden_plaintext: Option<&[u8]>,
+) -> usize {
+    let mut found = 0usize;
+    let mut found_awn3_needle = 0usize;
+    let parts_dir = node_dir.join("cluster/partitions");
+    let sb_magic = s3_server::volume::SUPERBLOCK_MAGIC.to_le_bytes();
+    let needle_magic = s3_server::volume::NEEDLE_MAGIC.to_le_bytes();
+    fn walk(
+        dir: &Path,
+        found: &mut usize,
+        found_awn3_needle: &mut usize,
+        sb_magic: [u8; 4],
+        needle_magic: [u8; 4],
+        forbidden: Option<&[u8]>,
+    ) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, found, found_awn3_needle, sb_magic, needle_magic, forbidden);
+                } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("volume_") && name.ends_with(".dat") {
+                        let bytes = std::fs::read(&p).expect("read partition volume .dat");
+                        assert!(
+                            bytes.len() >= 4 && bytes[0..4] == sb_magic,
+                            "partition volume {} must start with SUPERBLOCK_MAGIC, got {:?}",
+                            p.display(),
+                            bytes.get(0..4)
+                        );
+                        if bytes.len() >= 4100 && bytes[4096..4100] == needle_magic {
+                            *found_awn3_needle += 1;
+                        }
+                        if let Some(secret) = forbidden {
+                            assert!(
+                                !bytes.windows(secret.len()).any(|w| w == secret),
+                                "SSE-C plaintext leaked unencrypted inside {}",
+                                p.display()
+                            );
+                        }
+                        *found += 1;
+                    }
+                }
+            }
+        }
+    }
+    walk(
+        &parts_dir,
+        &mut found,
+        &mut found_awn3_needle,
+        sb_magic,
+        needle_magic,
+        forbidden_plaintext,
+    );
+    assert!(
+        found > 0 && found_awn3_needle > 0,
+        "expected non-empty AWN3 volume_*.dat with NEEDLE_MAGIC under {} (found={found}, awn3={found_awn3_needle})",
+        parts_dir.display()
+    );
+    found
+}
+
 #[tokio::test]
 async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_and_restart() {
     let root = make_temp_dir("mtls_3node");
@@ -378,6 +460,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         c_ports[0], c_ports[1], c_ports[2]
     );
     let racks = ["rack-a", "rack-b", "rack-c"];
+    let ssec_env = [("AWANFS_ALLOW_SSEC_OVER_HTTP", "1")];
 
     let mut nodes: Vec<NodeChild> = (0..3)
         .map(|i| {
@@ -392,7 +475,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
                 8,
                 2_000,
                 Some((&node_certs[i].0, &node_certs[i].1, &ca_pem, spiffe)),
-                &[],
+                &ssec_env,
             )
         })
         .collect();
@@ -747,6 +830,223 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
     let (st, _, _) = s3_signed(&client, s3_ports[1], "HEAD", "/cluster-empty", &[], b"").await;
     assert_eq!(st, 404);
 
+    // 8b. SSE-C full lifecycle + ciphertext-on-disk verification (Finding #3 / Gate 1).
+    let ssec_key_a = [
+        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+        ("x-amz-server-side-encryption-customer-key", "pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs="),
+        ("x-amz-server-side-encryption-customer-key-md5", "DWygnHRtgiJ77HCm+1rvHw=="),
+    ];
+    let ssec_key_b = [
+        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+        ("x-amz-server-side-encryption-customer-key", "6b+WOZ1T3cqZMxgThRcXAQBrS5mXKdDUphvpxptl9/4="),
+        ("x-amz-server-side-encryption-customer-key-md5", "arxBvwY2V4SiOne6yppVPQ=="),
+    ];
+    let ssec_plaintext = b"TOP-SECRET-AWANFS-CLUSTER-SSEC-SENTINEL-2026";
+    let (st, put_ssec_hdrs, put_ssec_body) = s3_signed(
+        &client,
+        s3_ports[0],
+        "PUT",
+        "/cluster-alpha/ssec-secret.bin",
+        &ssec_key_a,
+        ssec_plaintext,
+    )
+    .await;
+    assert_eq!(st, 200, "SSE-C PUT failed: {}", String::from_utf8_lossy(&put_ssec_body));
+    assert_eq!(
+        put_ssec_hdrs
+            .get("x-amz-server-side-encryption-customer-algorithm")
+            .and_then(|v| v.to_str().ok()),
+        Some("AES256")
+    );
+    assert_eq!(
+        put_ssec_hdrs
+            .get("x-amz-server-side-encryption-customer-key-md5")
+            .and_then(|v| v.to_str().ok()),
+        Some("DWygnHRtgiJ77HCm+1rvHw==")
+    );
+
+    // GET & HEAD & Range GET with correct SSE-C key on peer node -> 200 / 206 exact plaintext.
+    let (st, _, got_ssec) = s3_signed(
+        &client,
+        s3_ports[1],
+        "GET",
+        "/cluster-alpha/ssec-secret.bin",
+        &ssec_key_a,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(got_ssec.as_slice(), ssec_plaintext);
+
+    let (st, _, range_ssec) = s3_signed(
+        &client,
+        s3_ports[2],
+        "GET",
+        "/cluster-alpha/ssec-secret.bin",
+        &[
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", "pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs="),
+            ("x-amz-server-side-encryption-customer-key-md5", "DWygnHRtgiJ77HCm+1rvHw=="),
+            ("range", "bytes=4-9"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 206);
+    assert_eq!(range_ssec.as_slice(), b"SECRET");
+
+    // GET & HEAD without SSE-C key -> 400 InvalidRequest, zero plaintext leaked.
+    let (st, _, no_key_body) = s3_signed(
+        &client,
+        s3_ports[1],
+        "GET",
+        "/cluster-alpha/ssec-secret.bin",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400, "GET without SSE-C key must return 400");
+    assert!(!no_key_body.windows(ssec_plaintext.len()).any(|w| w == ssec_plaintext));
+    let (st, _, _) = s3_signed(
+        &client,
+        s3_ports[1],
+        "HEAD",
+        "/cluster-alpha/ssec-secret.bin",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400, "HEAD without SSE-C key must return 400");
+
+    // GET & HEAD with WRONG SSE-C key -> 400 InvalidArgument, zero plaintext leaked.
+    let (st, _, wrong_key_body) = s3_signed(
+        &client,
+        s3_ports[2],
+        "GET",
+        "/cluster-alpha/ssec-secret.bin",
+        &ssec_key_b,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400, "GET with wrong SSE-C key must fail closed with 400");
+    assert!(!wrong_key_body.windows(ssec_plaintext.len()).any(|w| w == ssec_plaintext));
+    let (st, _, _) = s3_signed(
+        &client,
+        s3_ports[2],
+        "HEAD",
+        "/cluster-alpha/ssec-secret.bin",
+        &ssec_key_b,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400, "HEAD with wrong SSE-C key must fail closed with 400");
+
+    // 8c. Adversarial negative controls (Finding #1): external clients smuggling internal
+    // peer headers or scatter query params MUST be rejected with 403 AccessDenied!
+    let unauth_smuggle = client
+        .get(format!("http://127.0.0.1:{}/cluster-alpha/docs/hello.txt", s3_ports[1]))
+        .header("x-awanfs-internal-copy-fetch", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_smuggle.status().as_u16(),
+        403,
+        "unauthenticated x-awanfs-internal-copy-fetch must return 403"
+    );
+    let (st, _, body) = s3_signed(
+        &client,
+        s3_ports[1],
+        "GET",
+        "/cluster-alpha/docs/hello.txt",
+        &[("x-awanfs-internal-copy-fetch", "1")],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403, "signed x-awanfs-internal-copy-fetch must return 403: {}", String::from_utf8_lossy(&body));
+    let (st, _, body) = s3_signed(
+        &client,
+        s3_ports[1],
+        "GET",
+        "/cluster-alpha?list-type=2&__awanfs_part=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403, "external __awanfs_part query must return 403: {}", String::from_utf8_lossy(&body));
+    let (st, _, body) = s3_signed(
+        &client,
+        s3_ports[1],
+        "GET",
+        "/cluster-alpha?versions&__awanfs_part_versions=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403, "external __awanfs_part_versions query must return 403: {}", String::from_utf8_lossy(&body));
+
+    // 8d. Adversarial negative controls (Finding #2): tampered body bytes against signed
+    // `x-amz-content-sha256` MUST fail with 400 XAmzContentSHA256Mismatch across data & control ops!
+    let (st, _, body) = s3_signed_with_wire_body(
+        &client,
+        s3_ports[1],
+        "PUT",
+        "/cluster-alpha/tampered.txt",
+        &[],
+        b"signed-clean-bytes",
+        b"tampered-evil-bytes",
+    )
+    .await;
+    assert_eq!(st, 400, "tampered PutObject must fail 400: {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("XAmzContentSHA256Mismatch"));
+    let (st, _, _) = s3_signed(&client, s3_ports[0], "GET", "/cluster-alpha/tampered.txt", &[], b"").await;
+    assert_eq!(st, 404, "rejected tampered PutObject must not exist");
+
+    let good_policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cluster-alpha/*"}]}"#;
+    let evil_policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::cluster-alpha/*"}]}"#;
+    let (st, _, body) = s3_signed_with_wire_body(
+        &client,
+        s3_ports[0],
+        "PUT",
+        "/cluster-alpha?policy",
+        &[],
+        good_policy,
+        evil_policy,
+    )
+    .await;
+    assert_eq!(st, 400, "tampered PutBucketPolicy must fail 400: {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("XAmzContentSHA256Mismatch"));
+
+    let (st, _, body) = s3_signed_with_wire_body(
+        &client,
+        s3_ports[2],
+        "PUT",
+        "/cluster-worm/ledger.bin?retention",
+        &[],
+        b"<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>2035-01-01T00:00:00Z</RetainUntilDate></Retention>",
+        b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2027-01-01T00:00:00Z</RetainUntilDate></Retention>",
+    )
+    .await;
+    assert_eq!(st, 400, "tampered PutObjectRetention must fail 400: {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("XAmzContentSHA256Mismatch"));
+
+    let (st, _, init_t_body) = s3_signed(&client, s3_ports[0], "POST", "/cluster-alpha/mp-tamper.bin?uploads", &[], b"").await;
+    assert_eq!(st, 200);
+    let tamper_uid = extract_tag(&String::from_utf8_lossy(&init_t_body), "UploadId").unwrap();
+    let (st, _, body) = s3_signed_with_wire_body(
+        &client,
+        s3_ports[2],
+        "PUT",
+        &format!("/cluster-alpha/mp-tamper.bin?partNumber=1&uploadId={tamper_uid}"),
+        &[],
+        b"signed-part-data",
+        b"tampered-part-data",
+    )
+    .await;
+    assert_eq!(st, 400, "tampered UploadPart must fail 400: {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("XAmzContentSHA256Mismatch"));
+    let _ = s3_signed(&client, s3_ports[0], "DELETE", &format!("/cluster-alpha/mp-tamper.bin?uploadId={tamper_uid}"), &[], b"").await;
+
     // 9. Negative control (mTLS + SPIFFE): wrong SPIFFE URI & untrusted CA MUST be rejected!
     let wrong_key = certs_dir.join("wrong_spiffe.key");
     copy_key_0600(&fdir.join("wrong_spiffe.key"), &wrong_key);
@@ -821,6 +1121,19 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         "GET after Node 1 kill did not converge within 20s (last status: {last_st}, body: {last_body})"
     );
 
+    // SSE-C object also survives leader SIGKILL failover cleanly!
+    let (st, _, ssec_failover) = s3_signed(
+        &client,
+        s3_ports[2],
+        "GET",
+        "/cluster-alpha/ssec-secret.bin",
+        &ssec_key_a,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200, "SSE-C GET after Node 1 SIGKILL must succeed");
+    assert_eq!(ssec_failover.as_slice(), ssec_plaintext);
+
     let mut failover_put_ok = false;
     while Instant::now() < failover_deadline {
         let (st, _, rb) = s3_signed(
@@ -845,7 +1158,8 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         "PUT after Node 1 kill did not succeed on surviving majority within 20s (last status: {last_st}, body: {last_body})"
     );
 
-    // 11. Restart Node 1 -> verify automatic catch-up + AWN3 volumes on disk + ZERO p*.json!
+    // 11. Restart Node 1 -> verify automatic catch-up + SSE-C survives restart + AWN3 magic
+    //     on ALL 3 nodes + ZERO plaintext on disk + ZERO p*.json!
     nodes[0] = spawn_cluster_node(
         1,
         s3_ports[0],
@@ -857,7 +1171,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         8,
         2_000,
         Some((&node_certs[0].0, &node_certs[0].1, &ca_pem, spiffe)),
-        &[],
+        &ssec_env,
     );
     wait_node_ready(&client, &mut nodes[0], Duration::from_secs(20)).await;
 
@@ -873,12 +1187,25 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
     assert_eq!(st, 200);
     assert_eq!(rb_after.as_slice(), b"written-while-node1-dead");
 
+    let (st, _, ssec_after_restart) = s3_signed(
+        &client,
+        s3_ports[0],
+        "GET",
+        "/cluster-alpha/ssec-secret.bin",
+        &ssec_key_a,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200, "SSE-C object must remain readable on restarted Node 1");
+    assert_eq!(ssec_after_restart.as_slice(), ssec_plaintext);
+
     assert_no_p_json(&root);
-    let any_awn3_vol = (0..8u32).any(|p| {
-        root.join(format!("node2/cluster/partitions/p{p:04}/gen_00000001/volume_0001.dat"))
-            .is_file()
-    });
-    assert!(any_awn3_vol, "cluster partitions must persist real AWN3 volume_0001.dat files");
+    for node_idx in 1..=3 {
+        assert_node_volumes_awn3_and_no_plaintext(
+            &root.join(format!("node{node_idx}")),
+            Some(ssec_plaintext),
+        );
+    }
 
     drop(nodes);
     let _ = std::fs::remove_dir_all(&root);
@@ -1050,6 +1377,20 @@ fn cluster_check_config_and_profile_production_fail_closed() {
     ]);
     assert_eq!(code, 0, "valid production cluster config must exit 0: {txt}");
 
+    // 7. Finding #5: Passing any --cluster-* flag WITHOUT --cluster must fail closed (exit 2)
+    //    instead of silently booting single-node mode!
+    let (code, txt) = run_cc(&[
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--cluster-node-id",
+        "1",
+    ]);
+    assert_eq!(code, 2, "--cluster-node-id without --cluster must exit 2: {txt}");
+    assert!(
+        txt.contains("--cluster"),
+        "error message must mention --cluster, got: {txt}"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1132,6 +1473,9 @@ async fn exp_897_live_3node_rlog_rss_bounded() {
     }
 
     assert_no_p_json(&root);
+    for node_idx in 1..=3 {
+        assert_node_volumes_awn3_and_no_plaintext(&root.join(format!("node{node_idx}")), None);
+    }
 
     // Sample read back from Node 2.
     let (st, _, got) = s3_signed(

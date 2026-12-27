@@ -305,23 +305,41 @@ impl AppendNeedleHeader {
         if key_len > 1024 {
             return Err(format!("append-needle key_len {key_len} exceeds 1024"));
         }
-        // Op/flag/payload invariants enforced before disk write (§4.3 item 1).
+        // Op/flag/payload invariants enforced before disk write or allocation (§4.3 item 1, Finding #4).
+        const MAX_ATTR_UPDATE_PAYLOAD: u64 = 8 + 65_535;
+        const MAX_REPLICATED_NEEDLE_PAYLOAD: u64 = 5 * 1024 * 1024 * 1024;
+        let max_object_body = MAX_REPLICATED_NEEDLE_PAYLOAD;
         match op_kind {
-            ReplRecordKind::AttrUpdate => {
-                if (needle_flags & FLAG_ATTR_UPDATE) == 0 || attrs_len != 0 || payload_len < 8 {
-                    return Err(
-                        "AttrUpdate requires FLAG_ATTR_UPDATE (0x200), attrs_len == 0, payload_len >= 8"
-                            .to_string(),
-                    );
+            ReplRecordKind::Put => {
+                if payload_len > max_object_body {
+                    return Err(format!(
+                        "Put payload_len {payload_len} exceeds MAX_OBJECT_BODY ({max_object_body})"
+                    ));
                 }
             }
-            ReplRecordKind::Delete
-                if (needle_flags & FLAG_VERSION_DELETE) != 0
-                    && (attrs_len != 0 || payload_len != 8) =>
-            {
-                return Err(
-                    "FLAG_VERSION_DELETE requires attrs_len == 0 and payload_len == 8".to_string(),
-                );
+            ReplRecordKind::AttrUpdate => {
+                if (needle_flags & FLAG_ATTR_UPDATE) == 0
+                    || attrs_len != 0
+                    || !(8..=MAX_ATTR_UPDATE_PAYLOAD).contains(&payload_len)
+                {
+                    return Err(format!(
+                        "AttrUpdate requires FLAG_ATTR_UPDATE (0x200), attrs_len == 0, payload_len in 8..={MAX_ATTR_UPDATE_PAYLOAD} (got {payload_len})"
+                    ));
+                }
+            }
+            ReplRecordKind::Delete => {
+                if (needle_flags & FLAG_VERSION_DELETE) != 0 {
+                    if attrs_len != 0 || payload_len != 8 {
+                        return Err(
+                            "FLAG_VERSION_DELETE requires attrs_len == 0 and payload_len == 8"
+                                .to_string(),
+                        );
+                    }
+                } else if payload_len != 0 {
+                    return Err(format!(
+                        "Delete without FLAG_VERSION_DELETE requires payload_len == 0 (got {payload_len})"
+                    ));
+                }
             }
             _ => {}
         }
@@ -1766,6 +1784,39 @@ impl<Fs: VolFs> ReplicaStore<Fs> {
         .map_err(|e| ReplicationError::Storage(e.to_string()))?;
         let cur_epoch = st.max_seen_epoch();
         st.prepare_leader_needle(epoch, spec, payload, faults.disable_epoch_fencing)
+            .map_err(|(code, msg)| match code {
+                409 => ReplicationError::StaleEpoch {
+                    partition,
+                    expected: cur_epoch,
+                    got: epoch,
+                },
+                _ => ReplicationError::Storage(msg),
+            })
+    }
+
+    /// Streaming Leader Stage 1 (Finding #4): open an unfinished `NeedleWriter<Fs>` with declared
+    /// `payload_len` without buffering the full object in RAM.
+    pub fn begin_streamed_leader_needle(
+        &self,
+        partition: PartitionId,
+        epoch: Epoch,
+        spec: ReplicatedNeedleSpec,
+        payload_len: u64,
+    ) -> Result<PreparedLeaderNeedle<Fs>, ReplicationError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let faults = guard.faults();
+        let st = Self::get_or_open_partition(
+            &self.fs,
+            &self.partitions_dir,
+            &self.cfg,
+            &self.clock,
+            self.enable_disk_spill,
+            &mut guard.partitions,
+            partition,
+        )
+        .map_err(|e| ReplicationError::Storage(e.to_string()))?;
+        let cur_epoch = st.max_seen_epoch();
+        st.begin_streamed_leader_needle(epoch, spec, payload_len, faults.disable_epoch_fencing)
             .map_err(|(code, msg)| match code {
                 409 => ReplicationError::StaleEpoch {
                     partition,

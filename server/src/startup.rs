@@ -66,6 +66,7 @@ pub struct Options {
     pub sandbox: bool,
     // Multi-node cluster flags (#897)
     pub cluster: bool,
+    pub cluster_any_flag: bool,
     pub cluster_node_id: Option<u64>,
     pub cluster_listen: Option<String>,
     pub cluster_advertise: Option<String>,
@@ -80,6 +81,12 @@ pub struct Options {
     pub cluster_tls_spiffe_id: Option<String>,
     pub cluster_auth_token_file: Option<PathBuf>,
     pub cluster_allow_insecure_loopback: bool,
+    pub event_sink: Option<String>,
+    pub event_sink_hmac_secret: Option<String>,
+    pub event_sink_ca: Option<PathBuf>,
+    pub event_sink_cert: Option<PathBuf>,
+    pub event_sink_key: Option<PathBuf>,
+    pub event_sink_queue_size: Option<usize>,
     pub raw_args: Vec<String>,
     /// Problems found while reading a flag's value (a malformed number, a missing value).
     pub parse_errors: Vec<Problem>,
@@ -93,6 +100,28 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
     let mut errors = Vec::new();
     let sandbox_env = std::env::var("AWANFS_SANDBOX").ok();
     let sandbox = crate::sandbox::requested(&raw_args, sandbox_env.as_deref());
+    let cluster_env = std::env::var("AWANFS_CLUSTER").ok().as_deref() == Some("1");
+    let cluster_listen_env = std::env::var("AWANFS_CLUSTER_LISTEN").ok().filter(|s| !s.is_empty());
+    let cluster_advertise_env = std::env::var("AWANFS_CLUSTER_ADVERTISE").ok().filter(|s| !s.is_empty());
+    let cluster_peers_env = std::env::var("AWANFS_CLUSTER_PEERS").ok().filter(|s| !s.is_empty());
+    let cluster_rack_env = std::env::var("AWANFS_CLUSTER_RACK").ok().filter(|s| !s.is_empty());
+    let cluster_tls_cert_env = std::env::var("AWANFS_CLUSTER_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let cluster_tls_key_env = std::env::var("AWANFS_CLUSTER_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let cluster_tls_ca_env = std::env::var("AWANFS_CLUSTER_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let cluster_tls_spiffe_env = std::env::var("AWANFS_CLUSTER_TLS_SPIFFE_ID").ok().filter(|s| !s.is_empty());
+    let cluster_token_env = std::env::var("AWANFS_CLUSTER_AUTH_TOKEN_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let cluster_insecure_env = std::env::var("AWANFS_CLUSTER_ALLOW_INSECURE_LOOPBACK").ok().as_deref() == Some("1");
+    let cluster_any_env = cluster_env
+        || cluster_listen_env.is_some()
+        || cluster_advertise_env.is_some()
+        || cluster_peers_env.is_some()
+        || cluster_rack_env.is_some()
+        || cluster_tls_cert_env.is_some()
+        || cluster_tls_key_env.is_some()
+        || cluster_tls_ca_env.is_some()
+        || cluster_tls_spiffe_env.is_some()
+        || cluster_token_env.is_some()
+        || cluster_insecure_env;
     let mut o = Options {
         help: false,
         port: 9000,
@@ -131,24 +160,28 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         max_connections: 0,
         worker_threads: None,
         sandbox,
-        cluster: std::env::var("AWANFS_CLUSTER").ok().as_deref() == Some("1"),
+        cluster: cluster_env,
+        cluster_any_flag: cluster_any_env,
         cluster_node_id: None,
-        cluster_listen: std::env::var("AWANFS_CLUSTER_LISTEN").ok().filter(|s| !s.is_empty()),
-        cluster_advertise: std::env::var("AWANFS_CLUSTER_ADVERTISE").ok().filter(|s| !s.is_empty()),
-        cluster_peers_raw: std::env::var("AWANFS_CLUSTER_PEERS").ok().filter(|s| !s.is_empty()),
-        cluster_rack: std::env::var("AWANFS_CLUSTER_RACK")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "rack-default".to_string()),
+        cluster_listen: cluster_listen_env,
+        cluster_advertise: cluster_advertise_env,
+        cluster_peers_raw: cluster_peers_env,
+        cluster_rack: cluster_rack_env.unwrap_or_else(|| "rack-default".to_string()),
         cluster_partitions: 64,
         cluster_replication_factor: 3,
         cluster_lease_ms: 5_000,
-        cluster_tls_cert: std::env::var("AWANFS_CLUSTER_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
-        cluster_tls_key: std::env::var("AWANFS_CLUSTER_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
-        cluster_tls_ca: std::env::var("AWANFS_CLUSTER_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
-        cluster_tls_spiffe_id: std::env::var("AWANFS_CLUSTER_TLS_SPIFFE_ID").ok().filter(|s| !s.is_empty()),
-        cluster_auth_token_file: std::env::var("AWANFS_CLUSTER_AUTH_TOKEN_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
-        cluster_allow_insecure_loopback: std::env::var("AWANFS_CLUSTER_ALLOW_INSECURE_LOOPBACK").ok().as_deref() == Some("1"),
+        cluster_tls_cert: cluster_tls_cert_env,
+        cluster_tls_key: cluster_tls_key_env,
+        cluster_tls_ca: cluster_tls_ca_env,
+        cluster_tls_spiffe_id: cluster_tls_spiffe_env,
+        cluster_auth_token_file: cluster_token_env,
+        cluster_allow_insecure_loopback: cluster_insecure_env,
+        event_sink: std::env::var("AWANFS_EVENT_SINK").ok().filter(|s| !s.is_empty()),
+        event_sink_hmac_secret: std::env::var("AWANFS_EVENT_SINK_HMAC_SECRET").ok().filter(|s| !s.is_empty()),
+        event_sink_ca: std::env::var("AWANFS_EVENT_SINK_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        event_sink_cert: std::env::var("AWANFS_EVENT_SINK_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        event_sink_key: std::env::var("AWANFS_EVENT_SINK_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        event_sink_queue_size: None,
         raw_args: raw_args.clone(),
         parse_errors: Vec::new(),
     };
@@ -203,27 +236,40 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         _ => {}
     }
     if let Some(raw) = std::env::var("AWANFS_CLUSTER_NODE_ID").ok().filter(|s| !s.is_empty()) {
+        o.cluster_any_flag = true;
         match raw.parse::<u64>() {
             Ok(n) if n >= 1 => o.cluster_node_id = Some(n),
             _ => errors.push(problem("cluster-node-id", format!("AWANFS_CLUSTER_NODE_ID must be a positive integer (>= 1), not {:?}", raw))),
         }
     }
     if let Some(raw) = std::env::var("AWANFS_CLUSTER_PARTITIONS").ok().filter(|s| !s.is_empty()) {
+        o.cluster_any_flag = true;
         match raw.parse::<u32>() {
             Ok(n) => o.cluster_partitions = n,
             Err(_) => errors.push(problem("cluster-partitions", format!("AWANFS_CLUSTER_PARTITIONS must be an integer (1..=1024), not {:?}", raw))),
         }
     }
     if let Some(raw) = std::env::var("AWANFS_CLUSTER_REPLICATION_FACTOR").ok().filter(|s| !s.is_empty()) {
+        o.cluster_any_flag = true;
         match raw.parse::<usize>() {
             Ok(n) => o.cluster_replication_factor = n,
             Err(_) => errors.push(problem("cluster-replication-factor", format!("AWANFS_CLUSTER_REPLICATION_FACTOR must be an integer (1..=5), not {:?}", raw))),
         }
     }
     if let Some(raw) = std::env::var("AWANFS_CLUSTER_LEASE_MS").ok().filter(|s| !s.is_empty()) {
+        o.cluster_any_flag = true;
         match raw.parse::<u64>() {
             Ok(n) => o.cluster_lease_ms = n,
             Err(_) => errors.push(problem("cluster-lease-ms", format!("AWANFS_CLUSTER_LEASE_MS must be an integer (1000..=60000), not {:?}", raw))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_EVENT_SINK_QUEUE_SIZE").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => o.event_sink_queue_size = Some(n),
+            _ => errors.push(problem(
+                "event-sink-queue-size",
+                format!("AWANFS_EVENT_SINK_QUEUE_SIZE must be a positive integer (>= 1), not {:?}", raw),
+            )),
         }
     }
 
@@ -460,7 +506,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             }
         } else if arg == "--cluster" {
             o.cluster = true;
+            o.cluster_any_flag = true;
         } else if arg == "--cluster-node-id" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 None => errors.push(problem("cluster-node-id", "--cluster-node-id requires a positive integer (>= 1)")),
                 Some(v) => match v.parse::<u64>() {
@@ -469,26 +517,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 },
             }
         } else if arg == "--cluster-listen" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_listen = Some(v),
                 None => errors.push(problem("cluster-listen", "--cluster-listen requires ADDR:PORT")),
             }
         } else if arg == "--cluster-advertise" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_advertise = Some(v),
                 None => errors.push(problem("cluster-advertise", "--cluster-advertise requires HOST:PORT")),
             }
         } else if arg == "--cluster-peers" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_peers_raw = Some(v),
                 None => errors.push(problem("cluster-peers", "--cluster-peers requires id=host:port,... list")),
             }
         } else if arg == "--cluster-rack" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_rack = v,
                 None => errors.push(problem("cluster-rack", "--cluster-rack requires a rack name")),
             }
         } else if arg == "--cluster-partitions" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 None => errors.push(problem("cluster-partitions", "--cluster-partitions requires an integer (1..=1024)")),
                 Some(v) => match v.parse::<u32>() {
@@ -497,6 +550,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 },
             }
         } else if arg == "--cluster-replication-factor" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 None => errors.push(problem("cluster-replication-factor", "--cluster-replication-factor requires an integer (1..=5)")),
                 Some(v) => match v.parse::<usize>() {
@@ -505,6 +559,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 },
             }
         } else if arg == "--cluster-lease-ms" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 None => errors.push(problem("cluster-lease-ms", "--cluster-lease-ms requires an integer (1000..=60000)")),
                 Some(v) => match v.parse::<u64>() {
@@ -513,32 +568,83 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 },
             }
         } else if arg == "--cluster-tls-cert" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_tls_cert = Some(PathBuf::from(v)),
                 None => errors.push(problem("cluster-tls-cert", "--cluster-tls-cert requires a PEM file path")),
             }
         } else if arg == "--cluster-tls-key" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_tls_key = Some(PathBuf::from(v)),
                 None => errors.push(problem("cluster-tls-key", "--cluster-tls-key requires a PEM file path")),
             }
         } else if arg == "--cluster-tls-ca" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_tls_ca = Some(PathBuf::from(v)),
                 None => errors.push(problem("cluster-tls-ca", "--cluster-tls-ca requires a PEM file path")),
             }
         } else if arg == "--cluster-tls-spiffe-id" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_tls_spiffe_id = Some(v),
                 None => errors.push(problem("cluster-tls-spiffe-id", "--cluster-tls-spiffe-id requires a spiffe:// URI or prefix")),
             }
         } else if arg == "--cluster-auth-token-file" {
+            o.cluster_any_flag = true;
             match take_val(&mut args) {
                 Some(v) => o.cluster_auth_token_file = Some(PathBuf::from(v)),
                 None => errors.push(problem("cluster-auth-token-file", "--cluster-auth-token-file requires a 0600 secret file path")),
             }
         } else if arg == "--cluster-allow-insecure-loopback" {
+            o.cluster_any_flag = true;
             o.cluster_allow_insecure_loopback = true;
+        } else if arg == "--event-sink" {
+            match take_val(&mut args) {
+                Some(v) => o.event_sink = Some(v),
+                None => errors.push(problem(
+                    "event-sink",
+                    "--event-sink requires a URI (file:///path, http(s)://host/path, or syslog+tls://host[:port])",
+                )),
+            }
+        } else if arg == "--event-sink-hmac-secret" {
+            match take_val(&mut args) {
+                Some(v) => o.event_sink_hmac_secret = Some(v),
+                None => errors.push(problem(
+                    "event-sink-hmac-secret",
+                    "--event-sink-hmac-secret requires a non-empty shared secret",
+                )),
+            }
+        } else if arg == "--event-sink-ca" {
+            match take_val(&mut args) {
+                Some(p) => o.event_sink_ca = Some(PathBuf::from(p)),
+                None => errors.push(problem("event-sink-ca", "--event-sink-ca requires a PEM CA file path")),
+            }
+        } else if arg == "--event-sink-cert" {
+            match take_val(&mut args) {
+                Some(p) => o.event_sink_cert = Some(PathBuf::from(p)),
+                None => errors.push(problem("event-sink-cert", "--event-sink-cert requires a PEM certificate file path")),
+            }
+        } else if arg == "--event-sink-key" {
+            match take_val(&mut args) {
+                Some(p) => o.event_sink_key = Some(PathBuf::from(p)),
+                None => errors.push(problem("event-sink-key", "--event-sink-key requires a PEM private key file path")),
+            }
+        } else if arg == "--event-sink-queue-size" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "event-sink-queue-size",
+                    "--event-sink-queue-size requires a positive integer (>= 1)",
+                )),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => o.event_sink_queue_size = Some(n),
+                    _ => errors.push(problem(
+                        "event-sink-queue-size",
+                        format!("--event-sink-queue-size must be a positive integer (>= 1), not {:?}", v),
+                    )),
+                },
+            }
         } else {
             errors.push(problem("cli", format!("unknown argument {:?}; run `awanfs --help` for usage", arg)));
         }
@@ -589,6 +695,7 @@ pub struct Checked {
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
+    pub event_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub profile: Profile,
     pub cluster: Option<CheckedCluster>,
     pub warnings: Vec<Problem>,
@@ -807,7 +914,24 @@ pub fn check(o: &Options) -> Report {
     let mut cluster_uses_token_auth = false;
     #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
     let mut cluster_peer_count = 0usize;
-    let cluster: Option<CheckedCluster> = if o.cluster {
+    let cluster: Option<CheckedCluster> = if o.cluster_any_flag && !o.cluster {
+        #[cfg(not(feature = "cluster"))]
+        {
+            errors.push(problem(
+                "cluster",
+                "cluster flags (--cluster / --cluster-*) require an awanfs binary built with --features cluster",
+            ));
+            None
+        }
+        #[cfg(feature = "cluster")]
+        {
+            errors.push(problem(
+                "cluster",
+                "--cluster-* flags require --cluster (or AWANFS_CLUSTER=1); refusing to silently boot single-node mode",
+            ));
+            None
+        }
+    } else if o.cluster {
         #[cfg(not(feature = "cluster"))]
         {
             errors.push(problem(
@@ -1115,6 +1239,76 @@ pub fn check(o: &Options) -> Report {
         }
     }
 
+    let event_sink = match o.event_sink.as_deref() {
+        None => {
+            if o.event_sink_hmac_secret.is_some() {
+                errors.push(problem(
+                    "event-sink-hmac-secret",
+                    "--event-sink-hmac-secret requires --event-sink",
+                ));
+            }
+            if o.event_sink_ca.is_some() {
+                errors.push(problem("event-sink-ca", "--event-sink-ca requires --event-sink"));
+            }
+            if o.event_sink_cert.is_some() {
+                errors.push(problem("event-sink-cert", "--event-sink-cert requires --event-sink"));
+            }
+            if o.event_sink_key.is_some() {
+                errors.push(problem("event-sink-key", "--event-sink-key requires --event-sink"));
+            }
+            if o.event_sink_queue_size.is_some() {
+                errors.push(problem(
+                    "event-sink-queue-size",
+                    "--event-sink-queue-size requires --event-sink",
+                ));
+            }
+            None
+        }
+        Some(raw) => match crate::sink::SinkTarget::parse_with_flag(raw, "--event-sink") {
+            Err(e) => {
+                errors.push(problem("event-sink", e));
+                None
+            }
+            Ok(target) => {
+                let mut cfg = crate::sink::SinkConfig::new("event", "--event-sink", target);
+                cfg.hmac_secret = o
+                    .event_sink_hmac_secret
+                    .as_ref()
+                    .map(|s| crate::sink::SecretString::new(s.clone()));
+                cfg.tls = crate::sink::SinkTlsConfig {
+                    ca_file: o.event_sink_ca.clone(),
+                    client_cert_file: o.event_sink_cert.clone(),
+                    client_key_file: o.event_sink_key.clone(),
+                };
+                if let Some(q) = o.event_sink_queue_size {
+                    cfg.queue_capacity = q;
+                }
+                match cfg.validate(profile.unwrap_or(Profile::Default)) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        let setting = if e.contains("--event-sink-hmac-secret") {
+                            "event-sink-hmac-secret"
+                        } else if e.contains("--event-sink-queue-size") {
+                            "event-sink-queue-size"
+                        } else if e.contains("--event-sink-cert") {
+                            "event-sink-cert"
+                        } else if e.contains("--event-sink-key") {
+                            "event-sink-key"
+                        } else if e.contains("--event-sink-ca") {
+                            "event-sink-ca"
+                        } else if e.contains("--profile production") {
+                            "profile"
+                        } else {
+                            "event-sink"
+                        };
+                        errors.push(problem(setting, e));
+                        None
+                    }
+                }
+            }
+        },
+    };
+
     let checked = match (workers, budget, durability, addr, default_bucket_ownership, profile) {
         (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(profile))
             if errors.is_empty() =>
@@ -1134,6 +1328,7 @@ pub fn check(o: &Options) -> Report {
                 reclaim_within,
                 tls,
                 client_verifier,
+                event_sink,
                 profile,
                 cluster,
                 warnings: warnings.clone(),

@@ -319,6 +319,18 @@ impl std::fmt::Display for RouterError {
 
 impl std::error::Error for RouterError {}
 
+/// Typed internal peer-to-peer dispatch kind carried exclusively inside authenticated
+/// `POST /cluster/router/forward` `ForwardMeta` (never parsed from external HTTP headers/URI, #897 Finding #1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InternalForwardKind {
+    /// Internal `CopyObject` source fetch after ingress has already authorized `s3:GetObject` on source.
+    CopySourceFetch,
+    /// Internal K-way `ListObjects` / `ListObjectsV2` scatter shard query for one partition.
+    ListPartitionObjects { partition: PartitionId },
+    /// Internal K-way `ListObjectVersions` scatter shard query for one partition.
+    ListPartitionVersions { partition: PartitionId },
+}
+
 /// Binary-framed request metadata for `POST /cluster/router/forward` (§4.3 item 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +344,18 @@ pub struct ForwardMeta {
     pub remote_addr: String,
     pub now_ms: u64,
     pub durability: Option<Durability>,
+    /// Typed internal cluster-op marker (replaces spoofable header checks).
+    #[serde(default)]
+    pub is_internal_cluster_op: bool,
+    /// Typed internal S3 scatter/copy-fetch dispatch kind (never derived from client headers/URI).
+    #[serde(default)]
+    pub internal_dispatch: Option<InternalForwardKind>,
+    /// Whether the original client ingress connection used TLS (for SSE-C transport policy).
+    #[serde(default)]
+    pub ingress_tls: bool,
+    /// Whether the original ingress node allowed SSE-C over plain HTTP (`--allow-ssec-over-http`).
+    #[serde(default)]
+    pub ingress_allow_ssec_over_http: bool,
 }
 
 /// Binary-framed response metadata for `POST /cluster/router/forward` (§4.3 item 5).
@@ -576,6 +600,10 @@ impl ForwardRequest {
             remote_addr: "127.0.0.1:0".to_string(),
             now_ms: self.now_ms,
             durability,
+            is_internal_cluster_op: true,
+            internal_dispatch: None,
+            ingress_tls: false,
+            ingress_allow_ssec_over_http: false,
         };
         (meta, body)
     }
@@ -1132,11 +1160,7 @@ impl ClusterRouter {
         meta: ForwardMeta,
         body: Bytes,
     ) -> (ForwardResponseMeta, Bytes) {
-        let is_internal = meta
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case(INTERNAL_CLUSTER_OP_HEADER));
-        if is_internal {
+        if meta.is_internal_cluster_op {
             let res = match ForwardRequest::from_stream_frame(&meta, body) {
                 Ok(fwd) => self.handle_forwarded(fwd).await,
                 Err(e) => Err(RouterError::Internal(e)),
@@ -1430,12 +1454,29 @@ impl ClusterRouter {
                     now_ms,
                     lease_expires_ms: assignment.lease_expires_ms,
                 })?;
-            if eff >= assignment.lease_expires_ms {
+            let live_snap = self.sm.latest_snapshot();
+            let mut active_expires = assignment.lease_expires_ms;
+            if let Some(live) = live_snap.partitions.get(&assignment.partition) {
+                if live.epoch > assignment.epoch
+                    || (live.epoch == assignment.epoch && live.leader != Some(self.node_id))
+                {
+                    return Err(ReplicationError::LeaseExpired {
+                        partition: assignment.partition,
+                        epoch: assignment.epoch,
+                        now_ms: eff,
+                        lease_expires_ms: live.lease_expires_ms,
+                    });
+                }
+                if live.epoch == assignment.epoch {
+                    active_expires = live.lease_expires_ms;
+                }
+            }
+            if eff >= active_expires {
                 return Err(ReplicationError::LeaseExpired {
                     partition: assignment.partition,
                     epoch: assignment.epoch,
                     now_ms: eff,
-                    lease_expires_ms: assignment.lease_expires_ms,
+                    lease_expires_ms: active_expires,
                 });
             }
             Ok(())

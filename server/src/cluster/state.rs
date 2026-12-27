@@ -440,6 +440,7 @@ impl ClusterState {
                 owner,
                 namespace,
                 created_ns,
+                object_lock_enabled,
             } => {
                 if let Err(r) = crate::names::validate_bucket_name(&name) {
                     return ControlResponse::Rejected(ControlError {
@@ -470,6 +471,19 @@ impl ClusterState {
                 }
                 let bucket_id = self.next_bucket_id as u16;
                 self.next_bucket_id = self.next_bucket_id.saturating_add(1);
+                let mut configs = BTreeMap::new();
+                let versioning = if object_lock_enabled {
+                    let lock_xml = crate::object_lock::lock_configuration_xml(
+                        &crate::object_lock::LockConfiguration {
+                            enabled: true,
+                            default_retention: None,
+                        },
+                    );
+                    configs.insert("object-lock".to_string(), lock_xml.into_bytes());
+                    "Enabled".to_string()
+                } else {
+                    String::new()
+                };
                 let rec = ReplicatedBucketRecord {
                     bucket_id,
                     name,
@@ -477,8 +491,8 @@ impl ClusterState {
                     namespace,
                     created_ns,
                     deleting: false,
-                    versioning: String::new(),
-                    configs: BTreeMap::new(),
+                    versioning,
+                    configs,
                 };
                 self.buckets.insert(bucket_id, rec.clone());
                 ControlResponse::BucketCreated(rec)
@@ -659,6 +673,7 @@ mod tests {
             owner: "root".into(),
             namespace: String::new(),
             created_ns: 100,
+            object_lock_enabled: false,
         }) {
             ControlResponse::BucketCreated(r) => r,
             other => panic!("expected BucketCreated, got {other:?}"),
@@ -683,28 +698,16 @@ mod tests {
             owner: "root".into(),
             namespace: String::new(),
             created_ns: 200,
+            object_lock_enabled: true,
         }) {
             ControlResponse::BucketCreated(r) => r,
             other => panic!("expected BucketCreated, got {other:?}"),
         };
         assert_eq!(b2.bucket_id, 2, "deleted bucket ID must never be reused");
+        assert_eq!(b2.versioning, "Enabled", "atomic object_lock_enabled must enable versioning");
+        assert!(b2.configs.contains_key("object-lock"), "atomic object_lock_enabled must install object-lock");
 
         // Object lock blocks suspending versioning via fsm::versioning_step.
-        assert!(matches!(
-            cs.apply(ControlCommand::SetBucketVersioning {
-                bucket_id: 2,
-                status: "Enabled".into(),
-            }),
-            ControlResponse::BucketUpdated(ref r) if r.versioning == "Enabled"
-        ));
-        assert!(matches!(
-            cs.apply(ControlCommand::SetBucketConfig {
-                bucket_id: 2,
-                kind: "object-lock".into(),
-                bytes: b"<ObjectLockConfiguration/>".to_vec(),
-            }),
-            ControlResponse::BucketUpdated(_)
-        ));
         let suspend = cs.apply(ControlCommand::SetBucketVersioning {
             bucket_id: 2,
             status: "Suspended".into(),
@@ -718,6 +721,7 @@ mod tests {
             owner: "root".into(),
             namespace: String::new(),
             created_ns: 300,
+            object_lock_enabled: false,
         });
         assert!(matches!(exhausted, ControlResponse::Rejected(ref e) if e.code == "TooManyBuckets"));
     }

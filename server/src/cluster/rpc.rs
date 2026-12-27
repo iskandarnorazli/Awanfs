@@ -942,13 +942,19 @@ fn text_response(status: StatusCode, msg: &str) -> Response<RpcResponseBody> {
     crate::hostcheck::with_no_store(resp)
 }
 
+const STREAM_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FORWARD_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 async fn read_exact_from_incoming(
     body: &mut Incoming,
     buf: &mut BytesMut,
     needed: usize,
 ) -> Result<(), String> {
     while buf.len() < needed {
-        match body.frame().await {
+        let next = tokio::time::timeout(STREAM_FRAME_IDLE_TIMEOUT, body.frame())
+            .await
+            .map_err(|_| "stream frame read idle timeout".to_string())?;
+        match next {
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
                     buf.extend_from_slice(&data);
@@ -1000,7 +1006,12 @@ async fn handle_append_needle_stream(
 ) -> Response<RpcResponseBody> {
     let mut buf = BytesMut::with_capacity(4096);
     if let Err(e) = read_exact_from_incoming(&mut body, &mut buf, APPEND_NEEDLE_HEADER_LEN).await {
-        return text_response(StatusCode::BAD_REQUEST, &e);
+        let code = if e.contains("timeout") {
+            StatusCode::REQUEST_TIMEOUT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return text_response(code, &e);
     }
     let hdr_raw = buf.split_to(APPEND_NEEDLE_HEADER_LEN);
     let hdr = match AppendNeedleHeader::decode(&hdr_raw) {
@@ -1009,7 +1020,12 @@ async fn handle_append_needle_stream(
     };
     let meta_need = hdr.key_len as usize + hdr.attrs_len as usize;
     if let Err(e) = read_exact_from_incoming(&mut body, &mut buf, meta_need).await {
-        return text_response(StatusCode::BAD_REQUEST, &e);
+        let code = if e.contains("timeout") {
+            StatusCode::REQUEST_TIMEOUT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return text_response(code, &e);
     }
     let key_bytes = buf.split_to(hdr.key_len as usize);
     let attrs_bytes = buf.split_to(hdr.attrs_len as usize);
@@ -1018,80 +1034,135 @@ async fn handle_append_needle_stream(
         Err(e) => return text_response(StatusCode::BAD_REQUEST, &e),
     };
 
-    let mut writer = match replica_store.begin_streamed_follower_needle(&hdr, &spec) {
-        Ok(Ok(w)) => w,
-        Ok(Err(early)) => return json_response(StatusCode::OK, &early),
-        Err(e) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    let rs_begin = Arc::clone(&replica_store);
+    let hdr_begin = hdr;
+    let spec_begin = spec.clone();
+    let writer = match tokio::task::spawn_blocking(move || {
+        rs_begin.begin_streamed_follower_needle(&hdr_begin, &spec_begin)
+    })
+    .await
+    {
+        Ok(Ok(Ok(w))) => w,
+        Ok(Ok(Err(early))) => return json_response(StatusCode::OK, &early),
+        Ok(Err(e)) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("blocking join: {e}")),
     };
 
+    // Offload NeedleWriter::write + finish + fsync onto a single dedicated blocking task
+    // fed through a bounded channel (4 x chunk backpressure, zero blocking I/O on Tokio workers, Finding #4).
     let capture_attr_payload = hdr.op_kind == crate::cluster::rlog::ReplRecordKind::AttrUpdate;
-    let mut attr_payload = if capture_attr_payload {
-        Vec::with_capacity((hdr.payload_len as usize).min(65_544))
-    } else {
-        Vec::new()
-    };
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let rs_commit = Arc::clone(&replica_store);
+    let hdr_commit = hdr;
+    let spec_commit = spec;
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<crate::cluster::replication::AppendNeedleWireResponse, (StatusCode, String)> {
+        let mut writer = writer;
+        let mut attr_payload = if capture_attr_payload {
+            Vec::with_capacity((hdr_commit.payload_len as usize).min(65_544))
+        } else {
+            Vec::new()
+        };
+        let mut written = 0u64;
+        while let Some(chunk) = chunk_rx.blocking_recv() {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > hdr_commit.payload_len {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "append-needle payload exceeds declared payload_len".to_string(),
+                ));
+            }
+            if capture_attr_payload {
+                attr_payload.extend_from_slice(&chunk);
+            }
+            writer.write(&chunk).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("write needle chunk: {e}"),
+                )
+            })?;
+        }
+        if written != hdr_commit.payload_len {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "append-needle payload truncated: received {written} != declared {}",
+                    hdr_commit.payload_len
+                ),
+            ));
+        }
+        let attr_ref = capture_attr_payload.then_some(attr_payload.as_slice());
+        rs_commit
+            .finish_streamed_follower_needle(&hdr_commit, spec_commit, writer, attr_ref)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    });
 
-    let mut written = 0u64;
+    let mut sent = 0u64;
     if !buf.is_empty() {
         let chunk = buf.split().freeze();
-        written = written.saturating_add(chunk.len() as u64);
-        if written > hdr.payload_len {
-            return text_response(StatusCode::BAD_REQUEST, "append-needle payload exceeds declared payload_len");
+        sent = sent.saturating_add(chunk.len() as u64);
+        if sent > hdr.payload_len {
+            drop(chunk_tx);
+            let _ = writer_task.await;
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "append-needle payload exceeds declared payload_len",
+            );
         }
-        if capture_attr_payload {
-            attr_payload.extend_from_slice(&chunk);
-        }
-        if let Err(e) = writer.write(&chunk) {
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write needle chunk: {e}"));
+        if chunk_tx.send(chunk).await.is_err() {
+            let res = writer_task.await;
+            return match res {
+                Ok(Err((st, msg))) => text_response(st, &msg),
+                _ => text_response(StatusCode::INTERNAL_SERVER_ERROR, "writer task closed early"),
+            };
         }
     }
 
-    while written < hdr.payload_len {
-        match body.frame().await {
+    while sent < hdr.payload_len {
+        let next_frame = match tokio::time::timeout(STREAM_FRAME_IDLE_TIMEOUT, body.frame()).await {
+            Ok(f) => f,
+            Err(_) => {
+                drop(chunk_tx);
+                let _ = writer_task.await;
+                return text_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "append-needle stream idle timeout",
+                );
+            }
+        };
+        match next_frame {
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
                     if data.is_empty() {
                         continue;
                     }
-                    written = written.saturating_add(data.len() as u64);
-                    if written > hdr.payload_len {
+                    sent = sent.saturating_add(data.len() as u64);
+                    if sent > hdr.payload_len {
+                        drop(chunk_tx);
+                        let _ = writer_task.await;
                         return text_response(
                             StatusCode::BAD_REQUEST,
                             "append-needle payload exceeds declared payload_len",
                         );
                     }
-                    if capture_attr_payload {
-                        attr_payload.extend_from_slice(&data);
-                    }
-                    if let Err(e) = writer.write(&data) {
-                        return text_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("write needle chunk: {e}"),
-                        );
+                    if chunk_tx.send(data).await.is_err() {
+                        break;
                     }
                 }
             }
             Some(Err(e)) => {
+                drop(chunk_tx);
+                let _ = writer_task.await;
                 return text_response(StatusCode::BAD_REQUEST, &format!("stream read error: {e}"));
             }
             None => break,
         }
     }
 
-    if written != hdr.payload_len {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "append-needle payload truncated: received {written} != declared {}",
-                hdr.payload_len
-            ),
-        );
-    }
-
-    let attr_ref = capture_attr_payload.then_some(attr_payload.as_slice());
-    match replica_store.finish_streamed_follower_needle(&hdr, spec, writer, attr_ref) {
-        Ok(resp) => json_response(StatusCode::OK, &resp),
-        Err(e) => text_response(StatusCode::BAD_REQUEST, &e.to_string()),
+    drop(chunk_tx);
+    match writer_task.await {
+        Ok(Ok(resp)) => json_response(StatusCode::OK, &resp),
+        Ok(Err((st, msg))) => text_response(st, &msg),
+        Err(e) => text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("writer join: {e}")),
     }
 }
 
@@ -1287,7 +1358,14 @@ async fn handle_forward_stream(
 ) -> Response<RpcResponseBody> {
     let (meta_bytes, mut leftover) = match read_length_prefixed_meta(&mut body).await {
         Ok(pair) => pair,
-        Err(e) => return text_response(StatusCode::BAD_REQUEST, &e),
+        Err(e) => {
+            let code = if e.contains("timeout") {
+                StatusCode::REQUEST_TIMEOUT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return text_response(code, &e);
+        }
     };
     let meta: ForwardMeta = match serde_json::from_slice(&meta_bytes) {
         Ok(m) => m,
@@ -1296,22 +1374,47 @@ async fn handle_forward_stream(
     if meta.protocol_version != CLUSTER_PROTOCOL_VERSION {
         return text_response(StatusCode::BAD_REQUEST, "unsupported ForwardMeta protocol_version");
     }
+    if meta.content_length.is_some_and(|cl| cl > MAX_FORWARD_BODY_BYTES as u64) {
+        return text_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "forwarded body exceeds MAX_FORWARD_BODY_BYTES",
+        );
+    }
 
-    // Collect streaming body chunks into Bytes (for internal ClusterRequest and forwarded S3 requests).
+    // Collect streaming body chunks with strict cap and per-frame idle timeout (Finding #4).
     let mut payload = BytesMut::new();
     if !leftover.is_empty() {
+        if leftover.len() > MAX_FORWARD_BODY_BYTES {
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "forwarded body exceeds MAX_FORWARD_BODY_BYTES",
+            );
+        }
         payload.extend_from_slice(&leftover.split());
     }
-    while let Some(frame_res) = body.frame().await {
-        match frame_res {
-            Ok(frame) => {
+    loop {
+        let next_frame = match tokio::time::timeout(STREAM_FRAME_IDLE_TIMEOUT, body.frame()).await {
+            Ok(f) => f,
+            Err(_) => {
+                return text_response(StatusCode::REQUEST_TIMEOUT, "forward body idle timeout");
+            }
+        };
+        match next_frame {
+            Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
+                    if payload.len().saturating_add(data.len()) > MAX_FORWARD_BODY_BYTES {
+                        return text_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "forwarded body exceeds MAX_FORWARD_BODY_BYTES",
+                        );
+                    }
                     payload.extend_from_slice(&data);
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 return text_response(StatusCode::BAD_REQUEST, &format!("forward body error: {e}"));
             }
+            None => break,
         }
     }
 
@@ -1503,7 +1606,21 @@ async fn handle_rpc(
             if rpc.protocol_version != CLUSTER_PROTOCOL_VERSION {
                 return Ok(text_response(StatusCode::BAD_REQUEST, "unsupported protocol_version"));
             }
-            let resp = replica_store.status_v2(&rpc);
+            let _seal_guard = if rpc.seal_for_transfer.is_some() {
+                Some(router.partition_write_lock(rpc.partition).lock_owned().await)
+            } else {
+                None
+            };
+            let rs = Arc::clone(&replica_store);
+            let resp = match tokio::task::spawn_blocking(move || rs.status_v2(&rpc)).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok(text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("status_v2 join: {e}"),
+                    ));
+                }
+            };
             Ok(json_response(StatusCode::OK, &resp))
         }
         "/cluster/router/read-index" => {

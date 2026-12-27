@@ -34,6 +34,7 @@ pub enum NodeStatus {
 
 /// Control-plane descriptor for a cluster member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeInfo {
     pub id: NodeId,
     /// Peer address (`host:port`) for internal cluster RPCs.
@@ -45,6 +46,7 @@ pub struct NodeInfo {
 
 /// Replicated ownership and leader lease state for one partition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PartitionAssignment {
     pub partition: PartitionId,
     /// Ordered replica set (target length = replication factor, e.g. 3 across distinct racks).
@@ -59,6 +61,7 @@ pub struct PartitionAssignment {
 
 /// Replicated cluster-wide bucket definition and subresource configs stored in Raft (#897).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicatedBucketRecord {
     pub bucket_id: u16,
     pub name: String,
@@ -78,6 +81,7 @@ pub struct ReplicatedBucketRecord {
 
 /// Commands replicated through the control-plane Raft log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ControlCommand {
     /// Register or update a cluster node's metadata.
     RegisterNode(NodeInfo),
@@ -124,11 +128,14 @@ pub enum ControlCommand {
         lease_duration_ms: u64,
     },
     /// Create a new bucket with a cluster-unique monotonic `u16` bucket ID (#897).
+    /// When `object_lock_enabled` is true, atomically enables versioning and installs Object Lock.
     CreateBucket {
         name: String,
         owner: String,
         namespace: String,
         created_ns: u64,
+        #[serde(default)]
+        object_lock_enabled: bool,
     },
     /// Phase 1 of two-phase `DeleteBucket`: blocks new PUTs while verifying emptiness across all partitions (#897).
     BeginDeleteBucket { bucket_id: u16 },
@@ -152,6 +159,7 @@ pub enum ControlCommand {
 
 /// Application-level refusal returned by the control-plane state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlError {
     pub code: String,
     pub message: String,
@@ -167,6 +175,7 @@ impl std::error::Error for ControlError {}
 
 /// Result of applying a [`ControlCommand`] to [`crate::cluster::state::ClusterState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ControlResponse {
     Ok,
     PartitionsAssigned { count: usize },
@@ -180,6 +189,7 @@ pub enum ControlResponse {
 
 /// Serializable snapshot of the full control-plane state (v2 adds monotonic bucket catalog, #897).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterSnapshot {
     #[serde(default = "default_snapshot_version")]
     pub snapshot_version: u16,

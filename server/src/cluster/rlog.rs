@@ -949,9 +949,22 @@ impl<Fs: VolFs> RlogStore<Fs> {
                         reason,
                     }) => {
                         // A corrupt record at the very end of the active segment (no trailing bytes
-                        // beyond one record frame) is treated as a torn final append; corruption
-                        // anywhere earlier in the active segment or in any rotated segment fails closed.
+                        // beyond one record frame AND no subsequent valid record header) is treated
+                        // as a torn final append; corruption anywhere earlier in the active segment
+                        // or in any rotated segment fails closed.
+                        let has_subsequent_record = data
+                            .get(pos + 4..)
+                            .map(|tail| {
+                                tail.windows(4)
+                                    .enumerate()
+                                    .any(|(off, w)| {
+                                        w == b"AWRE"
+                                            && RlogRecord::decode(&data[pos + 4 + off..]).is_ok()
+                                    })
+                            })
+                            .unwrap_or(false);
                         let is_final_tail_record = is_active
+                            && !has_subsequent_record
                             && match declared_len {
                                 Some(dlen) => pos + dlen >= raw_len,
                                 None => raw_len - pos <= RLOG_MAX_RECORD_LEN,
