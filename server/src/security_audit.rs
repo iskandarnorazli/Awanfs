@@ -411,7 +411,7 @@ impl SecurityAuditSink {
     /// Pre-mutation fail-closed admission gate for `--security-audit-strict`.
     /// Always succeeds in default bounded-drop mode; in strict mode fails with
     /// [`SinkEmitError::DeliveryDegraded`], [`SinkEmitError::QueueFull`], or [`SinkEmitError::Closed`]
-    /// and increments `strict_rejections`.
+    /// and increments `strict_rejections` (without inflating `dropped`).
     pub fn check_strict_admission(&self) -> Result<(), SinkEmitError> {
         match self.sink.check_strict_ready() {
             Ok(()) => Ok(()),
@@ -422,8 +422,24 @@ impl SecurityAuditSink {
         }
     }
 
+    /// Reserves `slots` real bounded-channel permits pre-mutation in strict mode (`#901`).
+    /// Increments `strict_rejections` on refusal without inflating `awanfs_sink_events_dropped_total`.
+    pub fn reserve_strict_admission(
+        &self,
+        slots: usize,
+    ) -> Result<Option<crate::sink::StrictReservation>, SinkEmitError> {
+        match self.sink.reserve_strict(slots) {
+            Ok(res) => Ok(res),
+            Err(e) => {
+                self.strict_rejections.fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
     /// Stamps sequence number and RFC 3339 timestamp, scrubs against `SecretRegistry` +
-    /// task-local request secrets + `extra_secrets`, and enqueues `event` non-blockingly.
+    /// task-local request secrets + `extra_secrets`, and enqueues `event` non-blockingly
+    /// (consuming a pre-reserved strict permit when installed on the request task).
     pub fn emit(
         &self,
         mut event: SecurityAuditEvent,
@@ -438,9 +454,9 @@ impl SecurityAuditSink {
             event.timestamp = format_rfc3339_utc_ns(event.timestamp_ns);
         }
         let pri = event.severity.syslog_pri();
-        crate::request_log::with_request_secrets(|task_secrets| {
+        let record = crate::request_log::with_request_secrets(|task_secrets| {
             if task_secrets.is_empty() {
-                self.sink.emit_serializable_with_secrets(
+                self.sink.serialize_record_with_secrets(
                     &event,
                     extra_secrets,
                     SECURITY_AUDIT_MSG_ID,
@@ -451,14 +467,18 @@ impl SecurityAuditSink {
                     Vec::with_capacity(extra_secrets.len() + task_secrets.len());
                 combined.extend_from_slice(extra_secrets);
                 combined.extend(task_secrets.iter().map(String::as_str));
-                self.sink.emit_serializable_with_secrets(
+                self.sink.serialize_record_with_secrets(
                     &event,
                     &combined,
                     SECURITY_AUDIT_MSG_ID,
                     Some(pri),
                 )
             }
-        })
+        })?;
+        match crate::request_log::try_send_with_strict_reservation(record) {
+            Ok(()) => Ok(()),
+            Err(record) => self.sink.try_emit(record),
+        }
     }
 
     /// Convenience wrapper accepting [`RequestSecrets`].

@@ -26,6 +26,7 @@ tokio::task_local! {
     static AUTHZ_REASON: std::cell::RefCell<Option<&'static str>>;
     static PRINCIPAL: std::cell::RefCell<Option<String>>;
     static REQUEST_SECRETS: std::cell::RefCell<ZeroizedSecrets>;
+    static STRICT_PERMITS: std::cell::RefCell<Option<crate::sink::StrictReservation>>;
 }
 
 /// Receives one finished JSON log line, without the newline.
@@ -92,18 +93,22 @@ pub fn current_request_id() -> Option<String> {
 /// Runs `fut` with `id` as the current request ID. Returns its output, the S3 error code
 /// of the last error body written while it ran, and the authorization audit reason if recorded.
 pub async fn with_request_id<F: std::future::Future>(id: String, fut: F) -> (F::Output, Option<String>, Option<&'static str>) {
-    REQUEST_SECRETS
-        .scope(std::cell::RefCell::new(ZeroizedSecrets(Vec::new())), async move {
-            PRINCIPAL
-                .scope(std::cell::RefCell::new(None), async move {
-                    AUTHZ_REASON
+    STRICT_PERMITS
+        .scope(std::cell::RefCell::new(None), async move {
+            REQUEST_SECRETS
+                .scope(std::cell::RefCell::new(ZeroizedSecrets(Vec::new())), async move {
+                    PRINCIPAL
                         .scope(std::cell::RefCell::new(None), async move {
-                            ERROR_CODE
+                            AUTHZ_REASON
                                 .scope(std::cell::RefCell::new(None), async move {
-                                    let out = REQUEST_ID.scope(id, fut).await;
-                                    let err = ERROR_CODE.with(|c| c.borrow().clone());
-                                    let reason = AUTHZ_REASON.with(|r| *r.borrow());
-                                    (out, err, reason)
+                                    ERROR_CODE
+                                        .scope(std::cell::RefCell::new(None), async move {
+                                            let out = REQUEST_ID.scope(id, fut).await;
+                                            let err = ERROR_CODE.with(|c| c.borrow().clone());
+                                            let reason = AUTHZ_REASON.with(|r| *r.borrow());
+                                            (out, err, reason)
+                                        })
+                                        .await
                                 })
                                 .await
                         })
@@ -112,6 +117,53 @@ pub async fn with_request_id<F: std::future::Future>(id: String, fut: F) -> (F::
                 .await
         })
         .await
+}
+
+/// RAII guard clearing any unused strict audit permits when the guarded request exits (#901).
+pub struct StrictPermitGuard {
+    _private: (),
+}
+
+impl Drop for StrictPermitGuard {
+    fn drop(&mut self) {
+        let _ = STRICT_PERMITS.try_with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// Installs pre-reserved strict audit channel permits for the current request task (#901).
+pub fn install_strict_reservation(res: crate::sink::StrictReservation) -> StrictPermitGuard {
+    let _ = STRICT_PERMITS.try_with(|slot| {
+        *slot.borrow_mut() = Some(res);
+    });
+    StrictPermitGuard { _private: () }
+}
+
+/// Consumes one pre-reserved strict audit permit to send `record` without any TOCTOU drop.
+/// Returns `Err(record)` when no reserved permit is installed or all reserved permits were spent.
+pub fn try_send_with_strict_reservation(
+    record: crate::sink::SinkRecord,
+) -> Result<(), crate::sink::SinkRecord> {
+    let mut rec = Some(record);
+    let sent = STRICT_PERMITS
+        .try_with(|slot| {
+            if let Some(res) = slot.borrow_mut().as_mut() {
+                if let Some(r) = rec.take() {
+                    match res.try_send(r) {
+                        Ok(()) => return true,
+                        Err(returned) => rec = Some(returned),
+                    }
+                }
+            }
+            false
+        })
+        .unwrap_or(false);
+    if sent {
+        Ok(())
+    } else {
+        Err(rec.expect("record preserved when strict permit was not used"))
+    }
 }
 
 /// Called by `s3_error_xml`: remembers the error code for the access log.

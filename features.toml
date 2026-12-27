@@ -2090,6 +2090,7 @@ server_tests = [
   "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
   "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
   "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_audits_cleartext_ssec_and_website_403_without_leaks",
   "server/tests/security_audit_sink_test.rs::runtime_clock_guard_freeze_recovery_and_background_scrub_emit_audit_events",
 ]
 

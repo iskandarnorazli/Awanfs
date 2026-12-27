@@ -2618,7 +2618,7 @@ fn has_ssec_header(headers: &HeaderMap, form: Option<&post_object::PostForm>) ->
 }
 
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
-pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
+pub fn validate(state: &S3ServiceState, a: Authorized) -> Result<Validated, Response<ResponseBody>> {
     let c = &a.resolved.auth.classified;
     if has_ssec_header(&c.parts.headers, c.form.as_deref()) {
         let conn = c
@@ -2628,6 +2628,17 @@ pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
             .copied()
             .unwrap_or_default();
         if !conn.tls && !conn.allow_ssec_over_http {
+            emit_auth_denial(
+                state,
+                c,
+                "ssec_cleartext_refused",
+                detect_auth_type(&c.parts, &c.query, c.op),
+                Some(principal_audit_label(&a.resolved.auth.principal)),
+                400,
+                "InvalidRequest",
+                Some("SSE-C requires HTTPS"),
+                None,
+            );
             let mut resp = crate::s3_api::bad_request(
                 "InvalidRequest",
                 "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.",
@@ -2784,6 +2795,40 @@ fn audit_executed_operation(
         .map(str::to_string);
     let version_id = resp_vid.as_deref().or(meta.query_version_id.as_deref());
     let op_name = spec(meta.op).name;
+
+    // Category 1 (checked FIRST before operation-specific refusals): signed payload hash
+    // mismatches (400 XAmzContentSHA256Mismatch) and streaming chunk signature failures
+    // (403 SignatureDoesNotMatch / 400 AuthorizationHeaderMalformed) are SigV4 integrity
+    // denials across every operation (PutBucketPolicy, PutObject, UploadPart, DeleteObjects,
+    // PutObjectLockConfiguration, PutObjectRetention, PutObjectLegalHold, PutObjectAcl, etc.).
+    let current_err = crate::request_log::current_error_code();
+    if !status.is_success()
+        && matches!(
+            current_err.as_deref(),
+            Some("XAmzContentSHA256Mismatch" | "SignatureDoesNotMatch" | "AuthorizationHeaderMalformed")
+        )
+    {
+        if let Some(code) = current_err {
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::AuthDenial,
+                "sigv4_auth_denied",
+                crate::security_audit::SecurityAuditSeverity::Warning,
+                crate::security_audit::SecurityAuditOutcome::Denied,
+            )
+            .with_operation(op_name)
+            .with_method(&meta.method)
+            .with_bucket(meta.bucket.as_deref())
+            .with_key(meta.key.as_deref())
+            .with_version_id(version_id)
+            .with_principal(Some(meta.principal.clone()))
+            .with_source_ip(meta.source_ip.clone())
+            .with_auth_type(meta.auth_type)
+            .with_http_status(status_u16)
+            .with_error_code(code);
+            state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+            return;
+        }
+    }
 
     // Category 2: Object Lock mutations & governance bypasses
     match meta.op {
@@ -3137,11 +3182,19 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
     let iam = auth.iam;
     let c = auth.classified;
     let path = c.parts.uri.path().to_string();
-    if is_mutating_op(c.op) {
-        if let Err(strict_resp) = state.check_security_audit_strict(&path) {
-            return Ok(strict_resp);
+    let _strict_audit_guard = if is_mutating_op(c.op) {
+        let slots = if c.op == Operation::PutObjectRetention && bypass_governance {
+            2
+        } else {
+            1
+        };
+        match state.reserve_security_audit_strict(&path, slots) {
+            Ok(guard) => guard,
+            Err(strict_resp) => return Ok(strict_resp),
         }
-    }
+    } else {
+        None
+    };
     let audit_ctx = if state.has_security_audit() {
         let mut req_secrets = crate::security_audit::RequestSecrets::from_request(&c.parts.headers, &c.query);
         if let Some(form) = c.form.as_deref() {
@@ -3305,13 +3358,14 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::PutObject => {
             let verifier = crate::auth::ChunkVerifier::for_request_with(&state.auth, iam.as_deref(), &c.parts.headers);
             if crate::auth::requires_chunk_verifier(&c.parts.headers) && verifier.is_none() {
-                return Ok(crate::s3_api::bad_request(
+                Ok(crate::s3_api::bad_request(
                     "AuthorizationHeaderMalformed",
                     "Signed streaming payload requires SigV4 Authorization header.",
                     &path,
-                ));
+                ))
+            } else {
+                object::put_object(state, bucket_id!(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), verifier, c.body).await
             }
-            object::put_object(state, bucket_id!(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), verifier, c.body).await
         }
         Operation::PostObject => {
             post_object::execute(state, bucket_id!(), bucket, key, &path, &c.parts.headers, writer_account, &bucket_owner, iam.as_deref(), c.form, c.body).await
@@ -3337,13 +3391,14 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::UploadPart => {
             let verifier = crate::auth::ChunkVerifier::for_request_with(&state.auth, iam.as_deref(), &c.parts.headers);
             if crate::auth::requires_chunk_verifier(&c.parts.headers) && verifier.is_none() {
-                return Ok(crate::s3_api::bad_request(
+                Ok(crate::s3_api::bad_request(
                     "AuthorizationHeaderMalformed",
                     "Signed streaming payload requires SigV4 Authorization header.",
                     &path,
-                ));
+                ))
+            } else {
+                multipart::upload_part(state, bucket, key, &path, &c.query_map, &c.parts.headers, verifier, c.body).await
             }
-            multipart::upload_part(state, bucket, key, &path, &c.query_map, &c.parts.headers, verifier, c.body).await
         }
         Operation::UploadPartCopy => {
             multipart::upload_part_copy(state, bucket, key, &c.query_map, &c.parts.headers).await

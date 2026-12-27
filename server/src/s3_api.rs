@@ -2013,20 +2013,47 @@ impl S3ServiceState {
             return Ok(());
         };
         if let Err(err) = sink.check_strict_admission() {
-            let msg = format!(
-                "Security audit sink unavailable in strict fail-closed mode ({}).",
-                err
-            );
-            let xml = s3_error_xml("ServiceUnavailable", &msg, resource, "req-audit-strict");
-            let mut resp = Response::new(full_body(Bytes::from(xml)));
-            *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-            resp.headers_mut().insert(
-                CONTENT_TYPE,
-                hyper::header::HeaderValue::from_static("application/xml"),
-            );
-            return Err(resp);
+            return Err(Self::strict_audit_503(resource, &err));
         }
         Ok(())
+    }
+
+    /// Reserves `slots` real bounded-channel permits pre-mutation in `--security-audit-strict`
+    /// mode and installs them into the current request task via an RAII guard (`#901`).
+    /// Guarantees zero TOCTOU post-commit audit drops and zero unused-permit lag drift.
+    #[allow(clippy::result_large_err)]
+    pub fn reserve_security_audit_strict(
+        &self,
+        resource: &str,
+        slots: usize,
+    ) -> Result<Option<crate::request_log::StrictPermitGuard>, Response<ResponseBody>> {
+        let sink = self.security_audit.read().clone();
+        let Some(sink) = sink else {
+            return Ok(None);
+        };
+        match sink.reserve_strict_admission(slots) {
+            Ok(Some(res)) => Ok(Some(crate::request_log::install_strict_reservation(res))),
+            Ok(None) => Ok(None),
+            Err(err) => Err(Self::strict_audit_503(resource, &err)),
+        }
+    }
+
+    fn strict_audit_503(
+        resource: &str,
+        err: &crate::sink::SinkEmitError,
+    ) -> Response<ResponseBody> {
+        let msg = format!(
+            "Security audit sink unavailable in strict fail-closed mode ({}).",
+            err
+        );
+        let xml = s3_error_xml("ServiceUnavailable", &msg, resource, "req-audit-strict");
+        let mut resp = Response::new(full_body(Bytes::from(xml)));
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/xml"),
+        );
+        resp
     }
 
     /// Looks up a bucket name by its numeric id for audit event attribution.
@@ -8056,7 +8083,7 @@ async fn handle_s3_inner(
         Ok(a) => a,
         Err(resp) => return Ok(resp),
     };
-    let validated = match crate::ops::validate(authorized) {
+    let validated = match crate::ops::validate(&state, authorized) {
         Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
@@ -8080,6 +8107,15 @@ async fn handle_website_listener_request(
         .get("origin")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let source_ip = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string());
+    let req_secrets = if state.has_security_audit() {
+        Some(crate::security_audit::RequestSecrets::from_request(
+            req.headers(),
+            req.uri().query().unwrap_or(""),
+        ))
+    } else {
+        None
+    };
     let request_id = crate::request_log::new_request_id();
     let (outcome_res, _err, authz_reason) = crate::request_log::with_request_id(
         request_id.clone(),
@@ -8088,6 +8124,32 @@ async fn handle_website_listener_request(
     .await;
     let outcome = outcome_res?;
     let mut resp = outcome.response;
+    if resp.status() == StatusCode::FORBIDDEN && state.has_security_audit() {
+        let mut ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::AuthDenial,
+            "website_authz_denied",
+            crate::security_audit::SecurityAuditSeverity::Warning,
+            crate::security_audit::SecurityAuditOutcome::Denied,
+        )
+        .with_operation(op)
+        .with_method(method.as_str())
+        .with_bucket(Some(&outcome.bucket))
+        .with_key(Some(&outcome.key))
+        .with_principal(Some("anonymous".to_string()))
+        .with_source_ip(source_ip)
+        .with_auth_type("anonymous")
+        .with_http_status(403)
+        .with_error_code("AccessDenied");
+        ev.request_id = Some(request_id.clone());
+        if let Some(reason) = authz_reason {
+            ev = ev.with_reason(reason);
+        }
+        if let Some(ref rs) = req_secrets {
+            state.emit_security_audit_with_secrets(ev, rs);
+        } else {
+            state.emit_security_audit(ev, &[]);
+        }
+    }
     if matches!(method, Method::GET | Method::HEAD) && !outcome.bucket.is_empty() {
         if let Some(ref origin) = cors_origin {
             let b_id = state.engine.read().lookup_bucket(&outcome.bucket).ok();

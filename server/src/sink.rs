@@ -140,16 +140,20 @@ impl fmt::Debug for SecretRegistry {
     }
 }
 
-fn percent_encode_secret(raw: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+fn percent_encode_secret(raw: &str, uppercase: bool) -> String {
+    let hex: &[u8; 16] = if uppercase {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -163,12 +167,14 @@ fn push_unique_secret(list: &mut Vec<SecretString>, raw: &str) {
     if !list.iter().any(|existing| existing.as_bytes() == trimmed.as_bytes()) {
         list.push(SecretString::new(trimmed));
     }
-    let encoded = percent_encode_secret(trimmed);
-    if encoded != trimmed
-        && encoded.len() >= MIN_REGISTERED_SECRET_LEN
-        && !list.iter().any(|existing| existing.as_bytes() == encoded.as_bytes())
-    {
-        list.push(SecretString::new(encoded));
+    for upper in [true, false] {
+        let encoded = percent_encode_secret(trimmed, upper);
+        if encoded != trimmed
+            && encoded.len() >= MIN_REGISTERED_SECRET_LEN
+            && !list.iter().any(|existing| existing.as_bytes() == encoded.as_bytes())
+        {
+            list.push(SecretString::new(encoded));
+        }
     }
 }
 
@@ -177,7 +183,7 @@ impl SecretRegistry {
         Self::default()
     }
 
-    /// Registers one secret value (plus its percent-encoded representation) for runtime scrubbing.
+    /// Registers one secret value (plus uppercase and lowercase percent-encoded forms) for runtime scrubbing.
     pub fn register(&self, secret: impl AsRef<str>) {
         let mut guard = self.secrets.write();
         push_unique_secret(&mut guard, secret.as_ref());
@@ -201,12 +207,14 @@ impl SecretRegistry {
             if trimmed.len() >= MIN_REGISTERED_SECRET_LEN && out.contains(trimmed) {
                 out = out.replace(trimmed, REDACTED);
             }
-            let encoded = percent_encode_secret(trimmed);
-            if encoded != trimmed
-                && encoded.len() >= MIN_REGISTERED_SECRET_LEN
-                && out.contains(&encoded)
-            {
-                out = out.replace(&encoded, REDACTED);
+            for upper in [true, false] {
+                let encoded = percent_encode_secret(trimmed, upper);
+                if encoded != trimmed
+                    && encoded.len() >= MIN_REGISTERED_SECRET_LEN
+                    && out.contains(&encoded)
+                {
+                    out = out.replace(&encoded, REDACTED);
+                }
             }
         }
         out
@@ -1632,29 +1640,66 @@ impl AsyncSink {
     }
 
     /// Pre-mutation fail-closed admission check for [`DeliveryMode::StrictFailClosed`] (`#901`).
-    /// Always returns `Ok(())` in [`DeliveryMode::BoundedDrop`].
+    /// Always returns `Ok(())` in [`DeliveryMode::BoundedDrop`]. Does not increment `dropped`
+    /// because no audit record has been dropped when a mutation is refused pre-execution.
     pub fn check_strict_ready(&self) -> Result<(), SinkEmitError> {
         if self.delivery_mode != DeliveryMode::StrictFailClosed {
             return Ok(());
         }
         if self.is_degraded() {
-            self.metrics.record_dropped();
             return Err(SinkEmitError::DeliveryDegraded);
         }
         let guard = self.tx.lock();
         let Some(tx) = guard.as_ref() else {
-            self.metrics.record_dropped();
             return Err(SinkEmitError::Closed);
         };
         if tx.is_closed() {
-            self.metrics.record_dropped();
             return Err(SinkEmitError::Closed);
         }
         if tx.capacity() == 0 {
-            self.metrics.record_dropped();
             return Err(SinkEmitError::QueueFull);
         }
         Ok(())
+    }
+
+    /// Reserves `slots` real bounded-channel permits (`OwnedPermit<SinkRecord>`) pre-mutation when
+    /// running in [`DeliveryMode::StrictFailClosed`] (`#901`).
+    ///
+    /// Eliminates the TOCTOU race between pre-mutation admission and post-commit emission under
+    /// concurrent mutations against a stalled collector: unused permits release capacity cleanly
+    /// on drop with zero `queue_lag` drift, and pre-mutation rejections do not inflate
+    /// `awanfs_sink_events_dropped_total`.
+    pub fn reserve_strict(&self, slots: usize) -> Result<Option<StrictReservation>, SinkEmitError> {
+        if self.delivery_mode != DeliveryMode::StrictFailClosed {
+            return Ok(None);
+        }
+        if self.is_degraded() {
+            return Err(SinkEmitError::DeliveryDegraded);
+        }
+        let tx = {
+            let guard = self.tx.lock();
+            match guard.as_ref() {
+                Some(tx) if !tx.is_closed() => tx.clone(),
+                _ => return Err(SinkEmitError::Closed),
+            }
+        };
+        let count = slots.max(1);
+        let mut permits = Vec::with_capacity(count);
+        for _ in 0..count {
+            match tx.clone().try_reserve_owned() {
+                Ok(permit) => permits.push(permit),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Err(SinkEmitError::QueueFull);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(SinkEmitError::Closed);
+                }
+            }
+        }
+        Ok(Some(StrictReservation {
+            permits,
+            metrics: Arc::clone(&self.metrics),
+        }))
     }
 
     /// Enqueues an already-redacted [`SinkRecord`] without blocking.
@@ -1694,6 +1739,28 @@ impl AsyncSink {
         res
     }
 
+    /// Serializes `record` through [`serialize_redacted_ndjson_with_secrets`] into a [`SinkRecord`]
+    /// without enqueueing it yet.
+    pub fn serialize_record_with_secrets<T: serde::Serialize>(
+        &self,
+        record: &T,
+        extra_secrets: &[&str],
+        msg_id: &'static str,
+        syslog_pri: Option<u8>,
+    ) -> Result<SinkRecord, SinkEmitError> {
+        let payload_json = serialize_redacted_ndjson_with_secrets(
+            record,
+            self.secret_registry.as_deref(),
+            extra_secrets,
+        )
+        .map_err(SinkEmitError::Serialization)?;
+        Ok(SinkRecord {
+            payload_json,
+            msg_id,
+            syslog_pri,
+        })
+    }
+
     /// Serializes `record` through [`serialize_redacted_ndjson_with_secrets`] (enforcing static +
     /// runtime secret redaction) and enqueues it non-blockingly.
     pub fn emit_serializable<T: serde::Serialize>(
@@ -1714,17 +1781,8 @@ impl AsyncSink {
         msg_id: &'static str,
         syslog_pri: Option<u8>,
     ) -> Result<(), SinkEmitError> {
-        let payload_json = serialize_redacted_ndjson_with_secrets(
-            record,
-            self.secret_registry.as_deref(),
-            extra_secrets,
-        )
-        .map_err(SinkEmitError::Serialization)?;
-        self.try_emit(SinkRecord {
-            payload_json,
-            msg_id,
-            syslog_pri,
-        })
+        let rec = self.serialize_record_with_secrets(record, extra_secrets, msg_id, syslog_pri)?;
+        self.try_emit(rec)
     }
 
     /// Closes the queue and waits up to `timeout` for queued records to drain before aborting.
@@ -1742,6 +1800,31 @@ impl AsyncSink {
                 abort_handle.abort();
                 false
             }
+        }
+    }
+}
+
+/// Reserved bounded-channel permit(s) acquired pre-mutation under
+/// [`DeliveryMode::StrictFailClosed`] (`#901`).
+///
+/// Unused permits drop cleanly without altering `queue_lag` or `dropped`; sending consumes one
+/// reserved permit and increments `queue_lag` strictly before handing the record to the worker.
+pub struct StrictReservation {
+    permits: Vec<mpsc::OwnedPermit<SinkRecord>>,
+    metrics: Arc<SinkMetrics>,
+}
+
+impl StrictReservation {
+    /// Consumes one pre-reserved permit to send `record` without any possibility of `QueueFull`
+    /// or post-commit drop. Returns `Err(record)` if all reserved permits were already used.
+    pub fn try_send(&mut self, record: SinkRecord) -> Result<(), SinkRecord> {
+        match self.permits.pop() {
+            Some(permit) => {
+                self.metrics.record_enqueued();
+                permit.send(record);
+                Ok(())
+            }
+            None => Err(record),
         }
     }
 }
@@ -2231,22 +2314,26 @@ mod tests {
         );
 
         let reg = SecretRegistry::new();
-        let raw_b64 = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+        let raw_b64 = "Qk+J/QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
         reg.register(raw_b64);
         assert!(
             !format!("{:?}", reg).contains(raw_b64),
             "SecretRegistry Debug must redact secret"
         );
+        let lower_enc = raw_b64
+            .replace('+', "%2b")
+            .replace('/', "%2f")
+            .replace('=', "%3d");
+        let extra_raw = "Extra+Secret/Token901=";
+        let extra_lower = "Extra%2bSecret%2fToken901%3d";
         let scrubbed = reg.redact_str(
-            &format!("path/{}/extra/MyExtraSecretToken901", raw_b64),
-            &["MyExtraSecretToken901"],
+            &format!("path/{}/{}/extra/{}/{}", raw_b64, lower_enc, extra_raw, extra_lower),
+            &[extra_raw],
         );
         assert!(!scrubbed.contains(raw_b64), "raw registered secret leaked: {}", scrubbed);
-        assert!(
-            !scrubbed.contains("MyExtraSecretToken901"),
-            "extra secret leaked: {}",
-            scrubbed
-        );
+        assert!(!scrubbed.contains(&lower_enc), "lowercase percent-encoded registered secret leaked: {}", scrubbed);
+        assert!(!scrubbed.contains(extra_raw), "extra secret leaked: {}", scrubbed);
+        assert!(!scrubbed.contains(extra_lower), "lowercase percent-encoded extra secret leaked: {}", scrubbed);
 
         let dir = std::env::temp_dir().join(format!(
             "awanfs_sink_secfile_{}",

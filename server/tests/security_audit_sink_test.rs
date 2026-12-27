@@ -1025,6 +1025,88 @@ policy = '''{{"Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource"
     }
     assert!(saw_pb, "expected audited sigv4_auth_denied for PickBucket unsigned header injection");
 
+    // Raw-HTTP tampered signed body wire-mutation negative control: header-signed PutBucketPolicy
+    // with body mutated on the wire must fail closed (400 XAmzContentSHA256Mismatch) AND emit an
+    // audited sigv4_auth_denied event (with zero leaked signature).
+    {
+        let signed_body = br#"{"Version":"2012-10-17","Statement":[]}"#;
+        let tampered_body = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::audit-lock-bkt/*"}]}"#;
+        let body_hash = sha256_hex(signed_body);
+        let host = format!("127.0.0.1:{}", srv.addr.port());
+        let canon_hdrs = format!(
+            "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+            host, body_hash, amz_date
+        );
+        let signed_hdrs = "host;x-amz-content-sha256;x-amz-date";
+        let canon_req = format!(
+            "PUT\n/audit-lock-bkt\npolicy=\n{}\n{}\n{}",
+            canon_hdrs, signed_hdrs, body_hash
+        );
+        let scope = format!("{}/us-east-1/s3/aws4_request", date_stamp);
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+            amz_date,
+            scope,
+            sha256_hex(canon_req.as_bytes())
+        );
+        let sig_cache = SigV4KeyCache::new();
+        let tamper_sig = compute_sigv4_signature(
+            &sig_cache,
+            root_sk,
+            &date_stamp,
+            "us-east-1",
+            "s3",
+            &sts,
+        );
+        leaked_secret_probes.push(tamper_sig.clone());
+        let auth_hdr = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+            root_ak, scope, signed_hdrs, tamper_sig
+        );
+        let (st_t, _, body_t) = raw_http(
+            srv.addr,
+            "PUT",
+            "/audit-lock-bkt?policy",
+            &[
+                ("x-amz-date", &amz_date),
+                ("x-amz-content-sha256", &body_hash),
+                ("authorization", &auth_hdr),
+            ],
+            tampered_body,
+        )
+        .await;
+        assert_eq!(
+            st_t,
+            400,
+            "tampered signed body must be rejected with 400: {}",
+            String::from_utf8_lossy(&body_t)
+        );
+        assert!(
+            String::from_utf8_lossy(&body_t).contains("XAmzContentSHA256Mismatch"),
+            "expected XAmzContentSHA256Mismatch: {}",
+            String::from_utf8_lossy(&body_t)
+        );
+        let mut saw_tamper = false;
+        for _ in 0..80 {
+            let (evs, _) = decode_webhook_events(&received, webhook_secret);
+            if evs.iter().any(|e| {
+                e["category"] == "auth_denial"
+                    && e["event_type"] == "sigv4_auth_denied"
+                    && e["http_status"] == 400
+                    && e["error_code"] == "XAmzContentSHA256Mismatch"
+                    && e["operation"] == "PutBucketPolicy"
+            }) {
+                saw_tamper = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            saw_tamper,
+            "expected audited sigv4_auth_denied for tampered signed PutBucketPolicy body"
+        );
+    }
+
     // Bucket security configuration changes (Policy + Public Access Block)
     let policy_json = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::audit-lock-bkt/public/*"}]}"#;
     let (st, _, _, sig_pol) = signed_http(
@@ -1596,13 +1678,19 @@ async fn binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_a
         assert_eq!(st_get_pol, 200);
         assert_eq!(got_pol, initial_policy, "refused mutation must not alter bucket policy");
 
-        // Verify strict rejection counter incremented and admin metrics remained reachable
+        // Verify strict rejection counter incremented, dropped stayed 0, and admin metrics remained reachable
         let (st_m, _, m_body) = raw_http(srv.addr, "GET", "/_awanfs/metrics", &[], b"").await;
         assert_eq!(st_m, 200);
         let m_txt = String::from_utf8_lossy(&m_body);
         assert!(
             parse_metric_value(&m_txt, "awanfs_security_audit_strict_rejections_total").unwrap_or(0) >= 1,
             "expected awanfs_security_audit_strict_rejections_total >= 1\n{}",
+            m_txt
+        );
+        assert_eq!(
+            parse_metric_value(&m_txt, "awanfs_sink_events_dropped_total{sink=\"security_audit\"}"),
+            Some(0),
+            "pre-mutation strict 503 rejections must NOT inflate awanfs_sink_events_dropped_total\n{}",
             m_txt
         );
 
@@ -1649,6 +1737,124 @@ async fn binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_a
         assert!(saw_pab, "expected PutPublicAccessBlock audit event after SIEM recovery");
 
         let _ = srv.stop_and_stderr();
+    }
+
+    // Part 3: Concurrent strict TOCTOU test (`queue_capacity = 2` + stalled SIEM + 8 concurrent
+    // PutBucketPolicy requests) proves OwnedPermit reservation admits at most 2, rejects the rest
+    // with 503 ServiceUnavailable, and drops ZERO audit events.
+    {
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let held_c = Arc::clone(&held);
+        let accepted_notify = Arc::new(tokio::sync::Notify::new());
+        let accepted_c = Arc::clone(&accepted_notify);
+        let stall_task = tokio::spawn(async move {
+            while let Ok((s, _)) = stall_listener.accept().await {
+                held_c.lock().unwrap().push(s);
+                accepted_c.notify_waiters();
+            }
+        });
+
+        let dir = temp_dir("strict_toctou");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let stall_url = format!("http://{}/stalled-strict", stall_addr);
+        let ak = "AK901TOCTOU0000001";
+        let sk = "ToctouTestSecretKey901NeverLeak00000001";
+
+        let srv = SpawnedServer::start(
+            &dir,
+            &[
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--security-audit-sink",
+                &stall_url,
+                "--security-audit-strict",
+                "--security-audit-queue-capacity",
+                "2",
+            ],
+            &[("AWANFS_ACCESS_KEY", ak), ("AWANFS_SECRET_KEY", sk)],
+        );
+
+        let (st, _, _, _) = signed_http(srv.addr, ak, sk, "PUT", "/toctou-bkt", &[], b"").await;
+        assert_eq!(st, 200);
+
+        // Pin the sink worker onto a stalled TCP connection so the bounded queue (cap=2) cannot drain.
+        let (st_pin, _, _) = raw_http(
+            srv.addr,
+            "GET",
+            "/toctou-bkt/pin-worker",
+            &[("authorization", "AWS4-HMAC-SHA256 Credential=BAD/20261225/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00")],
+            b"",
+        )
+        .await;
+        assert!(st_pin == 400 || st_pin == 403);
+        let _ = tokio::time::timeout(Duration::from_secs(3), accepted_notify.notified()).await;
+        // Brief pause to ensure the worker has already dequeued the pin event and is blocked on I/O.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let addr = srv.addr;
+            tasks.push(tokio::spawn(async move {
+                let pol = format!(
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Deny","Principal":{{"AWS":"*"}},"Action":"s3:DeleteObject","Resource":"arn:aws:s3:::toctou-bkt/p{}/*"}}]}}"#,
+                    i
+                );
+                let (st, _, _, _) = signed_http(
+                    addr,
+                    ak,
+                    sk,
+                    "PUT",
+                    "/toctou-bkt?policy",
+                    &[],
+                    pol.as_bytes(),
+                )
+                .await;
+                st
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut rej_count = 0usize;
+        for t in tasks {
+            let st = t.await.unwrap();
+            if st == 204 {
+                ok_count += 1;
+            } else {
+                assert_eq!(st, 503, "unexpected non-204 status in strict TOCTOU burst: {}", st);
+                rej_count += 1;
+            }
+        }
+        assert!(
+            ok_count <= 2,
+            "strict mode with queue_capacity=2 must admit at most 2 concurrent PutBucketPolicy mutations (admitted {}, rejected {})",
+            ok_count,
+            rej_count
+        );
+        assert_eq!(ok_count + rej_count, 8);
+        assert!(rej_count >= 6, "expected >= 6 strict 503 rejections, got {}", rej_count);
+
+        let (st_m, _, m_body) = raw_http(srv.addr, "GET", "/_awanfs/metrics", &[], b"").await;
+        assert_eq!(st_m, 200);
+        let m_txt = String::from_utf8_lossy(&m_body);
+        assert_eq!(
+            parse_metric_value(&m_txt, "awanfs_sink_events_dropped_total{sink=\"security_audit\"}"),
+            Some(0),
+            "strict OwnedPermit reservation must drop ZERO audit events under concurrent burst\n{}",
+            m_txt
+        );
+        assert!(
+            parse_metric_value(&m_txt, "awanfs_security_audit_strict_rejections_total").unwrap_or(0)
+                >= rej_count as u64,
+            "expected strict rejection counter >= {}\n{}",
+            rej_count,
+            m_txt
+        );
+
+        let _ = srv.stop_and_stderr();
+        stall_task.abort();
+        drop(held);
     }
 }
 
@@ -1953,4 +2159,179 @@ async fn runtime_clock_guard_freeze_recovery_and_background_scrub_emit_audit_eve
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_security_audit_sink_audits_cleartext_ssec_and_website_403_without_leaks() {
+    let dir = temp_dir("cleartext_ssec_website");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let audit_path = dir.join("twin-audit.ndjson");
+    let sink_uri = file_uri("ndjson+file", &audit_path);
+    let ak = "AK901TWIN000000001";
+    let sk = "TwinSurfaceSecretKey901NeverLeak00000001";
+
+    // Start awanfs WITHOUT --allow-ssec-over-http AND WITH --website-listen 127.0.0.1:0
+    let srv = SpawnedServer::start(
+        &dir,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--website-listen",
+            "127.0.0.1:0",
+            "--security-audit-sink",
+            &sink_uri,
+        ],
+        &[("AWANFS_ACCESS_KEY", ak), ("AWANFS_SECRET_KEY", sk)],
+    );
+
+    let mut web_addr = None;
+    for _ in 0..80 {
+        let out = std::fs::read_to_string(&srv.stdout_path).unwrap_or_default();
+        if let Some(rest) = out.split("Website endpoints on http://").nth(1) {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(parsed) = tok.parse::<SocketAddr>() {
+                    web_addr = Some(parsed);
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let web_addr = web_addr.expect("parse --website-listen address from stdout");
+
+    // Create bucket and enable static website hosting (kept private — no public bucket policy!)
+    let (st, _, _, _) = signed_http(srv.addr, ak, sk, "PUT", "/private-web-bkt", &[], b"").await;
+    assert_eq!(st, 200);
+    let web_xml = br#"<WebsiteConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IndexDocument><Suffix>index.html</Suffix></IndexDocument></WebsiteConfiguration>"#;
+    let (st, _, _, _) = signed_http(
+        srv.addr,
+        ak,
+        sk,
+        "PUT",
+        "/private-web-bkt?website",
+        &[],
+        web_xml,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 1. Cleartext SSE-C PutObject over plain HTTP (WITHOUT --allow-ssec-over-http) -> 400 InvalidRequest
+    //    Embed lowercase percent-encoded SSE-C key inside the URI path to prove lowercase scrubbing!
+    let raw_key: [u8; 32] = [
+        0xFB, 0xFF, 0xFE, 0x3E, 0x3F, 0x7E, 0x7F, 0xBE, 0xBF, 0xAA, 0x55, 0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88, 0x99, 0xAB, 0xCD, 0xEF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0xFF,
+    ];
+    let key_b64 = base64_encode(&raw_key);
+    assert!(
+        key_b64.contains('+') || key_b64.contains('/') || key_b64.contains('='),
+        "test SSE-C key must exercise percent-encoding: {}",
+        key_b64
+    );
+    let key_lower_enc = key_b64
+        .replace('+', "%2b")
+        .replace('/', "%2f")
+        .replace('=', "%3d");
+    let key_md5 = {
+        use md5::{Digest, Md5};
+        base64_encode(&Md5::digest(raw_key))
+    };
+    let ssec_path = format!("/private-web-bkt/cleartext-{}.bin", key_lower_enc);
+    let (st_ssec, _, body_ssec, sig_ssec) = signed_http(
+        srv.addr,
+        ak,
+        sk,
+        "PUT",
+        &ssec_path,
+        &[
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", &key_b64),
+            ("x-amz-server-side-encryption-customer-key-md5", &key_md5),
+        ],
+        b"cleartext-refused",
+    )
+    .await;
+    assert_eq!(
+        st_ssec,
+        400,
+        "cleartext SSE-C must fail closed with 400: {}",
+        String::from_utf8_lossy(&body_ssec)
+    );
+
+    // 2. Request private website bucket on --website-listen -> 403 Forbidden -> website_authz_denied
+    let web_stream = TcpStream::connect(web_addr).await.unwrap();
+    let (st_web, _, _) = raw_http_over(
+        web_stream,
+        &format!("private-web-bkt.localhost:{}", web_addr.port()),
+        "GET",
+        "/secret.html",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st_web, 403, "private website bucket request must return 403");
+
+    let mut saw_ssec_refused = false;
+    let mut saw_website_denied = false;
+    let mut final_text = String::new();
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&audit_path) {
+            final_text = text;
+            saw_ssec_refused = false;
+            saw_website_denied = false;
+            for line in final_text.lines().filter(|l| !l.trim().is_empty()) {
+                let ev: serde_json::Value = serde_json::from_str(line).expect("valid audit JSON");
+                assert_valid_audit_schema(&ev);
+                if ev["category"] == "auth_denial"
+                    && ev["event_type"] == "ssec_cleartext_refused"
+                    && ev["http_status"] == 400
+                {
+                    saw_ssec_refused = true;
+                }
+                if ev["category"] == "auth_denial"
+                    && ev["event_type"] == "website_authz_denied"
+                    && ev["http_status"] == 403
+                    && ev["bucket"] == "private-web-bkt"
+                {
+                    saw_website_denied = true;
+                }
+            }
+            if saw_ssec_refused && saw_website_denied {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_ssec_refused,
+        "expected ssec_cleartext_refused audit event in:\n{}",
+        final_text
+    );
+    assert!(
+        saw_website_denied,
+        "expected website_authz_denied audit event in:\n{}",
+        final_text
+    );
+
+    // Zero secret leakage across raw, uppercase, and lowercase percent-encoded variants!
+    let key_upper_enc = uri_encode(&key_b64);
+    for forbidden in [
+        sk,
+        key_b64.as_str(),
+        key_lower_enc.as_str(),
+        key_upper_enc.as_str(),
+        key_md5.as_str(),
+        sig_ssec.as_str(),
+    ] {
+        assert!(
+            !final_text.contains(forbidden),
+            "secret {:?} leaked into audit file:\n{}",
+            forbidden,
+            final_text
+        );
+    }
+
+    let _ = srv.stop_and_stderr();
+}
+
 
