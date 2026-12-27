@@ -1050,11 +1050,12 @@ async fn sse_s3_master_key_rotation_single_multipart_copy_and_retire() {
             .object_view_for(b_id, "new-k2", 0, meta.vol_offset, unpack_flags(meta.bucket_flags))
             .unwrap();
         let raw_sse = view.attrs.get(TAG_SSE).expect("TAG_SSE must be stored");
-        assert_eq!(raw_sse.len(), 84, "new write must store 84-byte v2 TAG_SSE");
-        assert_eq!(raw_sse[0], 2, "version byte must be 2");
+        assert_eq!(raw_sse.len(), 88, "new write must store 88-byte v3 TAG_SSE");
+        assert_eq!(raw_sse[0], 3, "version byte must be 3");
         assert_eq!(raw_sse[1], 2, "mode byte must be 2");
+        assert_eq!(raw_sse[2], 2, "cipher byte must be 2 (AWE2)");
         let want_fp2 = hmac_sha256(&k2_raw, b"awanfs-sse-s3-key-id-v1");
-        assert_eq!(&raw_sse[76..84], &want_fp2[..8]);
+        assert_eq!(&raw_sse[80..88], &want_fp2[..8]);
 
         let g_new = c.get(format!("{}/rot-bkt/new-k2", base)).send().await.unwrap();
         assert_eq!(g_new.status(), StatusCode::OK);

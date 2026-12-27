@@ -1317,17 +1317,31 @@ pub fn check_compress(data: &[u8]) {
     }
 }
 
-/// Oracle for `sse_payload` (#121):
-/// - Corrupted `AWE1` headers, truncated chunks, and arbitrary ciphertext never panic in `parse_awe1_header`,
-///   `decrypt_full`, `decrypt_range_from_chunks`, or `Awe1ChunkTransform`.
+/// Oracle for `sse_payload` (#121, #881):
+/// - Corrupted `AWE1`/`AWE2` headers, truncated chunks, `TAG_SSE` blobs, and arbitrary ciphertext
+///   never panic in `parse_awe1_header`, `parse_awe2_header`, `decrypt_full*`, `decrypt_range_from_chunks*`,
+///   `Awe1ChunkTransform`, `Awe2ChunkTransform`, `SseAttr::decode`, or `SseAttr::plaintext_size_from_raw`.
 pub fn check_sse_payload(data: &[u8]) {
     use s3_server::sse::{
-        decrypt_full, decrypt_range_from_chunks, encrypt_full, parse_awe1_header, Awe1ChunkTransform, SseDek,
-        AWE1_CHUNK_STORED, AWE1_HEADER_LEN,
+        decrypt_full, decrypt_full_awe2, decrypt_range_from_chunks, decrypt_range_from_chunks_awe2,
+        encrypt_full, encrypt_full_awe2, parse_awe1_header, parse_awe2_header, Awe1ChunkTransform,
+        Awe2ChunkTransform, SseAttr, SseDek, SseObjectContext, AWE1_CHUNK_STORED, AWE1_HEADER_LEN,
+        AWE2_HEADER_LEN,
     };
     use s3_server::stream_read::ChunkTransform;
 
     let dek = SseDek::from_raw([0x42u8; 32]);
+    let ctx = SseObjectContext::new(7, "fuzz/key", 99);
+
+    // TAG_SSE v1/v2/v3 parser fuzzing + round-trip consistency
+    if let Ok(attr) = SseAttr::decode(data) {
+        let re = attr.encode();
+        assert_eq!(re.as_slice(), data, "TAG_SSE decode->encode must be identity");
+        assert_eq!(SseAttr::plaintext_size_from_raw(data), Some(attr.plaintext_size()));
+    } else {
+        let _ = SseAttr::plaintext_size_from_raw(data);
+    }
+
     let _ = parse_awe1_header(data);
     let _ = decrypt_full(&dek, None, 0, data.len() as u64, data);
     if data.len() >= AWE1_HEADER_LEN {
@@ -1341,10 +1355,29 @@ pub fn check_sse_payload(data: &[u8]) {
             }
         }
     }
-    // Mutation round-trip: encrypt a small prefix and verify arbitrary mutations don't panic or silently pass wrong tags.
+
+    let _ = parse_awe2_header(data);
+    let _ = decrypt_full_awe2(&dek, &ctx, None, 0, data.len() as u64, data);
+    if data.len() >= AWE2_HEADER_LEN {
+        if let Ok((plen, prefix)) = parse_awe2_header(data) {
+            let chunk_bytes = &data[AWE2_HEADER_LEN..];
+            let capped = plen.min(64 * 1024 * 8);
+            let _ = decrypt_range_from_chunks_awe2(&dek, &ctx, prefix, 0, capped, 0, capped, 0, chunk_bytes);
+            if let Ok(xform) = Awe2ChunkTransform::new(&dek, ctx.to_owned_ctx(), prefix, 0, capped, 0, capped) {
+                let off = if data.len() % 2 == 0 { 0 } else { AWE1_CHUNK_STORED as u64 };
+                let _ = xform.transform(off, chunk_bytes.to_vec().into());
+            }
+        }
+    }
+
+    // Mutation round-trip: encrypt a small prefix in both AWE1 and AWE2.
     let sample = &data[..data.len().min(256)];
     let (ct, _) = encrypt_full(&dek, [1, 2, 3, 4], 0, sample).unwrap();
     assert_eq!(decrypt_full(&dek, Some([1, 2, 3, 4]), 0, sample.len() as u64, &ct).unwrap(), sample);
+
+    let p2 = [1, 2, 3, 4, 5, 6, 7, 8];
+    let (ct2, _) = encrypt_full_awe2(&dek, &ctx, p2, 0, sample).unwrap();
+    assert_eq!(decrypt_full_awe2(&dek, &ctx, Some(p2), 0, sample.len() as u64, &ct2).unwrap(), sample);
 }
 
 /// Oracle for `acl_xml`.

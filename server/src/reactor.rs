@@ -297,7 +297,7 @@ impl ServerHandle {
     }
 }
 
-/// Which requests a listener answers (#631).
+/// Which requests a listener answers (#631, #904).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ListenerRole {
     /// S3 and the `/_awanfs/` admin endpoints, as without `--admin-listen`.
@@ -307,6 +307,9 @@ pub enum ListenerRole {
     S3Only,
     /// The `/_awanfs/` admin endpoints only: anything else answers 404 (`--admin-listen`).
     AdminOnly,
+    /// Public HTTP static website endpoints only (`--website-listen`, #904): GET/HEAD only,
+    /// enforcing `?website` configuration, public visibility, and Public Access Block.
+    WebsiteOnly,
 }
 
 /// Connection transport metadata attached to every request (#543).

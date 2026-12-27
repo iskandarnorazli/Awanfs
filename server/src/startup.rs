@@ -44,6 +44,7 @@ pub struct Options {
     pub client_cert_mode: Option<String>,
     pub http_port: Option<u16>,
     pub admin_listen: Option<String>,
+    pub website_listen: Option<String>,
     pub compaction_mb: Option<u64>,
     pub scrub_mib_per_sec: u64,
     pub otlp: Option<String>,
@@ -65,6 +66,12 @@ pub struct Options {
     pub max_connections: usize,
     pub worker_threads: Option<String>,
     pub sandbox: bool,
+    pub event_sink: Option<String>,
+    pub event_sink_hmac_secret: Option<String>,
+    pub event_sink_ca: Option<PathBuf>,
+    pub event_sink_cert: Option<PathBuf>,
+    pub event_sink_key: Option<PathBuf>,
+    pub event_sink_queue_size: Option<usize>,
     pub raw_args: Vec<String>,
     /// Problems found while reading a flag's value (a malformed number, a missing value).
     pub parse_errors: Vec<Problem>,
@@ -94,6 +101,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
         http_port: None,
         admin_listen: std::env::var("AWANFS_ADMIN_LISTEN").ok().filter(|s| !s.is_empty()),
+        website_listen: std::env::var("AWANFS_WEBSITE_LISTEN").ok().filter(|s| !s.is_empty()),
         compaction_mb: None,
         scrub_mib_per_sec: crate::scrub::DEFAULT_SCRUB_MIB_PER_SEC,
         otlp: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty()),
@@ -119,6 +127,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         max_connections: 0,
         worker_threads: None,
         sandbox,
+        event_sink: std::env::var("AWANFS_EVENT_SINK").ok().filter(|s| !s.is_empty()),
+        event_sink_hmac_secret: std::env::var("AWANFS_EVENT_SINK_HMAC_SECRET").ok().filter(|s| !s.is_empty()),
+        event_sink_ca: std::env::var("AWANFS_EVENT_SINK_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        event_sink_cert: std::env::var("AWANFS_EVENT_SINK_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        event_sink_key: std::env::var("AWANFS_EVENT_SINK_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        event_sink_queue_size: None,
         raw_args: raw_args.clone(),
         parse_errors: Vec::new(),
     };
@@ -171,6 +185,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 .push(problem("max-connections", format!("AWANFS_MAX_CONNECTIONS must be a non-negative integer, not {:?}", v))),
         },
         _ => {}
+    }
+    if let Some(raw) = std::env::var("AWANFS_EVENT_SINK_QUEUE_SIZE").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => o.event_sink_queue_size = Some(n),
+            _ => errors.push(problem(
+                "event-sink-queue-size",
+                format!("AWANFS_EVENT_SINK_QUEUE_SIZE must be a positive integer (>= 1), not {:?}", raw),
+            )),
+        }
     }
 
     let mut args = raw_args.into_iter().peekable();
@@ -234,6 +257,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             match take_val(&mut args) {
                 Some(v) => o.admin_listen = Some(v),
                 None => errors.push(problem("admin-listen", "--admin-listen requires a host:port address")),
+            }
+        } else if arg == "--website-listen" {
+            match take_val(&mut args) {
+                Some(v) => o.website_listen = Some(v),
+                None => errors.push(problem("website-listen", "--website-listen requires a host:port address")),
             }
         } else if arg == "--compaction-rate" {
             match take_val(&mut args) {
@@ -412,6 +440,51 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                     }
                 }
             }
+        } else if arg == "--event-sink" {
+            match take_val(&mut args) {
+                Some(v) => o.event_sink = Some(v),
+                None => errors.push(problem(
+                    "event-sink",
+                    "--event-sink requires a URI (file:///path, http(s)://host/path, or syslog+tls://host[:port])",
+                )),
+            }
+        } else if arg == "--event-sink-hmac-secret" {
+            match take_val(&mut args) {
+                Some(v) => o.event_sink_hmac_secret = Some(v),
+                None => errors.push(problem(
+                    "event-sink-hmac-secret",
+                    "--event-sink-hmac-secret requires a non-empty shared secret",
+                )),
+            }
+        } else if arg == "--event-sink-ca" {
+            match take_val(&mut args) {
+                Some(p) => o.event_sink_ca = Some(PathBuf::from(p)),
+                None => errors.push(problem("event-sink-ca", "--event-sink-ca requires a PEM CA file path")),
+            }
+        } else if arg == "--event-sink-cert" {
+            match take_val(&mut args) {
+                Some(p) => o.event_sink_cert = Some(PathBuf::from(p)),
+                None => errors.push(problem("event-sink-cert", "--event-sink-cert requires a PEM certificate file path")),
+            }
+        } else if arg == "--event-sink-key" {
+            match take_val(&mut args) {
+                Some(p) => o.event_sink_key = Some(PathBuf::from(p)),
+                None => errors.push(problem("event-sink-key", "--event-sink-key requires a PEM private key file path")),
+            }
+        } else if arg == "--event-sink-queue-size" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "event-sink-queue-size",
+                    "--event-sink-queue-size requires a positive integer (>= 1)",
+                )),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => o.event_sink_queue_size = Some(n),
+                    _ => errors.push(problem(
+                        "event-sink-queue-size",
+                        format!("--event-sink-queue-size must be a positive integer (>= 1), not {:?}", v),
+                    )),
+                },
+            }
         } else {
             errors.push(problem("cli", format!("unknown argument {:?}; run `awanfs --help` for usage", arg)));
         }
@@ -430,6 +503,7 @@ pub struct Checked {
     pub durability: Durability,
     pub addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
+    pub website_addr: Option<SocketAddr>,
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
     pub default_bucket_ownership: crate::acl::BucketOwnership,
@@ -437,6 +511,7 @@ pub struct Checked {
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
+    pub event_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub profile: Profile,
     pub warnings: Vec<Problem>,
 }
@@ -546,6 +621,20 @@ pub fn check(o: &Options) -> Report {
                 errors.push(problem(
                     "admin-listen",
                     format!("--admin-listen must be ADDR:PORT (for example 127.0.0.1:9001), not {:?}", raw),
+                ));
+                None
+            }
+        },
+    };
+    // #904: opt-in dedicated plain-HTTP static website listener.
+    let website_addr = match o.website_listen.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse() {
+            Ok(a) => Some(a),
+            Err(_) => {
+                errors.push(problem(
+                    "website-listen",
+                    format!("--website-listen must be ADDR:PORT (for example 127.0.0.1:8080), not {:?}", raw),
                 ));
                 None
             }
@@ -690,6 +779,15 @@ pub fn check(o: &Options) -> Report {
         for p in crate::profile::production_problems(&facts) {
             errors.push(problem("profile", format!("--profile production: {}", p)));
         }
+        if let Some(addr) = website_addr {
+            warnings.push(problem(
+                "website-listen",
+                format!(
+                    "--website-listen {} serves plain HTTP public static websites under --profile production; terminate TLS at a reverse proxy/CDN and ensure only intentionally public buckets configure ?website",
+                    addr
+                ),
+            ));
+        }
     }
 
     if o.sandbox {
@@ -699,6 +797,76 @@ pub fn check(o: &Options) -> Report {
             errors.push(problem("sandbox", e));
         }
     }
+
+    let event_sink = match o.event_sink.as_deref() {
+        None => {
+            if o.event_sink_hmac_secret.is_some() {
+                errors.push(problem(
+                    "event-sink-hmac-secret",
+                    "--event-sink-hmac-secret requires --event-sink",
+                ));
+            }
+            if o.event_sink_ca.is_some() {
+                errors.push(problem("event-sink-ca", "--event-sink-ca requires --event-sink"));
+            }
+            if o.event_sink_cert.is_some() {
+                errors.push(problem("event-sink-cert", "--event-sink-cert requires --event-sink"));
+            }
+            if o.event_sink_key.is_some() {
+                errors.push(problem("event-sink-key", "--event-sink-key requires --event-sink"));
+            }
+            if o.event_sink_queue_size.is_some() {
+                errors.push(problem(
+                    "event-sink-queue-size",
+                    "--event-sink-queue-size requires --event-sink",
+                ));
+            }
+            None
+        }
+        Some(raw) => match crate::sink::SinkTarget::parse_with_flag(raw, "--event-sink") {
+            Err(e) => {
+                errors.push(problem("event-sink", e));
+                None
+            }
+            Ok(target) => {
+                let mut cfg = crate::sink::SinkConfig::new("event", "--event-sink", target);
+                cfg.hmac_secret = o
+                    .event_sink_hmac_secret
+                    .as_ref()
+                    .map(|s| crate::sink::SecretString::new(s.clone()));
+                cfg.tls = crate::sink::SinkTlsConfig {
+                    ca_file: o.event_sink_ca.clone(),
+                    client_cert_file: o.event_sink_cert.clone(),
+                    client_key_file: o.event_sink_key.clone(),
+                };
+                if let Some(q) = o.event_sink_queue_size {
+                    cfg.queue_capacity = q;
+                }
+                match cfg.validate(profile.unwrap_or(Profile::Default)) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        let setting = if e.contains("--event-sink-hmac-secret") {
+                            "event-sink-hmac-secret"
+                        } else if e.contains("--event-sink-queue-size") {
+                            "event-sink-queue-size"
+                        } else if e.contains("--event-sink-cert") {
+                            "event-sink-cert"
+                        } else if e.contains("--event-sink-key") {
+                            "event-sink-key"
+                        } else if e.contains("--event-sink-ca") {
+                            "event-sink-ca"
+                        } else if e.contains("--profile production") {
+                            "profile"
+                        } else {
+                            "event-sink"
+                        };
+                        errors.push(problem(setting, e));
+                        None
+                    }
+                }
+            }
+        },
+    };
 
     let checked = match (workers, budget, durability, addr, default_bucket_ownership, etag_mode, profile) {
         (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(etag_mode), Some(profile))
@@ -713,6 +881,7 @@ pub fn check(o: &Options) -> Report {
                 durability,
                 addr,
                 admin_addr,
+                website_addr,
                 sse_master_key,
                 sse_kms_store,
                 default_bucket_ownership: own,
@@ -720,6 +889,7 @@ pub fn check(o: &Options) -> Report {
                 reclaim_within,
                 tls,
                 client_verifier,
+                event_sink,
                 profile,
                 warnings: warnings.clone(),
             })

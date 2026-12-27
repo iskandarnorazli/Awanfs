@@ -137,12 +137,156 @@ struct ErrorDraft {
     key: Option<String>,
 }
 
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn has_encoded_crlf_or_nul(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(h), Some(l)) = (crate::names::hex_digit(bytes[i + 1]), crate::names::hex_digit(bytes[i + 2])) {
+                let decoded = (h << 4) | l;
+                if decoded == b'\r' || decoded == b'\n' || decoded == 0 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_port(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Validates a bare `host` or `host:port` (including bracketed IPv6 `[::1]:8080`) for use in
+/// website `Host` headers or `<HostName>` redirect targets. Rejects control chars, whitespace,
+/// `/`, `\`, `@`, `?`, `#`, `,`, empty labels, and invalid ports.
+pub fn validate_redirect_host(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() || !raw.is_ascii() {
+        return Err("HostName must be non-empty ASCII");
+    }
+    if raw
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b','))
+    {
+        return Err("HostName contains forbidden or control characters");
+    }
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return Err("HostName has unclosed IPv6 bracket");
+        };
+        let ipv6 = &after_open[..close];
+        let rest = &after_open[close + 1..];
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return Err("HostName has invalid suffix after IPv6 literal");
+            };
+            if validate_port(port).is_none() {
+                return Err("HostName has invalid port");
+            }
+        }
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("HostName has invalid IPv6 address");
+        }
+        return Ok(());
+    }
+    if raw.contains('[') || raw.contains(']') {
+        return Err("HostName has unexpected bracket");
+    }
+    let host_only = if let Some((h, port)) = raw.split_once(':') {
+        if h.is_empty() || port.contains(':') || validate_port(port).is_none() {
+            return Err("HostName has invalid host:port");
+        }
+        h
+    } else {
+        raw
+    };
+    if host_only.starts_with('.') || host_only.ends_with('.') || host_only.contains("..") {
+        return Err("HostName has empty DNS label");
+    }
+    if !host_only
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err("HostName contains invalid hostname characters");
+    }
+    Ok(())
+}
+
+/// Validates a redirect `Location` header value (for `RedirectAllRequestsTo`, `RoutingRules`,
+/// directory redirects, and `x-amz-website-redirect-location`), blocking CR/LF/control-char
+/// header injection, protocol-relative open redirects (`//evil.com`), backslashes, and unsafe
+/// schemes (`javascript:`, `data:`, etc.).
+pub fn validate_redirect_location(location: &str) -> Result<(), &'static str> {
+    if location.is_empty() {
+        return Err("redirect location cannot be empty");
+    }
+    if location
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || b == b'\\')
+    {
+        return Err("redirect location contains forbidden control, whitespace, or backslash characters");
+    }
+    if has_encoded_crlf_or_nul(location) {
+        return Err("redirect location contains encoded CR, LF, or NUL");
+    }
+    if let Some(rest) = location
+        .strip_prefix("http://")
+        .or_else(|| location.strip_prefix("https://"))
+    {
+        let authority_end = rest
+            .find(['/', '?', '#'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        validate_redirect_host(authority)?;
+    } else if location.starts_with('/') {
+        if location.starts_with("//") || location.starts_with("/\\") {
+            return Err("protocol-relative redirect location is forbidden");
+        }
+    } else {
+        return Err("redirect location must use http://, https://, or a single-slash relative path scheme");
+    }
+    if hyper::header::HeaderValue::from_str(location).is_err() {
+        return Err("redirect location is not a valid HTTP header value");
+    }
+    Ok(())
+}
+
+fn validate_redirect_key_part(part: &str) -> Result<(), Refusal> {
+    if has_ascii_control(part) || has_encoded_crlf_or_nul(part) {
+        return Err(invalid_argument(
+            "Redirect key replacement must not contain control characters or CR/LF",
+        ));
+    }
+    if part.contains('\\') {
+        return Err(invalid_argument(
+            "Redirect key replacement must not contain backslashes",
+        ));
+    }
+    if part.starts_with("//") {
+        return Err(invalid_argument(
+            "Redirect key replacement must not start with //",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_redirect_all(d: RedirectAllDraft) -> Result<RedirectAllRequestsTo, Refusal> {
     let host_name = d
         .host_name
         .ok_or_else(|| malformed_xml("RedirectAllRequestsTo is missing HostName"))?;
     if host_name.trim().is_empty() {
         return Err(invalid_argument("RedirectAllRequestsTo HostName cannot be empty"));
+    }
+    if validate_redirect_host(&host_name).is_err() {
+        return Err(invalid_argument("RedirectAllRequestsTo HostName is not a valid host"));
     }
     let protocol = match d.protocol {
         None => None,
@@ -158,7 +302,7 @@ fn validate_index(d: IndexDraft) -> Result<IndexDocument, Refusal> {
     let suffix = d
         .suffix
         .ok_or_else(|| malformed_xml("IndexDocument is missing Suffix"))?;
-    if suffix.is_empty() || suffix.contains('/') {
+    if suffix.is_empty() || suffix.contains('/') || suffix.contains('\\') || has_ascii_control(&suffix) {
         return Err(invalid_argument("The IndexDocument Suffix is not well formed"));
     }
     Ok(IndexDocument { suffix })
@@ -168,8 +312,8 @@ fn validate_error(d: ErrorDraft) -> Result<ErrorDocument, Refusal> {
     let key = d
         .key
         .ok_or_else(|| malformed_xml("ErrorDocument is missing Key"))?;
-    if key.is_empty() {
-        return Err(invalid_argument("ErrorDocument Key cannot be empty"));
+    if key.is_empty() || has_ascii_control(&key) {
+        return Err(invalid_argument("ErrorDocument Key cannot be empty or contain control characters"));
     }
     Ok(ErrorDocument { key })
 }
@@ -205,6 +349,15 @@ fn validate_redirect(d: RedirectDraft) -> Result<RoutingRedirect, Refusal> {
         if host.trim().is_empty() {
             return Err(invalid_argument("Redirect HostName cannot be empty"));
         }
+        if validate_redirect_host(host).is_err() {
+            return Err(invalid_argument("Redirect HostName is not a valid host"));
+        }
+    }
+    if let Some(ref p) = d.replace_key_prefix_with {
+        validate_redirect_key_part(p)?;
+    }
+    if let Some(ref k) = d.replace_key_with {
+        validate_redirect_key_part(k)?;
     }
     let http_redirect_code = match d.http_redirect_code {
         None => None,
@@ -680,6 +833,435 @@ pub fn website_xml(cfg: &WebsiteConfig) -> String {
     out
 }
 
+/// How the website bucket was resolved from an incoming HTTP request (#904).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebsiteRoutingMode {
+    /// `<bucket>.s3-website.<host>`, `<bucket>.s3-website-<region>.<host>`, or `<bucket>.localhost`.
+    VirtualHost,
+    /// `/<bucket>` or `/<bucket>/<key>` on an IP literal, bare `localhost`, or non-website host.
+    PathStyle,
+}
+
+/// Parsed and sanitized target for a `--website-listen` HTTP request (#904).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebsiteTarget {
+    pub bucket: String,
+    /// Percent-decoded object key without leading slash (`""` for bucket root).
+    pub key: String,
+    /// Validated raw website path relative to the bucket root (`""` for path-style `/<bucket>`
+    /// without trailing slash; `"/"` for root with trailing slash; `"/dir/file"` otherwise).
+    pub raw_website_path: String,
+    pub had_trailing_slash: bool,
+    pub routing_mode: WebsiteRoutingMode,
+    /// Validated `Host` header value as received (may include `:port`), when present.
+    pub host: Option<String>,
+    /// Validated raw query string (without leading `?`), when non-empty.
+    pub query: Option<String>,
+}
+
+/// Error returned when a website request's Host, bucket, path, or query is malformed or missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebsiteRouteError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+fn route_err(status: u16, code: &'static str, message: &'static str) -> WebsiteRouteError {
+    WebsiteRouteError { status, code, message }
+}
+
+/// Extracts the lowercased bare host (without `:port` or IPv6 brackets) from a validated `Host` header.
+fn parse_validated_host(raw_host: &str) -> Result<(String, String), WebsiteRouteError> {
+    validate_redirect_host(raw_host)
+        .map_err(|_| route_err(400, "InvalidRequest", "Malformed Host header."))?;
+    let bare = if let Some(after_open) = raw_host.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| route_err(400, "InvalidRequest", "Malformed Host header."))?;
+        &after_open[..close]
+    } else if let Some((h, _port)) = raw_host.split_once(':') {
+        h
+    } else {
+        raw_host
+    };
+    Ok((bare.to_ascii_lowercase(), raw_host.to_string()))
+}
+
+fn is_valid_host_suffix(rest: &str) -> bool {
+    !rest.is_empty()
+        && !rest.starts_with('.')
+        && !rest.ends_with('.')
+        && !rest.contains("..")
+        && rest
+            .split('.')
+            .all(|lbl| !lbl.is_empty() && !lbl.starts_with('-') && !lbl.ends_with('-'))
+}
+
+/// Extracts a virtual-hosted website bucket using strict precedence (#904):
+/// 1. `<bucket>.s3-website.<suffix>` or `<bucket>.s3-website-<region>.<suffix>`
+/// 2. `<bucket>.localhost`
+///
+/// Returns `Ok(None)` when the host is not a website virtual host (falls back to path-style).
+fn extract_website_vhost_bucket(bare_host_lower: &str) -> Result<Option<String>, WebsiteRouteError> {
+    if let Some(idx) = bare_host_lower.find(".s3-website.") {
+        let bucket = &bare_host_lower[..idx];
+        let rest = &bare_host_lower[idx + ".s3-website.".len()..];
+        if !is_valid_host_suffix(rest) {
+            return Err(route_err(400, "InvalidRequest", "Malformed website Host header."));
+        }
+        crate::names::validate_bucket_name(bucket)
+            .map_err(|_| route_err(400, "InvalidBucketName", "The specified bucket is not valid."))?;
+        return Ok(Some(bucket.to_string()));
+    }
+    if let Some(idx) = bare_host_lower.find(".s3-website-") {
+        let bucket = &bare_host_lower[..idx];
+        let rest = &bare_host_lower[idx + ".s3-website-".len()..];
+        if !rest.contains('.') || !is_valid_host_suffix(rest) {
+            return Err(route_err(400, "InvalidRequest", "Malformed website Host header."));
+        }
+        crate::names::validate_bucket_name(bucket)
+            .map_err(|_| route_err(400, "InvalidBucketName", "The specified bucket is not valid."))?;
+        return Ok(Some(bucket.to_string()));
+    }
+    if let Some(bucket) = bare_host_lower.strip_suffix(".localhost") {
+        crate::names::validate_bucket_name(bucket)
+            .map_err(|_| route_err(400, "InvalidBucketName", "The specified bucket is not valid."))?;
+        return Ok(Some(bucket.to_string()));
+    }
+    Ok(None)
+}
+
+/// Strictly validates and percent-decodes a website path (relative to bucket root).
+/// Rejects control chars, backslashes, colons (`::$DATA`), `//`, malformed `%`, encoded slashes
+/// (`%2f`), encoded backslashes (`%5c`), encoded colons (`%3a`), encoded control chars, invalid
+/// UTF-8, `.` and `..` segments (raw or decoded), and keys > 1024 bytes.
+fn sanitize_and_decode_website_path(raw_website_path: &str) -> Result<(String, bool), WebsiteRouteError> {
+    if raw_website_path.is_empty() {
+        return Ok((String::new(), false));
+    }
+    if !raw_website_path.starts_with('/') || raw_website_path.contains("//") {
+        return Err(route_err(400, "InvalidURI", "Malformed request path."));
+    }
+    let bytes = raw_website_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f || b == b'\\' || b == b':' {
+            return Err(route_err(400, "InvalidURI", "Request path contains forbidden characters."));
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(route_err(400, "InvalidURI", "Malformed percent-encoding in request path."));
+            }
+            let (Some(h), Some(l)) = (
+                crate::names::hex_digit(bytes[i + 1]),
+                crate::names::hex_digit(bytes[i + 2]),
+            ) else {
+                return Err(route_err(400, "InvalidURI", "Malformed percent-encoding in request path."));
+            };
+            let val = (h << 4) | l;
+            if val < 0x20 || val == 0x7f || val == b'/' || val == b'\\' || val == b':' {
+                return Err(route_err(400, "InvalidURI", "Request path contains forbidden encoded characters."));
+            }
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(b);
+        i += 1;
+    }
+    // Check raw slash segments before decoding as well as after decoding.
+    for seg in raw_website_path.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(route_err(400, "InvalidURI", "Path traversal segments are forbidden."));
+        }
+    }
+    let decoded_str = String::from_utf8(decoded)
+        .map_err(|_| route_err(400, "InvalidURI", "Request path is not valid UTF-8."))?;
+    for seg in decoded_str.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(route_err(400, "InvalidURI", "Path traversal segments are forbidden."));
+        }
+    }
+    let had_trailing_slash = decoded_str.ends_with('/');
+    let key = decoded_str.trim_start_matches('/').to_string();
+    crate::names::validate_object_key(&key)
+        .map_err(|_| route_err(400, "KeyTooLongError", "Your key is too long."))?;
+    Ok((key, had_trailing_slash))
+}
+
+fn validate_website_query(query: Option<&str>) -> Result<Option<String>, WebsiteRouteError> {
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if q.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') || has_encoded_crlf_or_nul(q) {
+        return Err(route_err(400, "InvalidURI", "Request query string contains forbidden characters."));
+    }
+    Ok(Some(q.to_string()))
+}
+
+/// Parses and sanitizes an incoming `--website-listen` HTTP request into a [`WebsiteTarget`] (#904).
+///
+/// Exact resolution precedence:
+/// 1. `<bucket>.s3-website.<host>` or `<bucket>.s3-website-<region>.<host>` virtual host;
+/// 2. `<bucket>.localhost` virtual host;
+/// 3. Path-style `/<bucket>` or `/<bucket>/<key>` fallback for bare IP literals, bare `localhost`,
+///    or any non-website host.
+pub fn parse_website_target(
+    uri_path: &str,
+    uri_query: Option<&str>,
+    host_header: Option<&str>,
+) -> Result<WebsiteTarget, WebsiteRouteError> {
+    let raw_path = uri_path.split('?').next().unwrap_or(uri_path);
+    if !raw_path.starts_with('/') || raw_path.starts_with("//") {
+        return Err(route_err(400, "InvalidURI", "Malformed request path."));
+    }
+    let query = validate_website_query(uri_query)?;
+    let (bare_host_lower, validated_host) = match host_header {
+        Some(h) => {
+            let (bare, orig) = parse_validated_host(h)?;
+            (Some(bare), Some(orig))
+        }
+        None => (None, None),
+    };
+
+    if let Some(ref bare) = bare_host_lower {
+        if let Some(bucket) = extract_website_vhost_bucket(bare)? {
+            let (key, had_trailing_slash) = sanitize_and_decode_website_path(raw_path)?;
+            return Ok(WebsiteTarget {
+                bucket,
+                key,
+                raw_website_path: raw_path.to_string(),
+                had_trailing_slash,
+                routing_mode: WebsiteRoutingMode::VirtualHost,
+                host: validated_host,
+                query,
+            });
+        }
+    }
+
+    // Path-style fallback: `/<bucket>` or `/<bucket>/<key>`.
+    let trimmed = &raw_path[1..];
+    if trimmed.is_empty() {
+        return Err(route_err(404, "NoSuchBucket", "The specified bucket does not exist."));
+    }
+    let (bucket_seg, raw_website_path) = match trimmed.split_once('/') {
+        Some((b, rest)) => (b, format!("/{}", rest)),
+        None => (trimmed, String::new()),
+    };
+    if bucket_seg.contains('%') || bucket_seg.contains('\\') || bucket_seg.contains(':') {
+        return Err(route_err(400, "InvalidBucketName", "The specified bucket is not valid."));
+    }
+    crate::names::validate_bucket_name(bucket_seg)
+        .map_err(|_| route_err(400, "InvalidBucketName", "The specified bucket is not valid."))?;
+
+    let (key, had_trailing_slash) = sanitize_and_decode_website_path(&raw_website_path)?;
+    Ok(WebsiteTarget {
+        bucket: bucket_seg.to_string(),
+        key,
+        raw_website_path,
+        had_trailing_slash,
+        routing_mode: WebsiteRoutingMode::PathStyle,
+        host: validated_host,
+        query,
+    })
+}
+
+/// Percent-encodes spaces and non-ASCII bytes in a redirect path/key while preserving safe URI
+/// characters and already-valid `%XX` escapes (rejecting control chars, backslashes, and encoded
+/// CR/LF/NUL).
+fn encode_redirect_uri_part(raw: &str) -> Result<String, &'static str> {
+    if has_ascii_control(raw) || raw.contains('\\') || has_encoded_crlf_or_nul(raw) {
+        return Err("redirect path contains forbidden control characters or backslashes");
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' && i + 2 < bytes.len()
+            && crate::names::hex_digit(bytes[i + 1]).is_some()
+            && crate::names::hex_digit(bytes[i + 2]).is_some()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let safe_ascii = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'~' | b'/' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')'
+                    | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'?' | b'#'
+            );
+        if safe_ascii {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Builds and validates the `Location` URL for `<RedirectAllRequestsTo>` (#904).
+pub fn build_redirect_all_location(
+    ra: &RedirectAllRequestsTo,
+    req_scheme: &str,
+    raw_website_path: &str,
+    query: Option<&str>,
+) -> Result<String, &'static str> {
+    validate_redirect_host(&ra.host_name)?;
+    let proto = ra.protocol.map(WebsiteProtocol::as_str).unwrap_or(req_scheme);
+    if proto != "http" && proto != "https" {
+        return Err("unsupported redirect protocol");
+    }
+    let path_part = if raw_website_path.is_empty() {
+        "/"
+    } else {
+        raw_website_path
+    };
+    let encoded_path = encode_redirect_uri_part(path_part)?;
+    let mut loc = format!("{}://{}{}", proto, ra.host_name, encoded_path);
+    if let Some(q) = query.filter(|s| !s.is_empty()) {
+        if has_ascii_control(q) || q.contains('\\') || has_encoded_crlf_or_nul(q) {
+            return Err("redirect query contains forbidden characters");
+        }
+        loc.push('?');
+        loc.push_str(q);
+    }
+    validate_redirect_location(&loc)?;
+    Ok(loc)
+}
+
+/// Matches the first unconditional `<RoutingRule>` (no `HttpErrorCodeReturnedEquals` condition).
+pub fn match_pre_routing_rule<'a>(rules: &'a [RoutingRule], key: &str) -> Option<&'a RoutingRule> {
+    rules.iter().find(|rule| match &rule.condition {
+        None => true,
+        Some(cond) => {
+            cond.http_error_code_returned_equals.is_none()
+                && cond
+                    .key_prefix_equals
+                    .as_deref()
+                    .is_none_or(|prefix| key.starts_with(prefix))
+        }
+    })
+}
+
+/// Matches the first error-triggered `<RoutingRule>` (`HttpErrorCodeReturnedEquals == Some(status)`).
+pub fn match_error_routing_rule<'a>(
+    rules: &'a [RoutingRule],
+    key: &str,
+    status_code: u16,
+) -> Option<&'a RoutingRule> {
+    rules.iter().find(|rule| match &rule.condition {
+        Some(cond) => {
+            cond.http_error_code_returned_equals == Some(status_code)
+                && cond
+                    .key_prefix_equals
+                    .as_deref()
+                    .is_none_or(|prefix| key.starts_with(prefix))
+        }
+        None => false,
+    })
+}
+
+/// Computes and validates `(http_status, Location)` for a matched [`RoutingRule`] (#904).
+pub fn build_routing_rule_redirect(
+    rule: &RoutingRule,
+    target: &WebsiteTarget,
+    req_scheme: &str,
+) -> Result<(u16, String), &'static str> {
+    let status = rule.redirect.http_redirect_code.unwrap_or(301);
+    if !(300..=399).contains(&status) {
+        return Err("invalid HTTP redirect status code");
+    }
+    let new_key_raw = if let Some(ref replacement) = rule.redirect.replace_key_with {
+        replacement.clone()
+    } else if let Some(ref replacement) = rule.redirect.replace_key_prefix_with {
+        let prefix = rule
+            .condition
+            .as_ref()
+            .and_then(|c| c.key_prefix_equals.as_deref())
+            .unwrap_or("");
+        let rest = target.key.strip_prefix(prefix).unwrap_or(&target.key);
+        format!("{}{}", replacement, rest)
+    } else {
+        target.key.clone()
+    };
+    if new_key_raw.starts_with("//") {
+        return Err("protocol-relative redirect key is forbidden");
+    }
+    let trimmed_key = new_key_raw.trim_start_matches('/');
+    let encoded_key = encode_redirect_uri_part(trimmed_key)?;
+    let has_inline_query = encoded_key.contains('?');
+
+    let mut loc = if let Some(ref target_host) = rule.redirect.host_name {
+        validate_redirect_host(target_host)?;
+        let proto = rule
+            .redirect
+            .protocol
+            .map(WebsiteProtocol::as_str)
+            .unwrap_or(req_scheme);
+        format!("{}://{}/{}", proto, target_host, encoded_key)
+    } else {
+        let path_prefix = match target.routing_mode {
+            WebsiteRoutingMode::VirtualHost => String::new(),
+            WebsiteRoutingMode::PathStyle => format!("/{}", target.bucket),
+        };
+        if let Some(ref req_host) = target.host {
+            validate_redirect_host(req_host)?;
+            let proto = rule
+                .redirect
+                .protocol
+                .map(WebsiteProtocol::as_str)
+                .unwrap_or(req_scheme);
+            format!("{}://{}{}/{}", proto, req_host, path_prefix, encoded_key)
+        } else {
+            format!("{}/{}", path_prefix, encoded_key)
+        }
+    };
+    if !has_inline_query {
+        if let Some(ref q) = target.query {
+            if !q.is_empty() {
+                loc.push('?');
+                loc.push_str(q);
+            }
+        }
+    }
+    validate_redirect_location(&loc)?;
+    Ok((status, loc))
+}
+
+/// Builds and validates a relative trailing-slash directory redirect (`/dir/` or `/<bucket>/dir/`).
+pub fn build_trailing_slash_redirect(target: &WebsiteTarget) -> Result<String, &'static str> {
+    let base = match target.routing_mode {
+        WebsiteRoutingMode::VirtualHost => format!("{}/", target.raw_website_path),
+        WebsiteRoutingMode::PathStyle => {
+            if target.raw_website_path.is_empty() {
+                format!("/{}/", target.bucket)
+            } else {
+                format!("/{}{}/", target.bucket, target.raw_website_path)
+            }
+        }
+    };
+    let mut loc = encode_redirect_uri_part(&base)?;
+    if let Some(ref q) = target.query {
+        if !q.is_empty() {
+            loc.push('?');
+            loc.push_str(q);
+        }
+    }
+    validate_redirect_location(&loc)?;
+    Ok(loc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,4 +1321,59 @@ mod tests {
             "InvalidArgument"
         );
     }
+
+    #[test]
+    fn website_routing_precedence_and_sanitization() {
+        // 1. `<bucket>.s3-website.<host>` and `<bucket>.s3-website-<region>.<host>`
+        let t1 = parse_website_target("/dir/page.html", Some("a=1"), Some("my-site.s3-website.us-east-1.example.com:8080")).unwrap();
+        assert_eq!(t1.bucket, "my-site");
+        assert_eq!(t1.key, "dir/page.html");
+        assert_eq!(t1.routing_mode, WebsiteRoutingMode::VirtualHost);
+        assert!(!t1.had_trailing_slash);
+
+        let t1b = parse_website_target("/", None, Some("my-site.s3-website-us-east-1.amazonaws.com")).unwrap();
+        assert_eq!(t1b.bucket, "my-site");
+        assert_eq!(t1b.key, "");
+        assert!(t1b.had_trailing_slash);
+
+        // 2. `<bucket>.localhost`
+        let t2 = parse_website_target("/sub/", None, Some("my-site.localhost:8080")).unwrap();
+        assert_eq!(t2.bucket, "my-site");
+        assert_eq!(t2.key, "sub/");
+        assert!(t2.had_trailing_slash);
+        assert_eq!(t2.routing_mode, WebsiteRoutingMode::VirtualHost);
+
+        // 3. Path-style fallback
+        let t3 = parse_website_target("/my-site/sub/doc.html", None, Some("127.0.0.1:8080")).unwrap();
+        assert_eq!(t3.bucket, "my-site");
+        assert_eq!(t3.key, "sub/doc.html");
+        assert_eq!(t3.routing_mode, WebsiteRoutingMode::PathStyle);
+
+        let t3_noslash = parse_website_target("/my-site", None, Some("localhost:8080")).unwrap();
+        assert_eq!(t3_noslash.bucket, "my-site");
+        assert_eq!(t3_noslash.key, "");
+        assert!(!t3_noslash.had_trailing_slash);
+        assert_eq!(build_trailing_slash_redirect(&t3_noslash).unwrap(), "/my-site/");
+
+        // Root `/` in path-style returns 404 NoSuchBucket
+        assert_eq!(parse_website_target("/", None, Some("127.0.0.1:8080")).unwrap_err().status, 404);
+
+        // Hostile inputs all rejected with 400
+        for (path, q, host) in [
+            ("/my-site/index.html::$DATA", None, Some("127.0.0.1:8080")),
+            ("/my-site/index.html%3a%3a$DATA", None, Some("127.0.0.1:8080")),
+            ("/my-site/\\index.html", None, Some("127.0.0.1:8080")),
+            ("/my-site/%5cindex.html", None, Some("127.0.0.1:8080")),
+            ("/my-site/../secret", None, Some("127.0.0.1:8080")),
+            ("/my-site/%2e%2e/secret", None, Some("127.0.0.1:8080")),
+            ("//evil.com/index.html", None, Some("127.0.0.1:8080")),
+            ("/my-site/ok", Some("a=1%0d%0aX:y"), Some("127.0.0.1:8080")),
+            ("/", None, Some("evil.com/bad")),
+            ("/", None, Some("bad_bkt.localhost")),
+        ] {
+            let err = parse_website_target(path, q, host).unwrap_err();
+            assert_eq!(err.status, 400, "expected 400 for {:?} {:?} {:?}", path, q, host);
+        }
+    }
 }
+

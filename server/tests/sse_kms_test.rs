@@ -503,14 +503,32 @@ async fn sse_kms_plaintext_and_keys_never_on_disk_tampered_context_or_missing_ke
             other => panic!("expected SseKms attr, got {:?}", other),
         }
 
-        // Tampering context_json or key_id in encoded TAG_SSE must fail AEAD unwrap
+        // Untampered TAG_SSE v3 unwraps cleanly with matching object context; tampering context_json fails AEAD unwrap
+        let obj_ctx = s3_server::sse::SseObjectContext::new(b_id, "sec", 0);
+        assert!(
+            s3_server::sse::authorize_read_sse_with_context(
+                Some(&attr),
+                None,
+                None,
+                Some(&test_kms_store()),
+                &obj_ctx,
+            )
+            .is_ok(),
+            "untampered TAG_SSE v3 must unwrap with matching context"
+        );
         let mut tampered_attr = attr.clone();
         if let SseAttr::SseKms { ref mut context_json, .. } = tampered_attr {
             *context_json = r#"{"tenant":"evil"}"#.to_string();
         }
-        let tamper_err = s3_server::sse::authorize_read_sse(Some(&tampered_attr), None, None, Some(&test_kms_store()))
-            .expect_err("tampered context_json must fail AEAD unwrap");
-        assert!(!format!("{:?}", tamper_err).is_empty());
+        let tamper_err = s3_server::sse::authorize_read_sse_with_context(
+            Some(&tampered_attr),
+            None,
+            None,
+            Some(&test_kms_store()),
+            &obj_ctx,
+        )
+        .expect_err("tampered context_json must fail AEAD unwrap");
+        assert_eq!(tamper_err.status, 500);
 
         let filler = vec![b'F'; 350 * 1024];
         assert_eq!(c.put(format!("{}/comp-ssekms/f", base)).body(filler.clone()).send().await.unwrap().status(), StatusCode::OK);
