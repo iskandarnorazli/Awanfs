@@ -3,7 +3,7 @@
 AwanFS ships two strictly opt-in, pure-Rust post-quantum security features behind Cargo feature flags (`#900`):
 
 - **`--features pq-tls`**: Hybrid TLS 1.3 key exchange (`X25519MLKEM768`, IANA `0x11EC`, NIST FIPS 203 ML-KEM-768 + X25519) over the existing `rustls` `ring` CryptoProvider, with zero C/C++ or AWS-LC toolchain dependencies.
-- **`--features worm-notary`**: Detached hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 cryptographic receipts for S3 Object Lock `COMPLIANCE` writes and sealed volume Merkle roots, stored strictly outside `AWN3` volumes (`FORMAT_VERSION == 3` unchanged).
+- **`--features worm-notary`**: Detached hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 cryptographic receipts for S3 Object Lock `COMPLIANCE` writes and sealed volume Merkle roots, stored strictly outside `AWN3` volumes (no on-disk volume format change).
 
 Default builds compile neither `ml-kem` nor `ml-dsa` and preserve identical wire behavior and binary size. Passing `--pq-tls`, `--require-pq-tls`, `--worm-notary-key`, `notary-keygen`, or `verify-receipt` to a default build exits with status `2` and explains which `--features` flag to enable.
 

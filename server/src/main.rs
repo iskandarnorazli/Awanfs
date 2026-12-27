@@ -85,6 +85,9 @@ Options:
       --http-port <PORT>           Plain HTTP listener port when TLS is enabled
       --admin-listen <ADDR:PORT>   Serve /_awanfs/ (health, metrics, scrub, notary/pubkey) only on this address;
                                    the S3 ports then answer /_awanfs/ with 404 (or AWANFS_ADMIN_LISTEN)
+      --website-listen <ADDR:PORT> Opt-in dedicated plain-HTTP listener serving public static websites from
+                                   ?website bucket configs (GET/HEAD only, enforces Public Access Block;
+                                   disabled by default; or AWANFS_WEBSITE_LISTEN)
       --compaction-rate <MB/S>     Max compaction copy rate in MB/s, 0 = unlimited (default: 50)
       --auto-compaction <on|off>   Background compaction (default: on, or AWANFS_AUTO_COMPACTION)
       --reclaim-within <DUR>       Deleted and overwritten bytes leave the volume files within DUR (30d, 12h,
@@ -92,6 +95,17 @@ Options:
                                    (or AWANFS_RECLAIM_WITHIN; default: off)
       --scrub-mib-per-sec <MIB/S>  Background needle scrub rate in MiB/s, 0 = off (default: 10, or AWANFS_SCRUB_MIB_PER_SEC)
       --otlp-endpoint <URL>        OpenTelemetry OTLP/HTTP trace endpoint (or OTEL_EXPORTER_OTLP_ENDPOINT)
+      --event-sink <URI>           External commit-event sink: file:///path (or file:<path>), http(s):// webhook,
+                                   or syslog+tls://host[:port] RFC 5424 (or AWANFS_EVENT_SINK)
+      --event-sink-hmac-secret <S> Optional HMAC-SHA256 shared secret for HTTP/HTTPS --event-sink webhook signing
+                                   in X-AwanFS-Signature-256 (or AWANFS_EVENT_SINK_HMAC_SECRET)
+      --event-sink-ca <PATH>       PEM CA bundle for verifying https:// or syslog+tls:// --event-sink servers
+                                   (or AWANFS_EVENT_SINK_CA)
+      --event-sink-cert <PATH>     Client certificate PEM for mTLS to https:// or syslog+tls:// --event-sink
+                                   (or AWANFS_EVENT_SINK_CERT; goes with --event-sink-key)
+      --event-sink-key <PATH>      Client private key PEM for mTLS to https:// or syslog+tls:// --event-sink
+                                   (or AWANFS_EVENT_SINK_KEY; goes with --event-sink-cert)
+      --event-sink-queue-size <N>  Bounded async queue depth for --event-sink (default: 4096, or AWANFS_EVENT_SINK_QUEUE_SIZE)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
       --config <PATH>              TOML config for users/policies/buckets (or AWANFS_CONFIG)
       --memory-budget <SIZE>       Total cache + in-flight body memory budget (or AWANFS_MEMORY_BUDGET)
@@ -122,6 +136,7 @@ Options:
       --max-connections <N>        Cap open client connections, 0 = no limit (default: 0, or AWANFS_MAX_CONNECTIONS)
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
+      --etag-mode <MODE>           ETag derivation mode: md5 (default) or write-unique (opaque per-write ETags preventing ABA If-Match collisions; or AWANFS_ETAG_MODE)
   -V, --version                    Print the version, commit, format and target, and exit
   -h, --help                       Print this help message and exit"
     );
@@ -385,6 +400,7 @@ async fn serve_inner(
     let durability = c.durability;
     let addr = c.addr;
     let admin_addr = c.admin_addr;
+    let website_addr = c.website_addr;
     let listen = o.listen.clone();
     let http_port = o.http_port;
     let allow_ssec_over_http = o.allow_ssec_over_http;
@@ -456,6 +472,7 @@ async fn serve_inner(
     state.sse_kms_store = c.sse_kms_store;
     state.auth = c.auth;
     state.default_bucket_ownership = c.default_bucket_ownership;
+    state.etag_mode = c.etag_mode;
     state.region = o.region.clone();
     if let Some(r) = c.iam {
         let sigv4_cache = Arc::downgrade(&state.sigv4_cache);
@@ -584,6 +601,9 @@ async fn serve_inner(
     if allow_ssec_over_http {
         println!("SSE-C over plain HTTP: allowed");
     }
+    if state.etag_mode == s3_server::EtagMode::WriteUnique {
+        println!("ETag mode: {}", state.etag_mode.as_str());
+    }
     if let Some(ref mk) = state.sse_master_key {
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
     }
@@ -591,6 +611,29 @@ async fn serve_inner(
         ks.watch(std::time::Duration::from_secs(60));
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());
     }
+    // External EventBus commit-event sink (#870, Owner Decision Option A aligned with #901).
+    let event_sink_handle = match c.event_sink {
+        Some(validated) => {
+            let sink_name = validated.config.name.clone();
+            let sink_metrics = state.metrics.register_sink(&sink_name);
+            let subscriber = state.subscribe_events("event-sink");
+            match s3_server::sink::attach_commit_subscriber(
+                validated,
+                subscriber,
+                sink_metrics,
+                Arc::clone(&state.clock),
+            ) {
+                Ok(h) => {
+                    println!("Event sink: enabled (sink={})", sink_name);
+                    Some(h)
+                }
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot start event sink: {}", e)));
+                }
+            }
+        }
+        None => None,
+    };
     let handle = s3_server::reactor::start_s3_reactor_with_config(
         addr,
         Arc::clone(&state),
@@ -638,6 +681,21 @@ async fn serve_inner(
         ),
         None => None,
     };
+    let website = match website_addr {
+        Some(w) => Some(
+            s3_server::reactor::start_s3_reactor_with_config(
+                w,
+                Arc::clone(&state),
+                s3_server::reactor::ReactorConfig {
+                    max_connections,
+                    role: s3_server::reactor::ListenerRole::WebsiteOnly,
+                    ..Default::default()
+                },
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let listen_msg = format!(
         "S3 Storage Server listening on {}://{} (profile {})",
         if https { "https" } else { "http" },
@@ -652,6 +710,9 @@ async fn serve_inner(
             a.local_addr
         );
     }
+    if let Some(ref w) = website {
+        println!("Website endpoints on http://{}", w.local_addr);
+    }
     if let Some(ready) = on_ready {
         ready(&listen_msg);
     }
@@ -663,6 +724,9 @@ async fn serve_inner(
     }
     // Readiness goes false first, so a load balancer stops sending new requests.
     state_for_stop.set_not_ready(Some("shutting down"));
+    if let Some(w) = website {
+        let _ = w.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
+    }
     if let Some(p) = plain {
         let _ = p.shutdown_gracefully(std::time::Duration::from_secs(30)).await;
     }
@@ -685,6 +749,11 @@ async fn serve_inner(
     }
     let _ = state_for_stop.flush_bucket_logs().await;
     state_for_stop.flush_pending_notary_volume_roots().await;
+    if let Some(sink_h) = event_sink_handle {
+        if !sink_h.shutdown(std::time::Duration::from_secs(5)).await {
+            eprintln!("event sink did not finish flushing within 5 s");
+        }
+    }
     if let Err(e) = state_for_stop.persist_clock_checkpoint() {
         eprintln!("final clock checkpoint write failed: {}", e);
     }

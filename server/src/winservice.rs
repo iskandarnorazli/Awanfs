@@ -55,6 +55,9 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--sse-master-key-file", "AWANFS_SSE_MASTER_KEY_FILE"),
     ("--sse-kms-keys-file", "AWANFS_SSE_KMS_KEYS_FILE"),
     ("--worm-notary-key", "AWANFS_WORM_NOTARY_KEY"),
+    ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
+    ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
+    ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
 ];
 
 const PATH_VALUE_FLAGS: &[&str] = &[
@@ -67,6 +70,9 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--sse-master-key-file",
     "--sse-kms-keys-file",
     "--worm-notary-key",
+    "--event-sink-ca",
+    "--event-sink-cert",
+    "--event-sink-key",
     "--access-log",
 ];
 
@@ -87,11 +93,18 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_CLIENT_CA",
     "AWANFS_CLIENT_CERT",
     "AWANFS_ADMIN_LISTEN",
+    "AWANFS_WEBSITE_LISTEN",
     "AWANFS_COMPACTION_RATE_MB",
     "AWANFS_AUTO_COMPACTION",
     "AWANFS_RECLAIM_WITHIN",
     "AWANFS_SCRUB_MIB_PER_SEC",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "AWANFS_EVENT_SINK",
+    "AWANFS_EVENT_SINK_HMAC_SECRET",
+    "AWANFS_EVENT_SINK_CA",
+    "AWANFS_EVENT_SINK_CERT",
+    "AWANFS_EVENT_SINK_KEY",
+    "AWANFS_EVENT_SINK_QUEUE_SIZE",
     "AWANFS_ACCESS_LOG",
     "AWANFS_CONFIG",
     "AWANFS_MEMORY_BUDGET",
@@ -107,6 +120,7 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_MAX_CONNECTIONS",
     "AWANFS_PER_BUCKET_METRICS",
     "AWANFS_DEFAULT_BUCKET_OWNERSHIP",
+    "AWANFS_ETAG_MODE",
 ];
 
 static SERVICE_ARGS: OnceLock<Vec<String>> = OnceLock::new();
