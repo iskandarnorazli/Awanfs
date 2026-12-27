@@ -4892,7 +4892,8 @@ impl S3ServiceState {
         hdr: &crate::volume::NeedleHeader,
     ) -> Result<(Arc<VolumeManager>, NeedleLocation, u64, bool), VolumeError> {
         let mut attempts = 0;
-        let needed = crate::volume::needed_format_for_flags(hdr.flags, hdr.attrs_len > 0);
+        let needed = crate::volume::needed_format_for_flags(hdr.flags, hdr.attrs_len > 0)
+            .max(if hdr.attrs_len > 0 && src.format() >= 4 { 4 } else { 1 });
         loop {
             let vm = self.volume_manager.read().clone().ok_or_else(no_volume_error)?;
             if vm.format() < needed && attempts < 8 {
@@ -5872,12 +5873,13 @@ impl S3ServiceState {
         }))
     }
 
-    /// Reads an entire encrypted object's plaintext bytes (single-part or multipart, <= `STREAM_PUT_MIN`) (#121).
-    #[allow(clippy::too_many_arguments)] // Preserves existing API/handler parameter list without behavior change
+    /// Reads an entire encrypted object's plaintext bytes (single-part or multipart, <= `STREAM_PUT_MIN`) (#121, #881).
+    #[allow(clippy::too_many_arguments)]
     pub fn read_encrypted_object_bytes(
         &self,
         b_id: u32,
         key: &str,
+        version_id: u64,
         vol_offset: u64,
         size: u64,
         flags: u16,
@@ -5885,22 +5887,23 @@ impl S3ServiceState {
         dek: &crate::sse::SseDek,
     ) -> Result<Bytes, VolumeError> {
         if flags & AWAN_FLAG_MULTIPART == 0 {
-            self.read_encrypted_single_range(b_id, key, vol_offset, sse, dek, 0, size)
+            self.read_encrypted_single_range(b_id, key, version_id, vol_offset, sse, dek, 0, size)
         } else {
             let extents = self
                 .manifest_extents(b_id, vol_offset)
                 .or_else(|| self.multipart.get_completed_extents(b_id, key))
                 .ok_or(VolumeError::CorruptIndex)?;
-            self.read_encrypted_multipart_range(b_id, key, &extents, dek, 0, size)
+            self.read_encrypted_multipart_range(b_id, key, version_id, &extents, sse, dek, 0, size)
         }
     }
 
-    /// Reads `[start, start + len)` plaintext bytes of any encrypted object (single-part or multipart) (#121).
+    /// Reads `[start, start + len)` plaintext bytes of any encrypted object (single-part or multipart) (#121, #881).
     #[allow(clippy::too_many_arguments)]
     pub fn read_encrypted_object_range(
         &self,
         b_id: u32,
         key: &str,
+        version_id: u64,
         vol_offset: u64,
         flags: u16,
         sse: &crate::sse::SseAttr,
@@ -5909,29 +5912,31 @@ impl S3ServiceState {
         len: u64,
     ) -> Result<Bytes, VolumeError> {
         if flags & AWAN_FLAG_MULTIPART == 0 {
-            self.read_encrypted_single_range(b_id, key, vol_offset, sse, dek, start, len)
+            self.read_encrypted_single_range(b_id, key, version_id, vol_offset, sse, dek, start, len)
         } else {
             let extents = self
                 .manifest_extents(b_id, vol_offset)
                 .or_else(|| self.multipart.get_completed_extents(b_id, key))
                 .ok_or(VolumeError::CorruptIndex)?;
-            self.read_encrypted_multipart_range(b_id, key, &extents, dek, start, len)
+            self.read_encrypted_multipart_range(b_id, key, version_id, &extents, sse, dek, start, len)
         }
     }
 
     /// Copies a large object (`src_size > STREAM_PUT_MIN`) between encryption states in bounded
-    /// 1 MiB pieces: unencrypted <-> encrypted or encrypted(A) -> encrypted(B). Returns
-    /// `(vol_offset, flags, dst_etag_hi, dst_etag_lo)` (#121).
+    /// 1 MiB pieces: unencrypted <-> encrypted (`AWE2`) or encrypted(`AWE1`/`AWE2`) -> encrypted(`AWE2`).
+    /// Returns `(vol_offset, flags, dst_etag_hi, dst_etag_lo)` (#121, #881).
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_copy_encrypted_object(
         self: &Arc<Self>,
         dst_b_id: u32,
         dst_key: &str,
+        dst_version_id: u64,
         dst_attrs: &[u8],
         dst_flags: u16,
         dst_sse: Option<(crate::sse::SseAttr, crate::sse::SseDek)>,
         src_b_id: u32,
         src_key: &str,
+        src_version_id: u64,
         src_vol_offset: u64,
         src_size: u64,
         src_flags: u16,
@@ -5944,7 +5949,10 @@ impl S3ServiceState {
             dst_flags | crate::meta_index::FLAG_ATTRS
         };
         let dst_stored_size = match &dst_sse {
-            Some(_) => crate::sse::stored_len(src_size).map_err(sse_error)?,
+            Some((attr, _)) => match attr.format() {
+                crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(src_size).map_err(sse_error)?,
+                crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(src_size).map_err(sse_error)?,
+            },
             None => src_size,
         };
         let state = Arc::clone(self);
@@ -5957,7 +5965,21 @@ impl S3ServiceState {
                 writer.set_created_at(created_at);
                 let mut enc_writer = match &dst_sse {
                     Some((attr, dek)) => {
-                        Some(crate::sse::Awe1EncryptWriter::new(dek, attr.nonce_prefix(), 0, src_size).map_err(sse_error)?)
+                        let dst_ctx = crate::sse::SseObjectContextOwned {
+                            bucket_id: dst_b_id,
+                            key: dst_key_s.clone(),
+                            version_id: attr.chunk_aad_version_id(dst_version_id),
+                        };
+                        Some(
+                            crate::sse::Awe2EncryptWriter::new(
+                                dek,
+                                dst_ctx,
+                                attr.nonce_prefix_v3(),
+                                0,
+                                src_size,
+                            )
+                            .map_err(sse_error)?,
+                        )
                     }
                     None => None,
                 };
@@ -5969,9 +5991,17 @@ impl S3ServiceState {
                 while pos < src_size {
                     let take = piece_max.min(src_size - pos);
                     let piece = match &src_sse {
-                        Some((ss, sdek)) => {
-                            state.read_encrypted_object_range(src_b_id, &src_key_s, src_vol_offset, src_flags, ss, sdek, pos, take)?
-                        }
+                        Some((ss, sdek)) => state.read_encrypted_object_range(
+                            src_b_id,
+                            &src_key_s,
+                            src_version_id,
+                            src_vol_offset,
+                            src_flags,
+                            ss,
+                            sdek,
+                            pos,
+                            take,
+                        )?,
                         None => state.read_object_range_unmapped(src_b_id, &src_key_s, src_vol_offset, src_size, src_flags, pos, take)?,
                     };
                     if let Some(d) = plain_digest.as_mut() {
@@ -6046,12 +6076,13 @@ impl S3ServiceState {
     }
 
     /// Reads and decrypts `[start, start + len)` plaintext bytes of an encrypted single-part object
-    /// using positioned reads, touching only the chunks overlapped by the range (#121).
+    /// using positioned reads, touching only the chunks overlapped by the range (#121, #881).
     #[allow(clippy::too_many_arguments)]
     pub fn read_encrypted_single_range(
         &self,
         b_id: u32,
         key: &str,
+        version_id: u64,
         vol_offset: u64,
         sse: &crate::sse::SseAttr,
         dek: &crate::sse::SseDek,
@@ -6062,7 +6093,10 @@ impl S3ServiceState {
         if vol_offset == 0 || start.checked_add(len).is_none_or(|e| e > plaintext_len) {
             return Err(VolumeError::CorruptIndex);
         }
-        let want_stored = crate::sse::stored_len(plaintext_len).map_err(sse_error)?;
+        let want_stored = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(plaintext_len).map_err(sse_error)?,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(plaintext_len).map_err(sse_error)?,
+        };
         let (vm, local) = self.volume_for(vol_offset)?;
         let (payload_at, stored, _expected_crc) = match vm.payload_extent_with_crc(b_id, local) {
             Ok(x) => x,
@@ -6074,39 +6108,78 @@ impl S3ServiceState {
         if stored != want_stored {
             return Err(VolumeError::CorruptIndex);
         }
-        let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
-        vm.read_cached(payload_at, &mut hdr)?;
-        let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-        if hdr_len != plaintext_len || hdr_prefix != sse.nonce_prefix() {
-            return Err(VolumeError::CorruptIndex);
+        match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => {
+                let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+                vm.read_cached(payload_at, &mut hdr)?;
+                let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
+                if hdr_len != plaintext_len || hdr_prefix != sse.nonce_prefix() {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                if len == 0 && plaintext_len > 0 {
+                    return Ok(Bytes::new());
+                }
+                let (first_chunk, stored_start, stored_span) =
+                    crate::sse::stored_range_for_plaintext(plaintext_len, start, len).map_err(sse_error)?;
+                let mut raw = vec![0u8; stored_span as usize];
+                vm.read_cached(payload_at + stored_start, &mut raw)?;
+                let plain = crate::sse::decrypt_range_from_chunks(
+                    dek,
+                    hdr_prefix,
+                    0,
+                    plaintext_len,
+                    start,
+                    len,
+                    first_chunk,
+                    &raw,
+                )
+                .map_err(sse_error)?;
+                Ok(Bytes::from(plain))
+            }
+            crate::sse::SseFormat::V3Awe2 => {
+                let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
+                vm.read_cached(payload_at, &mut hdr)?;
+                let (hdr_len, hdr_prefix) = crate::sse::parse_awe2_header(&hdr).map_err(sse_error)?;
+                if hdr_len != plaintext_len || hdr_prefix != sse.nonce_prefix_v3() {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                if len == 0 && plaintext_len > 0 {
+                    return Ok(Bytes::new());
+                }
+                let (first_chunk, stored_start, stored_span) =
+                    crate::sse::stored_range_for_plaintext_awe2(plaintext_len, start, len).map_err(sse_error)?;
+                let mut raw = vec![0u8; stored_span as usize];
+                vm.read_cached(payload_at + stored_start, &mut raw)?;
+                let chunk_ctx = crate::sse::SseObjectContext::new(
+                    b_id,
+                    key,
+                    sse.chunk_aad_version_id(version_id),
+                );
+                let plain = crate::sse::decrypt_range_from_chunks_awe2(
+                    dek,
+                    &chunk_ctx,
+                    hdr_prefix,
+                    0,
+                    plaintext_len,
+                    start,
+                    len,
+                    first_chunk,
+                    &raw,
+                )
+                .map_err(sse_error)?;
+                Ok(Bytes::from(plain))
+            }
         }
-        if len == 0 && plaintext_len > 0 {
-            return Ok(Bytes::new());
-        }
-        let (first_chunk, stored_start, stored_span) =
-            crate::sse::stored_range_for_plaintext(plaintext_len, start, len).map_err(sse_error)?;
-        let mut raw = vec![0u8; stored_span as usize];
-        vm.read_cached(payload_at + stored_start, &mut raw)?;
-        let plain = crate::sse::decrypt_range_from_chunks(
-            dek,
-            hdr_prefix,
-            0,
-            plaintext_len,
-            start,
-            len,
-            first_chunk,
-            &raw,
-        )
-        .map_err(sse_error)?;
-        Ok(Bytes::from(plain))
     }
 
     /// Streaming body for `[start, start + len)` plaintext bytes of an encrypted single-part object
-    /// using positioned reads and per-chunk AES-256-GCM decryption (#121).
+    /// using positioned reads and per-chunk AES-256-GCM decryption (#121, #881).
     #[allow(clippy::too_many_arguments)]
     pub fn encrypted_single_body(
         &self,
         b_id: u32,
+        key: &str,
+        version_id: u64,
         what: String,
         vol_offset: u64,
         sse: &crate::sse::SseAttr,
@@ -6118,7 +6191,10 @@ impl S3ServiceState {
         if vol_offset == 0 || start.checked_add(len).is_none_or(|e| e > plaintext_len) {
             return Err(VolumeError::CorruptIndex);
         }
-        let want_stored = crate::sse::stored_len(plaintext_len).map_err(sse_error)?;
+        let want_stored = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(plaintext_len).map_err(sse_error)?,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(plaintext_len).map_err(sse_error)?,
+        };
         let (vm, local) = self.volume_for(vol_offset)?;
         let (payload_at, stored, _expected_crc) = match vm.payload_extent_with_crc(b_id, local) {
             Ok(x) => x,
@@ -6130,17 +6206,52 @@ impl S3ServiceState {
         if stored != want_stored {
             return Err(VolumeError::CorruptIndex);
         }
-        let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
-        vm.read_cached(payload_at, &mut hdr)?;
-        let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-        if hdr_len != plaintext_len || hdr_prefix != sse.nonce_prefix() {
-            return Err(VolumeError::CorruptIndex);
-        }
-        let (_first_chunk, stored_start, stored_span) =
-            crate::sse::stored_range_for_plaintext(plaintext_len, start, len).map_err(sse_error)?;
-        let xform = Arc::new(
-            crate::sse::Awe1ChunkTransform::new(dek, hdr_prefix, 0, plaintext_len, start, len).map_err(sse_error)?,
-        );
+        let (stored_start, stored_span, xform): (u64, u64, Arc<dyn crate::stream_read::ChunkTransform>) =
+            match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => {
+                    let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+                    vm.read_cached(payload_at, &mut hdr)?;
+                    let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
+                    if hdr_len != plaintext_len || hdr_prefix != sse.nonce_prefix() {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let (_first_chunk, stored_start, stored_span) =
+                        crate::sse::stored_range_for_plaintext(plaintext_len, start, len).map_err(sse_error)?;
+                    let xform = Arc::new(
+                        crate::sse::Awe1ChunkTransform::new(dek, hdr_prefix, 0, plaintext_len, start, len)
+                            .map_err(sse_error)?,
+                    );
+                    (stored_start, stored_span, xform)
+                }
+                crate::sse::SseFormat::V3Awe2 => {
+                    let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
+                    vm.read_cached(payload_at, &mut hdr)?;
+                    let (hdr_len, hdr_prefix) = crate::sse::parse_awe2_header(&hdr).map_err(sse_error)?;
+                    if hdr_len != plaintext_len || hdr_prefix != sse.nonce_prefix_v3() {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let (_first_chunk, stored_start, stored_span) =
+                        crate::sse::stored_range_for_plaintext_awe2(plaintext_len, start, len).map_err(sse_error)?;
+                    let chunk_ctx = crate::sse::SseObjectContextOwned {
+                        bucket_id: b_id,
+                        key: key.to_string(),
+                        version_id: sse.chunk_aad_version_id(version_id),
+                    };
+                    let xform = Arc::new(
+                        crate::sse::Awe2ChunkTransform::new(
+                            &dek,
+                            chunk_ctx,
+                            hdr_prefix,
+                            0,
+                            plaintext_len,
+                            start,
+                            len,
+                        )
+                        .map_err(sse_error)?,
+                    );
+                    (stored_start, stored_span, xform)
+                }
+            };
         let direct = stored_span >= self.direct_read_min.load(Ordering::Relaxed);
         let segment = crate::stream_read::Segment {
             source: crate::stream_read::Source::Volume { vm, direct },
@@ -6161,12 +6272,15 @@ impl S3ServiceState {
         }))
     }
 
-    /// Reads and decrypts `[start, start + len)` plaintext bytes across encrypted multipart extents (#121).
+    /// Reads and decrypts `[start, start + len)` plaintext bytes across encrypted multipart extents (#121, #881).
+    #[allow(clippy::too_many_arguments)]
     pub fn read_encrypted_multipart_range(
         &self,
         b_id: u32,
         key: &str,
+        version_id: u64,
         extents: &[crate::multipart::PartExtent],
+        sse: &crate::sse::SseAttr,
         dek: &crate::sse::SseDek,
         start: u64,
         len: u64,
@@ -6175,6 +6289,11 @@ impl S3ServiceState {
         let Some(end) = start.checked_add(len).filter(|&e| e <= total_plain) else {
             return Err(VolumeError::CorruptIndex);
         };
+        let chunk_ctx = crate::sse::SseObjectContext::new(
+            b_id,
+            key,
+            sse.chunk_aad_version_id(version_id),
+        );
         let mut out = Vec::with_capacity(len as usize);
         for (idx, ext) in extents.iter().enumerate() {
             let p_start = ext.cumulative_end - ext.part_size;
@@ -6185,8 +6304,15 @@ impl S3ServiceState {
             let in_part = lo - p_start;
             let take = hi - lo;
             let part_num = crate::sse::part_number_from_staged_path(ext.staged_path.as_deref(), (idx + 1) as u32);
-            let want_stored = crate::sse::stored_len(ext.part_size).map_err(sse_error)?;
-            let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+            let want_stored = match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(ext.part_size).map_err(sse_error)?,
+                crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(ext.part_size).map_err(sse_error)?,
+            };
+            let hdr_size = match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => crate::sse::AWE1_HEADER_LEN,
+                crate::sse::SseFormat::V3Awe2 => crate::sse::AWE2_HEADER_LEN,
+            };
+            let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
             let (file_opt, vol_opt) = match &ext.staged_path {
                 Some(path) => {
                     let file = std::fs::File::open(path)?;
@@ -6194,7 +6320,7 @@ impl S3ServiceState {
                         return Err(VolumeError::CorruptIndex);
                     }
                     self.work.disk_read();
-                    crate::direct_io::read_exact_at(&file, 0, &mut hdr)?;
+                    crate::direct_io::read_exact_at(&file, 0, &mut hdr[..hdr_size])?;
                     (Some(file), None)
                 }
                 None => {
@@ -6209,34 +6335,68 @@ impl S3ServiceState {
                     if stored != want_stored {
                         return Err(VolumeError::CorruptIndex);
                     }
-                    vm.read_cached(payload_at, &mut hdr)?;
+                    vm.read_cached(payload_at, &mut hdr[..hdr_size])?;
                     (None, Some((vm, payload_at)))
                 }
             };
-            let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-            if hdr_len != ext.part_size {
-                return Err(VolumeError::CorruptIndex);
-            }
-            let (first_chunk, stored_start, stored_span) =
-                crate::sse::stored_range_for_plaintext(ext.part_size, in_part, take).map_err(sse_error)?;
-            let mut raw = vec![0u8; stored_span as usize];
-            if let Some(file) = file_opt {
-                self.work.disk_read();
-                crate::direct_io::read_exact_at(&file, stored_start, &mut raw)?;
-            } else if let Some((vm, payload_at)) = vol_opt {
-                vm.read_cached(payload_at + stored_start, &mut raw)?;
-            }
-            let plain = crate::sse::decrypt_range_from_chunks(
-                dek,
-                hdr_prefix,
-                part_num,
-                ext.part_size,
-                in_part,
-                take,
-                first_chunk,
-                &raw,
-            )
-            .map_err(sse_error)?;
+            let plain = match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => {
+                    let (hdr_len, hdr_prefix) =
+                        crate::sse::parse_awe1_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                    if hdr_len != ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let (first_chunk, stored_start, stored_span) =
+                        crate::sse::stored_range_for_plaintext(ext.part_size, in_part, take).map_err(sse_error)?;
+                    let mut raw = vec![0u8; stored_span as usize];
+                    if let Some(file) = file_opt {
+                        self.work.disk_read();
+                        crate::direct_io::read_exact_at(&file, stored_start, &mut raw)?;
+                    } else if let Some((vm, payload_at)) = vol_opt {
+                        vm.read_cached(payload_at + stored_start, &mut raw)?;
+                    }
+                    crate::sse::decrypt_range_from_chunks(
+                        dek,
+                        hdr_prefix,
+                        part_num,
+                        ext.part_size,
+                        in_part,
+                        take,
+                        first_chunk,
+                        &raw,
+                    )
+                    .map_err(sse_error)?
+                }
+                crate::sse::SseFormat::V3Awe2 => {
+                    let (hdr_len, hdr_prefix) =
+                        crate::sse::parse_awe2_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                    if hdr_len != ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let (first_chunk, stored_start, stored_span) =
+                        crate::sse::stored_range_for_plaintext_awe2(ext.part_size, in_part, take)
+                            .map_err(sse_error)?;
+                    let mut raw = vec![0u8; stored_span as usize];
+                    if let Some(file) = file_opt {
+                        self.work.disk_read();
+                        crate::direct_io::read_exact_at(&file, stored_start, &mut raw)?;
+                    } else if let Some((vm, payload_at)) = vol_opt {
+                        vm.read_cached(payload_at + stored_start, &mut raw)?;
+                    }
+                    crate::sse::decrypt_range_from_chunks_awe2(
+                        dek,
+                        &chunk_ctx,
+                        hdr_prefix,
+                        part_num,
+                        ext.part_size,
+                        in_part,
+                        take,
+                        first_chunk,
+                        &raw,
+                    )
+                    .map_err(sse_error)?
+                }
+            };
             out.extend_from_slice(&plain);
         }
         if out.len() as u64 != len {
@@ -6245,21 +6405,31 @@ impl S3ServiceState {
         Ok(Bytes::from(out))
     }
 
-    /// Reads and decrypts a single named part of an encrypted multipart object (#121).
+    /// Reads and decrypts a single named part of an encrypted multipart object (#121, #881).
+    #[allow(clippy::too_many_arguments)]
     pub fn read_encrypted_part_bytes(
         &self,
         b_id: u32,
         key: &str,
+        version_id: u64,
         ext: &crate::multipart::PartExtent,
         part_num: u32,
+        sse: &crate::sse::SseAttr,
         dek: &crate::sse::SseDek,
     ) -> Result<Bytes, VolumeError> {
         let single_slice = crate::multipart::PartExtent {
             cumulative_end: ext.part_size,
             ..ext.clone()
         };
-        let want_stored = crate::sse::stored_len(ext.part_size).map_err(sse_error)?;
-        let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+        let want_stored = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(ext.part_size).map_err(sse_error)?,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(ext.part_size).map_err(sse_error)?,
+        };
+        let hdr_size = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::AWE1_HEADER_LEN,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::AWE2_HEADER_LEN,
+        };
+        let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
         let (file_opt, vol_opt) = match &single_slice.staged_path {
             Some(path) => {
                 let file = std::fs::File::open(path)?;
@@ -6267,7 +6437,7 @@ impl S3ServiceState {
                     return Err(VolumeError::CorruptIndex);
                 }
                 self.work.disk_read();
-                crate::direct_io::read_exact_at(&file, 0, &mut hdr)?;
+                crate::direct_io::read_exact_at(&file, 0, &mut hdr[..hdr_size])?;
                 (Some(file), None)
             }
             None => {
@@ -6282,51 +6452,98 @@ impl S3ServiceState {
                 if stored != want_stored {
                     return Err(VolumeError::CorruptIndex);
                 }
-                vm.read_cached(payload_at, &mut hdr)?;
+                vm.read_cached(payload_at, &mut hdr[..hdr_size])?;
                 (None, Some((vm, payload_at)))
             }
         };
-        let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-        if hdr_len != ext.part_size {
-            return Err(VolumeError::CorruptIndex);
-        }
-        let (first_chunk, stored_start, stored_span) =
-            crate::sse::stored_range_for_plaintext(ext.part_size, 0, ext.part_size).map_err(sse_error)?;
-        let mut raw = vec![0u8; stored_span as usize];
-        if let Some(file) = file_opt {
-            self.work.disk_read();
-            crate::direct_io::read_exact_at(&file, stored_start, &mut raw)?;
-        } else if let Some((vm, payload_at)) = vol_opt {
-            vm.read_cached(payload_at + stored_start, &mut raw)?;
-        }
-        let plain = crate::sse::decrypt_range_from_chunks(
-            dek,
-            hdr_prefix,
-            part_num,
-            ext.part_size,
-            0,
-            ext.part_size,
-            first_chunk,
-            &raw,
-        )
-        .map_err(sse_error)?;
+        let plain = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => {
+                let (hdr_len, hdr_prefix) =
+                    crate::sse::parse_awe1_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                if hdr_len != ext.part_size {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                let (first_chunk, stored_start, stored_span) =
+                    crate::sse::stored_range_for_plaintext(ext.part_size, 0, ext.part_size).map_err(sse_error)?;
+                let mut raw = vec![0u8; stored_span as usize];
+                if let Some(file) = file_opt {
+                    self.work.disk_read();
+                    crate::direct_io::read_exact_at(&file, stored_start, &mut raw)?;
+                } else if let Some((vm, payload_at)) = vol_opt {
+                    vm.read_cached(payload_at + stored_start, &mut raw)?;
+                }
+                crate::sse::decrypt_range_from_chunks(
+                    dek,
+                    hdr_prefix,
+                    part_num,
+                    ext.part_size,
+                    0,
+                    ext.part_size,
+                    first_chunk,
+                    &raw,
+                )
+                .map_err(sse_error)?
+            }
+            crate::sse::SseFormat::V3Awe2 => {
+                let (hdr_len, hdr_prefix) =
+                    crate::sse::parse_awe2_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                if hdr_len != ext.part_size {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                let (first_chunk, stored_start, stored_span) =
+                    crate::sse::stored_range_for_plaintext_awe2(ext.part_size, 0, ext.part_size)
+                        .map_err(sse_error)?;
+                let mut raw = vec![0u8; stored_span as usize];
+                if let Some(file) = file_opt {
+                    self.work.disk_read();
+                    crate::direct_io::read_exact_at(&file, stored_start, &mut raw)?;
+                } else if let Some((vm, payload_at)) = vol_opt {
+                    vm.read_cached(payload_at + stored_start, &mut raw)?;
+                }
+                let chunk_ctx = crate::sse::SseObjectContext::new(
+                    b_id,
+                    key,
+                    sse.chunk_aad_version_id(version_id),
+                );
+                crate::sse::decrypt_range_from_chunks_awe2(
+                    dek,
+                    &chunk_ctx,
+                    hdr_prefix,
+                    part_num,
+                    ext.part_size,
+                    0,
+                    ext.part_size,
+                    first_chunk,
+                    &raw,
+                )
+                .map_err(sse_error)?
+            }
+        };
         Ok(Bytes::from(plain))
     }
 
     /// Streaming body for `[start, start + len)` plaintext bytes of an encrypted multipart object
-    /// (or single part) using positioned reads and per-chunk decryption (#121).
+    /// (or single part) using positioned reads and per-chunk decryption (#121, #881).
     #[allow(clippy::too_many_arguments)]
     pub fn encrypted_multipart_body(
         &self,
         b_id: u32,
+        key: &str,
+        version_id: u64,
         what: String,
         extents: &[crate::multipart::PartExtent],
+        sse: &crate::sse::SseAttr,
         dek: crate::sse::SseDek,
         start: u64,
         len: u64,
     ) -> Result<crate::stream_read::PreadBody, VolumeError> {
         use crate::stream_read::{Job, PreadBody, Segment, Source};
         let end = start.checked_add(len).ok_or(VolumeError::CorruptIndex)?;
+        let chunk_ctx_owned = crate::sse::SseObjectContextOwned {
+            bucket_id: b_id,
+            key: key.to_string(),
+            version_id: sse.chunk_aad_version_id(version_id),
+        };
         let mut segments = Vec::new();
         for (idx, ext) in extents.iter().enumerate() {
             let p_start = ext.cumulative_end - ext.part_size;
@@ -6336,8 +6553,15 @@ impl S3ServiceState {
             }
             let (in_part, seg_plain_len) = (lo - p_start, hi - lo);
             let part_num = crate::sse::part_number_from_staged_path(ext.staged_path.as_deref(), (idx + 1) as u32);
-            let want_stored = crate::sse::stored_len(ext.part_size).map_err(sse_error)?;
-            let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+            let want_stored = match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(ext.part_size).map_err(sse_error)?,
+                crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(ext.part_size).map_err(sse_error)?,
+            };
+            let hdr_size = match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => crate::sse::AWE1_HEADER_LEN,
+                crate::sse::SseFormat::V3Awe2 => crate::sse::AWE2_HEADER_LEN,
+            };
+            let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
             let (source, base_at) = match &ext.staged_path {
                 Some(path) => {
                     let file = std::fs::File::open(path)?;
@@ -6345,7 +6569,7 @@ impl S3ServiceState {
                         return Err(VolumeError::CorruptIndex);
                     }
                     self.work.disk_read();
-                    crate::direct_io::read_exact_at(&file, 0, &mut hdr)?;
+                    crate::direct_io::read_exact_at(&file, 0, &mut hdr[..hdr_size])?;
                     (Source::File(Arc::new(file)), 0u64)
                 }
                 None => {
@@ -6360,28 +6584,59 @@ impl S3ServiceState {
                     if stored != want_stored {
                         return Err(VolumeError::CorruptIndex);
                     }
-                    vm.read_cached(payload_at, &mut hdr)?;
+                    vm.read_cached(payload_at, &mut hdr[..hdr_size])?;
                     let direct = stored >= self.direct_read_min.load(Ordering::Relaxed);
                     (Source::Volume { vm, direct }, payload_at)
                 }
             };
-            let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-            if hdr_len != ext.part_size {
-                return Err(VolumeError::CorruptIndex);
-            }
-            let (_first_chunk, stored_start, stored_span) =
-                crate::sse::stored_range_for_plaintext(ext.part_size, in_part, seg_plain_len).map_err(sse_error)?;
-            let xform = Arc::new(
-                crate::sse::Awe1ChunkTransform::new(
-                    dek.clone(),
-                    hdr_prefix,
-                    part_num,
-                    ext.part_size,
-                    in_part,
-                    seg_plain_len,
-                )
-                .map_err(sse_error)?,
-            );
+            let (stored_start, stored_span, xform): (u64, u64, Arc<dyn crate::stream_read::ChunkTransform>) =
+                match sse.format() {
+                    crate::sse::SseFormat::LegacyAwe1 => {
+                        let (hdr_len, hdr_prefix) =
+                            crate::sse::parse_awe1_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                        if hdr_len != ext.part_size {
+                            return Err(VolumeError::CorruptIndex);
+                        }
+                        let (_first_chunk, stored_start, stored_span) =
+                            crate::sse::stored_range_for_plaintext(ext.part_size, in_part, seg_plain_len)
+                                .map_err(sse_error)?;
+                        let xform = Arc::new(
+                            crate::sse::Awe1ChunkTransform::new(
+                                dek.clone(),
+                                hdr_prefix,
+                                part_num,
+                                ext.part_size,
+                                in_part,
+                                seg_plain_len,
+                            )
+                            .map_err(sse_error)?,
+                        );
+                        (stored_start, stored_span, xform)
+                    }
+                    crate::sse::SseFormat::V3Awe2 => {
+                        let (hdr_len, hdr_prefix) =
+                            crate::sse::parse_awe2_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                        if hdr_len != ext.part_size {
+                            return Err(VolumeError::CorruptIndex);
+                        }
+                        let (_first_chunk, stored_start, stored_span) =
+                            crate::sse::stored_range_for_plaintext_awe2(ext.part_size, in_part, seg_plain_len)
+                                .map_err(sse_error)?;
+                        let xform = Arc::new(
+                            crate::sse::Awe2ChunkTransform::new(
+                                &dek,
+                                chunk_ctx_owned.clone(),
+                                hdr_prefix,
+                                part_num,
+                                ext.part_size,
+                                in_part,
+                                seg_plain_len,
+                            )
+                            .map_err(sse_error)?,
+                        );
+                        (stored_start, stored_span, xform)
+                    }
+                };
             segments.push(Segment {
                 source,
                 at: base_at + stored_start,
@@ -6405,18 +6660,29 @@ impl S3ServiceState {
         }))
     }
 
-    /// Streaming body for a single encrypted multipart part (`part_num`) (#121).
+    /// Streaming body for a single encrypted multipart part (`part_num`) (#121, #881).
+    #[allow(clippy::too_many_arguments)]
     pub fn encrypted_part_body(
         &self,
         b_id: u32,
+        key: &str,
+        version_id: u64,
         what: String,
         ext: &crate::multipart::PartExtent,
         part_num: u32,
+        sse: &crate::sse::SseAttr,
         dek: crate::sse::SseDek,
     ) -> Result<crate::stream_read::PreadBody, VolumeError> {
         use crate::stream_read::{Job, PreadBody, Segment, Source};
-        let want_stored = crate::sse::stored_len(ext.part_size).map_err(sse_error)?;
-        let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+        let want_stored = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(ext.part_size).map_err(sse_error)?,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(ext.part_size).map_err(sse_error)?,
+        };
+        let hdr_size = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::AWE1_HEADER_LEN,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::AWE2_HEADER_LEN,
+        };
+        let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
         let (source, base_at) = match &ext.staged_path {
             Some(path) => {
                 let file = std::fs::File::open(path)?;
@@ -6424,7 +6690,7 @@ impl S3ServiceState {
                     return Err(VolumeError::CorruptIndex);
                 }
                 self.work.disk_read();
-                crate::direct_io::read_exact_at(&file, 0, &mut hdr)?;
+                crate::direct_io::read_exact_at(&file, 0, &mut hdr[..hdr_size])?;
                 (Source::File(Arc::new(file)), 0u64)
             }
             None => {
@@ -6439,21 +6705,57 @@ impl S3ServiceState {
                 if stored != want_stored {
                     return Err(VolumeError::CorruptIndex);
                 }
-                vm.read_cached(payload_at, &mut hdr)?;
+                vm.read_cached(payload_at, &mut hdr[..hdr_size])?;
                 let direct = stored >= self.direct_read_min.load(Ordering::Relaxed);
                 (Source::Volume { vm, direct }, payload_at)
             }
         };
-        let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-        if hdr_len != ext.part_size {
-            return Err(VolumeError::CorruptIndex);
-        }
-        let (_first_chunk, stored_start, stored_span) =
-            crate::sse::stored_range_for_plaintext(ext.part_size, 0, ext.part_size).map_err(sse_error)?;
-        let xform = Arc::new(
-            crate::sse::Awe1ChunkTransform::new(dek, hdr_prefix, part_num, ext.part_size, 0, ext.part_size)
-                .map_err(sse_error)?,
-        );
+        let (stored_start, stored_span, xform): (u64, u64, Arc<dyn crate::stream_read::ChunkTransform>) =
+            match sse.format() {
+                crate::sse::SseFormat::LegacyAwe1 => {
+                    let (hdr_len, hdr_prefix) =
+                        crate::sse::parse_awe1_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                    if hdr_len != ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let (_first_chunk, stored_start, stored_span) =
+                        crate::sse::stored_range_for_plaintext(ext.part_size, 0, ext.part_size)
+                            .map_err(sse_error)?;
+                    let xform = Arc::new(
+                        crate::sse::Awe1ChunkTransform::new(dek, hdr_prefix, part_num, ext.part_size, 0, ext.part_size)
+                            .map_err(sse_error)?,
+                    );
+                    (stored_start, stored_span, xform)
+                }
+                crate::sse::SseFormat::V3Awe2 => {
+                    let (hdr_len, hdr_prefix) =
+                        crate::sse::parse_awe2_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                    if hdr_len != ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let (_first_chunk, stored_start, stored_span) =
+                        crate::sse::stored_range_for_plaintext_awe2(ext.part_size, 0, ext.part_size)
+                            .map_err(sse_error)?;
+                    let chunk_ctx = crate::sse::SseObjectContextOwned {
+                        bucket_id: b_id,
+                        key: key.to_string(),
+                        version_id: sse.chunk_aad_version_id(version_id),
+                    };
+                    let xform = Arc::new(
+                        crate::sse::Awe2ChunkTransform::new(
+                            &dek,
+                            chunk_ctx,
+                            hdr_prefix,
+                            part_num,
+                            ext.part_size,
+                            0,
+                            ext.part_size,
+                        )
+                        .map_err(sse_error)?,
+                    );
+                    (stored_start, stored_span, xform)
+                }
+            };
         let segment = Segment {
             source,
             at: base_at + stored_start,
@@ -6508,7 +6810,9 @@ pub(crate) const FORMAT_2_FLAGS: u16 = crate::meta_index::FLAG_COMPRESSED | crat
 
 /// The oldest volume format that can hold a needle with these flags and attributes.
 fn needed_format(flags: u16, attrs: &[u8]) -> u32 {
-    if !attrs.is_empty()
+    if crate::volume::attrs_needs_format_4(attrs) {
+        4
+    } else if !attrs.is_empty()
         || flags & (crate::meta_index::FLAG_ATTRS | crate::meta_index::FLAG_ATTR_UPDATE) != 0
     {
         3
@@ -6660,21 +6964,30 @@ impl S3ServiceState {
     }
 
     /// Streams decryption of an encrypted multipart part into `hasher` in bounded `BodyBudget`
-    /// windows instead of buffering full ciphertext + plaintext on the heap (F71, #884).
+    /// windows instead of buffering full ciphertext + plaintext on the heap (F71, #884, #881).
     /// Callers acquire `AdmissionGuard` asynchronously before entering `spawn_blocking` (F-02).
     #[allow(clippy::too_many_arguments)]
     pub fn hash_encrypted_part_streaming(
         &self,
         b_id: u32,
         key: &str,
+        version_id: u64,
         ext: &crate::multipart::PartExtent,
         part_num: u32,
+        sse: &crate::sse::SseAttr,
         dek: &crate::sse::SseDek,
         _budget_guard: &crate::memory::AdmissionGuard,
         hasher: &mut crate::checksum::Checksum,
     ) -> Result<(), VolumeError> {
-        let want_stored = crate::sse::stored_len(ext.part_size).map_err(sse_error)?;
-        let mut hdr = [0u8; crate::sse::AWE1_HEADER_LEN];
+        let want_stored = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::stored_len(ext.part_size).map_err(sse_error)?,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::stored_len_awe2(ext.part_size).map_err(sse_error)?,
+        };
+        let hdr_size = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => crate::sse::AWE1_HEADER_LEN,
+            crate::sse::SseFormat::V3Awe2 => crate::sse::AWE2_HEADER_LEN,
+        };
+        let mut hdr = [0u8; crate::sse::AWE2_HEADER_LEN];
         let (file_opt, vol_opt) = match &ext.staged_path {
             Some(path) => {
                 let file = std::fs::File::open(path)?;
@@ -6682,7 +6995,7 @@ impl S3ServiceState {
                     return Err(VolumeError::CorruptIndex);
                 }
                 self.work.disk_read();
-                crate::direct_io::read_exact_at(&file, 0, &mut hdr)?;
+                crate::direct_io::read_exact_at(&file, 0, &mut hdr[..hdr_size])?;
                 (Some(file), None)
             }
             None => {
@@ -6697,18 +7010,45 @@ impl S3ServiceState {
                 if stored != want_stored {
                     return Err(VolumeError::CorruptIndex);
                 }
-                vm.read_cached(payload_at, &mut hdr)?;
+                vm.read_cached(payload_at, &mut hdr[..hdr_size])?;
                 (None, Some((vm, payload_at)))
             }
         };
-        let (hdr_len, hdr_prefix) = crate::sse::parse_awe1_header(&hdr).map_err(sse_error)?;
-        if hdr_len != ext.part_size {
-            return Err(VolumeError::CorruptIndex);
+        let chunk_ctx = crate::sse::SseObjectContext::new(
+            b_id,
+            key,
+            sse.chunk_aad_version_id(version_id),
+        );
+        enum ParsedHdr {
+            Awe1([u8; 4]),
+            Awe2([u8; 8]),
         }
-        // Authenticate 0-byte encrypted parts' 16-byte AWE1 AES-256-GCM tag (F-06, #884).
+        let parsed_hdr = match sse.format() {
+            crate::sse::SseFormat::LegacyAwe1 => {
+                let (hdr_len, hdr_prefix) =
+                    crate::sse::parse_awe1_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                if hdr_len != ext.part_size {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                ParsedHdr::Awe1(hdr_prefix)
+            }
+            crate::sse::SseFormat::V3Awe2 => {
+                let (hdr_len, hdr_prefix) =
+                    crate::sse::parse_awe2_header(&hdr[..hdr_size]).map_err(sse_error)?;
+                if hdr_len != ext.part_size {
+                    return Err(VolumeError::CorruptIndex);
+                }
+                ParsedHdr::Awe2(hdr_prefix)
+            }
+        };
+        // Authenticate 0-byte encrypted parts' 16-byte AES-256-GCM tag (F-06, #884).
         if ext.part_size == 0 {
-            let (first_chunk, stored_start, stored_span) =
-                crate::sse::stored_range_for_plaintext(0, 0, 0).map_err(sse_error)?;
+            let (first_chunk, stored_start, stored_span) = match parsed_hdr {
+                ParsedHdr::Awe1(_) => crate::sse::stored_range_for_plaintext(0, 0, 0).map_err(sse_error)?,
+                ParsedHdr::Awe2(_) => {
+                    crate::sse::stored_range_for_plaintext_awe2(0, 0, 0).map_err(sse_error)?
+                }
+            };
             let mut raw = vec![0u8; stored_span as usize];
             if let Some(ref file) = file_opt {
                 self.work.disk_read();
@@ -6716,17 +7056,28 @@ impl S3ServiceState {
             } else if let Some((ref vm, payload_at)) = vol_opt {
                 vm.read_cached(payload_at + stored_start, &mut raw)?;
             }
-            let _ = crate::sse::decrypt_range_from_chunks(
-                dek,
-                hdr_prefix,
-                part_num,
-                0,
-                0,
-                0,
-                first_chunk,
-                &raw,
-            )
-            .map_err(sse_error)?;
+            match parsed_hdr {
+                ParsedHdr::Awe1(p) => {
+                    let _ = crate::sse::decrypt_range_from_chunks(
+                        dek, p, part_num, 0, 0, 0, first_chunk, &raw,
+                    )
+                    .map_err(sse_error)?;
+                }
+                ParsedHdr::Awe2(p) => {
+                    let _ = crate::sse::decrypt_range_from_chunks_awe2(
+                        dek,
+                        &chunk_ctx,
+                        p,
+                        part_num,
+                        0,
+                        0,
+                        0,
+                        first_chunk,
+                        &raw,
+                    )
+                    .map_err(sse_error)?;
+                }
+            }
             return Ok(());
         }
         let chunks_per_batch = (crate::stream_read::read_chunk() / crate::sse::AWE1_CHUNK_STORED).max(1) as u64;
@@ -6736,8 +7087,14 @@ impl S3ServiceState {
         let mut pos = 0u64;
         while pos < ext.part_size {
             let take = (ext.part_size - pos).min(plain_batch);
-            let (first_chunk, stored_start, stored_span) =
-                crate::sse::stored_range_for_plaintext(ext.part_size, pos, take).map_err(sse_error)?;
+            let (first_chunk, stored_start, stored_span) = match parsed_hdr {
+                ParsedHdr::Awe1(_) => {
+                    crate::sse::stored_range_for_plaintext(ext.part_size, pos, take).map_err(sse_error)?
+                }
+                ParsedHdr::Awe2(_) => {
+                    crate::sse::stored_range_for_plaintext_awe2(ext.part_size, pos, take).map_err(sse_error)?
+                }
+            };
             raw.resize(stored_span as usize, 0);
             if let Some(ref file) = file_opt {
                 self.work.disk_read();
@@ -6745,17 +7102,31 @@ impl S3ServiceState {
             } else if let Some((ref vm, payload_at)) = vol_opt {
                 vm.read_cached(payload_at + stored_start, &mut raw)?;
             }
-            let plain = crate::sse::decrypt_range_from_chunks(
-                dek,
-                hdr_prefix,
-                part_num,
-                ext.part_size,
-                pos,
-                take,
-                first_chunk,
-                &raw,
-            )
-            .map_err(sse_error)?;
+            let plain = match parsed_hdr {
+                ParsedHdr::Awe1(p) => crate::sse::decrypt_range_from_chunks(
+                    dek,
+                    p,
+                    part_num,
+                    ext.part_size,
+                    pos,
+                    take,
+                    first_chunk,
+                    &raw,
+                )
+                .map_err(sse_error)?,
+                ParsedHdr::Awe2(p) => crate::sse::decrypt_range_from_chunks_awe2(
+                    dek,
+                    &chunk_ctx,
+                    p,
+                    part_num,
+                    ext.part_size,
+                    pos,
+                    take,
+                    first_chunk,
+                    &raw,
+                )
+                .map_err(sse_error)?,
+            };
             hasher.update(&plain);
             pos += take;
         }

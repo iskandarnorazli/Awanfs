@@ -943,6 +943,16 @@ fn internal_error_maybe_head(key: &str, detail: &str, head: bool) -> Response<Re
     }
 }
 
+/// Returns the committed `version_id` (`u64`) for `TAG_SSE v3` / `AWE2` AAD binding:
+/// `0` for unversioned objects and `Suspended` (`FLAG_NULL_ID`) null versions, or `ts`
+/// for `Enabled` versioned objects (matching `Version::id()` at read and replay time; #881).
+pub(crate) fn effective_version_id_for_stamp(stamp: Option<(u16, u64)>) -> u64 {
+    match stamp {
+        Some((extra, ts)) if extra & crate::meta_index::FLAG_NULL_ID == 0 => ts,
+        _ => 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn version_get_response(
     state: &S3ServiceState,
@@ -1036,11 +1046,13 @@ fn version_get_response(
             );
         }
     };
-    let sse_dek = match crate::sse::authorize_read_sse(
+    let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, v.id());
+    let sse_dek = match crate::sse::authorize_read_sse_with_context(
         stored_sse.as_ref(),
         read_sse.as_ref(),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &obj_ctx,
     ) {
         Ok(d) => d,
         Err(e) => return sse_error_response(e, key, head),
@@ -1116,13 +1128,25 @@ fn version_get_response(
         let body = if head {
             empty_body()
         } else if let Some(dek) = sse_dek {
+            let Some(sse_attr) = stored_sse.as_ref() else {
+                return internal_error_maybe_head(key, "a data key was resolved for an object without SSE", head);
+            };
             if v.size > VERIFY_WHILE_SENDING_MIN {
-                match state.encrypted_part_body(b_id, format!("{}/{} part {}", bucket, key, pn), ext, actual_pn, dek) {
+                match state.encrypted_part_body(
+                    b_id,
+                    key,
+                    v.id(),
+                    format!("{}/{} part {}", bucket, key, pn),
+                    ext,
+                    actual_pn,
+                    sse_attr,
+                    dek,
+                ) {
                     Ok(b) => b.boxed(),
                     Err(e) => return internal_error_response(key, &format!("could not read a part: {:?}", e)),
                 }
             } else {
-                match state.read_encrypted_part_bytes(b_id, key, ext, actual_pn, &dek) {
+                match state.read_encrypted_part_bytes(b_id, key, v.id(), ext, actual_pn, sse_attr, &dek) {
                     Ok(b) => full_body(b),
                     Err(e) => return internal_error_response(key, &format!("could not read a part: {:?}", e)),
                 }
@@ -1198,18 +1222,28 @@ fn version_get_response(
                                 .manifest_extents(b_id, v.vol_offset)
                                 .or_else(|| state.multipart.get_completed_extents(b_id, key))
                             {
-                                Some(extents) => state.encrypted_multipart_body(b_id, what, &extents, dek, r.start, len),
+                                Some(extents) => state.encrypted_multipart_body(
+                                    b_id,
+                                    key,
+                                    v.id(),
+                                    what,
+                                    &extents,
+                                    sse_attr,
+                                    dek,
+                                    r.start,
+                                    len,
+                                ),
                                 None => return internal_error_response(key, "the multipart object's part list is missing"),
                             }
                         } else {
-                            state.encrypted_single_body(b_id, what, v.vol_offset, sse_attr, dek, r.start, len)
+                            state.encrypted_single_body(b_id, key, v.id(), what, v.vol_offset, sse_attr, dek, r.start, len)
                         };
                         match b_res {
                             Ok(b) => b.boxed(),
                             Err(e) => return internal_error_response(key, &format!("could not read the version: {:?}", e)),
                         }
                     } else {
-                        match state.read_encrypted_object_range(b_id, key, v.vol_offset, v.flags, sse_attr, &dek, r.start, len) {
+                        match state.read_encrypted_object_range(b_id, key, v.id(), v.vol_offset, v.flags, sse_attr, &dek, r.start, len) {
                             Ok(b) => full_body(b),
                             Err(e) => return internal_error_response(key, &format!("could not read the version: {:?}", e)),
                         }
@@ -1250,18 +1284,28 @@ fn version_get_response(
                     .manifest_extents(b_id, v.vol_offset)
                     .or_else(|| state.multipart.get_completed_extents(b_id, key))
                 {
-                    Some(extents) => state.encrypted_multipart_body(b_id, what, &extents, dek, 0, v.size),
+                    Some(extents) => state.encrypted_multipart_body(
+                        b_id,
+                        key,
+                        v.id(),
+                        what,
+                        &extents,
+                        sse_attr,
+                        dek,
+                        0,
+                        v.size,
+                    ),
                     None => return internal_error_response(key, "the multipart object's part list is missing"),
                 }
             } else {
-                state.encrypted_single_body(b_id, what, v.vol_offset, sse_attr, dek, 0, v.size)
+                state.encrypted_single_body(b_id, key, v.id(), what, v.vol_offset, sse_attr, dek, 0, v.size)
             };
             match b_res {
                 Ok(b) => b.boxed(),
                 Err(e) => return internal_error_response(key, &format!("could not read the version: {:?}", e)),
             }
         } else {
-            match state.read_encrypted_object_bytes(b_id, key, v.vol_offset, v.size, v.flags, sse_attr, &dek) {
+            match state.read_encrypted_object_bytes(b_id, key, v.id(), v.vol_offset, v.size, v.flags, sse_attr, &dek) {
                 Ok(b) => full_body(b),
                 Err(e) => return internal_error_response(key, &format!("could not read the version: {:?}", e)),
             }
@@ -1550,7 +1594,7 @@ pub async fn copy_object(
     };
 
     let src_view: Result<crate::attrs::Attrs, VolumeError>;
-    let (src_vol_offset, src_flags, src_size, src_etag_hi, src_etag_lo, copied_vid, version_opt, src_facts) = match (&src_vid, &src_meta) {
+    let (src_vol_offset, src_flags, src_size, src_etag_hi, src_etag_lo, src_version_id, copied_vid, version_opt, src_facts) = match (&src_vid, &src_meta) {
         (Some(vid), _) => {
             let Some(id) = crate::versions::parse_id(vid) else {
                 return Ok(no_such_version(src_key, false));
@@ -1579,7 +1623,7 @@ pub async fn copy_object(
                 .object_view_for(src_b_id, src_key, v.id(), v.vol_offset, v.flags)
                 .map(|view| view.attrs);
             let vid_s = v.id_string();
-            (v.vol_offset, v.flags, v.size, v.etag_hi, v.etag_lo, Some(vid_s), Some(v), src_facts)
+            (v.vol_offset, v.flags, v.size, v.etag_hi, v.etag_lo, v.id(), Some(vid_s), Some(v), src_facts)
         }
         (None, Some(m)) => {
             let flags = unpack_flags(m.bucket_flags);
@@ -1596,7 +1640,7 @@ pub async fn copy_object(
             src_view = state
                 .object_view_for(src_b_id, src_key, target_vid, m.vol_offset, flags)
                 .map(|view| view.attrs);
-            (m.vol_offset, flags, m.size, m.etag_hi, m.etag_lo, None, None, src_facts)
+            (m.vol_offset, flags, m.size, m.etag_hi, m.etag_lo, target_vid, None, None, src_facts)
         }
         (None, None) => unreachable!("src_meta is read whenever no version is named"),
     };
@@ -1608,11 +1652,13 @@ pub async fn copy_object(
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
-    let src_dek = match crate::sse::authorize_read_sse(
+    let src_ctx = crate::sse::SseObjectContext::new(src_b_id, src_key, src_version_id);
+    let src_dek = match crate::sse::authorize_read_sse_with_context(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &src_ctx,
     ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
@@ -1633,18 +1679,16 @@ pub async fn copy_object(
         Some(_) => return Ok(bad_request("InvalidArgument", "Unknown tagging directive.", key)),
     };
     let dst_bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
-    let dst_sse_pair = match crate::sse::resolve_write_sse(
+    let dst_will_encrypt = match crate::sse::validate_write_sse_config(
         &dst_sse_req,
         dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
-        false,
-        src_size,
     ) {
-        Ok(p) => p,
+        Ok(b) => b,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
-    if src_bucket == bucket && src_key == key && src_vid.is_none() && !replace && !tagging_replace && dst_sse_pair.is_none() && src_sse.is_none() {
+    if src_bucket == bucket && src_key == key && src_vid.is_none() && !replace && !tagging_replace && !dst_will_encrypt && src_sse.is_none() {
         return Ok(bad_request(
             "InvalidRequest",
             "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.",
@@ -1690,18 +1734,11 @@ pub async fn copy_object(
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, headers, writer_account, bucket_owner, iam, &mut copy_attrs_obj) {
         return Ok(resp);
     }
-    if let Some((ref attr, _)) = dst_sse_pair {
-        copy_attrs_obj.set_sse(attr);
-    }
-    let copy_attrs = match copy_attrs_obj.encode() {
-        Ok(a) => a,
-        Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
-    };
 
     if src_size > MAX_OBJECT_BODY {
         return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
     }
-    let any_encrypted = src_sse.is_some() || dst_sse_pair.is_some();
+    let any_encrypted = src_sse.is_some() || dst_will_encrypt;
     let any_compressed = (src_flags & crate::meta_index::FLAG_COMPRESSED != 0) || state.compresses(bucket);
     let stream_copy = src_size > STREAM_PUT_MIN;
     let copy_budget_charge = if stream_copy {
@@ -1723,61 +1760,31 @@ pub async fn copy_object(
         None
     };
 
-    let (bytes, mut dst_etag_hi, mut dst_etag_lo) = if stream_copy {
-        (Bytes::new(), src_etag_hi, src_etag_lo)
+    let plain_bytes = if stream_copy {
+        Bytes::new()
     } else if let (Some(ref ss), Some(ref sdek)) = (&src_sse, &src_dek) {
-        let plain = match state.read_encrypted_object_bytes(src_b_id, src_key, src_vol_offset, src_size, src_flags, ss, sdek) {
+        match state.read_encrypted_object_bytes(
+            src_b_id,
+            src_key,
+            src_version_id,
+            src_vol_offset,
+            src_size,
+            src_flags,
+            ss,
+            sdek,
+        ) {
             Ok(b) => b,
             Err(e) => return Ok(internal_error_response(key, &format!("could not read the copy source: {:?}", e))),
-        };
-        if let Some((ref dst_attr, ref dst_dek)) = dst_sse_pair {
-            let (ct, ct_md5) = match crate::sse::encrypt_full(dst_dek, dst_attr.nonce_prefix(), 0, &plain) {
-                Ok(x) => x,
-                Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
-            };
-            let (hi, lo) = if dst_attr.uses_opaque_etag() {
-                super::md5_halves(&ct_md5)
-            } else {
-                let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
-                (hi, lo)
-            };
-            (Bytes::from(ct), hi, lo)
-        } else {
-            let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
-            (plain, hi, lo)
         }
     } else {
         let read = match version_opt {
             Some(v) => state.read_version_bytes(src_b_id, src_key, &v),
             None => state.read_object_bytes(src_b_id, src_key, src_vol_offset, src_size, src_flags),
         };
-        let plain = match read {
+        match read {
             Ok(b) => b,
             Err(e) => return Ok(internal_error_response(key, &format!("could not read the copy source: {:?}", e))),
-        };
-        if let Some((ref dst_attr, ref dst_dek)) = dst_sse_pair {
-            let (ct, ct_md5) = match crate::sse::encrypt_full(dst_dek, dst_attr.nonce_prefix(), 0, &plain) {
-                Ok(x) => x,
-                Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
-            };
-            let (hi, lo) = if dst_attr.uses_opaque_etag() {
-                super::md5_halves(&ct_md5)
-            } else {
-                let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
-                (hi, lo)
-            };
-            (Bytes::from(ct), hi, lo)
-        } else if src_flags & AWAN_FLAG_MULTIPART != 0 {
-            let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain);
-            (plain, hi, lo)
-        } else {
-            (plain, src_etag_hi, src_etag_lo)
         }
-    };
-    let flags = if src_size == 0 && dst_sse_pair.is_none() {
-        AWAN_FLAG_ACTIVE | AWAN_FLAG_ZERO_BYTE
-    } else {
-        AWAN_FLAG_ACTIVE
     };
     let _key_guard = state.lock_key(b_id, key).await;
     if let Some(resp) = check_write_precondition(&state, b_id, key, headers) {
@@ -1794,6 +1801,59 @@ pub async fn copy_object(
         .ok()
         .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
     let stamp = state.version_stamp(b_id, key);
+    let dst_version_id = effective_version_id_for_stamp(stamp);
+    let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
+    let dst_sse_pair = match crate::sse::resolve_write_sse_v3(
+        &dst_sse_req,
+        dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
+        state.sse_master_key.as_deref(),
+        state.sse_kms_store.as_deref(),
+        &dst_ctx,
+        false,
+        false,
+        src_size,
+    ) {
+        Ok(p) => p,
+        Err(e) => return Ok(sse_error_response(e, key, false)),
+    };
+    if let Some((ref attr, _)) = dst_sse_pair {
+        copy_attrs_obj.set_sse(attr);
+    }
+    let copy_attrs = match copy_attrs_obj.encode() {
+        Ok(a) => a,
+        Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
+    };
+    let (bytes, mut dst_etag_hi, mut dst_etag_lo) = if stream_copy {
+        (Bytes::new(), src_etag_hi, src_etag_lo)
+    } else if let Some((ref dst_attr, ref dst_dek)) = dst_sse_pair {
+        let (ct, ct_md5) = match crate::sse::encrypt_full_awe2(
+            dst_dek,
+            &dst_ctx,
+            dst_attr.nonce_prefix_v3(),
+            0,
+            &plain_bytes,
+        ) {
+            Ok(x) => x,
+            Err(e) => return Ok(internal_error_response(key, &format!("could not encrypt the copy: {}", e))),
+        };
+        let (hi, lo) = if dst_attr.uses_opaque_etag() {
+            super::md5_halves(&ct_md5)
+        } else {
+            let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain_bytes);
+            (hi, lo)
+        };
+        (Bytes::from(ct), hi, lo)
+    } else if src_sse.is_some() || src_flags & AWAN_FLAG_MULTIPART != 0 {
+        let (hi, lo, _, _) = crate::s3_api::compute_md5(&plain_bytes);
+        (plain_bytes, hi, lo)
+    } else {
+        (plain_bytes, src_etag_hi, src_etag_lo)
+    };
+    let flags = if src_size == 0 && dst_sse_pair.is_none() {
+        AWAN_FLAG_ACTIVE | AWAN_FLAG_ZERO_BYTE
+    } else {
+        AWAN_FLAG_ACTIVE
+    };
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
     let dst_ec_vid = ec_version_id_for_stamp(stamp);
@@ -1819,11 +1879,13 @@ pub async fn copy_object(
             .stream_copy_encrypted_object(
                 b_id,
                 key,
+                dst_version_id,
                 &copy_attrs,
                 flags,
                 dst_pair,
                 src_b_id,
                 src_key,
+                src_version_id,
                 src_vol_offset,
                 src_size,
                 src_flags,
@@ -2281,12 +2343,15 @@ where
         expected_len.map(|n| n as u64)
     };
     if let Some(len) = stream_len.filter(|&n| n > STREAM_PUT_MIN) {
-        let resolved_sse = match crate::sse::resolve_write_sse(
+        let init_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
+        let resolved_sse = match crate::sse::resolve_write_sse_v3(
             &write_sse_req,
             bkt_cfg.as_deref().and_then(|c| c.encryption()),
             state.sse_master_key.as_deref(),
             state.sse_kms_store.as_deref(),
+            &init_ctx,
             false,
+            true,
             len,
         ) {
             Ok(r) => r,
@@ -2297,22 +2362,24 @@ where
         } else {
             AWAN_FLAG_ACTIVE
         };
-        let (stream_sse_attr, stream_dek, disk_payload_len, final_put_attrs) = match resolved_sse {
-            Some((attr, dek)) => {
-                let disk_len = match crate::sse::stored_len(len) {
-                    Ok(n) => n,
-                    Err(_) => return Ok(crate::s3_api::entity_too_large(path, crate::s3_api::MAX_OBJECT_BODY)),
-                };
-                let mut m = put_attrs_map.clone();
-                m.set_sse(&attr);
-                let enc = match m.encode() {
-                    Ok(a) => a,
-                    Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
-                };
-                (Some(attr), Some(dek), disk_len, enc)
-            }
-            None => (None, None, len, put_attrs),
-        };
+        let (mut stream_sse_attr, stream_dek, stream_dek_commit, disk_payload_len, final_put_attrs) =
+            match resolved_sse {
+                Some((attr, dek)) => {
+                    let disk_len = match crate::sse::stored_len_awe2(len) {
+                        Ok(n) => n,
+                        Err(_) => return Ok(crate::s3_api::entity_too_large(path, crate::s3_api::MAX_OBJECT_BODY)),
+                    };
+                    let mut m = put_attrs_map.clone();
+                    m.set_sse(&attr);
+                    let enc = match m.encode() {
+                        Ok(a) => a,
+                        Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
+                    };
+                    let dek_commit = dek.clone();
+                    (Some(attr), Some(dek), Some(dek_commit), disk_len, enc)
+                }
+                None => (None, None, None, len, put_attrs),
+            };
         let mut reservation = match CapacityReservation::acquire(&state.engine, b_id, key.as_bytes()) {
             Ok(r) => r,
             Err(code) => return Ok(engine_error_response(code, key)),
@@ -2379,14 +2446,23 @@ where
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::work::InflightBuf>(2);
         let (recycle_tx, recycle_rx) = tokio::sync::mpsc::channel::<crate::work::InflightBuf>(2);
         drop(recycle_tx.try_send(crate::work::InflightBuf::with_capacity(&state.work, COALESCE_CAP)));
-        let sse_nonce_prefix = stream_sse_attr.as_ref().map(|a| a.nonce_prefix()).unwrap_or([0; 4]);
+        let sse_nonce_prefix_v3 = stream_sse_attr.as_ref().map(|a| a.nonce_prefix_v3()).unwrap_or([0; 8]);
+        let sse_chunk_ver_id = stream_sse_attr.as_ref().map(|a| a.chunk_aad_version_id(0)).unwrap_or(0);
+        let stream_key_owned = key.to_string();
         let writer_task = tokio::task::spawn_blocking(
             move || -> WriterTaskResult {
                 let mut enc_writer = match stream_dek {
-                    Some(dek) => Some(
-                        crate::sse::Awe1EncryptWriter::new(&dek, sse_nonce_prefix, 0, len)
-                            .map_err(|e| ("InternalError", format!("SSE-C init failed: {}", e)))?,
-                    ),
+                    Some(dek) => {
+                        let chunk_ctx = crate::sse::SseObjectContextOwned {
+                            bucket_id: b_id,
+                            key: stream_key_owned,
+                            version_id: sse_chunk_ver_id,
+                        };
+                        Some(
+                            crate::sse::Awe2EncryptWriter::new(&dek, chunk_ctx, sse_nonce_prefix_v3, 0, len)
+                                .map_err(|e| ("InternalError", format!("SSE init failed: {}", e)))?,
+                        )
+                    }
                     None => None,
                 };
                 let mut plain_fed = 0u64;
@@ -2730,6 +2806,31 @@ where
             .ok()
             .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
         let stamp = state.version_stamp(b_id, key);
+        let final_version_id = effective_version_id_for_stamp(stamp);
+        if let (Some(ref mut sse_attr), Some(dek)) = (&mut stream_sse_attr, stream_dek_commit) {
+            let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
+            let rebound = match sse_attr.rebind_for_commit(
+                &dek,
+                &write_sse_req,
+                state.sse_master_key.as_deref(),
+                state.sse_kms_store.as_deref(),
+                &final_ctx,
+                len,
+            ) {
+                Ok(a) => a,
+                Err(e) => return Ok(sse_error_response(e, key, false)),
+            };
+            drop(dek);
+            *sse_attr = rebound;
+            put_attrs_map.set_sse(sse_attr);
+            let updated_attrs = match put_attrs_map.encode() {
+                Ok(a) => a,
+                Err(_) => return Ok(internal_error_response(key, "could not encode finalized SSE attributes")),
+            };
+            if let Err(e) = writer.update_attrs(&updated_attrs) {
+                return Ok(internal_error_response(key, &format!("could not update finalized SSE attributes: {:?}", e)));
+            }
+        }
         let attrs_flag = if final_put_attrs.is_empty() { 0 } else { crate::meta_index::FLAG_ATTRS };
         let flags = base_flags | attrs_flag | stamp.map_or(0, |s| s.0);
         if flags & FORMAT_2_FLAGS != 0 && writer.volume().format() < 2 {
@@ -3075,11 +3176,16 @@ where
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut buf_attrs_map) {
         return Ok(resp);
     }
-    let resolved_buf_sse = match crate::sse::resolve_write_sse(
+    let stamp = state.version_stamp(b_id, key);
+    let version_id = effective_version_id_for_stamp(stamp);
+    let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
+    let resolved_buf_sse = match crate::sse::resolve_write_sse_v3(
         &write_sse_req,
         bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &buf_ctx,
+        false,
         false,
         payload_len,
     ) {
@@ -3087,7 +3193,7 @@ where
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
     let (buf_sse_attr, stored_bytes, etag_hi, etag_lo, final_etag_hex, flags) = if let Some((attr, dek)) = resolved_buf_sse {
-        let (ct, ct_md5) = match crate::sse::encrypt_full(&dek, attr.nonce_prefix(), 0, &decoded_bytes) {
+        let (ct, ct_md5) = match crate::sse::encrypt_full_awe2(&dek, &buf_ctx, attr.nonce_prefix_v3(), 0, &decoded_bytes) {
             Ok(r) => r,
             Err(e) => return Ok(internal_error_response(key, &format!("SSE encrypt failed: {}", e))),
         };
@@ -3107,7 +3213,6 @@ where
         Ok(a) => a,
         Err(_) => return Ok(bad_request("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", key)),
     };
-    let stamp = state.version_stamp(b_id, key);
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
     let ec_vid = ec_version_id_for_stamp(stamp);
@@ -3363,11 +3468,13 @@ pub async fn get_or_head_object(
         None
     };
 
-    let sse_dek = match crate::sse::authorize_read_sse(
+    let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
+    let sse_dek = match crate::sse::authorize_read_sse_with_context(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &obj_ctx,
     ) {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
@@ -3407,13 +3514,29 @@ pub async fn get_or_head_object(
         let body = if is_head {
             empty_body()
         } else if let Some(dek) = sse_dek {
+            let Some(sse_attr) = stored_sse.as_ref() else {
+                return Ok(internal_error_maybe_head(
+                    key,
+                    "a data key was resolved for an object without SSE",
+                    is_head,
+                ));
+            };
             if meta.size > VERIFY_WHILE_SENDING_MIN {
-                match state.encrypted_part_body(b_id, format!("{}/{} part {}", bucket, key, pn), ext, actual_pn, dek) {
+                match state.encrypted_part_body(
+                    b_id,
+                    key,
+                    0,
+                    format!("{}/{} part {}", bucket, key, pn),
+                    ext,
+                    actual_pn,
+                    sse_attr,
+                    dek,
+                ) {
                     Ok(b) => b.boxed(),
                     Err(e) => return Ok(internal_error_response(key, &format!("could not read a part: {:?}", e))),
                 }
             } else {
-                let b = match state.read_encrypted_part_bytes(b_id, key, ext, actual_pn, &dek) {
+                let b = match state.read_encrypted_part_bytes(b_id, key, 0, ext, actual_pn, sse_attr, &dek) {
                     Ok(b) => b,
                     Err(e) => return Ok(internal_error_response(key, &format!("could not read a part: {:?}", e))),
                 };
@@ -3478,11 +3601,21 @@ pub async fn get_or_head_object(
                         let what = format!("{}/{}", bucket, key);
                         let b = if is_multipart {
                             match state.multipart.get_completed_extents(b_id, key) {
-                                Some(extents) => state.encrypted_multipart_body(b_id, what, &extents, dek, range.start, len),
+                                Some(extents) => state.encrypted_multipart_body(
+                                    b_id,
+                                    key,
+                                    0,
+                                    what,
+                                    &extents,
+                                    sse_attr,
+                                    dek,
+                                    range.start,
+                                    len,
+                                ),
                                 None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
                             }
                         } else {
-                            state.encrypted_single_body(b_id, what, meta.vol_offset, sse_attr, dek, range.start, len)
+                            state.encrypted_single_body(b_id, key, 0, what, meta.vol_offset, sse_attr, dek, range.start, len)
                         };
                         match b {
                             Ok(b) => b.boxed(),
@@ -3490,7 +3623,7 @@ pub async fn get_or_head_object(
                         }
                     } else {
                         let flags = unpack_flags(meta.bucket_flags);
-                        match state.read_encrypted_object_range(b_id, key, meta.vol_offset, flags, sse_attr, &dek, range.start, len) {
+                        match state.read_encrypted_object_range(b_id, key, 0, meta.vol_offset, flags, sse_attr, &dek, range.start, len) {
                             Ok(b) => full_body(b),
                             Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
                         }
@@ -3688,11 +3821,21 @@ pub async fn get_or_head_object(
             let what = format!("{}/{}", bucket, key);
             let b = if is_multipart {
                 match state.multipart.get_completed_extents(b_id, key) {
-                    Some(extents) => state.encrypted_multipart_body(b_id, what, &extents, dek, 0, meta.size),
+                    Some(extents) => state.encrypted_multipart_body(
+                        b_id,
+                        key,
+                        0,
+                        what,
+                        &extents,
+                        sse_attr,
+                        dek,
+                        0,
+                        meta.size,
+                    ),
                     None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
                 }
             } else {
-                state.encrypted_single_body(b_id, what, meta.vol_offset, sse_attr, dek, 0, meta.size)
+                state.encrypted_single_body(b_id, key, 0, what, meta.vol_offset, sse_attr, dek, 0, meta.size)
             };
             match b {
                 Ok(b) => b.boxed(),
@@ -3700,7 +3843,7 @@ pub async fn get_or_head_object(
             }
         } else {
             let flags = unpack_flags(meta.bucket_flags);
-            match state.read_encrypted_object_bytes(b_id, key, meta.vol_offset, meta.size, flags, sse_attr, &dek) {
+            match state.read_encrypted_object_bytes(b_id, key, 0, meta.vol_offset, meta.size, flags, sse_attr, &dek) {
                 Ok(b) => full_body(b),
                 Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
             }
@@ -4109,11 +4252,13 @@ pub async fn get_object_attributes(
         Ok(s) => s,
         Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
     };
-    if let Err(e) = crate::sse::authorize_read_sse(
+    let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, target_vid);
+    if let Err(e) = crate::sse::authorize_read_sse_with_context(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
         state.sse_kms_store.as_deref(),
+        &obj_ctx,
     ) {
         return Ok(sse_error_response(e, key, false));
     }

@@ -845,8 +845,8 @@ compression = "zstd"
                 stack.push(p);
             } else if p.to_string_lossy().contains(&uid_zero) {
                 let mut raw = std::fs::read(&p).unwrap();
-                assert_eq!(raw.len(), 32, "0-byte AWE1 part must be 16B header + 16B GCM tag");
-                raw[20] ^= 0xFF;
+                assert_eq!(raw.len(), 36, "0-byte AWE2 part must be 20B header + 16B GCM tag");
+                raw[24] ^= 0xFF;
                 std::fs::write(&p, &raw).unwrap();
                 flipped = true;
             }

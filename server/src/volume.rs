@@ -27,7 +27,7 @@ pub const SUPERBLOCK_MAGIC: u32 = 0x53555042; // "SUPB"
 /// superblock at bytes 20..24. Volumes written before the field existed hold 0 there and are
 /// format 1. A newer version is refused, an older one read as it is; nothing is upgraded in
 /// place. Layout: FORMAT.md.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// The format a superblock records (0 = written before the field, i.e. format 1).
 pub fn superblock_format(super_buf: &[u8]) -> u32 {
@@ -108,6 +108,13 @@ pub(crate) fn needed_format_for_flags(flags: u16, has_attrs: bool) -> u32 {
     } else {
         1
     }
+}
+
+/// True when an encoded attributes block carries `TAG_SSE` v3 (`AWE2`, #881), which requires
+/// volume format 4 so older format-3 servers refuse the volume cleanly at startup (Decision 20).
+pub(crate) fn attrs_needs_format_4(attrs: &[u8]) -> bool {
+    crate::attrs::Attrs::raw_tag_value(attrs, crate::attrs::TAG_SSE)
+        .is_some_and(|raw| raw.first().copied().unwrap_or(0) >= crate::sse::SSE_ATTR_VERSION_V3)
 }
 
 fn is_reflink_permanent_unsupported(e: &io::Error) -> bool {
@@ -301,6 +308,64 @@ impl<Fs: VolFs> NeedleWriter<Fs> {
         // A writer started with an attributes block keeps saying so (#150).
         let attrs = if self.attrs_len > 0 { crate::meta_index::FLAG_ATTRS } else { 0 };
         self.flags = flags | attrs;
+    }
+
+    /// Replaces the needle's encoded attributes block with an equal-length block before `finish()`
+    /// writes sector 0 (the needle header). Used by streamed `PutObject` to re-bind `TAG_SSE v3`
+    /// to the final committed `version_id` under the per-key lock (#881).
+    pub fn update_attrs(&mut self, new_attrs: &[u8]) -> Result<(), VolumeError> {
+        if new_attrs.len() != self.attrs_len as usize {
+            return Err(VolumeError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "updated attributes block length must match reserved attrs_len",
+            )));
+        }
+        if new_attrs.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.state, crate::fsm::NeedleState::Failed | crate::fsm::NeedleState::Committed) {
+            return Err(VolumeError::Io(io::Error::other("cannot update attrs on finished needle writer")));
+        }
+        let attrs_start = 64u64 + self.key.len() as u64;
+        let mut pos = attrs_start;
+        let mut src = new_attrs;
+
+        // Portion inside sector 0 (kept in RAM until `finish()` writes sector 0 last).
+        if pos < SECTOR_SIZE as u64 {
+            let n = ((SECTOR_SIZE as u64 - pos) as usize).min(src.len());
+            self.first[pos as usize..pos as usize + n].copy_from_slice(&src[..n]);
+            src = &src[n..];
+            pos += n as u64;
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+
+        // Portion spilled beyond sector 0 into already-flushed disk sectors (< chunk_start).
+        if pos < self.chunk_start {
+            let flushed_bytes = ((self.chunk_start - pos) as usize).min(src.len());
+            let disk_rel_start = pos - (pos % SECTOR_SIZE as u64);
+            let disk_rel_end = (pos + flushed_bytes as u64).div_ceil(SECTOR_SIZE as u64) * SECTOR_SIZE as u64;
+            let span = (disk_rel_end - disk_rel_start) as usize;
+            let mut aligned = AlignedBuffer::new(span);
+            self.vm.file.read_at(self.offset + disk_rel_start, &mut aligned[..span])?;
+            let in_buf = (pos - disk_rel_start) as usize;
+            aligned[in_buf..in_buf + flushed_bytes].copy_from_slice(&src[..flushed_bytes]);
+            self.vm.file.write_aligned_at(self.offset + disk_rel_start, &aligned[..span])?;
+            self.vm.work.disk_write(span as u64);
+            src = &src[flushed_bytes..];
+            pos += flushed_bytes as u64;
+        }
+
+        // Remainder still buffered inside `self.chunk`.
+        if !src.is_empty() {
+            let in_chunk = (pos - self.chunk_start) as usize;
+            if in_chunk + src.len() > self.chunk_fill {
+                return Err(VolumeError::CorruptIndex);
+            }
+            self.chunk[in_chunk..in_chunk + src.len()].copy_from_slice(src);
+        }
+        Ok(())
     }
 
     /// Where the needle starts inside its volume: reserved when the writer was made.
@@ -1888,7 +1953,7 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         if attrs.len() > crate::attrs::MAX_BLOCK {
             return Err(VolumeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "attributes block over 65535 bytes")));
         }
-        if self.format < 3 {
+        if self.format < 3 || (attrs_needs_format_4(attrs) && self.format < 4) {
             return Err(VolumeError::VolumeFull { offset: self.current_offset.load(Ordering::SeqCst), len: 0 });
         }
         Ok(flags | crate::meta_index::FLAG_ATTRS)
@@ -2097,7 +2162,9 @@ impl<Fs: VolFs> VolumeManager<Fs> {
         if hdr.magic != NEEDLE_MAGIC || total_len == 0 || !total_len.is_multiple_of(SECTOR_SIZE as u64) {
             return Err(VolumeError::CorruptIndex);
         }
-        if needed_format_for_flags(hdr.flags, hdr.attrs_len > 0) > self.format {
+        let needed = needed_format_for_flags(hdr.flags, hdr.attrs_len > 0)
+            .max(if hdr.attrs_len > 0 && src.format >= 4 { 4 } else { 1 });
+        if needed > self.format {
             return Err(VolumeError::VolumeFull {
                 offset: self.current_offset.load(Ordering::SeqCst),
                 len: total_len,
