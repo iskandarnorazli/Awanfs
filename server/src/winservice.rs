@@ -57,6 +57,9 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--sse-kms-tls-ca", "AWANFS_SSE_KMS_TLS_CA"),
     ("--sse-kms-tls-cert", "AWANFS_SSE_KMS_TLS_CERT"),
     ("--sse-kms-tls-key", "AWANFS_SSE_KMS_TLS_KEY"),
+    ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
+    ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
+    ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
 ];
 
 const PATH_VALUE_FLAGS: &[&str] = &[
@@ -71,6 +74,9 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--sse-kms-tls-ca",
     "--sse-kms-tls-cert",
     "--sse-kms-tls-key",
+    "--event-sink-ca",
+    "--event-sink-cert",
+    "--event-sink-key",
     "--access-log",
 ];
 
@@ -89,11 +95,18 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_CLIENT_CA",
     "AWANFS_CLIENT_CERT",
     "AWANFS_ADMIN_LISTEN",
+    "AWANFS_WEBSITE_LISTEN",
     "AWANFS_COMPACTION_RATE_MB",
     "AWANFS_AUTO_COMPACTION",
     "AWANFS_RECLAIM_WITHIN",
     "AWANFS_SCRUB_MIB_PER_SEC",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "AWANFS_EVENT_SINK",
+    "AWANFS_EVENT_SINK_HMAC_SECRET",
+    "AWANFS_EVENT_SINK_CA",
+    "AWANFS_EVENT_SINK_CERT",
+    "AWANFS_EVENT_SINK_KEY",
+    "AWANFS_EVENT_SINK_QUEUE_SIZE",
     "AWANFS_ACCESS_LOG",
     "AWANFS_CONFIG",
     "AWANFS_MEMORY_BUDGET",

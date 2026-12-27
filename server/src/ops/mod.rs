@@ -17,6 +17,7 @@ pub mod policy;
 pub mod post_object;
 pub mod service;
 pub mod tagging;
+pub mod website;
 
 use bytes::Bytes;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
@@ -2505,6 +2506,143 @@ pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
         return Err(entity_too_large(c.parts.uri.path(), body_limit));
     }
     Ok(Validated { authorized: a })
+}
+
+/// Request context metadata passed from `--website-listen` into the central `ops/mod.rs`
+/// authorization pipeline (#904).
+pub(crate) struct WebsitePolicyMeta<'a> {
+    pub(crate) secure_transport: bool,
+    pub(crate) source_ip: Option<&'a str>,
+    pub(crate) referer: Option<&'a str>,
+    pub(crate) now_epoch_secs: u64,
+}
+
+impl<'a> WebsitePolicyMeta<'a> {
+    fn to_context<'b>(
+        &self,
+        existing_tags: &'b [(String, String)],
+    ) -> crate::policy::PolicyRequestContext<'b>
+    where
+        'a: 'b,
+    {
+        crate::policy::PolicyRequestContext {
+            acl: None,
+            grant_read: &[],
+            grant_write: &[],
+            grant_read_acp: &[],
+            grant_write_acp: &[],
+            grant_full_control: &[],
+            sse: None,
+            sse_kms_key_id: None,
+            sse_c_alg: None,
+            copy_source: None,
+            metadata_directive: None,
+            tagging_directive: None,
+            existing_tags,
+            request_tags: &[],
+            prefix: None,
+            delimiter: None,
+            max_keys: None,
+            secure_transport: self.secure_transport,
+            source_ip: self.source_ip,
+            referer: self.referer,
+            now_epoch_secs: self.now_epoch_secs,
+            source_arn: None,
+            source_account: None,
+        }
+    }
+}
+
+/// Result of centralized anonymous `s3:GetObject` access evaluation for `--website-listen` (#904).
+pub(crate) enum WebsiteKeyAccess {
+    AllowedExists,
+    AllowedMissing,
+    Denied { exists: bool },
+}
+
+/// Strictly authorizes anonymous `s3:GetObject` on `key` via the central `authz::authorize`
+/// pipeline (NO `--allow-anonymous` bypass, enforcing Public Access Block, ACLs, and bucket policy).
+pub(crate) fn check_website_key_access(
+    state: &S3ServiceState,
+    b_id: u32,
+    bucket_cfg: &BucketConfig,
+    bucket: &str,
+    key: &str,
+    pmeta: &WebsitePolicyMeta<'_>,
+) -> Result<WebsiteKeyAccess, crate::volume::VolumeError> {
+    let meta = resolve_object_meta(state, b_id, key, None)?;
+    let pctx = pmeta.to_context(&meta.tags);
+    let bucket_acl_grants = bucket_cfg
+        .acl()
+        .map(|a| a.to_authz_grants())
+        .unwrap_or_default();
+    let pol_dec = evaluate_bucket_policy_decision(
+        Some(bucket_cfg),
+        &Principal::Anonymous,
+        Operation::GetObject,
+        bucket,
+        Some(key),
+        false,
+        &pctx,
+    );
+    let b_target = bucket_target_for(
+        bucket,
+        Some(bucket_cfg),
+        state.default_bucket_ownership,
+        pol_dec,
+        &bucket_acl_grants,
+    );
+    let empty_acl = AclGrants::default();
+    let obj_acl = meta.acl.as_ref().unwrap_or(&empty_acl);
+    let ownership = bucket_cfg.ownership_or(state.default_bucket_ownership);
+    let obj_owner = if ownership != BucketOwnership::BucketOwnerEnforced {
+        meta.owner.as_deref()
+    } else {
+        None
+    };
+    let obj_target = if meta.exists {
+        Some(ObjectTarget {
+            key,
+            owner_account: obj_owner.unwrap_or(b_target.owner_account),
+            acl: obj_acl,
+        })
+    } else {
+        None
+    };
+    let authz_ctx = AuthzContext {
+        identity_policy: PolicyMatch::NoOpinion,
+        _marker: PhantomData,
+    };
+    let decision = crate::authz::authorize(
+        &Principal::Anonymous,
+        Operation::GetObject,
+        Some(&b_target),
+        obj_target.as_ref(),
+        &authz_ctx,
+    );
+    record_authz_reason(decision.reason().as_str());
+    match decision {
+        Decision::Allow(_) if meta.exists => Ok(WebsiteKeyAccess::AllowedExists),
+        Decision::Allow(_) => Ok(WebsiteKeyAccess::AllowedMissing),
+        Decision::Deny { .. } => Ok(WebsiteKeyAccess::Denied { exists: meta.exists }),
+    }
+}
+
+/// Checks whether an unconditional prefix `<RoutingRule>` may fire for an anonymous website
+/// request, strictly enforcing bucket policy `Action`/`Resource`/`Condition`/tags and ACL/PAB
+/// rules via `check_website_key_access` (#904).
+pub(crate) fn check_website_pre_route_access(
+    state: &S3ServiceState,
+    b_id: u32,
+    bucket_cfg: &BucketConfig,
+    bucket: &str,
+    key: &str,
+    pmeta: &WebsitePolicyMeta<'_>,
+) -> bool {
+    matches!(
+        check_website_key_access(state, b_id, bucket_cfg, bucket, key, pmeta),
+        Ok(WebsiteKeyAccess::AllowedExists | WebsiteKeyAccess::AllowedMissing)
+    )
 }
 
 pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Response<ResponseBody>, hyper::Error> {

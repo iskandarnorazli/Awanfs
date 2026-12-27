@@ -17,7 +17,7 @@ use std::time::Duration;
 pub const SUBSCRIBER_QUEUE_CAP: usize = 4096;
 
 /// Kind of committed state change carried in a `CommitEvent`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CommitKind {
     Put,
     Copy,
@@ -51,7 +51,7 @@ impl CommitKind {
 }
 
 /// One durable and indexed change emitted from the server commit path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitEvent {
     pub seq: u64,
     pub time: u64,
@@ -85,6 +85,9 @@ pub struct CommitEventBus {
     has_subscribers: AtomicBool,
     inner: Mutex<BusInner>,
 }
+
+/// Public alias for [`CommitEventBus`] (#870).
+pub type EventBus = CommitEventBus;
 
 impl Default for CommitEventBus {
     fn default() -> Self {

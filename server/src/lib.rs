@@ -57,6 +57,7 @@ pub mod scrub;
 pub mod segment;
 pub mod segment_set;
 pub mod sigv4;
+pub mod sink;
 pub mod spill;
 pub mod auth;
 pub mod authz;
