@@ -22,6 +22,10 @@ pub struct WorkCounters {
     peak_inflight_bytes: AtomicU64,
     /// A buffered request body outgrew its buffer and was moved to a larger one (#454).
     body_regrowths: AtomicU64,
+    /// Completed responses served via the Linux sendfile(2) zero-copy fast path (#767).
+    sendfile_hits: AtomicU64,
+    /// Payload bytes transmitted via Linux sendfile(2) (#767).
+    sendfile_bytes: AtomicU64,
 }
 
 /// Releases `bytes` from `WorkCounters::inflight_bytes` when dropped.
@@ -157,6 +161,25 @@ impl WorkCounters {
 
     pub fn payload_verified(&self) -> u64 {
         self.payload_verify_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Records a completed Linux `sendfile(2)` response of `bytes` payload bytes (#767).
+    pub fn record_sendfile(&self, bytes: u64) {
+        self.sendfile_hits.fetch_add(1, Ordering::Relaxed);
+        self.sendfile_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Records bytes transmitted via Linux `sendfile(2)` before an aborted transfer (#767).
+    pub fn record_sendfile_partial(&self, bytes: u64) {
+        self.sendfile_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn sendfile_hits(&self) -> u64 {
+        self.sendfile_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn sendfile_bytes(&self) -> u64 {
+        self.sendfile_bytes.load(Ordering::Relaxed)
     }
 
     /// Records `bytes` held in memory for an in-flight request and updates `peak_inflight_bytes`.

@@ -405,6 +405,45 @@ class TwoBuildsTests(unittest.TestCase):
                     cs._run_matrix_mode(a, "cmd", [1], 4, d, "/a", None, None, None, None, None)
             self.assertIn("--server-bin-b", str(ctx.exception))
 
+    def test_sendfile_ab_helpers_and_build_a_only_flag(self):
+        self.assertEqual(cs._warp_objects_for_size(1 * cs.MIB, 16), 256)
+        self.assertEqual(cs._warp_objects_for_size(16 * cs.MIB, 1), 8)
+        self.assertEqual(cs._warp_objects_for_size(16 * cs.MIB, 64), 16)
+        self.assertEqual(cs._warp_objects_for_size(64 * cs.MIB, 64), 4)
+
+        seen = []
+
+        def fake_start_awanfs(server_bin, n_cores, data_root, **kw):
+            seen.append((server_bin, kw.get("sendfile_min")))
+            return None, 9000, data_root, ""
+
+        with tempfile.TemporaryDirectory() as d:
+            a = self._args(
+                servers="AwanFS",
+                output=os.path.join(d, "r.md"),
+                awanfs_sendfile_min="5MiB",
+                runs=1,
+            )
+            with mock.patch.object(cs, "prefill_cache_check", return_value=None), \
+                 mock.patch.object(cs, "_start_awanfs", side_effect=fake_start_awanfs), \
+                 mock.patch.object(cs, "measure_server_matrix_for_cores", side_effect=lambda **kw: (
+                     kw["starter"](),
+                     {("seq-write", 4 * cs.KIB, 16): cs.PointResult(
+                         ops_per_sec=100.0, mib_per_sec=1600.0 if kw["server_name"] == "AwanFS" else 800.0,
+                         p50_ms=1.0, p99_ms=2.0, cpu_pct=40.0, rss_mib=128.0,
+                         sendfile_hits=50.0 if kw["server_name"] == "AwanFS" else 0.0,
+                         sendfile_mib=800.0 if kw["server_name"] == "AwanFS" else 0.0,
+                     )},
+                 )[1]):
+                rc = cs._run_matrix_mode(a, "cmd", [1], 4, d, "/a/awanfs", None, None, None, None, None)
+            self.assertEqual(rc, 0)
+            with open(os.path.join(d, "r.md"), encoding="utf-8") as fh:
+                md = fh.read()
+        self.assertEqual(seen, [("/a/awanfs", "5MiB"), ("/b/awanfs", None)])
+        self.assertIn("Sendfile Counters (#767)", md)
+        self.assertIn("+100.0%", md)
+        self.assertIn("| 50 | 800.0 | 0 |", md)
+
 
 class ScalingAndCpuTests(unittest.TestCase):
     def test_scaling_is_largest_n_over_1_core(self):

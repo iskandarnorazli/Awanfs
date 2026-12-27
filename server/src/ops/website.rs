@@ -232,6 +232,7 @@ async fn render_website_error(
                     &empty_headers,
                     is_head,
                     false,
+                    false,
                 )
                 .await?;
                 if err_resp.status() == StatusCode::OK {
@@ -862,6 +863,12 @@ pub async fn handle_website_request(
             // (blocking `?versionId=`, `?partNumber=`, `?response-content-type=`, and SSE-C headers).
             let safe_headers = sanitize_website_read_headers(req.headers());
             let empty_query = HashMap::new();
+            let allow_sendfile = !is_head
+                && req.version() == hyper::Version::HTTP_11
+                && req
+                    .extensions()
+                    .get::<crate::reactor::ConnectionInfo>()
+                    .is_some_and(|ci| ci.sendfile_capable);
             let resp = object::get_or_head_object(
                 Arc::clone(&state),
                 b_id,
@@ -871,6 +878,7 @@ pub async fn handle_website_request(
                 &safe_headers,
                 is_head,
                 false,
+                allow_sendfile,
             )
             .await?;
 

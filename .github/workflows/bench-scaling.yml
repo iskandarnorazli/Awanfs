@@ -44,6 +44,9 @@ on:
       build_b_ref:
         description: "Matrix only: a git ref to build as AwanFS build B and run alternately with this run's build (A); empty runs one build (#459)"
         default: ""
+      awan_sendfile_min:
+        description: "Manual A/B only: optional --sendfile-min value passed to Build A (empty = defaults only; #767)"
+        default: ""
   pull_request:
     paths:
       - "benchmarks/core_scaling.py"
@@ -196,7 +199,10 @@ jobs:
             )
             if [ -n "${{ inputs.build_b_ref }}" ]; then
               exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
-              extra_args+=(--server-bin-b "$RUNNER_TEMP/build_b/awanfs$exe")
+              extra_args+=(--servers AwanFS --server-bin-b "$RUNNER_TEMP/build_b/awanfs$exe")
+            fi
+            if [ -n "${{ inputs.awan_sendfile_min }}" ]; then
+              extra_args+=(--awanfs-sendfile-min "${{ inputs.awan_sendfile_min }}")
             fi
           fi
           exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
