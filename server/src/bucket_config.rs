@@ -1244,6 +1244,53 @@ impl BucketConfigStore {
         Ok(())
     }
 
+    /// Replace the in-memory bucket config projection from a Raft control-plane snapshot (#897).
+    /// Used in `--cluster` mode where Raft `raft_sm.json` is the authoritative bucket catalog.
+    pub fn project_cluster_buckets(&mut self, buckets: &[ClusterBucketProjection]) {
+        let mut map = BucketConfigMap::new();
+        let mut states = HashMap::new();
+        for b in buckets {
+            let b32 = u32::from(b.bucket_id);
+            let mut cfg = BucketConfig::new(
+                b32,
+                b.name.clone(),
+                Some(b.created_ns),
+                b.owner.clone(),
+                b.namespace.clone(),
+            );
+            let ver = Versioning::parse(&b.versioning).unwrap_or(Versioning::Unset);
+            cfg.versioning = ver;
+            let mut cfg_mask = 0u16;
+            if ver != Versioning::Unset {
+                cfg.configs[ConfigKind::Versioning as usize] =
+                    Some(ParsedConfig::raw(Bytes::from(ver.as_str().as_bytes().to_vec())));
+                cfg_mask |= 1u16 << (ConfigKind::Versioning as u32);
+            }
+            for (kind_str, raw_bytes) in &b.configs {
+                if let Some(kind) = ConfigKind::parse(kind_str) {
+                    if let Ok(parsed) = self.validators.validate(kind, raw_bytes) {
+                        cfg.configs[kind as usize] = Some(parsed);
+                        cfg_mask |= 1u16 << (kind as u32);
+                    }
+                }
+            }
+            states.insert(
+                b32,
+                BucketState {
+                    status: BucketStatus::Active,
+                    owner_id: 0,
+                    configs: cfg_mask,
+                },
+            );
+            map.insert(b32, Arc::new(cfg));
+        }
+        self.fsm_states = states;
+        self.live_records = count_live_records(&map);
+        self.metrics
+            .set_manifest_stats(self.manifest_bytes, self.total_records, self.live_records);
+        self.snapshot.swap(map);
+    }
+
     fn append_and_sync(&mut self, line: &str) -> std::io::Result<()> {
         if let Some(ref path) = self.manifest_path {
             if let Some(parent) = path.parent() {
@@ -1265,6 +1312,18 @@ impl BucketConfigStore {
         }
         Ok(())
     }
+}
+
+/// Authoritative Raft bucket record projected into `BucketConfigStore` in `--cluster` mode (#897).
+#[derive(Debug, Clone)]
+pub struct ClusterBucketProjection {
+    pub bucket_id: u16,
+    pub name: String,
+    pub owner: String,
+    pub namespace: String,
+    pub created_ns: u64,
+    pub versioning: String,
+    pub configs: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 fn count_live_records(map: &BucketConfigMap) -> u64 {

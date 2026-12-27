@@ -1181,6 +1181,38 @@ impl VolFs for SimFs {
         *pending = remaining;
         Ok(())
     }
+
+    fn create_dir_all(&self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn remove_dir_all(&self, dir: &Path) -> io::Result<()> {
+        let mut files = self.files.lock();
+        let to_remove: Vec<PathBuf> = files
+            .keys()
+            .filter(|p| p.starts_with(dir))
+            .cloned()
+            .collect();
+        let mut pending = self.pending_dir_ops.lock();
+        for p in to_remove {
+            files.remove(&p);
+            pending.push(PendingDirOp::Remove { path: p });
+        }
+        Ok(())
+    }
+
+    fn list_dirs(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut out = std::collections::BTreeSet::new();
+        for p in self.files.lock().keys() {
+            if let Ok(rel) = p.strip_prefix(dir) {
+                let mut comps = rel.components();
+                if let (Some(first), Some(_)) = (comps.next(), comps.next()) {
+                    out.insert(dir.join(first.as_os_str()));
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
 }
 
 #[cfg(test)]

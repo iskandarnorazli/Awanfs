@@ -490,11 +490,16 @@ async fn ca8_cluster_rpc_fail_closed_default_unstacked_capability_and_hostcheck(
         hyper::StatusCode::FORBIDDEN
     );
 
-    // 2. Bidirectional CLUSTER_RPC_ROUTES completeness check (11 unique routes).
+    // 2. Bidirectional CLUSTER_RPC_ROUTES completeness check (12 unique routes, #897).
     let routes: BTreeSet<&str> = CLUSTER_RPC_ROUTES.iter().map(|(p, _, _)| *p).collect();
-    assert_eq!(routes.len(), 11);
+    assert_eq!(routes.len(), 12);
     assert!(routes.contains("/cluster/health"));
     assert!(routes.contains("/cluster/router/read-index"));
+    assert!(routes.contains("/cluster/replication/append-needle"));
+    assert!(routes.contains("/cluster/replication/volume-chunk"));
+    assert!(routes.contains("/cluster/replication/install-sealed"));
+    assert!(!routes.contains("/cluster/replication/append"));
+    assert!(!routes.contains("/cluster/replication/snapshot"));
 
     // 3. Spin up real RPC listener with ScopedCapability auth.
     let dir = std::env::temp_dir().join(format!(

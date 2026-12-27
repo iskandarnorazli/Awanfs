@@ -68,6 +68,10 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--client-ca", "AWANFS_CLIENT_CA"),
     ("--sse-master-key-file", "AWANFS_SSE_MASTER_KEY_FILE"),
     ("--sse-kms-keys-file", "AWANFS_SSE_KMS_KEYS_FILE"),
+    ("--cluster-tls-cert", "AWANFS_CLUSTER_TLS_CERT"),
+    ("--cluster-tls-key", "AWANFS_CLUSTER_TLS_KEY"),
+    ("--cluster-tls-ca", "AWANFS_CLUSTER_TLS_CA"),
+    ("--cluster-auth-token-file", "AWANFS_CLUSTER_AUTH_TOKEN_FILE"),
     ("--sse-kms-tls-ca", "AWANFS_SSE_KMS_TLS_CA"),
     ("--sse-kms-tls-cert", "AWANFS_SSE_KMS_TLS_CERT"),
     ("--sse-kms-tls-key", "AWANFS_SSE_KMS_TLS_KEY"),
@@ -171,6 +175,22 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
     };
     if flag_value(args, &["--otlp-endpoint"], env("OTEL_EXPORTER_OTLP_ENDPOINT")).is_some() {
         return Err("--sandbox cannot be used with --otlp-endpoint yet (name resolution reads files under /etc)".to_string());
+    }
+    let cluster_enabled = args.iter().any(|a| a == "--cluster")
+        || env("AWANFS_CLUSTER").as_deref() == Some("1");
+    if cluster_enabled {
+        if let Some(peers_raw) = flag_value(args, &["--cluster-peers"], env("AWANFS_CLUSTER_PEERS")) {
+            for entry in peers_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((_, addr)) = entry.split_once('=') {
+                    if addr.trim().parse::<std::net::SocketAddr>().is_err() {
+                        return Err(format!(
+                            "--sandbox with --cluster requires numeric IP:PORT peer addresses (DNS resolution reads files under /etc), got {:?}",
+                            addr.trim()
+                        ));
+                    }
+                }
+            }
+        }
     }
     let mut unix_sockets = Vec::new();
     let kms_provider = flag_value(args, &["--sse-kms-provider"], env("AWANFS_SSE_KMS_PROVIDER"));
@@ -510,5 +530,45 @@ mod tests {
         assert!(requested(&args(&["--sandbox"]), None));
         assert!(requested(&args(&[]), Some("1")));
         assert!(!requested(&args(&["--data-dir", "x"]), Some("0")));
+    }
+
+    #[test]
+    fn cluster_sandbox_allows_tls_files_and_rejects_dns_peers() {
+        let none = |_: &str| None;
+        let ok = plan(
+            &args(&[
+                "--sandbox",
+                "--data-dir",
+                "/data",
+                "--cluster",
+                "--cluster-peers",
+                "1=127.0.0.1:9101,2=127.0.0.1:9102,3=127.0.0.1:9103",
+                "--cluster-tls-cert",
+                "/etc/awanfs/cluster.pem",
+                "--cluster-tls-key",
+                "/etc/awanfs/cluster.key",
+                "--cluster-tls-ca",
+                "/etc/awanfs/ca.pem",
+            ]),
+            none,
+        )
+        .expect("numeric IP cluster peers must pass --sandbox");
+        assert!(ok.read_files.contains(&PathBuf::from("/etc/awanfs/cluster.pem")));
+        assert!(ok.read_files.contains(&PathBuf::from("/etc/awanfs/cluster.key")));
+        assert!(ok.read_files.contains(&PathBuf::from("/etc/awanfs/ca.pem")));
+
+        let err = plan(
+            &args(&[
+                "--sandbox",
+                "--data-dir",
+                "/data",
+                "--cluster",
+                "--cluster-peers",
+                "1=node1.internal:9101,2=node2.internal:9102",
+            ]),
+            none,
+        )
+        .unwrap_err();
+        assert!(err.contains("numeric IP:PORT"), "unexpected error: {err}");
     }
 }

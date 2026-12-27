@@ -10,22 +10,27 @@ use std::sync::Mutex as StdMutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::clock::Clock;
+use crate::cluster::partition_store::{
+    empty_sha256_hex, SealedFileKind, MAX_SEALED_CHUNK_BYTES,
+};
 use crate::cluster::raft::FileStateMachine;
 use crate::cluster::replication::{
-    FenceEpochRequest, FenceEpochResponse, InstallReplicaSnapshotRequest,
-    InstallReplicaSnapshotResponse, PartitionReplicaState, ReplicaStatusRequest, ReplicaStore,
-    ReplicateRequest, ReplicateResponse, ReplicationFrame,
+    AppendNeedleHeader, AppendNeedleWireResponse, FenceEpochRequest, FenceEpochResponse,
+    InstallSealedCommitRequest, InstallSealedCommitResponse, ReplicaStatusRequest,
+    ReplicaStatusWireRequest, ReplicaStore, VolumeChunkRequest, CLUSTER_PROTOCOL_VERSION,
 };
 use crate::cluster::router::ClusterRouter;
 use crate::cluster::rpc::{
-    send_fence_epoch_with_auth, send_install_replica_snapshot_with_auth,
-    send_replica_status_with_auth, send_replicate_frame_with_auth, ClusterRpcAuth,
+    send_append_needle_with_auth, send_fence_epoch_with_auth, send_install_sealed_with_auth,
+    send_replica_status_v2_with_auth, send_replica_status_with_auth, send_volume_chunk_with_auth,
+    ClusterRpcAuth,
 };
 use crate::cluster::types::{
     ClusterSnapshot, ControlCommand, ControlResponse, Epoch, NodeId, NodeInfo, NodeStatus,
@@ -35,6 +40,12 @@ use crate::fsm::{rebalance_move_step, RebalanceMoveEvent, RebalanceMovePhase};
 use crate::volume::Durability;
 
 const STATE_CONVERGE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static REPAIR_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(200_000);
+
+fn next_repair_transfer_id() -> u64 {
+    REPAIR_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Explicit errors returned by anti-entropy repair, rebalancing, and lease handover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,7 +483,6 @@ impl RepairCoordinator {
             });
         }
 
-        let leader_state = self.replica_store.partition_state(partition);
         let mut result = PartitionRepairResult {
             partition,
             ..Default::default()
@@ -494,7 +504,6 @@ impl RepairCoordinator {
             match self
                 .catch_up_target_from_local_state(
                     partition,
-                    &leader_state,
                     assignment.epoch,
                     follower_id,
                     &follower_addr,
@@ -564,12 +573,12 @@ impl RepairCoordinator {
     async fn catch_up_target_from_local_state(
         &self,
         partition: PartitionId,
-        leader_state: &PartitionReplicaState,
         min_epoch: Epoch,
         target_id: NodeId,
         target_addr: &str,
     ) -> Result<(u64, u64), RepairError> {
-        let leader_digest = leader_state.state_digest();
+        let (leader_epoch, leader_seq, min_retained_seq, _, leader_digest) =
+            self.replica_store.partition_watermark(partition);
         let target_status = send_replica_status_with_auth(
             target_addr,
             &ReplicaStatusRequest {
@@ -585,100 +594,145 @@ impl RepairCoordinator {
             reason,
         })?;
 
-        if target_status.applied_seq >= leader_state.applied_seq
-            && (target_status.applied_seq > leader_state.applied_seq
+        if target_status.applied_seq >= leader_seq
+            && (target_status.applied_seq > leader_seq
                 || target_status.state_digest == leader_digest)
         {
             return Ok((0, 0));
         }
 
-        let target_epoch = target_status.max_seen_epoch.max(min_epoch).max(leader_state.max_seen_epoch).max(1);
+        let target_epoch = target_status
+            .max_seen_epoch
+            .max(min_epoch)
+            .max(leader_epoch)
+            .max(1);
         let mut frames_shipped = 0u64;
         let mut snapshots_shipped = 0u64;
 
-        let missing_frames: Vec<&ReplicationFrame> = leader_state
-            .log
-            .iter()
-            .filter(|f| f.seq > target_status.applied_seq)
-            .collect();
-
-        let contiguous_tail = target_status.applied_seq < leader_state.applied_seq
-            && !missing_frames.is_empty()
-            && missing_frames[0].seq == target_status.applied_seq.saturating_add(1)
-            && missing_frames
-                .last()
-                .map(|f| f.seq == leader_state.applied_seq)
-                .unwrap_or(false);
-
-        if contiguous_tail {
-            for frame in missing_frames {
-                let mut stamped = frame.clone();
-                stamped.epoch = stamped.epoch.max(target_epoch);
-                let resp = send_replicate_frame_with_auth(
-                    target_addr,
-                    &ReplicateRequest {
-                        frame: stamped,
-                        durability: Durability::Group,
-                    },
-                    &self.rpc_auth,
-                )
-                .await
-                .map_err(|reason| RepairError::CatchUpFailed {
-                    partition,
-                    target: target_id,
-                    reason,
-                })?;
-                match resp {
-                    ReplicateResponse::Ack { .. } => {
-                        frames_shipped += 1;
-                        self.metrics.frames_repaired.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ReplicateResponse::Rejected(err) => {
-                        return Err(RepairError::CatchUpFailed {
-                            partition,
-                            target: target_id,
-                            reason: err.to_string(),
-                        });
+        let mut need_sealed = true;
+        if target_status.applied_seq < leader_seq
+            && target_status.applied_seq.saturating_add(1) >= min_retained_seq
+        {
+            if let Ok(Some(tail_ops)) = self
+                .replica_store
+                .collect_tail_ops_for_shipping(partition, target_status.applied_seq)
+            {
+                let mut tail_ok = true;
+                for (seq, _orig_epoch, spec, payload) in tail_ops {
+                    let hdr = AppendNeedleHeader::from_spec(
+                        partition,
+                        target_epoch,
+                        seq,
+                        Durability::Group,
+                        &spec,
+                        payload.len() as u64,
+                    )
+                    .map_err(|e| RepairError::CatchUpFailed {
+                        partition,
+                        target: target_id,
+                        reason: e.to_string(),
+                    })?;
+                    let resp = send_append_needle_with_auth(
+                        target_addr,
+                        &hdr,
+                        Bytes::from(spec.key.into_bytes()),
+                        Bytes::from(spec.attrs_raw),
+                        payload,
+                        &self.rpc_auth,
+                    )
+                    .await
+                    .map_err(|reason| RepairError::CatchUpFailed {
+                        partition,
+                        target: target_id,
+                        reason,
+                    })?;
+                    match resp {
+                        AppendNeedleWireResponse::Ack { .. } => {
+                            frames_shipped += 1;
+                            self.metrics.frames_repaired.fetch_add(1, Ordering::Relaxed);
+                        }
+                        AppendNeedleWireResponse::DivergedReplica { .. }
+                        | AppendNeedleWireResponse::SeqGap { .. } => {
+                            tail_ok = false;
+                            break;
+                        }
+                        AppendNeedleWireResponse::StaleEpoch { current_epoch, .. } => {
+                            return Err(RepairError::CatchUpFailed {
+                                partition,
+                                target: target_id,
+                                reason: format!("stale epoch: follower at {current_epoch}, sent {target_epoch}"),
+                            });
+                        }
                     }
                 }
+                if tail_ok {
+                    need_sealed = false;
+                }
             }
-        } else {
-            // Log was compacted/missing or digest diverged at the same seq: install full snapshot.
-            let mut snap_state = leader_state.clone();
-            snap_state.max_seen_epoch = target_epoch;
-            let resp = send_install_replica_snapshot_with_auth(
-                target_addr,
-                &InstallReplicaSnapshotRequest {
+        }
+
+        if need_sealed {
+            // .rlog tail pruned, diverged digest, or seq gap: run sealed-volume catch-up + atomic data_gen cutover.
+            let tid = next_repair_transfer_id();
+            let (snap_seq, snap_digest, volumes, rb_sha) = self
+                .replica_store
+                .prepare_sealed_manifest(partition, tid)
+                .map_err(|e| RepairError::CatchUpFailed {
                     partition,
-                    state: snap_state,
-                    durability: Durability::Group,
+                    target: target_id,
+                    reason: e.to_string(),
+                })?;
+
+            // If target already has a higher applied_seq or diverged at the same epoch, bump epoch if possible.
+            let install_epoch = if target_status.max_seen_epoch >= target_epoch
+                && target_status.applied_seq > snap_seq
+            {
+                target_status.max_seen_epoch.saturating_add(1)
+            } else {
+                target_epoch
+            };
+
+            let resp = send_install_sealed_with_auth(
+                target_addr,
+                &InstallSealedCommitRequest {
+                    protocol_version: CLUSTER_PROTOCOL_VERSION,
+                    partition,
+                    epoch: install_epoch,
+                    transfer_id: tid,
+                    snapshot_seq: snap_seq,
+                    expected_state_digest: snap_digest,
+                    volumes,
+                    rolled_back_sha256: rb_sha,
                 },
                 &self.rpc_auth,
             )
-            .await
-            .map_err(|reason| RepairError::CatchUpFailed {
+            .await;
+            self.replica_store.release_transfer_pin(partition, tid);
+
+            match resp.map_err(|reason| RepairError::CatchUpFailed {
                 partition,
                 target: target_id,
                 reason,
-            })?;
-            match resp {
-                InstallReplicaSnapshotResponse::Installed { .. } => {
+            })? {
+                InstallSealedCommitResponse::Installed { .. } => {
                     snapshots_shipped += 1;
                     self.metrics
                         .snapshots_installed
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                InstallReplicaSnapshotResponse::Rejected(err) => {
+                InstallSealedCommitResponse::Rejected { code, reason, .. } => {
                     return Err(RepairError::CatchUpFailed {
                         partition,
                         target: target_id,
-                        reason: err.to_string(),
+                        reason: format!("install-sealed rejected ({code}): {reason}"),
                     });
                 }
             }
         }
 
         // Verify post-repair watermark and state digest match.
+        let (_, expected_seq, _, _, expected_digest) =
+            self.replica_store.partition_watermark(partition);
         let after = send_replica_status_with_auth(
             target_addr,
             &ReplicaStatusRequest {
@@ -694,15 +748,15 @@ impl RepairCoordinator {
             reason,
         })?;
 
-        if after.applied_seq < leader_state.applied_seq
-            || (after.applied_seq == leader_state.applied_seq && after.state_digest != leader_digest)
+        if after.applied_seq < expected_seq
+            || (after.applied_seq == expected_seq && after.state_digest != expected_digest)
         {
             return Err(RepairError::CatchUpFailed {
                 partition,
                 target: target_id,
                 reason: format!(
                     "post-repair verification mismatch: target seq={} digest={}, leader seq={} digest={}",
-                    after.applied_seq, after.state_digest, leader_state.applied_seq, leader_digest
+                    after.applied_seq, after.state_digest, expected_seq, expected_digest
                 ),
             });
         }
@@ -726,15 +780,8 @@ impl RepairCoordinator {
             let Some(target_addr) = snap.nodes.get(&target_id).map(|n| n.addr.clone()) else {
                 return Err(RepairError::UnknownNode(target_id));
             };
-            let leader_state = self.replica_store.partition_state(partition);
             return self
-                .catch_up_target_from_local_state(
-                    partition,
-                    &leader_state,
-                    min_epoch,
-                    target_id,
-                    &target_addr,
-                )
+                .catch_up_target_from_local_state(partition, min_epoch, target_id, &target_addr)
                 .await;
         }
 
@@ -743,8 +790,8 @@ impl RepairCoordinator {
         };
 
         let (target_seq, target_epoch, target_digest) = if target_id == self.node_id {
-            let st = self.replica_store.partition_state(partition);
-            (st.applied_seq, st.max_seen_epoch, st.state_digest())
+            let (ep, seq, _, _, dig) = self.replica_store.partition_watermark(partition);
+            (seq, ep, dig)
         } else {
             let Some(target_addr) = snap.nodes.get(&target_id).map(|n| n.addr.clone()) else {
                 return Err(RepairError::UnknownNode(target_id));
@@ -766,11 +813,16 @@ impl RepairCoordinator {
             (st.applied_seq, st.max_seen_epoch, st.state_digest)
         };
 
-        let source_status = send_replica_status_with_auth(
+        let tid = next_repair_transfer_id();
+        let source_status = send_replica_status_v2_with_auth(
             &source_addr,
-            &ReplicaStatusRequest {
+            &ReplicaStatusWireRequest {
+                protocol_version: CLUSTER_PROTOCOL_VERSION,
                 partition,
-                since_seq: target_seq,
+                since_seq: None,
+                max_entries: 1,
+                check_bucket_empty: None,
+                seal_for_transfer: Some(tid),
             },
             &self.rpc_auth,
         )
@@ -792,51 +844,149 @@ impl RepairCoordinator {
             .max(min_epoch)
             .max(source_status.max_seen_epoch)
             .max(1);
+        let rb_sha = source_status
+            .rolled_back_sha256
+            .clone()
+            .unwrap_or_else(empty_sha256_hex);
 
-        let mut frames_shipped = 0u64;
-        for frame in source_status.frames {
-            let mut stamped = frame;
-            stamped.epoch = stamped.epoch.max(effective_epoch);
-            if target_id == self.node_id {
-                self.replica_store
-                    .apply_frame(stamped, Durability::Group)
-                    .map_err(|e| RepairError::CatchUpFailed {
-                        partition,
-                        target: target_id,
-                        reason: e.to_string(),
-                    })?;
-            } else {
-                let target_addr = snap.nodes[&target_id].addr.clone();
-                let resp = send_replicate_frame_with_auth(
-                    &target_addr,
-                    &ReplicateRequest {
-                        frame: stamped,
-                        durability: Durability::Group,
-                    },
-                    &self.rpc_auth,
-                )
-                .await
-                .map_err(|reason| RepairError::CatchUpFailed {
-                    partition,
-                    target: target_id,
-                    reason,
-                })?;
-                if let ReplicateResponse::Rejected(err) = resp {
-                    return Err(RepairError::CatchUpFailed {
-                        partition,
-                        target: target_id,
-                        reason: err.to_string(),
-                    });
+        if target_id == self.node_id {
+            for desc in &source_status.sealed_volumes {
+                for fk in [SealedFileKind::Dat, SealedFileKind::Idx] {
+                    let mut offset = 0u64;
+                    loop {
+                        let (chdr, data) = send_volume_chunk_with_auth(
+                            &source_addr,
+                            &VolumeChunkRequest {
+                                protocol_version: CLUSTER_PROTOCOL_VERSION,
+                                partition,
+                                epoch: effective_epoch,
+                                transfer_id: tid,
+                                volume_id: desc.volume_id,
+                                file_kind: fk,
+                                offset,
+                                max_len: MAX_SEALED_CHUNK_BYTES as u32,
+                            },
+                            &self.rpc_auth,
+                        )
+                        .await
+                        .map_err(|reason| RepairError::CatchUpFailed {
+                            partition,
+                            target: target_id,
+                            reason,
+                        })?;
+                        self.replica_store
+                            .stage_sealed_chunk(partition, tid, desc.volume_id, fk, offset, &data)
+                            .map_err(|e| RepairError::CatchUpFailed {
+                                partition,
+                                target: target_id,
+                                reason: e.to_string(),
+                            })?;
+                        offset = offset.saturating_add(data.len() as u64);
+                        if chdr.eof || data.is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
-            frames_shipped += 1;
-            self.metrics.frames_repaired.fetch_add(1, Ordering::Relaxed);
+            if rb_sha != empty_sha256_hex() {
+                let mut offset = 0u64;
+                loop {
+                    let (chdr, data) = send_volume_chunk_with_auth(
+                        &source_addr,
+                        &VolumeChunkRequest {
+                            protocol_version: CLUSTER_PROTOCOL_VERSION,
+                            partition,
+                            epoch: effective_epoch,
+                            transfer_id: tid,
+                            volume_id: 0,
+                            file_kind: SealedFileKind::RolledBack,
+                            offset,
+                            max_len: MAX_SEALED_CHUNK_BYTES as u32,
+                        },
+                        &self.rpc_auth,
+                    )
+                    .await
+                    .map_err(|reason| RepairError::CatchUpFailed {
+                        partition,
+                        target: target_id,
+                        reason,
+                    })?;
+                    self.replica_store
+                        .stage_sealed_chunk(
+                            partition,
+                            tid,
+                            0,
+                            SealedFileKind::RolledBack,
+                            offset,
+                            &data,
+                        )
+                        .map_err(|e| RepairError::CatchUpFailed {
+                            partition,
+                            target: target_id,
+                            reason: e.to_string(),
+                        })?;
+                    offset = offset.saturating_add(data.len() as u64);
+                    if chdr.eof || data.is_empty() {
+                        break;
+                    }
+                }
+            }
+            let commit = self.replica_store.commit_install_sealed(&InstallSealedCommitRequest {
+                protocol_version: CLUSTER_PROTOCOL_VERSION,
+                partition,
+                epoch: effective_epoch,
+                transfer_id: tid,
+                snapshot_seq: source_status.applied_seq,
+                expected_state_digest: source_status.state_digest,
+                volumes: source_status.sealed_volumes,
+                rolled_back_sha256: rb_sha,
+            });
+            if let InstallSealedCommitResponse::Rejected { code, reason, .. } = commit {
+                return Err(RepairError::CatchUpFailed {
+                    partition,
+                    target: target_id,
+                    reason: format!("local install-sealed rejected ({code}): {reason}"),
+                });
+            }
+        } else {
+            let target_addr = snap.nodes[&target_id].addr.clone();
+            let resp = send_install_sealed_with_auth(
+                &target_addr,
+                &InstallSealedCommitRequest {
+                    protocol_version: CLUSTER_PROTOCOL_VERSION,
+                    partition,
+                    epoch: effective_epoch,
+                    transfer_id: tid,
+                    snapshot_seq: source_status.applied_seq,
+                    expected_state_digest: source_status.state_digest,
+                    volumes: source_status.sealed_volumes,
+                    rolled_back_sha256: rb_sha,
+                },
+                &self.rpc_auth,
+            )
+            .await
+            .map_err(|reason| RepairError::CatchUpFailed {
+                partition,
+                target: target_id,
+                reason,
+            })?;
+            if let InstallSealedCommitResponse::Rejected { code, reason, .. } = resp {
+                return Err(RepairError::CatchUpFailed {
+                    partition,
+                    target: target_id,
+                    reason: format!("remote install-sealed rejected ({code}): {reason}"),
+                });
+            }
         }
+
+        self.metrics
+            .snapshots_installed
+            .fetch_add(1, Ordering::Relaxed);
 
         // Verify target caught up with matching digest.
         let (after_seq, after_digest) = if target_id == self.node_id {
-            let st = self.replica_store.partition_state(partition);
-            (st.applied_seq, st.state_digest())
+            let (_, seq, _, _, dig) = self.replica_store.partition_watermark(partition);
+            (seq, dig)
         } else {
             let target_addr = snap.nodes[&target_id].addr.clone();
             let st = send_replica_status_with_auth(
@@ -870,7 +1020,7 @@ impl RepairCoordinator {
             });
         }
 
-        Ok((frames_shipped, 0))
+        Ok((0, 1))
     }
 
     async fn wait_for_partition_condition<F>(&self, partition: PartitionId, pred: F) -> Result<(), RepairError>
@@ -901,7 +1051,11 @@ impl RepairCoordinator {
         replicas: &[NodeId],
         snap: &ClusterSnapshot,
     ) -> Result<usize, RepairError> {
-        let req = FenceEpochRequest { partition, epoch };
+        let req = FenceEpochRequest {
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
+            partition,
+            epoch,
+        };
         let mut fenced = 0usize;
         let mut errors = Vec::new();
         for &id in replicas {
@@ -1331,12 +1485,13 @@ impl RepairCoordinator {
 
         for &replica_id in &assignment.replicas {
             if replica_id == self.node_id {
-                let st = self.replica_store.partition_state(partition);
+                let (max_seen_epoch, applied_seq, _, _, state_digest) =
+                    self.replica_store.partition_watermark(partition);
                 entries.push(ReplicaConsistencyEntry {
                     node_id: replica_id,
-                    max_seen_epoch: st.max_seen_epoch,
-                    applied_seq: st.applied_seq,
-                    state_digest: st.state_digest(),
+                    max_seen_epoch,
+                    applied_seq,
+                    state_digest,
                 });
             } else if let Some(info) = snap.nodes.get(&replica_id) {
                 match send_replica_status_with_auth(
@@ -1470,6 +1625,7 @@ mod tests {
             nodes: nodes.clone(),
             partitions,
             replication_factor: 3,
+            ..ClusterSnapshot::default()
         };
 
         let plan = compute_rebalance_plan(&snap, &[], true);

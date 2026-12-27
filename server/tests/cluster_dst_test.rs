@@ -15,10 +15,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use s3_server::cluster::partition_store::{empty_sha256_hex, SealedFileKind};
 use s3_server::cluster::repair::compute_rebalance_plan;
 use s3_server::cluster::replication::{
-    quorum_required_followers, PartitionReplicaState, ReplicaStore, ReplicateResponse,
-    ReplicationError, ReplicationFaults, ReplicationFrame, ReplicationOp,
+    quorum_required_followers, InstallSealedCommitRequest, InstallSealedCommitResponse,
+    ReplicaStore, ReplicateResponse, ReplicationError, ReplicationFaults, ReplicationFrame,
+    ReplicationOp, CLUSTER_PROTOCOL_VERSION,
 };
 use s3_server::cluster::router::{partition_for_key, scoped_key, RouterFaults};
 use s3_server::cluster::state::ClusterState;
@@ -496,8 +498,10 @@ impl DstCluster {
                     fenced_by_higher_epoch = true;
                 }
                 Ok(ReplicateResponse::Rejected(ReplicationError::OutOfOrderSeq { .. }))
-                | Err(ReplicationError::OutOfOrderSeq { .. }) => {
-                    // Follower is lagging; repair will catch it up.
+                | Err(ReplicationError::OutOfOrderSeq { .. })
+                | Ok(ReplicateResponse::Rejected(ReplicationError::DivergedReplica { .. }))
+                | Err(ReplicationError::DivergedReplica { .. }) => {
+                    // Follower is lagging or diverged; anti-entropy repair will catch it up via tail or install-sealed.
                 }
                 other => {
                     return Err(format!("unexpected follower apply_frame result: {other:?}"));
@@ -653,7 +657,8 @@ impl DstCluster {
             }
             Ok(ReplicateResponse::Rejected(_))
             | Err(ReplicationError::StaleEpoch { .. })
-            | Err(ReplicationError::OutOfOrderSeq { .. }) => {}
+            | Err(ReplicationError::OutOfOrderSeq { .. })
+            | Err(ReplicationError::DivergedReplica { .. }) => {}
             Err(e) => return Err(format!("unexpected in-flight apply error: {e}")),
         }
         Ok(())
@@ -764,7 +769,11 @@ impl DstCluster {
         let mut best_key = (0u64, 0u64);
         for &id in &quorum {
             let st = self.nodes[&id].store.partition_state(partition);
-            let last_ep = st.log.last().map(|f| f.epoch).unwrap_or(0);
+            let last_ep = st
+                .log
+                .last()
+                .map(|f| f.epoch)
+                .unwrap_or(if st.applied_seq > 0 { st.max_seen_epoch } else { 0 });
             let key = (last_ep, st.applied_seq);
             if key > best_key || (key == best_key && Some(id) != assignment.leader) {
                 best_key = key;
@@ -812,35 +821,23 @@ impl DstCluster {
         }
 
         // Reconcile any missing frames from quorum members into the new leader.
-        let leader_seq = self.nodes[&best_node]
-            .store
-            .partition_state(partition)
-            .applied_seq;
-        let mut best_source: Option<(u64, Vec<ReplicationFrame>)> = None;
+        let (_, leader_seq, _, _, _) = self.nodes[&best_node].store.partition_watermark(partition);
+        let mut best_source: Option<(NodeId, u64)> = None;
         for &rid in &quorum {
             if rid == best_node {
                 continue;
             }
-            let status = self.nodes[&rid].store.status_since(partition, leader_seq);
-            if status.applied_seq > leader_seq {
-                let replace = best_source
-                    .as_ref()
-                    .map(|(s, _)| status.applied_seq > *s)
-                    .unwrap_or(true);
+            let (_, r_seq, _, _, _) = self.nodes[&rid].store.partition_watermark(partition);
+            if r_seq > leader_seq {
+                let replace = best_source.map(|(_, s)| r_seq > s).unwrap_or(true);
                 if replace {
-                    best_source = Some((status.applied_seq, status.frames));
+                    best_source = Some((rid, r_seq));
                 }
             }
         }
-        if let Some((_, frames)) = best_source {
+        if let Some((src_id, _)) = best_source {
             let disk_dur = self.disk_durability(Durability::Group);
-            for mut frame in frames {
-                frame.epoch = new_assignment.epoch;
-                self.nodes[&best_node]
-                    .store
-                    .apply_frame(frame, disk_dur)
-                    .map_err(|e| format!("reconcile new leader failed: {e}"))?;
-            }
+            self.catch_up_node_from(partition, src_id, best_node, new_assignment.epoch, disk_dur)?;
         }
 
         self.sync_cached_assignments_for_reachable(partition);
@@ -848,7 +845,115 @@ impl DstCluster {
         Ok(())
     }
 
-    /// Run leader-driven anti-entropy catch-up repair (frame streaming or snapshot install).
+    /// Transfer sealed `AWN3` volumes + `rolled_back.bin` from `src_id` to `dst_id` and atomically cut over `data_gen`.
+    fn transfer_sealed_between(
+        &mut self,
+        partition: PartitionId,
+        src_id: NodeId,
+        dst_id: NodeId,
+        target_epoch: Epoch,
+    ) -> Result<(), String> {
+        static DST_TRANSFER_ID: AtomicU64 = AtomicU64::new(500_000);
+        let tid = DST_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let (snap_seq, snap_digest, volumes, rb_sha) = self.nodes[&src_id]
+            .store
+            .prepare_sealed_manifest(partition, tid)
+            .map_err(|e| format!("prepare_sealed_manifest failed: {e}"))?;
+
+        for desc in &volumes {
+            for fk in [SealedFileKind::Dat, SealedFileKind::Idx] {
+                let mut offset = 0u64;
+                loop {
+                    let (chunk, _, eof) = self.nodes[&src_id]
+                        .store
+                        .read_sealed_chunk(partition, tid, desc.volume_id, fk, offset, 262_144)
+                        .map_err(|e| format!("read_sealed_chunk failed: {e}"))?;
+                    self.nodes[&dst_id]
+                        .store
+                        .stage_sealed_chunk(partition, tid, desc.volume_id, fk, offset, &chunk)
+                        .map_err(|e| format!("stage_sealed_chunk failed: {e}"))?;
+                    offset += chunk.len() as u64;
+                    if eof || chunk.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if rb_sha != empty_sha256_hex() {
+            let mut offset = 0u64;
+            loop {
+                let (chunk, _, eof) = self.nodes[&src_id]
+                    .store
+                    .read_sealed_chunk(partition, tid, 0, SealedFileKind::RolledBack, offset, 262_144)
+                    .map_err(|e| format!("read rolled_back chunk failed: {e}"))?;
+                self.nodes[&dst_id]
+                    .store
+                    .stage_sealed_chunk(partition, tid, 0, SealedFileKind::RolledBack, offset, &chunk)
+                    .map_err(|e| format!("stage rolled_back chunk failed: {e}"))?;
+                offset += chunk.len() as u64;
+                if eof || chunk.is_empty() {
+                    break;
+                }
+            }
+        }
+        self.nodes[&src_id].store.release_transfer_pin(partition, tid);
+
+        let resp = self.nodes[&dst_id]
+            .store
+            .commit_install_sealed(&InstallSealedCommitRequest {
+                protocol_version: CLUSTER_PROTOCOL_VERSION,
+                partition,
+                epoch: target_epoch,
+                transfer_id: tid,
+                snapshot_seq: snap_seq,
+                expected_state_digest: snap_digest,
+                volumes,
+                rolled_back_sha256: rb_sha,
+            });
+        match resp {
+            InstallSealedCommitResponse::Installed { .. } => Ok(()),
+            InstallSealedCommitResponse::Rejected { code, reason, .. } => Err(format!(
+                "install-sealed rejected ({code}): {reason}"
+            )),
+        }
+    }
+
+    fn catch_up_node_from(
+        &mut self,
+        partition: PartitionId,
+        src_id: NodeId,
+        dst_id: NodeId,
+        target_epoch: Epoch,
+        disk_dur: Durability,
+    ) -> Result<(), String> {
+        let (_, dst_seq, _, _, _) = self.nodes[&dst_id].store.partition_watermark(partition);
+        let tail_ops = self.nodes[&src_id]
+            .store
+            .collect_tail_ops_for_shipping(partition, dst_seq)
+            .map_err(|e| format!("collect_tail_ops failed: {e}"))?;
+        if let Some(ops) = tail_ops {
+            let mut need_sealed = false;
+            for (seq, _ep, spec, payload) in ops {
+                let res = self.nodes[&dst_id]
+                    .store
+                    .apply_needle(partition, target_epoch, seq, spec, &payload, disk_dur)
+                    .map_err(|e| format!("catch-up apply_needle failed: {e}"))?;
+                match res {
+                    s3_server::cluster::replication::AppendNeedleWireResponse::Ack { .. } => {}
+                    _ => {
+                        need_sealed = true;
+                        break;
+                    }
+                }
+            }
+            if !need_sealed {
+                return Ok(());
+            }
+        }
+        self.transfer_sealed_between(partition, src_id, dst_id, target_epoch)
+    }
+
+    /// Run leader-driven anti-entropy catch-up repair (AWN3 tail shipping or sealed-volume install).
     fn step_anti_entropy_repair(&mut self) -> Result<(), String> {
         let partition = self.random_partition();
         let assignment = self.control.partitions[&partition].clone();
@@ -859,8 +964,8 @@ impl DstCluster {
             return Ok(());
         }
 
-        let leader_state = self.nodes[&leader_id].store.partition_state(partition);
-        let leader_digest = leader_state.state_digest();
+        let (leader_epoch, leader_seq, _, _, leader_digest) =
+            self.nodes[&leader_id].store.partition_watermark(partition);
         let disk_dur = self.disk_durability(Durability::Group);
 
         for &fid in &assignment.replicas {
@@ -868,8 +973,8 @@ impl DstCluster {
                 continue;
             }
             let target_status = self.nodes[&fid].store.status_since(partition, u64::MAX);
-            if target_status.applied_seq >= leader_state.applied_seq
-                && (target_status.applied_seq > leader_state.applied_seq
+            if target_status.applied_seq >= leader_seq
+                && (target_status.applied_seq > leader_seq
                     || target_status.state_digest == leader_digest)
             {
                 continue;
@@ -878,36 +983,20 @@ impl DstCluster {
             let target_epoch = target_status
                 .max_seen_epoch
                 .max(assignment.epoch)
-                .max(leader_state.max_seen_epoch)
+                .max(leader_epoch)
                 .max(1);
 
-            let missing: Vec<ReplicationFrame> = leader_state
-                .log
-                .iter()
-                .filter(|f| f.seq > target_status.applied_seq)
-                .cloned()
-                .collect();
-
-            let contiguous = target_status.applied_seq < leader_state.applied_seq
-                && !missing.is_empty()
-                && missing[0].seq == target_status.applied_seq.saturating_add(1)
-                && missing.last().map(|f| f.seq == leader_state.applied_seq).unwrap_or(false);
-
-            if contiguous {
-                for mut frame in missing {
-                    frame.epoch = frame.epoch.max(target_epoch);
-                    self.nodes[&fid]
-                        .store
-                        .apply_frame(frame, disk_dur)
-                        .map_err(|e| format!("repair apply_frame failed: {e}"))?;
-                }
+            if target_status.applied_seq < leader_seq {
+                self.catch_up_node_from(partition, leader_id, fid, target_epoch, disk_dur)?;
             } else {
-                let mut snap_state: PartitionReplicaState = leader_state.clone();
-                snap_state.max_seen_epoch = target_epoch;
-                self.nodes[&fid]
-                    .store
-                    .install_snapshot(partition, snap_state, disk_dur)
-                    .map_err(|e| format!("repair install_snapshot failed: {e}"))?;
+                let install_ep = if target_status.max_seen_epoch >= target_epoch
+                    && target_status.applied_seq > leader_seq
+                {
+                    target_status.max_seen_epoch.saturating_add(1)
+                } else {
+                    target_epoch
+                };
+                self.transfer_sealed_between(partition, leader_id, fid, install_ep)?;
             }
 
             let obs = self
@@ -920,10 +1009,10 @@ impl DstCluster {
             *obs = (*obs).max(target_epoch);
 
             let after = self.nodes[&fid].store.status_since(partition, u64::MAX);
-            if after.applied_seq != leader_state.applied_seq || after.state_digest != leader_digest {
+            if after.applied_seq != leader_seq || after.state_digest != leader_digest {
                 return Err(format!(
                     "post-repair digest mismatch on node {fid} p{partition}: seq {} vs {}, digest {} vs {}",
-                    after.applied_seq, leader_state.applied_seq, after.state_digest, leader_digest
+                    after.applied_seq, leader_seq, after.state_digest, leader_digest
                 ));
             }
             self.oracle.total_repairs += 1;
@@ -957,21 +1046,13 @@ impl DstCluster {
         let phase = rebalance_move_step(RebalanceMovePhase::Planned, RebalanceMoveEvent::StartCatchUp)
             .map_err(|r| format!("rebalance_move_step StartCatchUp failed: {r:?}"))?;
 
-        let leader_state = self.nodes[&leader_id].store.partition_state(partition);
-        let leader_digest = leader_state.state_digest();
-        let disk_dur = self.disk_durability(Durability::Group);
+        let (leader_epoch, leader_seq, _, _, leader_digest) =
+            self.nodes[&leader_id].store.partition_watermark(partition);
 
         for &incoming in &mv.incoming {
-            let mut snap_state = leader_state.clone();
-            snap_state.max_seen_epoch = snap_state
-                .max_seen_epoch
-                .max(assignment.epoch)
-                .max(self.nodes[&incoming].store.partition_state(partition).max_seen_epoch)
-                .max(1);
-            self.nodes[&incoming]
-                .store
-                .install_snapshot(partition, snap_state.clone(), disk_dur)
-                .map_err(|e| format!("rebalance install_snapshot failed: {e}"))?;
+            let (inc_ep, _, _, _, _) = self.nodes[&incoming].store.partition_watermark(partition);
+            let target_epoch = leader_epoch.max(assignment.epoch).max(inc_ep).max(1);
+            self.transfer_sealed_between(partition, leader_id, incoming, target_epoch)?;
             let obs = self
                 .nodes
                 .get_mut(&incoming)
@@ -979,10 +1060,10 @@ impl DstCluster {
                 .observed_epoch
                 .entry(partition)
                 .or_insert(0);
-            *obs = (*obs).max(snap_state.max_seen_epoch);
+            *obs = (*obs).max(target_epoch);
 
             let after = self.nodes[&incoming].store.status_since(partition, u64::MAX);
-            if after.applied_seq != leader_state.applied_seq || after.state_digest != leader_digest {
+            if after.applied_seq != leader_seq || after.state_digest != leader_digest {
                 return Err(format!(
                     "rebalance incoming node {incoming} failed post-catchup digest check"
                 ));
@@ -1105,13 +1186,12 @@ impl DstCluster {
                 .filter(|w| w.partition == partition)
             {
                 let any_live_has = assignment.replicas.iter().any(|&rid| {
-                    !self.nodes[&rid].crashed
-                        && self.nodes[&rid]
-                            .store
-                            .partition_state(partition)
-                            .log
-                            .iter()
-                            .any(|f| f.seq == w.seq)
+                    if self.nodes[&rid].crashed {
+                        return false;
+                    }
+                    let st = self.nodes[&rid].store.partition_state(partition);
+                    st.applied_seq >= w.seq
+                        && (w.seq < st.min_retained_seq || st.log.iter().any(|f| f.seq == w.seq))
                 });
                 if !any_live_has {
                     return Err(format!(
@@ -1121,7 +1201,10 @@ impl DstCluster {
                 }
                 if let Some(lid) = active_leader {
                     let leader_st = self.nodes[&lid].store.partition_state(partition);
-                    if !leader_st.log.iter().any(|f| f.seq == w.seq) {
+                    let leader_has = leader_st.applied_seq >= w.seq
+                        && (w.seq < leader_st.min_retained_seq
+                            || leader_st.log.iter().any(|f| f.seq == w.seq));
+                    if !leader_has {
                         return Err(format!(
                             "AckedWriteDurableAcrossFailover violated: active leader node {lid} missing acked write (p{}, seq={}, key={})",
                             w.partition, w.seq, w.key
@@ -1173,7 +1256,17 @@ impl DstCluster {
                             };
                             if !matches {
                                 return Err(format!(
-                                    "Follower read-index mismatch on node {fid} p{partition} key {full_key}"
+                                    "Follower read-index mismatch on node {fid} p{partition} key {full_key}: assign_ep={} leader(id={lid}, ep={}, seq={}, dig={:#x}, exp={:?}) follower(ep={}, seq={}, gen={}, dig={:#x}, got={:?})",
+                                    assignment.epoch,
+                                    leader_st.max_seen_epoch,
+                                    leader_st.applied_seq,
+                                    leader_st.state_digest(),
+                                    expected.map(|(_, e)| e.as_str()),
+                                    fst.max_seen_epoch,
+                                    fst.applied_seq,
+                                    fst.data_gen,
+                                    fst.state_digest(),
+                                    f_actual.map(|o| o.etag.as_str())
                                 ));
                             }
                         }

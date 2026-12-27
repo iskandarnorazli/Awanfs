@@ -49,13 +49,18 @@ jobs:
         run: |
           cargo test --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --lib -- tls_pq:: notary::
           cargo test --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --test pq_tls_test --test worm_notary_test --test admin_openapi_test --test v060_security_gates_test
+      - name: Multi-node cluster tests (--features cluster, #897)
+        run: |
+          cargo test --locked --features cluster --manifest-path server/Cargo.toml --lib cluster::
+          cargo test --locked --features cluster --no-fail-fast --manifest-path server/Cargo.toml --test cluster_control_plane_test --test cluster_dst_test --test cluster_failover_cas_test --test cluster_live_e2e_test --test cluster_repair_rebalance_test --test cluster_replication_test --test cluster_rlog_rss_micro --test cluster_security_hardening_test
       # #534 and #603: full-crate clippy -D warnings across all targets (and ops/ unwrap/expect deny).
-      - name: Clippy (-D warnings across the server crate, #534, #603, #899, #900)
+      - name: Clippy (-D warnings across the server crate, #534, #603, #897, #899, #900)
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --features kms-external --manifest-path server/Cargo.toml --all-targets -- -D warnings -D clippy::await_holding_lock
           cargo clippy --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --features cluster --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - name: Print CRC32C implementation path
         run: cargo test --locked --manifest-path server/Cargo.toml --test streaming_digest_test test_crc32c_implementation_path -- --nocapture
       - name: Spill index at 1.2M keys, peak RSS at most 200 MB (#13, Linux)
@@ -64,6 +69,29 @@ jobs:
         run: cargo test --locked --release --manifest-path server/Cargo.toml --test metadata_spill_test -- --ignored --nocapture
       - name: Release build
         run: cargo build --locked --release --manifest-path server/Cargo.toml
+      - name: Default build excludes openraft and refuses --cluster* flags with exit 2 (#897)
+        shell: bash
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          if cargo tree --locked --edges normal --manifest-path server/Cargo.toml | grep -q "openraft"; then
+            echo "ERROR: default release dependency graph unexpectedly pulls in openraft" >&2
+            exit 1
+          fi
+          for flag in "--cluster" "--cluster-node-id"; do
+            set +e
+            if [ "$flag" = "--cluster" ]; then
+              "./server/target/release/awanfs$exe" --cluster >/tmp/cluster_flag.out 2>&1
+            else
+              "./server/target/release/awanfs$exe" --cluster-node-id 1 >/tmp/cluster_flag.out 2>&1
+            fi
+            rc=$?
+            set -e
+            if [ "$rc" -ne 2 ]; then
+              echo "ERROR: expected exit 2 for $flag on default build, got $rc" >&2
+              cat /tmp/cluster_flag.out >&2
+              exit 1
+            fi
+          done
       - name: Static aarch64-unknown-linux-musl build with pq-tls,worm-notary (#900)
         if: matrix.os == 'ubuntu-24.04-arm'
         shell: bash
