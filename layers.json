@@ -45,6 +45,7 @@
         "server/src/scrub.rs",
         "server/src/segment.rs",
         "server/src/segment_set.rs",
+        "server/src/simd_md5.rs",
         "server/src/stream_read.rs",
         "server/src/throttle.rs",
         "server/src/vfile.rs",

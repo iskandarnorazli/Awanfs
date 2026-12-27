@@ -62,6 +62,7 @@ pub mod security_audit;
 pub mod segment;
 pub mod segment_set;
 pub mod sigv4;
+pub mod simd_md5;
 pub mod sink;
 pub mod spill;
 pub mod auth;
