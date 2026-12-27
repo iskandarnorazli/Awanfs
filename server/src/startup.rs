@@ -40,6 +40,8 @@ pub struct Options {
     pub config_path: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub pq_tls: bool,
+    pub require_pq_tls: bool,
     pub client_ca: Option<PathBuf>,
     pub client_cert_mode: Option<String>,
     pub http_port: Option<u16>,
@@ -59,9 +61,11 @@ pub struct Options {
     pub allow_ssec_over_http: bool,
     pub sse_master_key_file: Option<PathBuf>,
     pub sse_kms_keys_file: Option<PathBuf>,
+    pub worm_notary_key: Option<PathBuf>,
     pub per_bucket_metrics: bool,
     pub verify_payloads_at_boot: bool,
     pub default_ownership_raw: String,
+    pub etag_mode_raw: String,
     pub max_connections: usize,
     pub worker_threads: Option<String>,
     pub sandbox: bool,
@@ -103,6 +107,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         config_path: None,
         tls_cert: std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         tls_key: std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        pq_tls: std::env::var("AWANFS_PQ_TLS").ok().as_deref() == Some("1"),
+        require_pq_tls: std::env::var("AWANFS_REQUIRE_PQ_TLS").ok().as_deref() == Some("1"),
         client_ca: std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
         http_port: None,
@@ -122,11 +128,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         allow_ssec_over_http: std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1"),
         sse_master_key_file: std::env::var("AWANFS_SSE_MASTER_KEY_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         sse_kms_keys_file: std::env::var("AWANFS_SSE_KMS_KEYS_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        worm_notary_key: std::env::var("AWANFS_WORM_NOTARY_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         per_bucket_metrics: std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1"),
         verify_payloads_at_boot: std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1"),
         default_ownership_raw: std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
             .ok()
             .unwrap_or_else(|| "BucketOwnerEnforced".to_string()),
+        etag_mode_raw: std::env::var("AWANFS_ETAG_MODE")
+            .ok()
+            .unwrap_or_else(|| "md5".to_string()),
         max_connections: 0,
         worker_threads: None,
         sandbox,
@@ -282,6 +292,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 Some(k) => o.tls_key = Some(PathBuf::from(k)),
                 None => errors.push(problem("tls-key", "--key requires a PEM file path")),
             }
+        } else if arg == "--pq-tls" {
+            o.pq_tls = true;
+        } else if arg == "--require-pq-tls" {
+            o.require_pq_tls = true;
         } else if arg == "--client-ca" {
             match take_val(&mut args) {
                 Some(p) => o.client_ca = Some(PathBuf::from(p)),
@@ -412,6 +426,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 None => errors.push(problem("sse-kms-keys-file", "--sse-kms-keys-file requires a file path")),
                 Some(p) => o.sse_kms_keys_file = Some(PathBuf::from(p)),
             }
+        } else if arg == "--worm-notary-key" {
+            match take_val(&mut args) {
+                None => errors.push(problem("worm-notary-key", "--worm-notary-key requires a notary private key JSON path")),
+                Some(p) => o.worm_notary_key = Some(PathBuf::from(p)),
+            }
         } else if arg == "--per-bucket-metrics" {
             o.per_bucket_metrics = true;
         } else if arg == "--worker-threads" {
@@ -446,6 +465,14 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                     "--default-bucket-ownership requires BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter",
                 )),
                 Some(v) => o.default_ownership_raw = v,
+            }
+        } else if arg == "--etag-mode" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "etag-mode",
+                    "--etag-mode requires md5 or write-unique",
+                )),
+                Some(v) => o.etag_mode_raw = v,
             }
         } else if arg == "--data-dir" || arg == "-d" {
             match take_val(&mut args) {
@@ -602,9 +629,13 @@ pub struct Checked {
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
     pub default_bucket_ownership: crate::acl::BucketOwnership,
+    pub etag_mode: crate::EtagMode,
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
+    pub pq_tls_mode: crate::tls::PqTlsMode,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
+    #[cfg(feature = "worm-notary")]
+    pub worm_notary_signer: Option<Arc<crate::notary::NotarySigner>>,
     pub event_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub security_audit_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub profile: Profile,
@@ -768,6 +799,16 @@ pub fn check(o: &Options) -> Report {
             None
         }
     };
+    let etag_mode = match crate::EtagMode::parse(&o.etag_mode_raw) {
+        Some(m) => Some(m),
+        None => {
+            errors.push(problem(
+                "etag-mode",
+                format!("--etag-mode must be md5 or write-unique, not {:?}", o.etag_mode_raw),
+            ));
+            None
+        }
+    };
     if o.lifecycle_day_seconds != 86_400 {
         warnings.push(problem(
             "lifecycle-day-seconds",
@@ -821,6 +862,65 @@ pub fn check(o: &Options) -> Report {
             None
         }
     };
+    let pq_tls_mode = if o.require_pq_tls {
+        crate::tls::PqTlsMode::Required
+    } else if o.pq_tls {
+        crate::tls::PqTlsMode::Prefer
+    } else {
+        crate::tls::PqTlsMode::Disabled
+    };
+    if pq_tls_mode != crate::tls::PqTlsMode::Disabled {
+        let setting = if o.require_pq_tls { "require-pq-tls" } else { "pq-tls" };
+        if !cfg!(feature = "pq-tls") {
+            errors.push(problem(
+                setting,
+                format!(
+                    "--{} requires an awanfs binary built with --features pq-tls",
+                    setting
+                ),
+            ));
+        }
+        if o.tls_cert.is_none() || o.tls_key.is_none() {
+            errors.push(problem(
+                setting,
+                format!("--{} requires TLS (--cert and --key)", setting),
+            ));
+        }
+    }
+    #[cfg(feature = "worm-notary")]
+    let mut worm_notary_signer: Option<Arc<crate::notary::NotarySigner>> = None;
+    if let Some(ref key_path) = o.worm_notary_key {
+        #[cfg(not(feature = "worm-notary"))]
+        {
+            let _ = key_path;
+            errors.push(problem(
+                "worm-notary-key",
+                "--worm-notary-key requires an awanfs binary built with --features worm-notary",
+            ));
+        }
+        #[cfg(feature = "worm-notary")]
+        {
+            if o.pool_dirs.len() >= 2 {
+                errors.push(problem(
+                    "worm-notary-key",
+                    "--worm-notary-key is not supported with --pool-dirs in v0.4; use a single --data-dir",
+                ));
+            } else if o.data_dir.is_none() {
+                errors.push(problem(
+                    "worm-notary-key",
+                    "--worm-notary-key requires --data-dir to persist detached WORM notary receipts",
+                ));
+            } else {
+                match crate::notary::NotarySigner::from_file(key_path) {
+                    Ok(signer) => worm_notary_signer = Some(Arc::new(signer)),
+                    Err(e) => errors.push(problem(
+                        "worm-notary-key",
+                        format!("cannot load WORM notary key: {}", e),
+                    )),
+                }
+            }
+        }
+    }
     let reclaim_within = match o.reclaim_within.as_deref() {
         None => None,
         Some(v) => match crate::compaction::parse_reclaim_within(v) {
@@ -1073,8 +1173,8 @@ pub fn check(o: &Options) -> Report {
         },
     };
 
-    let checked = match (workers, budget, durability, addr, default_bucket_ownership, profile) {
-        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(profile))
+    let checked = match (workers, budget, durability, addr, default_bucket_ownership, etag_mode, profile) {
+        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(etag_mode), Some(profile))
             if errors.is_empty() =>
         {
             Some(Checked {
@@ -1090,9 +1190,13 @@ pub fn check(o: &Options) -> Report {
                 sse_master_key,
                 sse_kms_store,
                 default_bucket_ownership: own,
+                etag_mode,
                 reclaim_within,
                 tls,
+                pq_tls_mode,
                 client_verifier,
+                #[cfg(feature = "worm-notary")]
+                worm_notary_signer,
                 event_sink,
                 security_audit_sink,
                 profile,

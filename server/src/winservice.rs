@@ -54,6 +54,7 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--client-ca", "AWANFS_CLIENT_CA"),
     ("--sse-master-key-file", "AWANFS_SSE_MASTER_KEY_FILE"),
     ("--sse-kms-keys-file", "AWANFS_SSE_KMS_KEYS_FILE"),
+    ("--worm-notary-key", "AWANFS_WORM_NOTARY_KEY"),
     ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
     ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
     ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
@@ -72,6 +73,7 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--client-ca",
     "--sse-master-key-file",
     "--sse-kms-keys-file",
+    "--worm-notary-key",
     "--event-sink-ca",
     "--event-sink-cert",
     "--event-sink-key",
@@ -94,6 +96,8 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_DURABILITY",
     "AWANFS_TLS_CERT",
     "AWANFS_TLS_KEY",
+    "AWANFS_PQ_TLS",
+    "AWANFS_REQUIRE_PQ_TLS",
     "AWANFS_CLIENT_CA",
     "AWANFS_CLIENT_CERT",
     "AWANFS_ADMIN_LISTEN",
@@ -126,10 +130,12 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_ALLOW_SSEC_OVER_HTTP",
     "AWANFS_SSE_MASTER_KEY_FILE",
     "AWANFS_SSE_KMS_KEYS_FILE",
+    "AWANFS_WORM_NOTARY_KEY",
     "AWANFS_WORKER_THREADS",
     "AWANFS_MAX_CONNECTIONS",
     "AWANFS_PER_BUCKET_METRICS",
     "AWANFS_DEFAULT_BUCKET_OWNERSHIP",
+    "AWANFS_ETAG_MODE",
 ];
 
 static SERVICE_ARGS: OnceLock<Vec<String>> = OnceLock::new();

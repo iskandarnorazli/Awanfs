@@ -144,10 +144,12 @@
         "server/src/auth.rs",
         "server/src/authz.rs",
         "server/src/iam.rs",
+        "server/src/notary.rs",
         "server/src/policy.rs",
         "server/src/sandbox.rs",
         "server/src/sigv4.rs",
-        "server/src/tls.rs"
+        "server/src/tls.rs",
+        "server/src/tls_pq.rs"
       ],
       "forbidden_imports": [
         "http_s3_router",

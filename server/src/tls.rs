@@ -32,6 +32,34 @@ pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Ce
     Ok(CertifiedKey::new(chain, signing))
 }
 
+/// Enforces Unix private-key file permission checks via `fstat` (`File::metadata`):
+/// rejects any group/world permissions (`mode & 0o077 != 0`) except root-owned read-only
+/// `0440` mounts whose group matches the process primary `egid` (F51 + F-01, #884, #900).
+#[cfg(unix)]
+pub fn check_private_key_mode(path: &Path, meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = meta.permissions().mode();
+    // SAFETY: libc::getegid() is thread-safe and has no preconditions.
+    let egid = unsafe { libc::getegid() };
+    let is_root_readonly_group_mount =
+        meta.uid() == 0 && meta.gid() == egid && (mode & 0o777) == 0o440;
+    if mode & 0o077 != 0 && !is_root_readonly_group_mount {
+        return Err(format!(
+            "{} holds {} and is readable by others (mode {:o}); chmod 600 it",
+            path.display(),
+            what,
+            mode & 0o777
+        ));
+    }
+    Ok(())
+}
+
+/// No-op on non-Unix platforms (Windows ACLs enforce file access).
+#[cfg(not(unix))]
+pub fn check_private_key_mode(_path: &Path, _meta: &std::fs::Metadata, _what: &str) -> Result<(), String> {
+    Ok(())
+}
+
 /// Loads a certificate chain and its private key from PEM files, enforcing Unix `0o077`
 /// permission checks on the private key via `fstat` (`File::metadata`) and zeroizing the
 /// in-memory key PEM buffer after parsing (#884).
@@ -55,25 +83,7 @@ fn load_certified_key_with_stamps(
 
     let mut key_file = std::fs::File::open(key).map_err(|e| format!("{}: {}", key.display(), e))?;
     let key_meta = key_file.metadata().map_err(|e| format!("{}: {}", key.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = key_meta.permissions().mode();
-        // SAFETY: libc::getegid() is thread-safe and has no preconditions.
-        let egid = unsafe { libc::getegid() };
-        // Allow root-owned read-only 0440 key files whose group matches our primary egid
-        // (Kubernetes Secret volumes with fsGroup and standard root:<svc> read-only mounts);
-        // reject all other group/world-accessible modes (F51 + F-01, #884).
-        let is_root_readonly_group_mount =
-            key_meta.uid() == 0 && key_meta.gid() == egid && (mode & 0o777) == 0o440;
-        if mode & 0o077 != 0 && !is_root_readonly_group_mount {
-            return Err(format!(
-                "{} holds the TLS private key and is readable by others (mode {:o}); chmod 600 it",
-                key.display(),
-                mode & 0o777
-            ));
-        }
-    }
+    check_private_key_mode(key, &key_meta, "the TLS private key")?;
     let key_stamp = FileStamp::from_metadata(&key_meta);
     let mut key_bytes = crate::sse::ZeroizeBytes(Vec::new());
     key_file
@@ -201,6 +211,30 @@ impl ResolvesServerCert for ReloadingCert {
     }
 }
 
+/// Hybrid post-quantum TLS 1.3 key-exchange policy (`--pq-tls` / `--require-pq-tls`, #900).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PqTlsMode {
+    /// Classical ring groups only (default when neither `--pq-tls` nor `--require-pq-tls` is set).
+    #[default]
+    Disabled,
+    /// Prefer `X25519MLKEM768` first, falling back to classical `X25519`/`P-256`/`P-384` (`--pq-tls`).
+    Prefer,
+    /// TLS 1.3 only with `X25519MLKEM768` only and PSK-only resumption disabled (`--require-pq-tls`).
+    Required,
+}
+
+/// Prometheus `kx_group` label for a negotiated TLS key-exchange group (#900).
+pub fn kx_group_label(group: Option<rustls::NamedGroup>) -> &'static str {
+    match group {
+        Some(rustls::NamedGroup::X25519MLKEM768) => "X25519MLKEM768",
+        Some(rustls::NamedGroup::X25519) => "X25519",
+        Some(rustls::NamedGroup::secp256r1) => "secp256r1",
+        Some(rustls::NamedGroup::secp384r1) => "secp384r1",
+        None => "none",
+        Some(_) => "other",
+    }
+}
+
 /// A rustls server config presenting `cert`, with ALPN h2 and http/1.1.
 pub fn server_config(cert: Arc<ReloadingCert>) -> Arc<rustls::ServerConfig> {
     server_config_with_clients(cert, None)
@@ -209,16 +243,66 @@ pub fn server_config(cert: Arc<ReloadingCert>) -> Arc<rustls::ServerConfig> {
 /// [`server_config`], verifying client certificates against `client_ca` when it is given
 /// (#360). Without it the config is exactly the one `server_config` built before #360.
 pub fn server_config_with_clients(cert: Arc<ReloadingCert>, client_ca: Option<Arc<ReloadingClientCa>>) -> Arc<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions");
+    server_config_with_options(cert, client_ca, PqTlsMode::Disabled)
+        .expect("ring supports the default TLS versions")
+}
+
+/// Builds a rustls `ServerConfig` with optional client CA verification and [`PqTlsMode`] (#900).
+pub fn server_config_with_options(
+    cert: Arc<ReloadingCert>,
+    client_ca: Option<Arc<ReloadingClientCa>>,
+    pq_mode: PqTlsMode,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let builder = match pq_mode {
+        PqTlsMode::Disabled => {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol versions: {}", e))?
+        }
+        PqTlsMode::Prefer => {
+            #[cfg(feature = "pq-tls")]
+            {
+                let provider = Arc::new(crate::tls_pq::ring_with_x25519mlkem768());
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| format!("TLS protocol versions: {}", e))?
+            }
+            #[cfg(not(feature = "pq-tls"))]
+            {
+                return Err(
+                    "--pq-tls requires building awanfs with --features pq-tls".to_string(),
+                );
+            }
+        }
+        PqTlsMode::Required => {
+            #[cfg(feature = "pq-tls")]
+            {
+                let provider = Arc::new(crate::tls_pq::ring_only_x25519mlkem768());
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|e| format!("TLS 1.3 protocol version: {}", e))?
+            }
+            #[cfg(not(feature = "pq-tls"))]
+            {
+                return Err(
+                    "--require-pq-tls requires building awanfs with --features pq-tls".to_string(),
+                );
+            }
+        }
+    };
     let mut cfg = match client_ca {
         Some(ca) => builder.with_client_cert_verifier(ca).with_cert_resolver(cert),
         None => builder.with_no_client_auth().with_cert_resolver(cert),
     };
+    if pq_mode == PqTlsMode::Required {
+        // Disable TLS 1.3 session tickets and server-side PSK resumption so every handshake
+        // must execute a fresh X25519MLKEM768 key exchange (#900).
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+    }
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Arc::new(cfg)
+    Ok(Arc::new(cfg))
 }
 
 /// Whether a connection must present a client certificate (`--client-cert`, #360).

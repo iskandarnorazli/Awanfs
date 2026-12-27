@@ -20,13 +20,17 @@ impl Drop for ZeroizedSecrets {
     }
 }
 
+struct RequestTaskCtx {
+    request_id: String,
+    error_code: Option<String>,
+    authz_reason: Option<&'static str>,
+    principal: Option<String>,
+    secrets: ZeroizedSecrets,
+    strict_permits: Option<crate::sink::StrictReservation>,
+}
+
 tokio::task_local! {
-    static REQUEST_ID: String;
-    static ERROR_CODE: std::cell::RefCell<Option<String>>;
-    static AUTHZ_REASON: std::cell::RefCell<Option<&'static str>>;
-    static PRINCIPAL: std::cell::RefCell<Option<String>>;
-    static REQUEST_SECRETS: std::cell::RefCell<ZeroizedSecrets>;
-    static STRICT_PERMITS: std::cell::RefCell<Option<crate::sink::StrictReservation>>;
+    static REQUEST_CTX: std::cell::RefCell<RequestTaskCtx>;
 }
 
 /// Receives one finished JSON log line, without the newline.
@@ -87,34 +91,28 @@ pub fn new_request_id() -> String {
 
 /// The ID of the request this task is answering, if any.
 pub fn current_request_id() -> Option<String> {
-    REQUEST_ID.try_with(|id| id.clone()).ok()
+    REQUEST_CTX.try_with(|ctx| ctx.borrow().request_id.clone()).ok()
 }
 
 /// Runs `fut` with `id` as the current request ID. Returns its output, the S3 error code
 /// of the last error body written while it ran, and the authorization audit reason if recorded.
 pub async fn with_request_id<F: std::future::Future>(id: String, fut: F) -> (F::Output, Option<String>, Option<&'static str>) {
-    STRICT_PERMITS
-        .scope(std::cell::RefCell::new(None), async move {
-            REQUEST_SECRETS
-                .scope(std::cell::RefCell::new(ZeroizedSecrets(Vec::new())), async move {
-                    PRINCIPAL
-                        .scope(std::cell::RefCell::new(None), async move {
-                            AUTHZ_REASON
-                                .scope(std::cell::RefCell::new(None), async move {
-                                    ERROR_CODE
-                                        .scope(std::cell::RefCell::new(None), async move {
-                                            let out = REQUEST_ID.scope(id, fut).await;
-                                            let err = ERROR_CODE.with(|c| c.borrow().clone());
-                                            let reason = AUTHZ_REASON.with(|r| *r.borrow());
-                                            (out, err, reason)
-                                        })
-                                        .await
-                                })
-                                .await
-                        })
-                        .await
-                })
-                .await
+    let initial = std::cell::RefCell::new(RequestTaskCtx {
+        request_id: id,
+        error_code: None,
+        authz_reason: None,
+        principal: None,
+        secrets: ZeroizedSecrets(Vec::new()),
+        strict_permits: None,
+    });
+    REQUEST_CTX
+        .scope(initial, async move {
+            let out = fut.await;
+            let (err, reason) = REQUEST_CTX.with(|ctx| {
+                let borrow = ctx.borrow();
+                (borrow.error_code.clone(), borrow.authz_reason)
+            });
+            (out, err, reason)
         })
         .await
 }
@@ -126,16 +124,16 @@ pub struct StrictPermitGuard {
 
 impl Drop for StrictPermitGuard {
     fn drop(&mut self) {
-        let _ = STRICT_PERMITS.try_with(|slot| {
-            slot.borrow_mut().take();
+        let _ = REQUEST_CTX.try_with(|ctx| {
+            ctx.borrow_mut().strict_permits.take();
         });
     }
 }
 
 /// Installs pre-reserved strict audit channel permits for the current request task (#901).
 pub fn install_strict_reservation(res: crate::sink::StrictReservation) -> StrictPermitGuard {
-    let _ = STRICT_PERMITS.try_with(|slot| {
-        *slot.borrow_mut() = Some(res);
+    let _ = REQUEST_CTX.try_with(|ctx| {
+        ctx.borrow_mut().strict_permits = Some(res);
     });
     StrictPermitGuard { _private: () }
 }
@@ -146,9 +144,9 @@ pub fn try_send_with_strict_reservation(
     record: crate::sink::SinkRecord,
 ) -> Result<(), crate::sink::SinkRecord> {
     let mut rec = Some(record);
-    let sent = STRICT_PERMITS
-        .try_with(|slot| {
-            if let Some(res) = slot.borrow_mut().as_mut() {
+    let sent = REQUEST_CTX
+        .try_with(|ctx| {
+            if let Some(res) = ctx.borrow_mut().strict_permits.as_mut() {
                 if let Some(r) = rec.take() {
                     match res.try_send(r) {
                         Ok(()) => return true,
@@ -168,28 +166,28 @@ pub fn try_send_with_strict_reservation(
 
 /// Called by `s3_error_xml`: remembers the error code for the access log.
 pub fn note_error_code(code: &str) {
-    let _ = ERROR_CODE.try_with(|c| *c.borrow_mut() = Some(code.to_string()));
+    let _ = REQUEST_CTX.try_with(|ctx| ctx.borrow_mut().error_code = Some(code.to_string()));
 }
 
 /// Called by `ops::authorize`: remembers the authorization audit reason for the request log.
 pub fn note_authz_reason(reason: &'static str) {
-    let _ = AUTHZ_REASON.try_with(|r| *r.borrow_mut() = Some(reason));
+    let _ = REQUEST_CTX.try_with(|ctx| ctx.borrow_mut().authz_reason = Some(reason));
 }
 
 /// Records the authenticated caller principal on the current request task (#159).
 pub fn note_principal(principal: impl Into<String>) {
     let p = principal.into();
-    let _ = PRINCIPAL.try_with(|slot| *slot.borrow_mut() = Some(p));
+    let _ = REQUEST_CTX.try_with(|ctx| ctx.borrow_mut().principal = Some(p));
 }
 
 /// Records zeroized per-request secret strings so any security audit event emitted anywhere in
 /// this request task automatically scrubs them (#901).
 pub fn note_request_secrets(secrets: Vec<String>) {
-    let _ = REQUEST_SECRETS.try_with(|slot| {
-        let mut guard = slot.borrow_mut();
+    let _ = REQUEST_CTX.try_with(|ctx| {
+        let mut guard = ctx.borrow_mut();
         for s in secrets {
-            if !guard.0.iter().any(|existing| existing == &s) {
-                guard.0.push(s);
+            if !guard.secrets.0.iter().any(|existing| existing == &s) {
+                guard.secrets.0.push(s);
             }
         }
     });
@@ -198,9 +196,9 @@ pub fn note_request_secrets(secrets: Vec<String>) {
 /// Invokes `f` with the per-request secret slices recorded for the current request task (#901).
 pub fn with_request_secrets<R>(f: impl FnOnce(&[String]) -> R) -> R {
     let mut f = Some(f);
-    match REQUEST_SECRETS.try_with(|slot| {
+    match REQUEST_CTX.try_with(|ctx| {
         f.take()
-            .map(|cb| cb(&slot.borrow().0))
+            .map(|cb| cb(&ctx.borrow().secrets.0))
             .expect("with_request_secrets closure called once")
     }) {
         Ok(res) => res,
@@ -212,17 +210,17 @@ pub fn with_request_secrets<R>(f: impl FnOnce(&[String]) -> R) -> R {
 
 /// Returns the S3 error code recorded for the current request task, if any (#901).
 pub fn current_error_code() -> Option<String> {
-    ERROR_CODE.try_with(|c| c.borrow().clone()).ok().flatten()
+    REQUEST_CTX.try_with(|ctx| ctx.borrow().error_code.clone()).ok().flatten()
 }
 
 /// Returns the authorization audit reason recorded for the current request task, if any (#901).
 pub fn current_authz_reason() -> Option<&'static str> {
-    AUTHZ_REASON.try_with(|r| *r.borrow()).ok().flatten()
+    REQUEST_CTX.try_with(|ctx| ctx.borrow().authz_reason).ok().flatten()
 }
 
 /// Returns the caller principal recorded for the current request task, if any (#159).
 pub fn current_principal() -> Option<String> {
-    PRINCIPAL.try_with(|slot| slot.borrow().clone()).ok().flatten()
+    REQUEST_CTX.try_with(|ctx| ctx.borrow().principal.clone()).ok().flatten()
 }
 
 /// The access key a request claims: `Credential=<key>/...` in the Authorization header or
