@@ -475,14 +475,32 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
                             let acceptor = acceptor.clone();
+                            let state_for_tls = Arc::clone(&state);
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 match acceptor {
                                     Some(acc) => {
                                         // A failed handshake (untrusted client, plain HTTP on the
-                                        // TLS port) closes just that connection.
+                                        // TLS port) closes just that connection and emits a
+                                        // security audit event if configured (#901).
                                         let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
-                                        let Ok(Ok(tls_stream)) = handshake.await else { return };
+                                        let tls_stream = match handshake.await {
+                                            Ok(Ok(s)) => s,
+                                            Ok(Err(err)) => {
+                                                let ev = crate::security_audit::SecurityAuditEvent::new(
+                                                    crate::security_audit::SecurityAuditCategory::AuthDenial,
+                                                    "mtls_handshake_denied",
+                                                    crate::security_audit::SecurityAuditSeverity::Warning,
+                                                    crate::security_audit::SecurityAuditOutcome::Denied,
+                                                )
+                                                .with_auth_type("mtls_spiffe")
+                                                .with_source_ip(Some(remote_addr.ip().to_string()))
+                                                .with_reason(err.to_string());
+                                                state_for_tls.emit_security_audit(ev, &[]);
+                                                return;
+                                            }
+                                            Err(_) => return,
+                                        };
                                         let client_cert = crate::tls::client_cert_of(tls_stream.get_ref().1);
                                         let service = make_service(client_cert);
                                         let conn = builder.serve_connection(TokioIo::new(tls_stream), service).into_owned();

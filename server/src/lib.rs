@@ -53,6 +53,7 @@ pub mod update;
 pub mod s3_api;
 pub mod scheduler;
 pub mod scrub;
+pub mod security_audit;
 pub mod segment;
 pub mod segment_set;
 pub mod sigv4;

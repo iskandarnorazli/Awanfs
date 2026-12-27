@@ -1362,6 +1362,22 @@ pub async fn delete_objects(
             continue;
         }
         if !may_delete(k, vid) {
+            if state.has_security_audit() {
+                let ev = crate::security_audit::SecurityAuditEvent::new(
+                    crate::security_audit::SecurityAuditCategory::AuthDenial,
+                    "authz_denied",
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Denied,
+                )
+                .with_operation("DeleteObjects")
+                .with_method("POST")
+                .with_bucket(Some(bucket))
+                .with_key(Some(k))
+                .with_version_id(vid)
+                .with_http_status(403)
+                .with_error_code("AccessDenied");
+                state.emit_security_audit(ev, &[]);
+            }
             failed.push((k.clone(), vid.map(str::to_string), "AccessDenied", "Access Denied".to_string()));
             continue;
         }
@@ -1420,12 +1436,28 @@ pub async fn delete_objects(
                     "PreconditionFailed",
                     "At least one of the pre-conditions you specified did not hold.".to_string(),
                 )),
-                Err(crate::s3_api::DeleteError::AccessDenied) => failed.push((
-                    k.clone(),
-                    None,
-                    "AccessDenied",
-                    "Access Denied".to_string(),
-                )),
+                Err(crate::s3_api::DeleteError::AccessDenied) => {
+                    if state.has_security_audit() {
+                        let ev = crate::security_audit::SecurityAuditEvent::new(
+                            crate::security_audit::SecurityAuditCategory::ObjectLock,
+                            "compliance_delete_refused",
+                            crate::security_audit::SecurityAuditSeverity::Warning,
+                            crate::security_audit::SecurityAuditOutcome::Denied,
+                        )
+                        .with_operation("DeleteObjects")
+                        .with_bucket(Some(bucket))
+                        .with_key(Some(k))
+                        .with_http_status(403)
+                        .with_error_code("AccessDenied");
+                        state.emit_security_audit(ev, &[]);
+                    }
+                    failed.push((
+                        k.clone(),
+                        None,
+                        "AccessDenied",
+                        "Access Denied".to_string(),
+                    ));
+                }
                 Err(crate::s3_api::DeleteError::Internal(e)) => failed.push((k.clone(), None, "InternalError", e)),
             },
         }

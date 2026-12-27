@@ -10,11 +10,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+struct ZeroizedSecrets(Vec<String>);
+
+impl Drop for ZeroizedSecrets {
+    fn drop(&mut self) {
+        for s in &mut self.0 {
+            crate::sse::zeroize_string(s);
+        }
+    }
+}
+
 tokio::task_local! {
     static REQUEST_ID: String;
     static ERROR_CODE: std::cell::RefCell<Option<String>>;
     static AUTHZ_REASON: std::cell::RefCell<Option<&'static str>>;
     static PRINCIPAL: std::cell::RefCell<Option<String>>;
+    static REQUEST_SECRETS: std::cell::RefCell<ZeroizedSecrets>;
 }
 
 /// Receives one finished JSON log line, without the newline.
@@ -81,16 +92,20 @@ pub fn current_request_id() -> Option<String> {
 /// Runs `fut` with `id` as the current request ID. Returns its output, the S3 error code
 /// of the last error body written while it ran, and the authorization audit reason if recorded.
 pub async fn with_request_id<F: std::future::Future>(id: String, fut: F) -> (F::Output, Option<String>, Option<&'static str>) {
-    PRINCIPAL
-        .scope(std::cell::RefCell::new(None), async move {
-            AUTHZ_REASON
+    REQUEST_SECRETS
+        .scope(std::cell::RefCell::new(ZeroizedSecrets(Vec::new())), async move {
+            PRINCIPAL
                 .scope(std::cell::RefCell::new(None), async move {
-                    ERROR_CODE
+                    AUTHZ_REASON
                         .scope(std::cell::RefCell::new(None), async move {
-                            let out = REQUEST_ID.scope(id, fut).await;
-                            let err = ERROR_CODE.with(|c| c.borrow().clone());
-                            let reason = AUTHZ_REASON.with(|r| *r.borrow());
-                            (out, err, reason)
+                            ERROR_CODE
+                                .scope(std::cell::RefCell::new(None), async move {
+                                    let out = REQUEST_ID.scope(id, fut).await;
+                                    let err = ERROR_CODE.with(|c| c.borrow().clone());
+                                    let reason = AUTHZ_REASON.with(|r| *r.borrow());
+                                    (out, err, reason)
+                                })
+                                .await
                         })
                         .await
                 })
@@ -113,6 +128,44 @@ pub fn note_authz_reason(reason: &'static str) {
 pub fn note_principal(principal: impl Into<String>) {
     let p = principal.into();
     let _ = PRINCIPAL.try_with(|slot| *slot.borrow_mut() = Some(p));
+}
+
+/// Records zeroized per-request secret strings so any security audit event emitted anywhere in
+/// this request task automatically scrubs them (#901).
+pub fn note_request_secrets(secrets: Vec<String>) {
+    let _ = REQUEST_SECRETS.try_with(|slot| {
+        let mut guard = slot.borrow_mut();
+        for s in secrets {
+            if !guard.0.iter().any(|existing| existing == &s) {
+                guard.0.push(s);
+            }
+        }
+    });
+}
+
+/// Invokes `f` with the per-request secret slices recorded for the current request task (#901).
+pub fn with_request_secrets<R>(f: impl FnOnce(&[String]) -> R) -> R {
+    let mut f = Some(f);
+    match REQUEST_SECRETS.try_with(|slot| {
+        f.take()
+            .map(|cb| cb(&slot.borrow().0))
+            .expect("with_request_secrets closure called once")
+    }) {
+        Ok(res) => res,
+        Err(_) => f
+            .take()
+            .expect("with_request_secrets fallback called once")(&[]),
+    }
+}
+
+/// Returns the S3 error code recorded for the current request task, if any (#901).
+pub fn current_error_code() -> Option<String> {
+    ERROR_CODE.try_with(|c| c.borrow().clone()).ok().flatten()
+}
+
+/// Returns the authorization audit reason recorded for the current request task, if any (#901).
+pub fn current_authz_reason() -> Option<&'static str> {
+    AUTHZ_REASON.try_with(|r| *r.borrow()).ok().flatten()
 }
 
 /// Returns the caller principal recorded for the current request task, if any (#159).

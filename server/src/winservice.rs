@@ -57,6 +57,10 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
     ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
     ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
+    ("--security-audit-webhook-secret-file", "AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE"),
+    ("--security-audit-tls-ca-file", "AWANFS_SECURITY_AUDIT_TLS_CA_FILE"),
+    ("--security-audit-tls-cert-file", "AWANFS_SECURITY_AUDIT_TLS_CERT_FILE"),
+    ("--security-audit-tls-key-file", "AWANFS_SECURITY_AUDIT_TLS_KEY_FILE"),
 ];
 
 const PATH_VALUE_FLAGS: &[&str] = &[
@@ -71,6 +75,10 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--event-sink-ca",
     "--event-sink-cert",
     "--event-sink-key",
+    "--security-audit-webhook-secret-file",
+    "--security-audit-tls-ca-file",
+    "--security-audit-tls-cert-file",
+    "--security-audit-tls-key-file",
     "--access-log",
 ];
 
@@ -100,6 +108,13 @@ const FORWARDED_ENV_VARS: &[&str] = &[
     "AWANFS_EVENT_SINK_CERT",
     "AWANFS_EVENT_SINK_KEY",
     "AWANFS_EVENT_SINK_QUEUE_SIZE",
+    "AWANFS_SECURITY_AUDIT_SINK",
+    "AWANFS_SECURITY_AUDIT_STRICT",
+    "AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY",
+    "AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE",
+    "AWANFS_SECURITY_AUDIT_TLS_CA_FILE",
+    "AWANFS_SECURITY_AUDIT_TLS_CERT_FILE",
+    "AWANFS_SECURITY_AUDIT_TLS_KEY_FILE",
     "AWANFS_ACCESS_LOG",
     "AWANFS_CONFIG",
     "AWANFS_MEMORY_BUDGET",

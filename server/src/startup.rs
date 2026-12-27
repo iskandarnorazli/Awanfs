@@ -70,6 +70,13 @@ pub struct Options {
     pub event_sink_cert: Option<PathBuf>,
     pub event_sink_key: Option<PathBuf>,
     pub event_sink_queue_size: Option<usize>,
+    pub security_audit_sink: Option<String>,
+    pub security_audit_strict: bool,
+    pub security_audit_queue_capacity: Option<usize>,
+    pub security_audit_webhook_secret_file: Option<PathBuf>,
+    pub security_audit_tls_ca_file: Option<PathBuf>,
+    pub security_audit_tls_cert_file: Option<PathBuf>,
+    pub security_audit_tls_key_file: Option<PathBuf>,
     pub raw_args: Vec<String>,
     /// Problems found while reading a flag's value (a malformed number, a missing value).
     pub parse_errors: Vec<Problem>,
@@ -127,6 +134,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         event_sink_cert: std::env::var("AWANFS_EVENT_SINK_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         event_sink_key: std::env::var("AWANFS_EVENT_SINK_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         event_sink_queue_size: None,
+        security_audit_sink: std::env::var("AWANFS_SECURITY_AUDIT_SINK").ok().filter(|s| !s.is_empty()),
+        security_audit_strict: false,
+        security_audit_queue_capacity: None,
+        security_audit_webhook_secret_file: std::env::var("AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        security_audit_tls_ca_file: std::env::var("AWANFS_SECURITY_AUDIT_TLS_CA_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        security_audit_tls_cert_file: std::env::var("AWANFS_SECURITY_AUDIT_TLS_CERT_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        security_audit_tls_key_file: std::env::var("AWANFS_SECURITY_AUDIT_TLS_KEY_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
         raw_args: raw_args.clone(),
         parse_errors: Vec::new(),
     };
@@ -186,6 +212,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             _ => errors.push(problem(
                 "event-sink-queue-size",
                 format!("AWANFS_EVENT_SINK_QUEUE_SIZE must be a positive integer (>= 1), not {:?}", raw),
+            )),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SECURITY_AUDIT_STRICT").ok().filter(|s| !s.is_empty()) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => o.security_audit_strict = true,
+            "0" | "false" | "no" => o.security_audit_strict = false,
+            _ => errors.push(problem(
+                "security-audit-strict",
+                format!(
+                    "AWANFS_SECURITY_AUDIT_STRICT must be 1/true/yes or 0/false/no, not {:?}",
+                    raw
+                ),
+            )),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => o.security_audit_queue_capacity = Some(n),
+            _ => errors.push(problem(
+                "security-audit-queue-capacity",
+                format!(
+                    "AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY must be a positive integer (>= 1), not {:?}",
+                    raw
+                ),
             )),
         }
     }
@@ -466,6 +517,62 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                     )),
                 },
             }
+        } else if arg == "--security-audit-sink" {
+            match take_val(&mut args) {
+                Some(v) => o.security_audit_sink = Some(v),
+                None => errors.push(problem(
+                    "security-audit-sink",
+                    "--security-audit-sink requires a URI (file:///path, ndjson+file:///path, http(s)://host/path, or syslog+tls://host[:port])",
+                )),
+            }
+        } else if arg == "--security-audit-strict" {
+            o.security_audit_strict = true;
+        } else if arg == "--security-audit-queue-capacity" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "security-audit-queue-capacity",
+                    "--security-audit-queue-capacity requires a positive integer (>= 1)",
+                )),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => o.security_audit_queue_capacity = Some(n),
+                    _ => errors.push(problem(
+                        "security-audit-queue-capacity",
+                        format!("--security-audit-queue-capacity must be a positive integer (>= 1), not {:?}", v),
+                    )),
+                },
+            }
+        } else if arg == "--security-audit-webhook-secret-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_webhook_secret_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-webhook-secret-file",
+                    "--security-audit-webhook-secret-file requires a secret file path",
+                )),
+            }
+        } else if arg == "--security-audit-tls-ca-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_tls_ca_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-tls-ca-file",
+                    "--security-audit-tls-ca-file requires a PEM CA file path",
+                )),
+            }
+        } else if arg == "--security-audit-tls-cert-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_tls_cert_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-tls-cert-file",
+                    "--security-audit-tls-cert-file requires a PEM certificate file path",
+                )),
+            }
+        } else if arg == "--security-audit-tls-key-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_tls_key_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-tls-key-file",
+                    "--security-audit-tls-key-file requires a PEM private key file path",
+                )),
+            }
         } else {
             errors.push(problem("cli", format!("unknown argument {:?}; run `awanfs --help` for usage", arg)));
         }
@@ -491,6 +598,7 @@ pub struct Checked {
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
     pub event_sink: Option<crate::sink::ValidatedSinkConfig>,
+    pub security_audit_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub profile: Profile,
     pub warnings: Vec<Problem>,
 }
@@ -814,6 +922,126 @@ pub fn check(o: &Options) -> Report {
         },
     };
 
+    let security_audit_sink = match o.security_audit_sink.as_deref() {
+        None => {
+            if o.security_audit_strict {
+                errors.push(problem(
+                    "security-audit-strict",
+                    "--security-audit-strict requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_queue_capacity.is_some() {
+                errors.push(problem(
+                    "security-audit-queue-capacity",
+                    "--security-audit-queue-capacity requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_webhook_secret_file.is_some() {
+                errors.push(problem(
+                    "security-audit-webhook-secret-file",
+                    "--security-audit-webhook-secret-file requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_tls_ca_file.is_some() {
+                errors.push(problem(
+                    "security-audit-tls-ca-file",
+                    "--security-audit-tls-ca-file requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_tls_cert_file.is_some() {
+                errors.push(problem(
+                    "security-audit-tls-cert-file",
+                    "--security-audit-tls-cert-file requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_tls_key_file.is_some() {
+                errors.push(problem(
+                    "security-audit-tls-key-file",
+                    "--security-audit-tls-key-file requires --security-audit-sink",
+                ));
+            }
+            None
+        }
+        Some(raw) => match crate::sink::SinkTarget::parse_with_flag(raw, "--security-audit-sink") {
+            Err(e) => {
+                errors.push(problem("security-audit-sink", e));
+                None
+            }
+            Ok(target) => {
+                let mut hmac_secret = None;
+                let mut secret_ok = true;
+                if let Some(ref sec_path) = o.security_audit_webhook_secret_file {
+                    if !matches!(target, crate::sink::SinkTarget::Webhook { .. }) {
+                        errors.push(problem(
+                            "security-audit-webhook-secret-file",
+                            "--security-audit-webhook-secret-file is only supported with http:// or https:// webhook targets",
+                        ));
+                        secret_ok = false;
+                    } else {
+                        match crate::sink::load_secret_file(
+                            sec_path,
+                            "--security-audit-webhook-secret-file",
+                        ) {
+                            Ok(sec) => hmac_secret = Some(sec),
+                            Err(e) => {
+                                errors.push(problem("security-audit-webhook-secret-file", e));
+                                secret_ok = false;
+                            }
+                        }
+                    }
+                }
+                let mut cfg = crate::sink::SinkConfig::new(
+                    crate::security_audit::SECURITY_AUDIT_SINK_NAME,
+                    "--security-audit-sink",
+                    target,
+                );
+                cfg.flag_names = crate::sink::SinkFlagNames {
+                    hmac_secret: "--security-audit-webhook-secret-file".to_string(),
+                    ca: "--security-audit-tls-ca-file".to_string(),
+                    cert: "--security-audit-tls-cert-file".to_string(),
+                    key: "--security-audit-tls-key-file".to_string(),
+                    queue_size: "--security-audit-queue-capacity".to_string(),
+                };
+                cfg.hmac_secret = hmac_secret;
+                cfg.tls = crate::sink::SinkTlsConfig {
+                    ca_file: o.security_audit_tls_ca_file.clone(),
+                    client_cert_file: o.security_audit_tls_cert_file.clone(),
+                    client_key_file: o.security_audit_tls_key_file.clone(),
+                };
+                if let Some(q) = o.security_audit_queue_capacity {
+                    cfg.queue_capacity = q;
+                }
+                if o.security_audit_strict {
+                    cfg.delivery_mode = crate::sink::DeliveryMode::StrictFailClosed;
+                }
+                cfg.syslog_pri = crate::security_audit::SecurityAuditSeverity::Warning.syslog_pri();
+                match cfg.validate(profile.unwrap_or(Profile::Default)) {
+                    Ok(v) if secret_ok => Some(v),
+                    Ok(_) => None,
+                    Err(e) => {
+                        let setting = if e.contains("--security-audit-webhook-secret-file") {
+                            "security-audit-webhook-secret-file"
+                        } else if e.contains("--security-audit-queue-capacity") {
+                            "security-audit-queue-capacity"
+                        } else if e.contains("--security-audit-tls-cert-file") {
+                            "security-audit-tls-cert-file"
+                        } else if e.contains("--security-audit-tls-key-file") {
+                            "security-audit-tls-key-file"
+                        } else if e.contains("--security-audit-tls-ca-file") {
+                            "security-audit-tls-ca-file"
+                        } else if e.contains("--profile production") {
+                            "profile"
+                        } else {
+                            "security-audit-sink"
+                        };
+                        errors.push(problem(setting, e));
+                        None
+                    }
+                }
+            }
+        },
+    };
+
     let checked = match (workers, budget, durability, addr, default_bucket_ownership, profile) {
         (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(profile))
             if errors.is_empty() =>
@@ -834,6 +1062,7 @@ pub fn check(o: &Options) -> Report {
                 tls,
                 client_verifier,
                 event_sink,
+                security_audit_sink,
                 profile,
                 warnings: warnings.clone(),
             })

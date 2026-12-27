@@ -1068,6 +1068,105 @@ pub fn classify_request(req: Request<hyper::body::Incoming>) -> Result<Classifie
     })
 }
 
+fn source_ip_of(parts: &hyper::http::request::Parts) -> Option<String> {
+    parts
+        .extensions
+        .get::<crate::s3_api::RemoteAddr>()
+        .map(|ra| ra.0.ip().to_string())
+}
+
+fn principal_audit_label(principal: &Principal) -> String {
+    match principal {
+        Principal::Root => ROOT_ACCOUNT.to_string(),
+        Principal::User { account, name, .. } => {
+            if account == name {
+                name.clone()
+            } else {
+                format!("{}:{}", account, name)
+            }
+        }
+        Principal::Anonymous => "anonymous".to_string(),
+    }
+}
+
+fn is_presigned_query(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let k = pair.split('=').next().unwrap_or("");
+        k.eq_ignore_ascii_case("x-amz-algorithm")
+            || k.eq_ignore_ascii_case("x-amz-signature")
+            || k.eq_ignore_ascii_case("x-amz-credential")
+    })
+}
+
+fn detect_auth_type(parts: &hyper::http::request::Parts, query: &str, op: Operation) -> &'static str {
+    if parts.extensions.get::<crate::tls::ClientCert>().is_some() {
+        return "mtls_spiffe";
+    }
+    if op == Operation::PostObject {
+        return "sigv4_post_form";
+    }
+    if is_presigned_query(query) {
+        return "sigv4_presigned";
+    }
+    if parts.headers.contains_key(hyper::header::AUTHORIZATION) {
+        return "sigv4_header";
+    }
+    "anonymous"
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_auth_denial(
+    state: &S3ServiceState,
+    c: &Classified,
+    event_type: &str,
+    auth_type: &str,
+    principal: Option<String>,
+    http_status: u16,
+    error_code: &str,
+    reason: Option<&str>,
+    spiffe_uris: Option<&[String]>,
+) {
+    if !state.has_security_audit() {
+        return;
+    }
+    let mut req_secrets = crate::security_audit::RequestSecrets::from_request(&c.parts.headers, &c.query);
+    if let Some(form) = c.form.as_deref() {
+        for field in [
+            "x-amz-signature",
+            "signature",
+            "x-amz-security-token",
+            crate::sse::HDR_SSE_C_KEY,
+            crate::sse::HDR_SSE_C_KEY_MD5,
+        ] {
+            if let Some(v) = form.fields.get(field) {
+                req_secrets.push_extra(v);
+            }
+        }
+    }
+    let mut ev = crate::security_audit::SecurityAuditEvent::new(
+        crate::security_audit::SecurityAuditCategory::AuthDenial,
+        event_type,
+        crate::security_audit::SecurityAuditSeverity::Warning,
+        crate::security_audit::SecurityAuditOutcome::Denied,
+    )
+    .with_operation(spec(c.op).name)
+    .with_method(c.parts.method.as_str())
+    .with_bucket(c.bucket.as_deref())
+    .with_key(c.key.as_deref())
+    .with_principal(principal)
+    .with_source_ip(source_ip_of(&c.parts))
+    .with_auth_type(auth_type)
+    .with_http_status(http_status)
+    .with_error_code(error_code);
+    if let Some(r) = reason {
+        ev = ev.with_reason(r);
+    }
+    if let Some(uris) = spiffe_uris {
+        ev = ev.with_detail("spiffe_uris", serde_json::json!(uris));
+    }
+    state.emit_security_audit_with_secrets(ev, &req_secrets);
+}
+
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticated, Response<ResponseBody>> {
     let now_sec = state.sample_clock().0 / 1_000_000_000;
@@ -1100,6 +1199,28 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
                 | "InvalidArgument" => StatusCode::BAD_REQUEST,
                 _ => StatusCode::FORBIDDEN,
             };
+            let presigned = is_presigned_query(&c.query);
+            let event_type = if presigned {
+                "presigned_auth_denied"
+            } else {
+                "sigv4_auth_denied"
+            };
+            let auth_type = if presigned { "sigv4_presigned" } else { "sigv4_header" };
+            let claimed = crate::request_log::claimed_access_key(
+                c.parts.headers.get("authorization").and_then(|v| v.to_str().ok()),
+                &c.query,
+            );
+            emit_auth_denial(
+                state,
+                &c,
+                event_type,
+                auth_type,
+                (claimed != "-").then_some(claimed),
+                status.as_u16(),
+                code,
+                Some("Authentication failed"),
+                None,
+            );
             let xml = s3_error_xml(code, "Authentication failed", path, "req-auth");
             return Err(Response::builder()
                 .status(status)
@@ -1108,18 +1229,8 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
                 .or_500());
         }
     };
-    let principal = with_client_cert(&c.parts.extensions, iam.as_deref(), principal, path)?;
-    let principal_label = match &principal {
-        Principal::Root => ROOT_ACCOUNT.to_string(),
-        Principal::User { account, name, .. } => {
-            if account == name {
-                name.clone()
-            } else {
-                format!("{}:{}", account, name)
-            }
-        }
-        Principal::Anonymous => "anonymous".to_string(),
-    };
+    let principal = with_client_cert(state, &c, iam.as_deref(), principal, path)?;
+    let principal_label = principal_audit_label(&principal);
     crate::request_log::note_principal(principal_label);
     Ok(Authenticated { classified: c, principal, iam })
 }
@@ -1132,12 +1243,13 @@ pub fn authenticate(state: &S3ServiceState, c: Classified) -> Result<Authenticat
 /// Anything else is `403 AccessDenied`.
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 fn with_client_cert(
-    ext: &hyper::http::Extensions,
+    state: &S3ServiceState,
+    c: &Classified,
     iam: Option<&crate::iam::Iam>,
     signed: Principal,
     path: &str,
 ) -> Result<Principal, Response<ResponseBody>> {
-    let Some(cert) = ext.get::<crate::tls::ClientCert>() else { return Ok(signed) };
+    let Some(cert) = c.parts.extensions.get::<crate::tls::ClientCert>() else { return Ok(signed) };
     let mapped = iam.and_then(|i| i.user_by_cert_uris(&cert.uris)).map(|u| Principal::User {
         account: u.account.clone(),
         name: u.name.clone(),
@@ -1146,7 +1258,18 @@ fn with_client_cert(
     match (mapped, signed) {
         (Some(user), Principal::Anonymous) => Ok(user),
         (Some(user), signed) if user == signed => Ok(user),
-        _ => {
+        (_, signed) => {
+            emit_auth_denial(
+                state,
+                c,
+                "mtls_spiffe_denied",
+                "mtls_spiffe",
+                Some(principal_audit_label(&signed)),
+                403,
+                "AccessDenied",
+                Some("The client certificate names no user, or another user than the signature"),
+                Some(&cert.uris),
+            );
             let xml = s3_error_xml("AccessDenied", "The client certificate names no user, or another user than the signature", path, "req-auth");
             Err(Response::builder()
                 .status(StatusCode::FORBIDDEN)
@@ -1177,6 +1300,17 @@ fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authen
         })
     });
     if has_auth_header || has_presigned_query {
+        emit_auth_denial(
+            state,
+            &c,
+            "post_form_auth_denied",
+            "sigv4_post_form",
+            None,
+            400,
+            "InvalidArgument",
+            Some("Only one auth mechanism allowed"),
+            None,
+        );
         return Err(crate::bad_request(
             "InvalidArgument",
             "Only one auth mechanism allowed; only the X-Amz-Algorithm query parameter, Signature query string parameter or the Authorization header should be specified",
@@ -1188,40 +1322,66 @@ fn authenticate_form(state: &S3ServiceState, mut c: Classified) -> Result<Authen
         r.current()
     });
     let now = state.sample_clock().0 / 1_000_000_000;
-    let Some(form) = c.form.as_mut() else {
-        return Err(internal_error("PostObject reached authentication without its form"));
-    };
-    let refuse = |r: Refusal| post_object::refusal_response(r, &path);
-    let signature = crate::post_object::read_signature(&form.fields).map_err(refuse)?;
-    let no_keys = state.auth.credentials.is_none() && iam.as_deref().is_none_or(|i| i.is_empty());
-    let principal = match &signature {
-        None => Principal::Anonymous,
-        Some(_) if no_keys && state.auth.allow_anonymous => Principal::Anonymous,
-        Some(_) if no_keys => return Err(refuse(crate::post_object::UNKNOWN_KEY)),
-        Some(sig) => {
-            let (principal, secret) =
-                crate::auth::secret_for(&state.auth, iam.as_deref(), &sig.access_key).ok_or_else(|| refuse(crate::post_object::UNKNOWN_KEY))?;
-            let want = crate::post_object::expected_signature(&state.sigv4_cache, secret, sig);
-            if !crate::auth::constant_time_eq(&want, &sig.signature) {
-                return Err(refuse(crate::post_object::BAD_SIGNATURE));
+    let sig_check: Result<(Principal, Option<crate::post_object::Policy>), Refusal> = (|| {
+        let Some(form) = c.form.as_ref() else {
+            return Err(Refusal {
+                status: 500,
+                code: "InternalError",
+                why: "PostObject reached authentication without its form",
+            });
+        };
+        let signature = crate::post_object::read_signature(&form.fields)?;
+        let no_keys = state.auth.credentials.is_none() && iam.as_deref().is_none_or(|i| i.is_empty());
+        let principal = match &signature {
+            None => Principal::Anonymous,
+            Some(_) if no_keys && state.auth.allow_anonymous => Principal::Anonymous,
+            Some(_) if no_keys => return Err(crate::post_object::UNKNOWN_KEY),
+            Some(sig) => {
+                let (principal, secret) = crate::auth::secret_for(&state.auth, iam.as_deref(), &sig.access_key)
+                    .ok_or(crate::post_object::UNKNOWN_KEY)?;
+                let want = crate::post_object::expected_signature(&state.sigv4_cache, secret, sig);
+                if !crate::auth::constant_time_eq(&want, &sig.signature) {
+                    return Err(crate::post_object::BAD_SIGNATURE);
+                }
+                principal
             }
-            principal
+        };
+        let policy = if signature.is_some() {
+            let bucket = c.bucket.as_deref().unwrap_or("");
+            let key = c.key.as_deref().unwrap_or("");
+            let policy = crate::post_object::parse_policy(form.fields.get("policy").unwrap_or(""))?;
+            crate::post_object::check_policy(&policy, &form.fields, bucket, key, now)?;
+            Some(policy)
+        } else {
+            None
+        };
+        Ok((principal, policy))
+    })();
+    let (principal, policy) = match sig_check {
+        Ok(ok) => ok,
+        Err(r) => {
+            if r.status == 500 {
+                return Err(internal_error(r.why));
+            }
+            emit_auth_denial(
+                state,
+                &c,
+                "post_form_auth_denied",
+                "sigv4_post_form",
+                None,
+                r.status,
+                r.code,
+                Some(r.why),
+                None,
+            );
+            return Err(post_object::refusal_response(r, &path));
         }
     };
-    if signature.is_some() {
-        let bucket = c.bucket.as_deref().unwrap_or("");
-        let key = c.key.as_deref().unwrap_or("");
-        let policy = crate::post_object::parse_policy(form.fields.get("policy").unwrap_or("")).map_err(refuse)?;
-        crate::post_object::check_policy(&policy, &form.fields, bucket, key, now).map_err(refuse)?;
-        form.policy = Some(policy);
+    if let (Some(form), Some(pol)) = (c.form.as_mut(), policy) {
+        form.policy = Some(pol);
     }
-    let principal = with_client_cert(&c.parts.extensions, iam.as_deref(), principal, &path)?;
-    crate::request_log::note_principal(match &principal {
-        Principal::Anonymous => "anonymous".to_string(),
-        Principal::Root => crate::iam::ROOT_ACCOUNT.to_string(),
-        Principal::User { account, name, .. } if account == name => name.clone(),
-        Principal::User { account, name, .. } => format!("{}:{}", account, name),
-    });
+    let principal = with_client_cert(state, &c, iam.as_deref(), principal, &path)?;
+    crate::request_log::note_principal(principal_audit_label(&principal));
     Ok(Authenticated { classified: c, principal, iam })
 }
 
@@ -1671,6 +1831,26 @@ fn access_denied_response(path: &str) -> Response<ResponseBody> {
         .or_500()
 }
 
+fn audit_and_deny(
+    state: &S3ServiceState,
+    c: &Classified,
+    principal: &Principal,
+    reason: &str,
+) -> Response<ResponseBody> {
+    emit_auth_denial(
+        state,
+        c,
+        "authz_denied",
+        detect_auth_type(&c.parts, &c.query, c.op),
+        Some(principal_audit_label(principal)),
+        403,
+        "AccessDenied",
+        Some(reason),
+        None,
+    );
+    access_denied_response(c.parts.uri.path())
+}
+
 #[allow(clippy::result_large_err)] // HTTP Response is >128 bytes; returned only on cold error paths
 pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Response<ResponseBody>> {
     let c = &r.auth.classified;
@@ -1715,7 +1895,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             };
             let actual = r.bucket_cfg.as_deref().map_or(ROOT_ACCOUNT, |cfg| cfg.effective_owner());
             if !expected_owner_matches(expected, actual, r.auth.iam.as_deref()) {
-                return Err(access_denied_response(c.parts.uri.path()));
+                return Err(audit_and_deny(state, c, &r.auth.principal, "expected-bucket-owner-mismatch"));
             }
         }
     }
@@ -1986,7 +2166,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                     && matches!(decision, Decision::Deny { reason: crate::authz::Reason::DefaultDeny, .. })
                     && r.bucket_cfg.as_deref().is_some_and(|cfg| cfg.bucket_policy().is_some());
                 if !defer_to_delete_keys {
-                    return Err(access_denied_response(c.parts.uri.path()));
+                    return Err(audit_and_deny(state, c, &r.auth.principal, decision.reason().as_str()));
                 }
             }
         }
@@ -2016,7 +2196,12 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
             };
             let actual_src = src.bucket_cfg.as_deref().map_or(ROOT_ACCOUNT, |cfg| cfg.effective_owner());
             if !expected_owner_matches(expected_src, actual_src, r.auth.iam.as_deref()) {
-                return Err(access_denied_response(c.parts.uri.path()));
+                return Err(audit_and_deny(
+                    state,
+                    c,
+                    &r.auth.principal,
+                    "copy-source-expected-bucket-owner-mismatch",
+                ));
             }
         }
         let mut src_pctx = pctx.clone();
@@ -2085,7 +2270,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                 record_authz_reason("allow-anonymous");
             } else {
                 record_authz_reason(src_dec.reason().as_str());
-                return Err(access_denied_response(c.parts.uri.path()));
+                return Err(audit_and_deny(state, c, &r.auth.principal, src_dec.reason().as_str()));
             }
         }
     }
@@ -2209,7 +2394,7 @@ pub fn authorize(state: &S3ServiceState, r: Resolved) -> Result<Authorized, Resp
                     );
                 if !anon_ok && !initial_acl_or_tag_via_primary {
                     record_authz_reason(sec_dec.reason().as_str());
-                    return Err(access_denied_response(c.parts.uri.path()));
+                    return Err(audit_and_deny(state, c, &r.auth.principal, sec_dec.reason().as_str()));
                 }
             }
         }
@@ -2507,6 +2692,299 @@ pub fn validate(a: Authorized) -> Result<Validated, Response<ResponseBody>> {
     Ok(Validated { authorized: a })
 }
 
+fn is_mutating_op(op: Operation) -> bool {
+    !matches!(
+        op,
+        Operation::ListBuckets
+            | Operation::HeadBucket
+            | Operation::ListObjects
+            | Operation::ListObjectsV2
+            | Operation::ListObjectVersions
+            | Operation::GetBucketLocation
+            | Operation::GetBucketVersioning
+            | Operation::GetBucketLifecycle
+            | Operation::GetBucketCors
+            | Operation::GetBucketTagging
+            | Operation::CorsPreflight
+            | Operation::ListMultipartUploads
+            | Operation::GetObject
+            | Operation::GetObjectAttributes
+            | Operation::HeadObject
+            | Operation::ListParts
+            | Operation::GetObjectTagging
+            | Operation::GetObjectLockConfiguration
+            | Operation::GetObjectRetention
+            | Operation::GetObjectLegalHold
+            | Operation::GetBucketPolicy
+            | Operation::GetBucketPolicyStatus
+            | Operation::GetBucketAcl
+            | Operation::GetObjectAcl
+            | Operation::GetBucketOwnershipControls
+            | Operation::GetPublicAccessBlock
+            | Operation::GetBucketEncryption
+            | Operation::GetBucketLogging
+            | Operation::GetBucketDurability
+            | Operation::GetBucketWebsite
+    )
+}
+
+fn is_bucket_security_config_op(op: Operation) -> bool {
+    matches!(
+        op,
+        Operation::PutBucketPolicy
+            | Operation::DeleteBucketPolicy
+            | Operation::PutPublicAccessBlock
+            | Operation::DeletePublicAccessBlock
+            | Operation::PutBucketOwnershipControls
+            | Operation::DeleteBucketOwnershipControls
+            | Operation::PutBucketAcl
+            | Operation::PutObjectAcl
+            | Operation::PutBucketEncryption
+            | Operation::DeleteBucketEncryption
+            | Operation::PutBucketCors
+            | Operation::DeleteBucketCors
+            | Operation::PutBucketLifecycle
+            | Operation::DeleteBucketLifecycle
+            | Operation::PutBucketLogging
+            | Operation::PutBucketVersioning
+            | Operation::PutBucketDurability
+            | Operation::DeleteBucketDurability
+            | Operation::PutBucketWebsite
+            | Operation::DeleteBucketWebsite
+    )
+}
+
+struct ExecAuditMeta {
+    op: Operation,
+    method: String,
+    bucket: Option<String>,
+    key: Option<String>,
+    query_version_id: Option<String>,
+    principal: String,
+    source_ip: Option<String>,
+    auth_type: &'static str,
+    bypass_governance: bool,
+    has_ssec: bool,
+    create_bucket_object_lock: bool,
+    req_secrets: crate::security_audit::RequestSecrets,
+}
+
+fn audit_executed_operation(
+    state: &S3ServiceState,
+    meta: &ExecAuditMeta,
+    resp: &Response<ResponseBody>,
+) {
+    let status = resp.status();
+    let status_u16 = status.as_u16();
+    let resp_vid = resp
+        .headers()
+        .get("x-amz-version-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let version_id = resp_vid.as_deref().or(meta.query_version_id.as_deref());
+    let op_name = spec(meta.op).name;
+
+    // Category 2: Object Lock mutations & governance bypasses
+    match meta.op {
+        Operation::CreateBucket if meta.create_bucket_object_lock && status.is_success() => {
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ObjectLock,
+                "object_lock_config_updated",
+                crate::security_audit::SecurityAuditSeverity::Notice,
+                crate::security_audit::SecurityAuditOutcome::Allowed,
+            )
+            .with_operation(op_name)
+            .with_method(&meta.method)
+            .with_bucket(meta.bucket.as_deref())
+            .with_principal(Some(meta.principal.clone()))
+            .with_source_ip(meta.source_ip.clone())
+            .with_auth_type(meta.auth_type)
+            .with_http_status(status_u16)
+            .with_detail("object_lock_enabled", serde_json::json!(true));
+            state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+        }
+        Operation::PutObjectLockConfiguration => {
+            let (event_type, sev, outcome) = if status.is_success() {
+                (
+                    "object_lock_config_updated",
+                    crate::security_audit::SecurityAuditSeverity::Notice,
+                    crate::security_audit::SecurityAuditOutcome::Allowed,
+                )
+            } else {
+                (
+                    "object_lock_config_refused",
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Denied,
+                )
+            };
+            let mut ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ObjectLock,
+                event_type,
+                sev,
+                outcome,
+            )
+            .with_operation(op_name)
+            .with_method(&meta.method)
+            .with_bucket(meta.bucket.as_deref())
+            .with_principal(Some(meta.principal.clone()))
+            .with_source_ip(meta.source_ip.clone())
+            .with_auth_type(meta.auth_type)
+            .with_http_status(status_u16);
+            if !status.is_success() {
+                if let Some(code) = crate::request_log::current_error_code() {
+                    ev = ev.with_error_code(code);
+                }
+            }
+            state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+        }
+        Operation::PutObjectRetention if status.is_success() => {
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ObjectLock,
+                "object_retention_updated",
+                crate::security_audit::SecurityAuditSeverity::Notice,
+                crate::security_audit::SecurityAuditOutcome::Allowed,
+            )
+            .with_operation(op_name)
+            .with_method(&meta.method)
+            .with_bucket(meta.bucket.as_deref())
+            .with_key(meta.key.as_deref())
+            .with_version_id(version_id)
+            .with_principal(Some(meta.principal.clone()))
+            .with_source_ip(meta.source_ip.clone())
+            .with_auth_type(meta.auth_type)
+            .with_http_status(status_u16)
+            .with_detail("bypass_governance", serde_json::json!(meta.bypass_governance));
+            state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+            if meta.bypass_governance {
+                let byp = crate::security_audit::SecurityAuditEvent::new(
+                    crate::security_audit::SecurityAuditCategory::ObjectLock,
+                    "governance_bypass_used",
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Allowed,
+                )
+                .with_operation(op_name)
+                .with_method(&meta.method)
+                .with_bucket(meta.bucket.as_deref())
+                .with_key(meta.key.as_deref())
+                .with_version_id(version_id)
+                .with_principal(Some(meta.principal.clone()))
+                .with_source_ip(meta.source_ip.clone())
+                .with_auth_type(meta.auth_type)
+                .with_http_status(status_u16)
+                .with_detail("bypass_governance", serde_json::json!(true));
+                state.emit_security_audit_with_secrets(byp, &meta.req_secrets);
+            }
+        }
+        Operation::PutObjectLegalHold if status.is_success() => {
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ObjectLock,
+                "object_legal_hold_updated",
+                crate::security_audit::SecurityAuditSeverity::Notice,
+                crate::security_audit::SecurityAuditOutcome::Allowed,
+            )
+            .with_operation(op_name)
+            .with_method(&meta.method)
+            .with_bucket(meta.bucket.as_deref())
+            .with_key(meta.key.as_deref())
+            .with_version_id(version_id)
+            .with_principal(Some(meta.principal.clone()))
+            .with_source_ip(meta.source_ip.clone())
+            .with_auth_type(meta.auth_type)
+            .with_http_status(status_u16);
+            state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+        }
+        _ => {}
+    }
+
+    // Category 5: Bucket / object security configuration changes
+    if is_bucket_security_config_op(meta.op) && status.is_success() {
+        let ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+            "bucket_security_config_changed",
+            crate::security_audit::SecurityAuditSeverity::Notice,
+            crate::security_audit::SecurityAuditOutcome::Allowed,
+        )
+        .with_operation(op_name)
+        .with_method(&meta.method)
+        .with_bucket(meta.bucket.as_deref())
+        .with_key(meta.key.as_deref())
+        .with_version_id(version_id)
+        .with_principal(Some(meta.principal.clone()))
+        .with_source_ip(meta.source_ip.clone())
+        .with_auth_type(meta.auth_type)
+        .with_http_status(status_u16)
+        .with_detail("config_action", serde_json::json!(op_name));
+        state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+    }
+
+    // Category 5: SSE-C object write audit metadata (strictly excluding customer key & MD5)
+    if meta.has_ssec
+        && status.is_success()
+        && matches!(
+            meta.op,
+            Operation::PutObject
+                | Operation::CopyObject
+                | Operation::PostObject
+                | Operation::CreateMultipartUpload
+                | Operation::UploadPart
+                | Operation::UploadPartCopy
+                | Operation::CompleteMultipartUpload
+        )
+    {
+        let ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+            "ssec_object_write",
+            crate::security_audit::SecurityAuditSeverity::Info,
+            crate::security_audit::SecurityAuditOutcome::Allowed,
+        )
+        .with_operation(op_name)
+        .with_method(&meta.method)
+        .with_bucket(meta.bucket.as_deref())
+        .with_key(meta.key.as_deref())
+        .with_version_id(version_id)
+        .with_principal(Some(meta.principal.clone()))
+        .with_source_ip(meta.source_ip.clone())
+        .with_auth_type(meta.auth_type)
+        .with_http_status(status_u16)
+        .with_detail("encryption", serde_json::json!("SSE-C"))
+        .with_detail("algorithm", serde_json::json!("AES256"));
+        state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+    }
+
+    // Category 1: Handler-level 403 denials (e.g., PAB blocking public policy/ACL, ChunkVerifier
+    // SignatureDoesNotMatch, non-owner PutBucketLogging, CORS preflight 403).
+    if status == StatusCode::FORBIDDEN
+        && !matches!(
+            meta.op,
+            Operation::DeleteObject | Operation::PutObjectRetention | Operation::PutObjectLegalHold
+        )
+    {
+        let err_code = crate::request_log::current_error_code().unwrap_or_else(|| "AccessDenied".to_string());
+        let event_type = if err_code == "SignatureDoesNotMatch" {
+            "sigv4_auth_denied"
+        } else {
+            "authz_denied"
+        };
+        let ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::AuthDenial,
+            event_type,
+            crate::security_audit::SecurityAuditSeverity::Warning,
+            crate::security_audit::SecurityAuditOutcome::Denied,
+        )
+        .with_operation(op_name)
+        .with_method(&meta.method)
+        .with_bucket(meta.bucket.as_deref())
+        .with_key(meta.key.as_deref())
+        .with_version_id(version_id)
+        .with_principal(Some(meta.principal.clone()))
+        .with_source_ip(meta.source_ip.clone())
+        .with_auth_type(meta.auth_type)
+        .with_http_status(status_u16)
+        .with_error_code(err_code);
+        state.emit_security_audit_with_secrets(ev, &meta.req_secrets);
+    }
+}
+
 pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Response<ResponseBody>, hyper::Error> {
     let bypass_governance = v.authorized.bypass_governance;
     let resolved = v.authorized.resolved;
@@ -2521,6 +2999,52 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
     let iam = auth.iam;
     let c = auth.classified;
     let path = c.parts.uri.path().to_string();
+    if is_mutating_op(c.op) {
+        if let Err(strict_resp) = state.check_security_audit_strict(&path) {
+            return Ok(strict_resp);
+        }
+    }
+    let audit_ctx = if state.has_security_audit() {
+        let mut req_secrets = crate::security_audit::RequestSecrets::from_request(&c.parts.headers, &c.query);
+        if let Some(form) = c.form.as_deref() {
+            for field in [
+                "x-amz-signature",
+                "signature",
+                "x-amz-security-token",
+                crate::sse::HDR_SSE_C_KEY,
+                crate::sse::HDR_SSE_C_KEY_MD5,
+            ] {
+                if let Some(v) = form.fields.get(field) {
+                    req_secrets.push_extra(v);
+                }
+            }
+        }
+        let create_bucket_object_lock = c.op == Operation::CreateBucket
+            && c.parts
+                .headers
+                .get("x-amz-bucket-object-lock-enabled")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
+        Some((
+            Arc::clone(&state),
+            ExecAuditMeta {
+                op: c.op,
+                method: c.parts.method.as_str().to_string(),
+                bucket: c.bucket.clone(),
+                key: c.key.clone(),
+                query_version_id: c.query_map.get("versionId").cloned(),
+                principal: principal_audit_label(&principal),
+                source_ip: source_ip_of(&c.parts),
+                auth_type: detect_auth_type(&c.parts, &c.query, c.op),
+                bypass_governance,
+                has_ssec: has_ssec_header(&c.parts.headers, c.form.as_deref()),
+                create_bucket_object_lock,
+                req_secrets,
+            },
+        ))
+    } else {
+        None
+    };
     let bucket = c.bucket.as_deref().unwrap_or("");
     let key = c.key.as_deref().unwrap_or("");
     let writer_account = principal.account().unwrap_or("");
@@ -2535,7 +3059,7 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         };
     }
 
-    match c.op {
+    let resp = match c.op {
         Operation::ListBuckets => {
             let list_all = state.auth.allow_anonymous
                 && matches!(principal, Principal::Anonymous)
@@ -2721,7 +3245,11 @@ pub async fn execute(state: Arc<S3ServiceState>, v: Validated) -> Result<Respons
         Operation::PutBucketLogging => {
             logging::put_bucket_logging(state, bucket_id!(), bucket, &bucket_owner, principal.account(), &path, &c.parts.headers, c.body).await
         }
+    }?;
+    if let Some((audit_state, meta)) = audit_ctx {
+        audit_executed_operation(&audit_state, &meta, &resp);
     }
+    Ok(resp)
 }
 
 #[cfg(test)]

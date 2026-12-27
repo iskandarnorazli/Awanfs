@@ -118,6 +118,172 @@ impl Drop for SecretString {
     }
 }
 
+/// Minimum length for a literal secret tracked in [`SecretRegistry`] to avoid scrubbing short
+/// unrelated tokens while catching every signing key, HMAC secret, session token, and SSE-C key.
+const MIN_REGISTERED_SECRET_LEN: usize = 6;
+
+/// Process-wide runtime secret registry zeroized on drop and redacted in `Debug` (`#901`).
+///
+/// Any literal secret registered here (root/IAM secret keys, webhook HMAC secrets, KMS keys)
+/// is actively scrubbed from emitted sink records alongside static key-name and pattern-based
+/// redaction.
+#[derive(Default)]
+pub struct SecretRegistry {
+    secrets: parking_lot::RwLock<Vec<SecretString>>,
+}
+
+impl fmt::Debug for SecretRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretRegistry")
+            .field("count", &self.secrets.read().len())
+            .finish()
+    }
+}
+
+fn percent_encode_secret(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn push_unique_secret(list: &mut Vec<SecretString>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.len() < MIN_REGISTERED_SECRET_LEN {
+        return;
+    }
+    if !list.iter().any(|existing| existing.as_bytes() == trimmed.as_bytes()) {
+        list.push(SecretString::new(trimmed));
+    }
+    let encoded = percent_encode_secret(trimmed);
+    if encoded != trimmed
+        && encoded.len() >= MIN_REGISTERED_SECRET_LEN
+        && !list.iter().any(|existing| existing.as_bytes() == encoded.as_bytes())
+    {
+        list.push(SecretString::new(encoded));
+    }
+}
+
+impl SecretRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers one secret value (plus its percent-encoded representation) for runtime scrubbing.
+    pub fn register(&self, secret: impl AsRef<str>) {
+        let mut guard = self.secrets.write();
+        push_unique_secret(&mut guard, secret.as_ref());
+    }
+
+    /// Scrubs all registered secrets and per-event `extra_secrets` from `input`.
+    pub fn redact_str(&self, input: &str, extra_secrets: &[&str]) -> String {
+        let mut out = redact_text(input);
+        {
+            let guard = self.secrets.read();
+            for sec in guard.iter() {
+                if let Ok(needle) = std::str::from_utf8(sec.as_bytes()) {
+                    if needle.len() >= MIN_REGISTERED_SECRET_LEN && out.contains(needle) {
+                        out = out.replace(needle, REDACTED);
+                    }
+                }
+            }
+        }
+        for &raw in extra_secrets {
+            let trimmed = raw.trim();
+            if trimmed.len() >= MIN_REGISTERED_SECRET_LEN && out.contains(trimmed) {
+                out = out.replace(trimmed, REDACTED);
+            }
+            let encoded = percent_encode_secret(trimmed);
+            if encoded != trimmed
+                && encoded.len() >= MIN_REGISTERED_SECRET_LEN
+                && out.contains(&encoded)
+            {
+                out = out.replace(&encoded, REDACTED);
+            }
+        }
+        out
+    }
+
+    /// Recursively scrubs sensitive field names, inline patterns, registered secrets, and
+    /// `extra_secrets` across every string inside `val`.
+    pub fn redact_json_value(&self, val: &mut serde_json::Value, extra_secrets: &[&str]) {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map.iter_mut() {
+                    if is_sensitive_field_name(k) {
+                        *v = serde_json::Value::String(REDACTED.to_string());
+                    } else {
+                        self.redact_json_value(v, extra_secrets);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    self.redact_json_value(item, extra_secrets);
+                }
+            }
+            serde_json::Value::String(s) => {
+                let scrubbed = self.redact_str(s, extra_secrets);
+                if scrubbed != *s {
+                    *s = scrubbed;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Loads a webhook HMAC shared secret from `path` fail-closed (single open + `fstat` Unix `0o077`
+/// permission check + zeroized read buffer).
+pub fn load_secret_file(path: &Path, flag_name: &str) -> Result<SecretString, String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read {} {}: {}", flag_name, path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(|e| format!("cannot stat {} {}: {}", flag_name, path.display(), e))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{} {} holds a secret and is readable by others (mode {:o}); chmod 600 it",
+                flag_name,
+                path.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    let mut raw = Vec::new();
+    let read_res = file.read_to_end(&mut raw);
+    if let Err(e) = read_res {
+        crate::sse::zeroize(&mut raw);
+        return Err(format!("cannot read {} {}: {}", flag_name, path.display(), e));
+    }
+    let text_res = std::str::from_utf8(&raw)
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+        .map_err(|_| format!("{} {} must be valid UTF-8", flag_name, path.display()));
+    crate::sse::zeroize(&mut raw);
+    let mut trimmed = text_res?;
+    if trimmed.is_empty() || trimmed.bytes().all(|b| b.is_ascii_whitespace()) {
+        crate::sse::zeroize_string(&mut trimmed);
+        return Err(format!("{} {} must not be empty", flag_name, path.display()));
+    }
+    let secret = SecretString::new(trimmed.as_str());
+    crate::sse::zeroize_string(&mut trimmed);
+    Ok(secret)
+}
+
 /// Queue overflow / outage handling mode for an [`AsyncSink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeliveryMode {
@@ -194,7 +360,10 @@ impl SinkTarget {
             return Err(format!("{} URI must not contain a fragment (#)", flag_name));
         }
 
-        if let Some(rest) = trimmed.strip_prefix("file://") {
+        if let Some(rest) = trimmed
+            .strip_prefix("ndjson+file://")
+            .or_else(|| trimmed.strip_prefix("file://"))
+        {
             let path = parse_file_uri_rest(rest, cfg!(windows), flag_name)?;
             return Ok(SinkTarget::NdjsonFile { path });
         }
@@ -495,6 +664,28 @@ pub fn is_loopback_host(host: &str) -> bool {
     clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// CLI flag names reported by [`SinkConfig::validate`] diagnostics.
+#[derive(Debug, Clone)]
+pub struct SinkFlagNames {
+    pub hmac_secret: String,
+    pub ca: String,
+    pub cert: String,
+    pub key: String,
+    pub queue_size: String,
+}
+
+impl SinkFlagNames {
+    pub fn from_prefix(flag_name: &str) -> Self {
+        Self {
+            hmac_secret: format!("{}-hmac-secret", flag_name),
+            ca: format!("{}-ca", flag_name),
+            cert: format!("{}-cert", flag_name),
+            key: format!("{}-key", flag_name),
+            queue_size: format!("{}-queue-size", flag_name),
+        }
+    }
+}
+
 /// Configuration for one reusable [`AsyncSink`] instance.
 #[derive(Debug, Clone)]
 pub struct SinkConfig {
@@ -502,10 +693,14 @@ pub struct SinkConfig {
     pub name: String,
     /// CLI flag name used in validation errors (e.g. `"--event-sink"`, `"--security-audit-sink"`).
     pub flag_name: String,
+    /// CLI flag names for companion options (queue size, HMAC secret, TLS CA/cert/key).
+    pub flag_names: SinkFlagNames,
     pub target: SinkTarget,
     pub tls: SinkTlsConfig,
     /// Optional HMAC-SHA256 shared secret for HTTP/HTTPS webhook signing.
     pub hmac_secret: Option<SecretString>,
+    /// Optional runtime secret registry whose literal values are scrubbed from every emitted record.
+    pub secret_registry: Option<Arc<SecretRegistry>>,
     /// Bounded async queue capacity (default [`DEFAULT_SINK_QUEUE_CAP`]).
     pub queue_capacity: usize,
     /// Backpressure mode (`BoundedDrop` default; `StrictFailClosed` opt-in for `#901`).
@@ -520,12 +715,16 @@ pub struct SinkConfig {
 
 impl SinkConfig {
     pub fn new(name: impl Into<String>, flag_name: impl Into<String>, target: SinkTarget) -> Self {
+        let flag_name = flag_name.into();
+        let flag_names = SinkFlagNames::from_prefix(&flag_name);
         Self {
             name: name.into(),
-            flag_name: flag_name.into(),
+            flag_name,
+            flag_names,
             target,
             tls: SinkTlsConfig::default(),
             hmac_secret: None,
+            secret_registry: None,
             queue_capacity: DEFAULT_SINK_QUEUE_CAP,
             delivery_mode: DeliveryMode::BoundedDrop,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -543,20 +742,20 @@ impl SinkConfig {
         }
         if self.queue_capacity == 0 {
             return Err(format!(
-                "{}-queue-size must be a positive integer (>= 1)",
-                self.flag_name
+                "{} must be a positive integer (>= 1)",
+                self.flag_names.queue_size
             ));
         }
 
         // Validate HMAC secret pairing.
         if let Some(ref sec) = self.hmac_secret {
             if sec.is_empty() || sec.as_bytes().iter().all(|b| b.is_ascii_whitespace()) {
-                return Err(format!("{}-hmac-secret must not be empty", self.flag_name));
+                return Err(format!("{} must not be empty", self.flag_names.hmac_secret));
             }
             if !matches!(self.target, SinkTarget::Webhook { .. }) {
                 return Err(format!(
-                    "{}-hmac-secret is only supported with http:// or https:// webhook targets",
-                    self.flag_name
+                    "{} is only supported with http:// or https:// webhook targets",
+                    self.flag_names.hmac_secret
                 ));
             }
         }
@@ -565,14 +764,14 @@ impl SinkConfig {
         match (&self.tls.client_cert_file, &self.tls.client_key_file) {
             (Some(_), None) => {
                 return Err(format!(
-                    "{}-cert requires {}-key",
-                    self.flag_name, self.flag_name
+                    "{} requires {}",
+                    self.flag_names.cert, self.flag_names.key
                 ));
             }
             (None, Some(_)) => {
                 return Err(format!(
-                    "{}-key requires {}-cert",
-                    self.flag_name, self.flag_name
+                    "{} requires {}",
+                    self.flag_names.key, self.flag_names.cert
                 ));
             }
             _ => {}
@@ -580,8 +779,8 @@ impl SinkConfig {
 
         if !self.tls.is_empty() && !self.target.is_tls() {
             return Err(format!(
-                "TLS options ({}-ca / {}-cert / {}-key) require an https:// or syslog+tls:// target",
-                self.flag_name, self.flag_name, self.flag_name
+                "TLS options ({} / {} / {}) require an https:// or syslog+tls:// target",
+                self.flag_names.ca, self.flag_names.cert, self.flag_names.key
             ));
         }
 
@@ -873,8 +1072,26 @@ fn redact_key_sep_value(input: &str, needle_lower: &str, header_colon: bool) -> 
 
 /// Converts any `Serialize` record to a single-line, secret-redacted NDJSON payload (without trailing `\n`).
 pub fn serialize_redacted_ndjson<T: serde::Serialize>(record: &T) -> Result<String, String> {
+    serialize_redacted_ndjson_with_secrets(record, None, &[])
+}
+
+/// Converts any `Serialize` record to a single-line NDJSON payload scrubbed against static field
+/// names, inline token patterns, optional process-wide [`SecretRegistry`], and per-event
+/// `extra_secrets` (`#901`).
+pub fn serialize_redacted_ndjson_with_secrets<T: serde::Serialize>(
+    record: &T,
+    registry: Option<&SecretRegistry>,
+    extra_secrets: &[&str],
+) -> Result<String, String> {
     let mut value = serde_json::to_value(record).map_err(|e| e.to_string())?;
-    redact_json_value(&mut value);
+    if let Some(reg) = registry {
+        reg.redact_json_value(&mut value, extra_secrets);
+    } else if extra_secrets.is_empty() {
+        redact_json_value(&mut value);
+    } else {
+        let ephemeral = SecretRegistry::new();
+        ephemeral.redact_json_value(&mut value, extra_secrets);
+    }
     let json = serde_json::to_string(&value).map_err(|e| e.to_string())?;
     if json.len() > MAX_RECORD_BYTES {
         return Err(format!(
@@ -905,7 +1122,8 @@ pub fn format_hmac_signature_header(secret: &[u8], payload: &[u8]) -> String {
     format!("sha256={}", compute_hmac_sha256_hex(secret, payload))
 }
 
-fn format_rfc3339_utc_ns(now_ns: u64) -> String {
+/// Formats Unix nanoseconds into an RFC 3339 UTC timestamp with microsecond precision.
+pub fn format_rfc3339_utc_ns(now_ns: u64) -> String {
     let secs = now_ns / 1_000_000_000;
     let micros = (now_ns % 1_000_000_000) / 1_000;
     let days = (secs / 86_400) as i64;
@@ -1268,6 +1486,7 @@ impl TransportState {
 pub struct AsyncSink {
     name: String,
     delivery_mode: DeliveryMode,
+    secret_registry: Option<Arc<SecretRegistry>>,
     tx: parking_lot::Mutex<Option<mpsc::Sender<SinkRecord>>>,
     metrics: Arc<SinkMetrics>,
     degraded: Arc<AtomicBool>,
@@ -1284,6 +1503,7 @@ impl AsyncSink {
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, String> {
         let cfg = validated.config;
+        let secret_registry = cfg.secret_registry;
         let mut transport = match cfg.target {
             SinkTarget::NdjsonFile { ref path } => {
                 let file = std::fs::OpenOptions::new()
@@ -1386,6 +1606,7 @@ impl AsyncSink {
         Ok(Arc::new(Self {
             name: cfg.name,
             delivery_mode: cfg.delivery_mode,
+            secret_registry,
             tx: parking_lot::Mutex::new(Some(tx)),
             metrics,
             degraded,
@@ -1408,6 +1629,32 @@ impl AsyncSink {
 
     pub fn is_degraded(&self) -> bool {
         self.degraded.load(Ordering::Acquire)
+    }
+
+    /// Pre-mutation fail-closed admission check for [`DeliveryMode::StrictFailClosed`] (`#901`).
+    /// Always returns `Ok(())` in [`DeliveryMode::BoundedDrop`].
+    pub fn check_strict_ready(&self) -> Result<(), SinkEmitError> {
+        if self.delivery_mode != DeliveryMode::StrictFailClosed {
+            return Ok(());
+        }
+        if self.is_degraded() {
+            self.metrics.record_dropped();
+            return Err(SinkEmitError::DeliveryDegraded);
+        }
+        let guard = self.tx.lock();
+        let Some(tx) = guard.as_ref() else {
+            self.metrics.record_dropped();
+            return Err(SinkEmitError::Closed);
+        };
+        if tx.is_closed() {
+            self.metrics.record_dropped();
+            return Err(SinkEmitError::Closed);
+        }
+        if tx.capacity() == 0 {
+            self.metrics.record_dropped();
+            return Err(SinkEmitError::QueueFull);
+        }
+        Ok(())
     }
 
     /// Enqueues an already-redacted [`SinkRecord`] without blocking.
@@ -1447,16 +1694,32 @@ impl AsyncSink {
         res
     }
 
-    /// Serializes `record` through [`serialize_redacted_ndjson`] (enforcing static + runtime secret
-    /// redaction) and enqueues it non-blockingly.
+    /// Serializes `record` through [`serialize_redacted_ndjson_with_secrets`] (enforcing static +
+    /// runtime secret redaction) and enqueues it non-blockingly.
     pub fn emit_serializable<T: serde::Serialize>(
         &self,
         record: &T,
         msg_id: &'static str,
         syslog_pri: Option<u8>,
     ) -> Result<(), SinkEmitError> {
-        let payload_json =
-            serialize_redacted_ndjson(record).map_err(SinkEmitError::Serialization)?;
+        self.emit_serializable_with_secrets(record, &[], msg_id, syslog_pri)
+    }
+
+    /// Serializes `record` scrubbing both the sink's [`SecretRegistry`] and per-event
+    /// `extra_secrets`, then enqueues it non-blockingly (`#901`).
+    pub fn emit_serializable_with_secrets<T: serde::Serialize>(
+        &self,
+        record: &T,
+        extra_secrets: &[&str],
+        msg_id: &'static str,
+        syslog_pri: Option<u8>,
+    ) -> Result<(), SinkEmitError> {
+        let payload_json = serialize_redacted_ndjson_with_secrets(
+            record,
+            self.secret_registry.as_deref(),
+            extra_secrets,
+        )
+        .map_err(SinkEmitError::Serialization)?;
         self.try_emit(SinkRecord {
             payload_json,
             msg_id,
@@ -1952,5 +2215,76 @@ mod tests {
         assert_eq!(metrics.errors(), 0);
         assert_eq!(metrics.queue_lag(), 0);
         srv_task.abort();
+    }
+
+    #[test]
+    fn ndjson_file_scheme_secret_registry_and_secret_file_permissions() {
+        let parsed = SinkTarget::parse_with_flag(
+            "ndjson+file:///tmp/awanfs-audit-test.ndjson",
+            "--security-audit-sink",
+        )
+        .unwrap();
+        assert!(
+            matches!(parsed, SinkTarget::NdjsonFile { ref path } if path == Path::new("/tmp/awanfs-audit-test.ndjson")),
+            "unexpected parsed target: {:?}",
+            parsed
+        );
+
+        let reg = SecretRegistry::new();
+        let raw_b64 = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+        reg.register(raw_b64);
+        assert!(
+            !format!("{:?}", reg).contains(raw_b64),
+            "SecretRegistry Debug must redact secret"
+        );
+        let scrubbed = reg.redact_str(
+            &format!("path/{}/extra/MyExtraSecretToken901", raw_b64),
+            &["MyExtraSecretToken901"],
+        );
+        assert!(!scrubbed.contains(raw_b64), "raw registered secret leaked: {}", scrubbed);
+        assert!(
+            !scrubbed.contains("MyExtraSecretToken901"),
+            "extra secret leaked: {}",
+            scrubbed
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "awanfs_sink_secfile_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("ok.secret");
+        std::fs::write(&ok_path, "  my-webhook-hmac-secret-901\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = load_secret_file(&ok_path, "--security-audit-webhook-secret-file").unwrap();
+        assert_eq!(loaded.as_bytes(), b"  my-webhook-hmac-secret-901");
+
+        let empty_path = dir.join("empty.secret");
+        std::fs::write(&empty_path, "   \n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let empty_err =
+            load_secret_file(&empty_path, "--security-audit-webhook-secret-file").unwrap_err();
+        assert!(empty_err.contains("must not be empty"), "{}", empty_err);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open_path = dir.join("open.secret");
+            std::fs::write(&open_path, "too-permissive-secret\n").unwrap();
+            std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let perm_err =
+                load_secret_file(&open_path, "--security-audit-webhook-secret-file").unwrap_err();
+            assert!(perm_err.contains("chmod 600"), "{}", perm_err);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

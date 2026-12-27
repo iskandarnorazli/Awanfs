@@ -842,6 +842,10 @@ pub struct S3ServiceState {
     pool_write_ts: Arc<AtomicU64>,
     /// Centralized DNS-rebinding `Host`/`:authority` + `Origin` guard for `/_awanfs/*` admin routes.
     pub admin_hostcheck: Arc<crate::hostcheck::HostCheck>,
+    /// Optional real-time security & compliance audit sink (`--security-audit-sink`, `#901`).
+    pub security_audit: Arc<RwLock<Option<Arc<crate::security_audit::SecurityAuditSink>>>>,
+    /// Last observed `ClockGuard::is_frozen()` state for emitting transition audit events (`#901`).
+    last_clock_frozen: Arc<AtomicBool>,
 }
 
 #[inline]
@@ -1192,6 +1196,8 @@ impl S3ServiceState {
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            security_audit: Arc::new(RwLock::new(None)),
+            last_clock_frozen: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1931,7 +1937,137 @@ impl S3ServiceState {
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            security_audit: Arc::new(RwLock::new(None)),
+            last_clock_frozen: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Attaches a live [`crate::security_audit::SecurityAuditSink`], wires background/read-path
+    /// scrub corruption notifications, and immediately audits any boot-detected `ClockGuard`
+    /// freeze (`#901`).
+    pub fn attach_security_audit_sink(&self, sink: Arc<crate::security_audit::SecurityAuditSink>) {
+        *self.security_audit.write() = Some(Arc::clone(&sink));
+        let sink_for_scrub = Arc::clone(&sink);
+        self.scrub.set_on_corrupt(Some(Arc::new(move |bad, source| {
+            let event_type = match source {
+                "read_path" => "read_corrupt_needle",
+                "background_ec_scrub" => "scrub_corrupt_ec_shard",
+                _ => "scrub_corrupt_needle",
+            };
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ScrubIntegrity,
+                event_type,
+                crate::security_audit::SecurityAuditSeverity::Critical,
+                crate::security_audit::SecurityAuditOutcome::Detected,
+            )
+            .with_key(Some(&bad.key))
+            .with_reason(bad.error.clone())
+            .with_detail("volume_id", serde_json::json!(bad.volume_id))
+            .with_detail("offset", serde_json::json!(bad.offset))
+            .with_detail("source", serde_json::json!(source));
+            let _ = sink_for_scrub.emit(ev, &[]);
+        })));
+        if self.clock_guard.is_frozen() {
+            self.last_clock_frozen.store(true, Ordering::Release);
+            self.emit_clock_guard_audit(self.clock.now_ns(), true, true);
+        }
+    }
+
+    /// Returns whether a security audit sink is attached.
+    #[inline]
+    pub fn has_security_audit(&self) -> bool {
+        self.security_audit.read().is_some()
+    }
+
+    /// Emits a structured security audit event non-blockingly when `--security-audit-sink` is active.
+    pub fn emit_security_audit(
+        &self,
+        event: crate::security_audit::SecurityAuditEvent,
+        extra_secrets: &[&str],
+    ) {
+        let sink = self.security_audit.read().clone();
+        if let Some(sink) = sink {
+            let _ = sink.emit(event, extra_secrets);
+        }
+    }
+
+    /// Emits a structured security audit event scrubbing per-request secrets when active.
+    pub fn emit_security_audit_with_secrets(
+        &self,
+        event: crate::security_audit::SecurityAuditEvent,
+        req_secrets: &crate::security_audit::RequestSecrets,
+    ) {
+        let sink = self.security_audit.read().clone();
+        if let Some(sink) = sink {
+            let _ = sink.emit_with_request_secrets(event, req_secrets);
+        }
+    }
+
+    /// Pre-mutation fail-closed admission check for `--security-audit-strict` (`#901`).
+    /// Returns `Ok(())` when no sink is attached or when running in default bounded-drop mode.
+    /// In strict mode, returns `Err(503 ServiceUnavailable)` when the sink is degraded or full.
+    #[allow(clippy::result_large_err)]
+    pub fn check_security_audit_strict(&self, resource: &str) -> Result<(), Response<ResponseBody>> {
+        let sink = self.security_audit.read().clone();
+        let Some(sink) = sink else {
+            return Ok(());
+        };
+        if let Err(err) = sink.check_strict_admission() {
+            let msg = format!(
+                "Security audit sink unavailable in strict fail-closed mode ({}).",
+                err
+            );
+            let xml = s3_error_xml("ServiceUnavailable", &msg, resource, "req-audit-strict");
+            let mut resp = Response::new(full_body(Bytes::from(xml)));
+            *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/xml"),
+            );
+            return Err(resp);
+        }
+        Ok(())
+    }
+
+    /// Looks up a bucket name by its numeric id for audit event attribution.
+    pub fn bucket_name_by_id(&self, b_id: u32) -> Option<String> {
+        self.engine.read().buckets.get(&b_id).map(|b| b.name.clone())
+    }
+
+    fn emit_clock_guard_audit(&self, now_ns: u64, frozen: bool, boot_detected: bool) {
+        let (event_type, severity, outcome, reason) = if frozen {
+            (
+                "clock_guard_freeze",
+                crate::security_audit::SecurityAuditSeverity::Critical,
+                crate::security_audit::SecurityAuditOutcome::Frozen,
+                "forward wall-clock jump exceeded 900s; freezing lifecycle expiration and Object Lock COMPLIANCE release",
+            )
+        } else {
+            (
+                "clock_guard_recovered",
+                crate::security_audit::SecurityAuditSeverity::Notice,
+                crate::security_audit::SecurityAuditOutcome::Recovered,
+                "wall clock returned within 900s of monotonic anchor; resuming normal operation",
+            )
+        };
+        let mut ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::ClockGuard,
+            event_type,
+            severity,
+            outcome,
+        )
+        .with_reason(reason)
+        .with_detail("boot_detected", serde_json::json!(boot_detected))
+        .with_detail(
+            "jump_events_total",
+            serde_json::json!(self.clock_guard.jump_events_total()),
+        )
+        .with_detail(
+            "threshold_secs",
+            serde_json::json!(crate::fsm::CLOCK_JUMP_THRESHOLD_NS / 1_000_000_000),
+        );
+        ev.timestamp_ns = now_ns;
+        self.emit_security_audit(ev, &[]);
     }
 
     pub fn header_idle_timeout(&self) -> std::time::Duration {
@@ -2340,6 +2476,7 @@ impl S3ServiceState {
         let Some(target) = target else {
             return Ok(None);
         };
+        let mut used_governance_bypass = false;
         if !target.marker {
             let lock = self.version_lock_for(b_id, key, &target)?;
             let (now_ns, clock_frozen) = self.sample_clock();
@@ -2348,7 +2485,48 @@ impl S3ServiceState {
                 .may_delete_with_clock(now_sec, bypass_governance, clock_frozen)
                 .is_err()
             {
+                if self.has_security_audit() {
+                    let ret_mode = lock.retention.map(|(m, _)| m);
+                    let event_type = if ret_mode == Some(crate::fsm::RetentionMode::Compliance) {
+                        "compliance_delete_refused"
+                    } else if lock.legal_hold {
+                        "legal_hold_delete_refused"
+                    } else {
+                        "governance_delete_refused"
+                    };
+                    let mode_label = match ret_mode {
+                        Some(crate::fsm::RetentionMode::Compliance) => "COMPLIANCE",
+                        Some(crate::fsm::RetentionMode::Governance) => "GOVERNANCE",
+                        None => "NONE",
+                    };
+                    let bucket_name = self.bucket_name_by_id(b_id);
+                    let vid_str = target.id_string();
+                    let ev = crate::security_audit::SecurityAuditEvent::new(
+                        crate::security_audit::SecurityAuditCategory::ObjectLock,
+                        event_type,
+                        crate::security_audit::SecurityAuditSeverity::Warning,
+                        crate::security_audit::SecurityAuditOutcome::Denied,
+                    )
+                    .with_operation("DeleteObject")
+                    .with_bucket(bucket_name.as_deref())
+                    .with_key(Some(key))
+                    .with_version_id(Some(&vid_str))
+                    .with_http_status(403)
+                    .with_error_code("AccessDenied")
+                    .with_detail("lock_mode", serde_json::json!(mode_label))
+                    .with_detail("legal_hold", serde_json::json!(lock.legal_hold))
+                    .with_detail("clock_frozen", serde_json::json!(clock_frozen))
+                    .with_detail("bypass_governance", serde_json::json!(bypass_governance));
+                    self.emit_security_audit(ev, &[]);
+                }
                 return Err(DeleteError::AccessDenied);
+            }
+            if bypass_governance
+                && lock
+                    .may_delete_with_clock(now_sec, false, clock_frozen)
+                    .is_err()
+            {
+                used_governance_bypass = true;
             }
         }
         if !conds.is_empty() {
@@ -2381,6 +2559,24 @@ impl S3ServiceState {
             self.versions.write().start(b_id, key, before);
         }
         self.remove_version_commit_locked(b_id, key, target, uncovers_object).await?;
+        if used_governance_bypass && self.has_security_audit() {
+            let bucket_name = self.bucket_name_by_id(b_id);
+            let vid_str = target.id_string();
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ObjectLock,
+                "governance_bypass_used",
+                crate::security_audit::SecurityAuditSeverity::Warning,
+                crate::security_audit::SecurityAuditOutcome::Allowed,
+            )
+            .with_operation("DeleteObject")
+            .with_bucket(bucket_name.as_deref())
+            .with_key(Some(key))
+            .with_version_id(Some(&vid_str))
+            .with_http_status(204)
+            .with_detail("lock_mode", serde_json::json!("GOVERNANCE"))
+            .with_detail("bypass_governance", serde_json::json!(true));
+            self.emit_security_audit(ev, &[]);
+        }
         Ok(Some(target))
     }
 
@@ -3346,7 +3542,12 @@ impl S3ServiceState {
     /// Atomically reads `wall_now = clock.now_ns()` and evaluates `fsm::clock_guard_step` on that
     /// exact reading, returning `(now_ns, is_frozen)` with no TOCTOU gap (#800).
     pub fn sample_clock(&self) -> (u64, bool) {
-        self.clock_guard.sample(&*self.clock)
+        let (now_ns, is_frozen) = self.clock_guard.sample(&*self.clock);
+        let prev = self.last_clock_frozen.swap(is_frozen, Ordering::AcqRel);
+        if prev != is_frozen {
+            self.emit_clock_guard_audit(now_ns, is_frozen, false);
+        }
+        (now_ns, is_frozen)
     }
 
     /// Samples the wall clock against the monotonic anchor via `fsm::clock_guard_step` (#800).
@@ -3362,7 +3563,13 @@ impl S3ServiceState {
 
     /// Samples the clock guard and atomically persists `<data-dir>/clock.checkpoint` (#800).
     pub fn persist_clock_checkpoint(&self) -> std::io::Result<()> {
-        self.clock_guard.persist_checkpoint(&*self.clock)
+        let res = self.clock_guard.persist_checkpoint(&*self.clock);
+        let is_frozen = self.clock_guard.is_frozen();
+        let prev = self.last_clock_frozen.swap(is_frozen, Ordering::AcqRel);
+        if prev != is_frozen {
+            self.emit_clock_guard_audit(self.clock.now_ns(), is_frozen, false);
+        }
+        res
     }
 
     /// Registers the periodic clock-jump check and `clock.checkpoint` persistence task (#800).
@@ -5350,6 +5557,41 @@ impl S3ServiceState {
         if let Err(refusal) =
             crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
         {
+            if self.has_security_audit() {
+                let ret_mode = current_lock.retention.map(|(m, _)| m);
+                let is_compliance = ret_mode == Some(crate::fsm::RetentionMode::Compliance);
+                let (op_name, event_type) = match event {
+                    crate::fsm::LockEvent::PutLegalHold { .. } => {
+                        ("PutObjectLegalHold", "object_legal_hold_refused")
+                    }
+                    _ if is_compliance => ("PutObjectRetention", "compliance_overwrite_refused"),
+                    _ => ("PutObjectRetention", "object_retention_refused"),
+                };
+                let bucket_name = self.bucket_name_by_id(b_id);
+                let ev = crate::security_audit::SecurityAuditEvent::new(
+                    crate::security_audit::SecurityAuditCategory::ObjectLock,
+                    event_type,
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Denied,
+                )
+                .with_operation(op_name)
+                .with_bucket(bucket_name.as_deref())
+                .with_key(Some(key))
+                .with_version_id(resp_vid.as_deref().or(vid))
+                .with_http_status(refusal.status)
+                .with_error_code(refusal.code)
+                .with_reason(refusal.why)
+                .with_detail(
+                    "current_lock_mode",
+                    serde_json::json!(match ret_mode {
+                        Some(crate::fsm::RetentionMode::Compliance) => "COMPLIANCE",
+                        Some(crate::fsm::RetentionMode::Governance) => "GOVERNANCE",
+                        None => "NONE",
+                    }),
+                )
+                .with_detail("clock_frozen", serde_json::json!(clock_frozen));
+                self.emit_security_audit(ev, &[]);
+            }
             return Err(SetAttrError::Refused {
                 refusal,
                 delete_marker: dm_info,
@@ -7201,8 +7443,24 @@ fn admin_response(
     path: &str,
     headers: &hyper::HeaderMap,
     authority: Option<&str>,
+    source_ip: Option<String>,
 ) -> Response<ResponseBody> {
     if let Err(refusal) = state.admin_hostcheck.check_request(headers, authority) {
+        if state.has_security_audit() {
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::AuthDenial,
+                "admin_hostcheck_denied",
+                crate::security_audit::SecurityAuditSeverity::Warning,
+                crate::security_audit::SecurityAuditOutcome::Denied,
+            )
+            .with_method(method.as_str())
+            .with_key(Some(path))
+            .with_source_ip(source_ip)
+            .with_http_status(403)
+            .with_error_code("AccessDenied")
+            .with_reason(refusal.label());
+            state.emit_security_audit(ev, &[]);
+        }
         return crate::hostcheck::with_no_store(plain(StatusCode::FORBIDDEN, refusal.label()));
     }
     if method != Method::GET && method != Method::HEAD {
@@ -7348,6 +7606,11 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     let (hits, misses) = state.payload_cache.hit_counts();
     let w = state.work.snapshot();
     let budget = crate::memory::effective();
+    let strict_audit_rejections = state
+        .security_audit
+        .read()
+        .as_ref()
+        .map_or(0, |s| s.strict_rejections());
     let gauges: &[(&str, &str, &str, u64)] = &[
         ("awanfs_volume_used_bytes", "gauge", "Bytes written into all open volumes, including dead needles.", used),
         ("awanfs_volume_free_span_bytes", "gauge", "Span left in the active volume before it rolls over.", free),
@@ -7426,6 +7689,12 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
             "counter",
             "Incomplete multipart uploads aborted by the lifecycle sweep (#118).",
             state.lifecycle.uploads_aborted(),
+        ),
+        (
+            "awanfs_security_audit_strict_rejections_total",
+            "counter",
+            "S3 requests refused with 503 ServiceUnavailable because --security-audit-strict failed closed while the audit sink was degraded or full (#901).",
+            strict_audit_rejections,
         ),
     ];
     for (name, kind, help, v) in gauges {
@@ -7511,6 +7780,22 @@ pub async fn handle_s3_request(
                 .admin_hostcheck
                 .check_request(req.headers(), req.uri().authority().map(|a| a.as_str()))
             {
+                if state.has_security_audit() {
+                    let src_ip = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string());
+                    let ev = crate::security_audit::SecurityAuditEvent::new(
+                        crate::security_audit::SecurityAuditCategory::AuthDenial,
+                        "admin_hostcheck_denied",
+                        crate::security_audit::SecurityAuditSeverity::Warning,
+                        crate::security_audit::SecurityAuditOutcome::Denied,
+                    )
+                    .with_method(req.method().as_str())
+                    .with_key(Some(req.uri().path()))
+                    .with_source_ip(src_ip)
+                    .with_http_status(403)
+                    .with_error_code("AccessDenied")
+                    .with_reason(refusal.label());
+                    state.emit_security_audit(ev, &[]);
+                }
                 return Ok(crate::hostcheck::with_no_store(plain(
                     StatusCode::FORBIDDEN,
                     refusal.label(),
@@ -7523,12 +7808,14 @@ pub async fn handle_s3_request(
         }
         (crate::reactor::ListenerRole::S3Only, _) => {}
         (_, true) => {
+            let src_ip = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string());
             return Ok(admin_response(
                 &state,
                 req.method(),
                 req.uri().path(),
                 req.headers(),
                 req.uri().authority().map(|a| a.as_str()),
+                src_ip,
             ));
         }
         (_, false) => {}
@@ -7734,6 +8021,13 @@ async fn handle_s3_inner(
     state: Arc<S3ServiceState>,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
+    if state.has_security_audit() {
+        let req_secrets = crate::security_audit::RequestSecrets::from_request(
+            req.headers(),
+            req.uri().query().unwrap_or(""),
+        );
+        crate::request_log::note_request_secrets(req_secrets.into_vec());
+    }
     let classified = match crate::ops::classify_request(req) {
         Ok(c) => c,
         Err(resp) => return Ok(resp),
