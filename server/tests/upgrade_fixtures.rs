@@ -28,6 +28,7 @@ fn out_root() -> PathBuf {
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/data-dirs"))
 }
 
+#[allow(dead_code)]
 fn md5_hex(b: &[u8]) -> String {
     Md5::digest(b).iter().map(|x| format!("{:02x}", x)).collect()
 }
@@ -37,6 +38,7 @@ fn body(len: usize, seed: u32) -> Vec<u8> {
 }
 
 /// One needle in the `FORMAT.md` layout, without an attributes block, padded to 4096.
+#[allow(dead_code)]
 fn needle(bucket_id: u16, key: &str, payload: &[u8], ts: u64) -> Vec<u8> {
     let mut h = [0u8; 64];
     h[0..4].copy_from_slice(&NEEDLE_MAGIC.to_le_bytes());
@@ -61,6 +63,7 @@ fn needle(bucket_id: u16, key: &str, payload: &[u8], ts: u64) -> Vec<u8> {
 
 /// A data directory as an older AwanFS wrote it: one volume (superblock version field
 /// `version_field`), no journal, one bucket in `buckets.manifest`.
+#[allow(dead_code)]
 fn byte_built(dir: &Path, version_field: u32) -> Value {
     std::fs::create_dir_all(dir.join("data")).unwrap();
     let mut vol = vec![0u8; 4096];
@@ -179,6 +182,29 @@ async fn format_3(dir: &Path) -> Value {
     let done = format!("<CompleteMultipartUpload>{}</CompleteMultipartUpload>", parts);
     ok(&c.post(format!("{}/plain-bkt/mpu.bin?uploadId={}", u, upload_id)).body(done).send().await.unwrap());
 
+    // Encrypted multipart (SSE-S3): three parts of 70_000 (> 64 KiB chunk), 4_000, and 1_000 bytes.
+    let r = c
+        .post(format!("{}/plain-bkt/secret-mpu.bin?uploads", u))
+        .header("x-amz-server-side-encryption", "AES256")
+        .send()
+        .await
+        .unwrap();
+    ok(&r);
+    let sse_upload_id = xml_field(&r.text().await.unwrap(), "UploadId");
+    let mut sse_parts = String::new();
+    for (n, len) in [(1, 70_000), (2, 4_000), (3, 1_000)] {
+        let r = c
+            .put(format!("{}/plain-bkt/secret-mpu.bin?partNumber={}&uploadId={}", u, n, sse_upload_id))
+            .body(body(len, 40 + n))
+            .send()
+            .await
+            .unwrap();
+        ok(&r);
+        sse_parts += &format!("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", n, header(&r, "etag").unwrap());
+    }
+    let sse_done = format!("<CompleteMultipartUpload>{}</CompleteMultipartUpload>", sse_parts);
+    ok(&c.post(format!("{}/plain-bkt/secret-mpu.bin?uploadId={}", u, sse_upload_id)).body(sse_done).send().await.unwrap());
+
     // Versions and a delete marker.
     let mut versions = Vec::new();
     for seed in [31, 32] {
@@ -191,17 +217,32 @@ async fn format_3(dir: &Path) -> Value {
     ok(&r);
     let marker = header(&r, "x-amz-version-id").unwrap();
     ok(&c.put(format!("{}/versioned-bkt/kept", u)).body(body(700, 33)).send().await.unwrap());
+
+    // Versioned SSE-S3 objects (two distinct versions of the same key).
+    let mut sse_versions = Vec::new();
+    for seed in [51, 52] {
+        let payload = body(3000 + seed as usize, seed);
+        let r = c
+            .put(format!("{}/versioned-bkt/secret-doc", u))
+            .header("x-amz-server-side-encryption", "AES256")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        ok(&r);
+        sse_versions.push((header(&r, "x-amz-version-id").unwrap(), payload));
+    }
     stop(s).await;
 
     // Read everything back after a restart (which also trims each volume to its last needle),
     // and record it.
     let s = start(&data).await;
     let mut objects = Vec::new();
-    for key in ["small.txt", "large.bin", "empty", "with-metadata.txt", "secret.txt", "mpu.bin"] {
+    for key in ["small.txt", "large.bin", "empty", "with-metadata.txt", "secret.txt", "mpu.bin", "secret-mpu.bin"] {
         let r = c.get(format!("{}/plain-bkt/{}", s.url, key)).send().await.unwrap();
         ok(&r);
         let mut o = json!({"bucket": "plain-bkt", "key": key, "etag": header(&r, "etag")});
-        if key == "secret.txt" {
+        if key == "secret.txt" || key == "secret-mpu.bin" {
             o["sse"] = json!(header(&r, "x-amz-server-side-encryption"));
         }
         if key == "with-metadata.txt" {
@@ -229,9 +270,20 @@ async fn format_3(dir: &Path) -> Value {
     let etag = header(&r, "etag");
     let b = r.bytes().await.unwrap();
     objects.push(json!({"bucket": "versioned-bkt", "key": "kept", "etag": etag, "size": b.len(), "sha256": sha256_hex(&b)}));
+    for (vid, payload) in &sse_versions {
+        let r = c.get(format!("{}/versioned-bkt/secret-doc?versionId={}", s.url, vid)).send().await.unwrap();
+        ok(&r);
+        let etag = header(&r, "etag");
+        let sse = header(&r, "x-amz-server-side-encryption");
+        let b = r.bytes().await.unwrap();
+        assert_eq!(&b[..], &payload[..]);
+        objects.push(json!({"bucket": "versioned-bkt", "key": "secret-doc", "version_id": vid, "etag": etag, "sse": sse, "size": b.len(), "sha256": sha256_hex(&b)}));
+    }
     let tags = c.get(format!("{}/plain-bkt?tagging", s.url)).send().await.unwrap().text().await.unwrap();
     assert!(tags.contains("<Value>fixtures</Value>"), "{}", tags);
     stop(s).await;
+    // Strip host-specific wall-clock/boot-id checkpoint so committed fixtures stay portable (#800).
+    let _ = std::fs::remove_file(data.join(s3_server::clock::CLOCK_CHECKPOINT_FILE));
     json!({
         "format": s3_server::FORMAT_VERSION,
         "written_by": format!("{} through its S3 API", s3_server::build_info::version_line()),
@@ -252,16 +304,10 @@ async fn generate_the_data_dir_fixtures() {
     std::env::set_var("AWAN_VOLUME_GROWTH_STEP", "4096");
     std::env::remove_var("AWAN_SPARSE_VOLUME");
     let root = out_root();
-    for f in ["format-1", "format-2", "format-3"] {
-        let _ = std::fs::remove_dir_all(root.join(f).join("data"));
-    }
-    for (name, version_field) in [("format-1", 0u32), ("format-2", 2)] {
-        let dir = root.join(name);
-        let v = byte_built(&dir, version_field);
-        write_expected(&dir, &v);
-    }
-    let dir = root.join("format-3");
+    let cur = format!("format-{}", s3_server::FORMAT_VERSION);
+    let _ = std::fs::remove_dir_all(root.join(&cur).join("data"));
+    let dir = root.join(&cur);
     let v = format_3(&dir).await;
     write_expected(&dir, &v);
-    println!("fixtures written under {}", root.display());
+    println!("fixtures written under {}", dir.display());
 }
