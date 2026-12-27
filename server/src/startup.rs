@@ -62,6 +62,7 @@ pub struct Options {
     pub per_bucket_metrics: bool,
     pub verify_payloads_at_boot: bool,
     pub default_ownership_raw: String,
+    pub etag_mode_raw: String,
     pub max_connections: usize,
     pub worker_threads: Option<String>,
     pub sandbox: bool,
@@ -120,6 +121,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         default_ownership_raw: std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
             .ok()
             .unwrap_or_else(|| "BucketOwnerEnforced".to_string()),
+        etag_mode_raw: std::env::var("AWANFS_ETAG_MODE")
+            .ok()
+            .unwrap_or_else(|| "md5".to_string()),
         max_connections: 0,
         worker_threads: None,
         sandbox,
@@ -396,6 +400,14 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 )),
                 Some(v) => o.default_ownership_raw = v,
             }
+        } else if arg == "--etag-mode" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "etag-mode",
+                    "--etag-mode requires md5 or write-unique",
+                )),
+                Some(v) => o.etag_mode_raw = v,
+            }
         } else if arg == "--data-dir" || arg == "-d" {
             match take_val(&mut args) {
                 None => errors.push(problem("data-dir", "--data-dir requires a directory path")),
@@ -495,6 +507,7 @@ pub struct Checked {
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
     pub default_bucket_ownership: crate::acl::BucketOwnership,
+    pub etag_mode: crate::EtagMode,
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
@@ -656,6 +669,16 @@ pub fn check(o: &Options) -> Report {
                     "--default-bucket-ownership must be BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter, not {:?}",
                     o.default_ownership_raw
                 ),
+            ));
+            None
+        }
+    };
+    let etag_mode = match crate::EtagMode::parse(&o.etag_mode_raw) {
+        Some(m) => Some(m),
+        None => {
+            errors.push(problem(
+                "etag-mode",
+                format!("--etag-mode must be md5 or write-unique, not {:?}", o.etag_mode_raw),
             ));
             None
         }
@@ -845,8 +868,8 @@ pub fn check(o: &Options) -> Report {
         },
     };
 
-    let checked = match (workers, budget, durability, addr, default_bucket_ownership, profile) {
-        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(profile))
+    let checked = match (workers, budget, durability, addr, default_bucket_ownership, etag_mode, profile) {
+        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(etag_mode), Some(profile))
             if errors.is_empty() =>
         {
             Some(Checked {
@@ -862,6 +885,7 @@ pub fn check(o: &Options) -> Report {
                 sse_master_key,
                 sse_kms_store,
                 default_bucket_ownership: own,
+                etag_mode,
                 reclaim_within,
                 tls,
                 client_verifier,
