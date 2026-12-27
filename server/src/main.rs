@@ -106,6 +106,24 @@ Options:
       --event-sink-key <PATH>      Client private key PEM for mTLS to https:// or syslog+tls:// --event-sink
                                    (or AWANFS_EVENT_SINK_KEY; goes with --event-sink-cert)
       --event-sink-queue-size <N>  Bounded async queue depth for --event-sink (default: 4096, or AWANFS_EVENT_SINK_QUEUE_SIZE)
+      --security-audit-sink <URI>  External security & compliance audit sink: file:///path (or ndjson+file:///path),
+                                   http(s):// webhook, or syslog+tls://host[:port] RFC 5424 (or AWANFS_SECURITY_AUDIT_SINK)
+      --security-audit-strict      Fail closed (503 ServiceUnavailable) on mutating S3 requests when --security-audit-sink
+                                   is degraded or full, recovering automatically when the collector returns (or AWANFS_SECURITY_AUDIT_STRICT)
+      --security-audit-queue-capacity <N>
+                                   Bounded async queue depth for --security-audit-sink (default: 4096, or AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY)
+      --security-audit-webhook-secret-file <PATH>
+                                   File (chmod 600) holding the HMAC-SHA256 shared secret for HTTP/HTTPS --security-audit-sink
+                                   webhook signing in X-AwanFS-Signature-256 (or AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE)
+      --security-audit-tls-ca-file <PATH>
+                                   PEM CA bundle for verifying https:// or syslog+tls:// --security-audit-sink servers
+                                   (or AWANFS_SECURITY_AUDIT_TLS_CA_FILE)
+      --security-audit-tls-cert-file <PATH>
+                                   Client certificate PEM for mTLS to https:// or syslog+tls:// --security-audit-sink
+                                   (or AWANFS_SECURITY_AUDIT_TLS_CERT_FILE; goes with --security-audit-tls-key-file)
+      --security-audit-tls-key-file <PATH>
+                                   Client private key PEM for mTLS to https:// or syslog+tls:// --security-audit-sink
+                                   (or AWANFS_SECURITY_AUDIT_TLS_KEY_FILE; goes with --security-audit-tls-cert-file)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
       --config <PATH>              TOML config for users/policies/buckets (or AWANFS_CONFIG)
       --memory-budget <SIZE>       Total cache + in-flight body memory budget (or AWANFS_MEMORY_BUDGET)
@@ -130,6 +148,19 @@ Options:
       --allow-ssec-over-http       Allow SSE-C headers on plain HTTP (off by default; or AWANFS_ALLOW_SSEC_OVER_HTTP=1)
       --sse-master-key-file <PATH>  256-bit SSE-S3 master key file (one 64-hex/base64 key per line, `#` comments; first wraps new writes; or 32 raw bytes; or AWANFS_SSE_MASTER_KEY_FILE)
       --sse-kms-keys-file <PATH>   TOML SSE-KMS keys file (or AWANFS_SSE_KMS_KEYS_FILE)
+      --sse-kms-provider <KIND>    SSE-KMS provider: local-file, helper-rpc, or kmip (or AWANFS_SSE_KMS_PROVIDER; external providers require --features kms-external)
+      --sse-kms-endpoint <URI>     External KMS endpoint: unix://<path>, pipe://\\\\.\\pipe\\<name>, mtls://<host>:<port>, or <host>:<port> for kmip (or AWANFS_SSE_KMS_ENDPOINT)
+      --sse-kms-tls-ca <PATH>      PEM CA bundle verifying the external KMS server certificate (or AWANFS_SSE_KMS_TLS_CA)
+      --sse-kms-tls-cert <PATH>    PEM client certificate for external KMS mTLS (or AWANFS_SSE_KMS_TLS_CERT)
+      --sse-kms-tls-key <PATH>     PEM client private key for external KMS mTLS, mode 0600 on Unix (or AWANFS_SSE_KMS_TLS_KEY)
+      --sse-kms-tls-server-name <NAME>  Optional TLS SNI / DNS name override for external KMS (or AWANFS_SSE_KMS_TLS_SERVER_NAME)
+      --sse-kms-unix-allow-group   Allow same-group mode 0660 on unix:// helper RPC sockets (default off; or AWANFS_SSE_KMS_UNIX_ALLOW_GROUP=1)
+      --sse-kms-kmip-cipher <MODE> KMIP 2.1 wrapping cipher: aes-gcm (default) or aes-kwp (or AWANFS_SSE_KMS_KMIP_CIPHER)
+      --sse-kms-timeout <DUR>      Per-RPC external KMS timeout, 100ms..=60s (default 5s; or AWANFS_SSE_KMS_TIMEOUT)
+      --sse-kms-max-concurrency <N>  Max in-flight external KMS RPCs, 1..=1024 (default 64; or AWANFS_SSE_KMS_MAX_CONCURRENCY)
+      --sse-kms-cache-ttl <DUR>    External KMS DEK lease cache TTL, 0s..=300s, 0s disables (default 60s; or AWANFS_SSE_KMS_CACHE_TTL)
+      --sse-kms-cache-max-entries <N>  Max cached external KMS DEKs, 0..=65536, 0 disables (default 4096; or AWANFS_SSE_KMS_CACHE_MAX_ENTRIES)
+      --sse-kms-allow-local-file-in-production  Allow --sse-kms-keys-file under --profile production (default off; or AWANFS_SSE_KMS_ALLOW_LOCAL_FILE_IN_PRODUCTION=1)
       --worm-notary-key <PATH>     Hybrid Ed25519 + ML-DSA-65 WORM Object-Lock notary private key JSON (requires --features worm-notary and --data-dir; or AWANFS_WORM_NOTARY_KEY)
       --worker-threads <n>         Tokio worker threads (or AWANFS_WORKER_THREADS); default: the cores the
                                    process may run on (its affinity)
@@ -409,6 +440,81 @@ async fn serve_inner(
     let profile = c.profile;
     let s3_role = if admin_addr.is_some() { s3_server::reactor::ListenerRole::S3Only } else { s3_server::reactor::ListenerRole::All };
     s3_server::volume::set_verify_payloads_at_boot(o.verify_payloads_at_boot);
+    // Fail-closed external KMS startup health check before locking data_dir or binding ports (#899).
+    let kms_metrics = Arc::new(s3_server::kms::KmsMetrics::default());
+    #[allow(unused_variables)]
+    let sse_kms_provider: Option<Arc<dyn s3_server::kms::SseKmsProvider>> = match c.sse_kms {
+        s3_server::startup::CheckedKmsProvider::None => None,
+        s3_server::startup::CheckedKmsProvider::LocalFile(ks) => {
+            Some(Arc::new(s3_server::kms::local::LocalFileKmsProvider::new(ks)))
+        }
+        #[cfg(feature = "kms-external")]
+        s3_server::startup::CheckedKmsProvider::HelperRpc {
+            provider,
+            tls_reload,
+            cache_cfg,
+        } => {
+            use s3_server::kms::SseKmsProvider as _;
+            if let Err(e) = provider.health_check().await {
+                return Err(ServeError::exit(
+                    2,
+                    format!("external KMS startup health check failed (helper-rpc): {}", e),
+                ));
+            }
+            if let Some((ref cert, ref ca)) = tls_reload {
+                s3_server::tls::watch_mtls_client(cert, ca, std::time::Duration::from_secs(60));
+            }
+            let base: Arc<dyn s3_server::kms::SseKmsProvider> = provider;
+            if cache_cfg.is_enabled() {
+                let mut clamped = cache_cfg;
+                let max_bytes = ((budget.total / 100) as usize).max(1024 * 1024);
+                clamped.max_entries = cache_cfg.clamped_max_entries(max_bytes);
+                let cache = s3_server::kms::cache::DekLeaseCache::new(
+                    clamped,
+                    Arc::new(s3_server::clock::SystemClock),
+                    Arc::clone(&kms_metrics),
+                );
+                cache.spawn_background_tasks();
+                Some(Arc::new(s3_server::kms::cache::CachedKmsProvider::new(
+                    base, cache,
+                )))
+            } else {
+                Some(base)
+            }
+        }
+        #[cfg(feature = "kms-external")]
+        s3_server::startup::CheckedKmsProvider::Kmip21 {
+            provider,
+            tls_reload: (cert, ca),
+            cache_cfg,
+        } => {
+            use s3_server::kms::SseKmsProvider as _;
+            if let Err(e) = provider.health_check().await {
+                return Err(ServeError::exit(
+                    2,
+                    format!("external KMS startup health check failed (kmip): {}", e),
+                ));
+            }
+            s3_server::tls::watch_mtls_client(&cert, &ca, std::time::Duration::from_secs(60));
+            let base: Arc<dyn s3_server::kms::SseKmsProvider> = provider;
+            if cache_cfg.is_enabled() {
+                let mut clamped = cache_cfg;
+                let max_bytes = ((budget.total / 100) as usize).max(1024 * 1024);
+                clamped.max_entries = cache_cfg.clamped_max_entries(max_bytes);
+                let cache = s3_server::kms::cache::DekLeaseCache::new(
+                    clamped,
+                    Arc::new(s3_server::clock::SystemClock),
+                    Arc::clone(&kms_metrics),
+                );
+                cache.spawn_background_tasks();
+                Some(Arc::new(s3_server::kms::cache::CachedKmsProvider::new(
+                    base, cache,
+                )))
+            } else {
+                Some(base)
+            }
+        }
+    };
     let lock_dirs: Vec<std::path::PathBuf> = if o.pool_dirs.len() >= 2 {
         o.pool_dirs.clone()
     } else if let Some(ref dir) = o.data_dir {
@@ -471,20 +577,22 @@ async fn serve_inner(
     };
     state.sse_master_key = c.sse_master_key;
     state.sse_kms_store = c.sse_kms_store;
+    state.sse_kms_provider = sse_kms_provider;
+    state.kms_metrics = kms_metrics;
     state.auth = c.auth;
     state.default_bucket_ownership = c.default_bucket_ownership;
     state.etag_mode = c.etag_mode;
     state.sendfile_min.store(c.sendfile_min, std::sync::atomic::Ordering::Relaxed);
     state.region = o.region.clone();
-    if let Some(r) = c.iam {
+    let reloading_iam = c.iam;
+    if let Some(ref r) = reloading_iam {
         let sigv4_cache = Arc::downgrade(&state.sigv4_cache);
         r.on_reload(move || {
             if let Some(cache) = sigv4_cache.upgrade() {
                 cache.clear();
             }
         });
-        r.watch(std::time::Duration::from_secs(60));
-        *state.iam.write() = Some(r);
+        *state.iam.write() = Some(Arc::clone(r));
     }
     state.set_durability(durability);
     state.set_body_idle_timeout(o.body_idle_timeout);
@@ -615,13 +723,123 @@ async fn serve_inner(
     if let Some(ref mk) = state.sse_master_key {
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
     }
+    // Build process-wide SecretRegistry for runtime scrubbing on emitted sink records (#901).
+    let secret_registry = Arc::new(s3_server::sink::SecretRegistry::new());
+    if let Some((_, ref sk)) = state.auth.credentials {
+        secret_registry.register(sk);
+    }
+    if let Some(ref r) = reloading_iam {
+        for u in r.current().users() {
+            secret_registry.register(&u.secret);
+        }
+    }
+    if let Some(ref ev_cfg) = c.event_sink {
+        if let Some(ref sec) = ev_cfg.config.hmac_secret {
+            if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                secret_registry.register(s);
+            }
+        }
+    }
+    if let Some(ref aud_cfg) = c.security_audit_sink {
+        if let Some(ref sec) = aud_cfg.config.hmac_secret {
+            if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                secret_registry.register(s);
+            }
+        }
+    }
+    // External security & compliance audit sink (#901, Owner Decision Option A aligned with #870).
+    let security_audit_handle = match c.security_audit_sink {
+        Some(validated) => {
+            let sink_name = validated.config.name.clone();
+            let strict_mode = validated.config.delivery_mode == s3_server::sink::DeliveryMode::StrictFailClosed;
+            let sink_metrics = state.metrics.register_sink(&sink_name);
+            match s3_server::security_audit::SecurityAuditSink::start(
+                validated,
+                sink_metrics,
+                Arc::clone(&state.clock),
+                Arc::clone(&secret_registry),
+            ) {
+                Ok(audit_sink) => {
+                    state.attach_security_audit_sink(Arc::clone(&audit_sink));
+                    println!(
+                        "Security audit sink: enabled (sink={}, mode={})",
+                        sink_name,
+                        if strict_mode { "strict" } else { "bounded-drop" }
+                    );
+                    Some(audit_sink)
+                }
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot start security audit sink: {}", e)));
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(r) = reloading_iam {
+        let weak_state = Arc::downgrade(&state);
+        let reg = Arc::clone(&secret_registry);
+        let r_for_hook = Arc::clone(&r);
+        r.on_reload(move || {
+            let cur = r_for_hook.current();
+            let mut user_count = 0usize;
+            for u in cur.users() {
+                user_count += 1;
+                reg.register(&u.secret);
+            }
+            if let Some(st) = weak_state.upgrade() {
+                if st.has_security_audit() {
+                    let ev = s3_server::security_audit::SecurityAuditEvent::new(
+                        s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                        "iam_config_reloaded",
+                        s3_server::security_audit::SecurityAuditSeverity::Notice,
+                        s3_server::security_audit::SecurityAuditOutcome::Reloaded,
+                    )
+                    .with_detail("user_count", serde_json::json!(user_count))
+                    .with_detail("generation", serde_json::json!(r_for_hook.generation()));
+                    st.emit_security_audit(ev, &[]);
+                }
+            }
+        });
+        r.watch(std::time::Duration::from_secs(60));
+    }
     if let Some(ref ks) = state.sse_kms_store {
+        let weak_state = Arc::downgrade(&state);
+        ks.on_reload(move |res| {
+            let Some(st) = weak_state.upgrade() else {
+                return;
+            };
+            if !st.has_security_audit() {
+                return;
+            }
+            let ev = match res {
+                Ok(key_count) => s3_server::security_audit::SecurityAuditEvent::new(
+                    s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                    "sse_kms_keys_reloaded",
+                    s3_server::security_audit::SecurityAuditSeverity::Notice,
+                    s3_server::security_audit::SecurityAuditOutcome::Reloaded,
+                )
+                .with_detail("key_count", serde_json::json!(key_count))
+                .with_detail("source", serde_json::json!("sse_kms_keys_file")),
+                Err(err) => s3_server::security_audit::SecurityAuditEvent::new(
+                    s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                    "sse_kms_keys_reload_failed",
+                    s3_server::security_audit::SecurityAuditSeverity::Error,
+                    s3_server::security_audit::SecurityAuditOutcome::Failed,
+                )
+                .with_reason(err)
+                .with_detail("source", serde_json::json!("sse_kms_keys_file")),
+            };
+            st.emit_security_audit(ev, &[]);
+        });
         ks.watch(std::time::Duration::from_secs(60));
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());
+    } else if let Some(ref prov) = state.sse_kms_provider {
+        println!("SSE-KMS provider: {} (health check passed)", prov.provider_name());
     }
     // External EventBus commit-event sink (#870, Owner Decision Option A aligned with #901).
     let event_sink_handle = match c.event_sink {
-        Some(validated) => {
+        Some(mut validated) => {
+            validated.config.secret_registry = Some(Arc::clone(&secret_registry));
             let sink_name = validated.config.name.clone();
             let sink_metrics = state.metrics.register_sink(&sink_name);
             let subscriber = state.subscribe_events("event-sink");
@@ -760,6 +978,11 @@ async fn serve_inner(
     if let Some(sink_h) = event_sink_handle {
         if !sink_h.shutdown(std::time::Duration::from_secs(5)).await {
             eprintln!("event sink did not finish flushing within 5 s");
+        }
+    }
+    if let Some(audit_h) = security_audit_handle {
+        if !audit_h.shutdown(std::time::Duration::from_secs(5)).await {
+            eprintln!("security audit sink did not finish flushing within 5 s");
         }
     }
     if let Err(e) = state_for_stop.persist_clock_checkpoint() {

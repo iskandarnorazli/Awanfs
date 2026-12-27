@@ -92,6 +92,9 @@ pub struct StartupFacts<'a> {
     pub has_test_flags: bool,
     /// True when `--allow-ssec-over-http` is set.
     pub allow_ssec_over_http: bool,
+    /// True when local-file SSE-KMS (`--sse-kms-keys-file`) is active without
+    /// `--sse-kms-allow-local-file-in-production` (#899).
+    pub sse_kms_local_file_disallowed: bool,
 }
 
 pub(crate) fn secret_problem(who: &str, secret: &str) -> Option<String> {
@@ -174,6 +177,12 @@ pub fn production_problems(facts: &StartupFacts) -> Vec<String> {
     if facts.allow_ssec_over_http {
         out.push("--allow-ssec-over-http is forbidden in production".to_string());
     }
+    if facts.sse_kms_local_file_disallowed {
+        out.push(
+            "local-file SSE-KMS (--sse-kms-keys-file) is forbidden in production without --sse-kms-allow-local-file-in-production; configure an external KMS (--sse-kms-provider helper-rpc or kmip)"
+                .to_string(),
+        );
+    }
     out
 }
 
@@ -196,6 +205,7 @@ mod tests {
             admin_listen: Some("127.0.0.1:9001"),
             has_test_flags: false,
             allow_ssec_over_http: false,
+            sse_kms_local_file_disallowed: false,
         }
     }
 
@@ -217,6 +227,7 @@ mod tests {
         assert!(one(StartupFacts { root_secret: Some("short"), ..safe() }).contains("AWANFS_SECRET_KEY"));
         assert!(one(StartupFacts { user_secrets: vec![("bob", "minioadmin")], ..safe() }).contains("user bob"));
         assert!(one(StartupFacts { durability_fast: true, ..safe() }).contains("--durability fast"));
+        assert!(one(StartupFacts { sse_kms_local_file_disallowed: true, ..safe() }).contains("--sse-kms-allow-local-file-in-production"));
     }
 
     #[test]

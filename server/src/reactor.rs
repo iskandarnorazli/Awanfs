@@ -1066,7 +1066,6 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             last_logged = None;
                             let _ = stream.set_nodelay(true);
                             let state_clone = Arc::clone(&state);
-                            let state_for_tls = Arc::clone(&state);
                             let sendfile_capable = cfg!(target_os = "linux") && !is_tls && role != ListenerRole::AdminOnly;
                             let conn_info = ConnectionInfo {
                                 tls: is_tls,
@@ -1079,6 +1078,7 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                             let builder = auto_builder.clone();
                             let watcher = graceful.watcher();
                             let acceptor = acceptor.clone();
+                            let state_for_tls = Arc::clone(&state);
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 #[cfg(target_os = "linux")]
@@ -1087,7 +1087,8 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                         let stream = IdleIo::new(stream, Arc::clone(&activity), idle_timeout);
                                         // A failed handshake (untrusted client, plain HTTP on the
                                         // TLS port, or classical client under --require-pq-tls)
-                                        // closes just that connection.
+                                        // closes just that connection and emits a security audit
+                                        // event if configured (#900, #901).
                                         let handshake = tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream));
                                         let tls_stream = match handshake.await {
                                             Ok(Ok(s)) => s,
@@ -1100,6 +1101,16 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                                         io_err.to_string()
                                                     );
                                                 }
+                                                let ev = crate::security_audit::SecurityAuditEvent::new(
+                                                    crate::security_audit::SecurityAuditCategory::AuthDenial,
+                                                    "mtls_handshake_denied",
+                                                    crate::security_audit::SecurityAuditSeverity::Warning,
+                                                    crate::security_audit::SecurityAuditOutcome::Denied,
+                                                )
+                                                .with_auth_type("mtls_spiffe")
+                                                .with_source_ip(Some(remote_addr.ip().to_string()))
+                                                .with_reason(io_err.to_string());
+                                                state_for_tls.emit_security_audit(ev, &[]);
                                                 return;
                                             }
                                             Err(_) => return,
@@ -1222,6 +1233,16 @@ pub async fn start_s3_reactor_with_listener_config<L: AcceptListener>(
                                                             io_err.to_string()
                                                         );
                                                     }
+                                                    let ev = crate::security_audit::SecurityAuditEvent::new(
+                                                        crate::security_audit::SecurityAuditCategory::AuthDenial,
+                                                        "mtls_handshake_denied",
+                                                        crate::security_audit::SecurityAuditSeverity::Warning,
+                                                        crate::security_audit::SecurityAuditOutcome::Denied,
+                                                    )
+                                                    .with_auth_type("mtls_spiffe")
+                                                    .with_source_ip(Some(remote_addr.ip().to_string()))
+                                                    .with_reason(io_err.to_string());
+                                                    state_for_tls.emit_security_audit(ev, &[]);
                                                     return;
                                                 }
                                                 Err(_) => return,

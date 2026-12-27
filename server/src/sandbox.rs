@@ -35,6 +35,9 @@ pub struct Plan {
     pub extra_data_dirs: Vec<PathBuf>,
     /// Files whose parent directory becomes read-only.
     pub read_files: Vec<PathBuf>,
+    /// Unix domain socket files (`--sse-kms-endpoint unix://...`) whose parent directory
+    /// needs read+write file access for `connect(2)` across helper restarts (#899).
+    pub unix_sockets: Vec<PathBuf>,
     /// The access log, when it is a file: its directory may create and append.
     pub append_file: Option<PathBuf>,
     /// Additional append-only files (such as `file://` `--event-sink`, #870).
@@ -65,11 +68,28 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--client-ca", "AWANFS_CLIENT_CA"),
     ("--sse-master-key-file", "AWANFS_SSE_MASTER_KEY_FILE"),
     ("--sse-kms-keys-file", "AWANFS_SSE_KMS_KEYS_FILE"),
+    ("--sse-kms-tls-ca", "AWANFS_SSE_KMS_TLS_CA"),
+    ("--sse-kms-tls-cert", "AWANFS_SSE_KMS_TLS_CERT"),
+    ("--sse-kms-tls-key", "AWANFS_SSE_KMS_TLS_KEY"),
     ("--worm-notary-key", "AWANFS_WORM_NOTARY_KEY"),
     ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
     ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
     ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
+    ("--security-audit-webhook-secret-file", "AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE"),
+    ("--security-audit-tls-ca-file", "AWANFS_SECURITY_AUDIT_TLS_CA_FILE"),
+    ("--security-audit-tls-cert-file", "AWANFS_SECURITY_AUDIT_TLS_CERT_FILE"),
+    ("--security-audit-tls-key-file", "AWANFS_SECURITY_AUDIT_TLS_KEY_FILE"),
 ];
+
+/// Extracts host from `<host>:<port>` or `[<ipv6>]:<port>` for sandbox IP-literal checks (#899).
+fn endpoint_host(addr: &str) -> Option<&str> {
+    let s = addr.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        rest.split_once("]:").map(|(h, _)| h)
+    } else {
+        s.rsplit_once(':').map(|(h, _)| h)
+    }
+}
 
 /// The value of `--flag value` in `args` (the last one wins, as in `serve()`), else `env`.
 fn flag_value(args: &[String], flags: &[&str], env: Option<String>) -> Option<String> {
@@ -152,6 +172,39 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
     if flag_value(args, &["--otlp-endpoint"], env("OTEL_EXPORTER_OTLP_ENDPOINT")).is_some() {
         return Err("--sandbox cannot be used with --otlp-endpoint yet (name resolution reads files under /etc)".to_string());
     }
+    let mut unix_sockets = Vec::new();
+    let kms_provider = flag_value(args, &["--sse-kms-provider"], env("AWANFS_SSE_KMS_PROVIDER"));
+    let kms_endpoint = flag_value(args, &["--sse-kms-endpoint"], env("AWANFS_SSE_KMS_ENDPOINT"));
+    if let (Some(prov), Some(ep)) = (kms_provider.as_deref(), kms_endpoint.as_deref()) {
+        let prov = prov.trim();
+        let ep = ep.trim();
+        if prov == "helper-rpc" {
+            if let Some(sock) = ep.strip_prefix("unix://") {
+                if !sock.is_empty() {
+                    unix_sockets.push(PathBuf::from(sock));
+                }
+            } else if let Some(rest) = ep.strip_prefix("mtls://") {
+                if let Some(host) = endpoint_host(rest) {
+                    if host.parse::<std::net::IpAddr>().is_err() {
+                        return Err(format!(
+                            "--sandbox cannot be used with non-IP KMS endpoint {:?} yet (name resolution reads files under /etc); use a literal IP address or unix:// socket",
+                            host
+                        ));
+                    }
+                }
+            }
+        } else if prov == "kmip" {
+            let rest = ep.strip_prefix("mtls://").unwrap_or(ep);
+            if let Some(host) = endpoint_host(rest) {
+                if host.parse::<std::net::IpAddr>().is_err() {
+                    return Err(format!(
+                        "--sandbox cannot be used with non-IP KMS endpoint {:?} yet (name resolution reads files under /etc); use a literal IP address",
+                        host
+                    ));
+                }
+            }
+        }
+    }
     let mut extra_append_files = Vec::new();
     if let Some(raw_sink) = flag_value(args, &["--event-sink"], env("AWANFS_EVENT_SINK")) {
         match crate::sink::SinkTarget::parse(&raw_sink) {
@@ -161,6 +214,23 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
             Ok(target) if target.is_network() => {
                 return Err(
                     "--sandbox cannot be used with network --event-sink targets yet (name resolution and system TLS roots read files under /etc); use file:// or disable --sandbox".to_string(),
+                );
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if let Some(raw_audit) = flag_value(
+        args,
+        &["--security-audit-sink"],
+        env("AWANFS_SECURITY_AUDIT_SINK"),
+    ) {
+        match crate::sink::SinkTarget::parse_with_flag(&raw_audit, "--security-audit-sink") {
+            Ok(crate::sink::SinkTarget::NdjsonFile { path }) => {
+                extra_append_files.push(path);
+            }
+            Ok(target) if target.is_network() => {
+                return Err(
+                    "--sandbox cannot be used with network --security-audit-sink targets yet (name resolution and system TLS roots read files under /etc); use file:// or ndjson+file:// or disable --sandbox".to_string(),
                 );
             }
             Ok(_) | Err(_) => {}
@@ -176,6 +246,7 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
         data_dir,
         extra_data_dirs,
         read_files,
+        unix_sockets,
         append_file,
         extra_append_files,
     })
@@ -249,6 +320,7 @@ fn landlock_files(plan: &Plan) -> Result<Enforcement, String> {
             .chain(SYSTEM_READ_ONLY_PATHS.iter().map(PathBuf::from))
             .collect(),
     );
+    let socket_dirs = existing(plan.unix_sockets.iter().map(|f| rule_dir(f)).collect());
     let appendable = existing(
         plan.append_file
             .iter()
@@ -265,6 +337,11 @@ fn landlock_files(plan: &Plan) -> Result<Enforcement, String> {
         .add_rules(path_beneath_rules(rw_dirs, AccessFs::from_all(abi)))
         .map_err(err)?
         .add_rules(path_beneath_rules(&read_only, AccessFs::from_read(abi)))
+        .map_err(err)?
+        .add_rules(path_beneath_rules(
+            &socket_dirs,
+            AccessFs::from_read(abi) | AccessFs::WriteFile,
+        ))
         .map_err(err)?
         .add_rules(path_beneath_rules(&appendable, AccessFs::from_read(abi) | AccessFs::WriteFile | AccessFs::MakeReg))
         .map_err(err)?
@@ -390,6 +467,27 @@ mod tests {
         assert_eq!(p_ev.extra_append_files, vec![PathBuf::from("/var/log/events.ndjson")]);
         let e_ev = plan(&args(&["--sandbox", "-d", "/d", "--event-sink", "https://collector.example:443/hook"]), none).unwrap_err();
         assert!(e_ev.contains("--event-sink"), "{}", e_ev);
+        let p_aud = plan(
+            &args(&[
+                "--sandbox",
+                "-d",
+                "/d",
+                "--security-audit-sink",
+                "ndjson+file:///var/log/audit.ndjson",
+                "--security-audit-webhook-secret-file",
+                "/etc/awanfs/audit.secret",
+            ]),
+            none,
+        )
+        .unwrap();
+        assert_eq!(p_aud.extra_append_files, vec![PathBuf::from("/var/log/audit.ndjson")]);
+        assert_eq!(p_aud.read_files, vec![PathBuf::from("/etc/awanfs/audit.secret")]);
+        let e_aud = plan(
+            &args(&["--sandbox", "-d", "/d", "--security-audit-sink", "syslog+tls://siem.example:6514"]),
+            none,
+        )
+        .unwrap_err();
+        assert!(e_aud.contains("--security-audit-sink"), "{}", e_aud);
     }
 
     #[cfg(target_os = "linux")]

@@ -2088,6 +2088,22 @@ server_tests = [
 ]
 
 [[feature]]
+id = "security-audit-sink"
+name = "Real-time security & compliance audit event sink (--security-audit-sink: NDJSON file, signed webhook, mTLS RFC 5424 Syslog, --security-audit-strict)"
+status = "done"
+gaps = { fuzz = "not needed: parses operator CLI URIs only, not untrusted S3 request input" }
+issue = "#901"
+user_visible = false
+server_tests = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_captures_auth_lock_ssec_corrupt_and_kms_over_signed_webhook",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_audits_cleartext_ssec_and_website_403_without_leaks",
+  "server/tests/security_audit_sink_test.rs::runtime_clock_guard_freeze_recovery_and_background_scrub_emit_audit_events",
+]
+
+[[feature]]
 id = "memory-budget"
 name = "Memory budget, body admission control, timeouts, and payload cache"
 status = "done"
@@ -2851,6 +2867,123 @@ test = [
 ]
 
 [[setting]]
+id = "sse-kms-provider"
+flags = ["--sse-kms-provider"]
+env = ["AWANFS_SSE_KMS_PROVIDER"]
+default = "none"
+feature = "encryption"
+what = "SSE-KMS provider backend: local-file, helper-rpc, or kmip (external providers require a binary compiled with --features kms-external; #899)"
+test = ["server/tests/kms_external_test.rs::kms_feature_gate_and_cli_validation"]
+
+[[setting]]
+id = "sse-kms-endpoint"
+flags = ["--sse-kms-endpoint"]
+env = ["AWANFS_SSE_KMS_ENDPOINT"]
+default = "none"
+feature = "encryption"
+what = "external KMS endpoint: unix://<abs-path>, pipe://\\\\.\\pipe\\<name>, or mtls://<host>:<port> for helper-rpc, or <host>:<port> for kmip (plaintext tcp:// and http:// are refused; #899)"
+test = ["server/tests/kms_external_test.rs::kms_feature_gate_and_cli_validation"]
+
+[[setting]]
+id = "sse-kms-tls-ca"
+flags = ["--sse-kms-tls-ca"]
+env = ["AWANFS_SSE_KMS_TLS_CA"]
+default = "none"
+feature = "encryption"
+what = "PEM CA bundle verifying the external KMS server certificate for TLS 1.3 mTLS (reloaded every 60 s or on SIGHUP; #899)"
+test = ["server/tests/kms_external_test.rs::kms_helper_rpc_mtls_and_adversarial_tls_wire_checks"]
+
+[[setting]]
+id = "sse-kms-tls-cert"
+flags = ["--sse-kms-tls-cert"]
+env = ["AWANFS_SSE_KMS_TLS_CERT"]
+default = "none"
+feature = "encryption"
+what = "PEM client certificate presented to the external KMS server for TLS 1.3 mTLS (#899)"
+test = ["server/tests/kms_external_test.rs::kms_helper_rpc_mtls_and_adversarial_tls_wire_checks"]
+
+[[setting]]
+id = "sse-kms-tls-key"
+flags = ["--sse-kms-tls-key"]
+env = ["AWANFS_SSE_KMS_TLS_KEY"]
+default = "none"
+feature = "encryption"
+what = "PEM client private key for external KMS TLS 1.3 mTLS (must be mode 0600 on Unix; #899)"
+test = ["server/tests/kms_external_test.rs::kms_helper_rpc_mtls_and_adversarial_tls_wire_checks"]
+
+[[setting]]
+id = "sse-kms-tls-server-name"
+flags = ["--sse-kms-tls-server-name"]
+env = ["AWANFS_SSE_KMS_TLS_SERVER_NAME"]
+default = "endpoint host"
+feature = "encryption"
+what = "optional TLS SNI / DNS name override when connecting to an external KMS endpoint by IP address (#899)"
+test = ["server/tests/kms_external_test.rs::kms_feature_gate_and_cli_validation"]
+
+[[setting]]
+id = "sse-kms-unix-allow-group"
+flags = ["--sse-kms-unix-allow-group"]
+env = ["AWANFS_SSE_KMS_UNIX_ALLOW_GROUP"]
+default = "false"
+feature = "encryption"
+what = "allow same-group mode 0660 on unix:// helper RPC sockets (default requires strict 0600 owner-only; #899)"
+test = ["server/tests/kms_external_test.rs::kms_helper_rpc_unix_e2e_streamed_copy_multipart_rotation_restart_and_perms"]
+
+[[setting]]
+id = "sse-kms-kmip-cipher"
+flags = ["--sse-kms-kmip-cipher"]
+env = ["AWANFS_SSE_KMS_KMIP_CIPHER"]
+default = "aes-gcm"
+feature = "encryption"
+what = "KMIP 2.1 DEK wrapping cipher mode for new writes: aes-gcm (default) or aes-kwp (RFC 5649); unwrap always follows the stored object envelope (#899)"
+test = ["server/tests/kms_external_test.rs::kms_kmip21_mtls_aes_gcm_and_aes_kwp_mixed_cipher_restart_and_rotation"]
+
+[[setting]]
+id = "sse-kms-timeout"
+flags = ["--sse-kms-timeout"]
+env = ["AWANFS_SSE_KMS_TIMEOUT"]
+default = "5s"
+feature = "encryption"
+what = "per-RPC wall-clock timeout for external KMS calls (100ms..=60s; #899)"
+test = ["server/tests/kms_external_test.rs::kms_error_mapping_concurrency_cap_and_lock_free_async"]
+
+[[setting]]
+id = "sse-kms-max-concurrency"
+flags = ["--sse-kms-max-concurrency"]
+env = ["AWANFS_SSE_KMS_MAX_CONCURRENCY"]
+default = "64"
+feature = "encryption"
+what = "maximum concurrent in-flight external KMS RPCs (1..=1024; excess requests fail fast with 503 SlowDown + Retry-After: 1; #899)"
+test = ["server/tests/kms_external_test.rs::kms_error_mapping_concurrency_cap_and_lock_free_async"]
+
+[[setting]]
+id = "sse-kms-cache-ttl"
+flags = ["--sse-kms-cache-ttl"]
+env = ["AWANFS_SSE_KMS_CACHE_TTL"]
+default = "60s"
+feature = "encryption"
+what = "monotonic TTL ceiling for the in-memory external KMS DEK lease cache (0s..=300s; 0s disables caching; flushed immediately on SIGHUP or key revocation; #899)"
+test = ["server/tests/kms_external_test.rs::kms_dek_lease_cache_ttl_revocation_epoch_race_and_clear"]
+
+[[setting]]
+id = "sse-kms-cache-max-entries"
+flags = ["--sse-kms-cache-max-entries"]
+env = ["AWANFS_SSE_KMS_CACHE_MAX_ENTRIES"]
+default = "4096"
+feature = "encryption"
+what = "maximum cached external KMS DEK leases (0..=65536; 0 disables caching; also clamped by --memory-budget; #899)"
+test = ["server/tests/kms_external_test.rs::kms_dek_lease_cache_ttl_revocation_epoch_race_and_clear"]
+
+[[setting]]
+id = "sse-kms-allow-local-file-in-production"
+flags = ["--sse-kms-allow-local-file-in-production"]
+env = ["AWANFS_SSE_KMS_ALLOW_LOCAL_FILE_IN_PRODUCTION"]
+default = "false"
+feature = "encryption"
+what = "explicit opt-in permitting --sse-kms-keys-file under --profile production (default refuses local-file KMS in production in favour of helper-rpc or kmip; #899)"
+test = ["server/tests/kms_external_test.rs::kms_production_profile_and_sandbox_rules"]
+
+[[setting]]
 id = "update-base-url"
 flags = []
 env = ["AWANFS_UPDATE_BASE_URL"]
@@ -2993,6 +3126,91 @@ what = "bounded async queue depth for --event-sink before excess CommitEvent rec
 test = [
   "server/tests/event_sink_test.rs::binary_event_sink_survives_stalled_consumer_without_blocking_s3_and_counts_lag_and_drops",
   "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "security-audit-sink"
+flags = ["--security-audit-sink"]
+env = ["AWANFS_SECURITY_AUDIT_SINK"]
+default = "none: no external security audit sink"
+feature = "security-audit-sink"
+what = "external real-time security & compliance audit sink URI: file:///path (or ndjson+file:///path / file:<path>) for atomic NDJSON append, http(s)://host[:port][/path] for NDJSON webhooks, or syslog+tls://host[:port] for mTLS RFC 5424 Syslog (#901)"
+derives = ["--profile production refuses plain http:// to non-loopback hosts", "--sandbox allows file:// and ndjson+file:// sinks and refuses network sinks"]
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_captures_auth_lock_ssec_corrupt_and_kms_over_signed_webhook",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-strict"
+flags = ["--security-audit-strict"]
+env = ["AWANFS_SECURITY_AUDIT_STRICT"]
+default = "off: bounded-drop with Prometheus lag/drop counters"
+feature = "security-audit-sink"
+what = "fail-closed strict security audit mode (DeliveryMode::StrictFailClosed): refuse mutating S3 requests with 503 ServiceUnavailable when --security-audit-sink is degraded or full, recovering automatically when the collector returns (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-queue-capacity"
+flags = ["--security-audit-queue-capacity"]
+env = ["AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY"]
+default = "4096"
+feature = "security-audit-sink"
+what = "bounded async queue depth for --security-audit-sink before excess SecurityAuditEvent records are dropped (or refused with 503 under --security-audit-strict) (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-webhook-secret-file"
+flags = ["--security-audit-webhook-secret-file"]
+env = ["AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE"]
+default = "none"
+feature = "security-audit-sink"
+what = "path to a secret file (Unix 0o077 permissions checked) holding the HMAC-SHA256 shared secret for signing HTTP/HTTPS --security-audit-sink webhook bodies in X-AwanFS-Signature-256 (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_captures_auth_lock_ssec_corrupt_and_kms_over_signed_webhook",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-tls-ca-file"
+flags = ["--security-audit-tls-ca-file"]
+env = ["AWANFS_SECURITY_AUDIT_TLS_CA_FILE"]
+default = "system native root CAs"
+feature = "security-audit-sink"
+what = "PEM CA bundle path for verifying https:// or syslog+tls:// --security-audit-sink servers (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-tls-cert-file"
+flags = ["--security-audit-tls-cert-file"]
+env = ["AWANFS_SECURITY_AUDIT_TLS_CERT_FILE"]
+default = "none"
+feature = "security-audit-sink"
+what = "client certificate PEM path for mTLS authentication to https:// or syslog+tls:// --security-audit-sink servers (goes with --security-audit-tls-key-file) (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-tls-key-file"
+flags = ["--security-audit-tls-key-file"]
+env = ["AWANFS_SECURITY_AUDIT_TLS_KEY_FILE"]
+default = "none"
+feature = "security-audit-sink"
+what = "client private key PEM path for mTLS authentication to https:// or syslog+tls:// --security-audit-sink servers (goes with --security-audit-tls-cert-file; Unix 0o077 permissions checked) (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
 ]
 
 [[setting]]

@@ -124,11 +124,13 @@ pub(crate) fn sse_error_response(
     } else {
         full_body(Bytes::from(s3_error_xml(err.code, err.message, resource, "req-sse")))
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, "application/xml")
-        .body(body)
-        .or_500()
+        .header(CONTENT_TYPE, "application/xml");
+    if let Some(secs) = err.retry_after_secs {
+        builder = builder.header("retry-after", secs.to_string());
+    }
+    builder.body(body).or_500()
 }
 
 pub(crate) fn with_sse_headers(
@@ -954,7 +956,7 @@ pub(crate) fn effective_version_id_for_stamp(stamp: Option<(u16, u64)>) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn version_get_response(
+async fn version_get_response(
     state: &S3ServiceState,
     b_id: u32,
     bucket: &str,
@@ -1050,13 +1052,18 @@ fn version_get_response(
         }
     };
     let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, v.id());
-    let sse_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let sse_dek = match crate::kms::authorize_read_sse_async(
         stored_sse.as_ref(),
         read_sse.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &obj_ctx,
-    ) {
+        head,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return sse_error_response(e, key, head),
     };
@@ -1735,13 +1742,18 @@ pub async fn copy_object(
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
     let src_ctx = crate::sse::SseObjectContext::new(src_b_id, src_key, src_version_id);
-    let src_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let src_dek = match crate::kms::authorize_read_sse_async(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &src_ctx,
-    ) {
+        false,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1761,12 +1773,15 @@ pub async fn copy_object(
         Some(_) => return Ok(bad_request("InvalidArgument", "Unknown tagging directive.", key)),
     };
     let dst_bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
-    let dst_will_encrypt = match crate::sse::validate_write_sse_config(
+    let dst_will_encrypt = match crate::kms::validate_write_sse_config_async(
         &dst_sse_req,
         dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
+        kms_provider.as_ref(),
+        &state.kms_metrics,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1916,7 +1931,77 @@ pub async fn copy_object(
     } else {
         Some(crate::sha256_hex(&plain_bytes))
     };
-    let _key_guard = state.lock_key(b_id, key).await;
+    let is_kms_dst = matches!(dst_sse_req, crate::sse::WriteSseRequest::SseKms { .. })
+        || (matches!(dst_sse_req, crate::sse::WriteSseRequest::None)
+            && matches!(
+                dst_bkt_cfg.as_deref().and_then(|c| c.encryption()).map(|e| &e.default_sse),
+                Some(crate::sse::BucketDefaultSse::AwsKms { .. })
+            ));
+    let (_key_guard, stamp, dst_sse_pair) = if is_kms_dst {
+        let mut acquired = None;
+        for _attempt in 0..3 {
+            let reserved = state.reserve_version_stamp(b_id, key);
+            let dst_version_id = effective_version_id_for_stamp(reserved);
+            let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
+            let pair = match crate::kms::resolve_write_sse_v3_async(
+                &dst_sse_req,
+                dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
+                state.sse_master_key.as_deref(),
+                kms_provider.as_ref(),
+                &state.kms_metrics,
+                &dst_ctx,
+                false,
+                false,
+                src_size,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => return Ok(sse_error_response(e, key, false)),
+            };
+            let guard = state.lock_key(b_id, key).await;
+            if state.validate_reserved_version_stamp(b_id, key, reserved) {
+                acquired = Some((guard, reserved, pair));
+                break;
+            }
+            drop(guard);
+        }
+        match acquired {
+            Some(v) => v,
+            None => {
+                let xml = s3_error_xml(
+                    "OperationAborted",
+                    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                    key,
+                    "req-copy",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
+            }
+        }
+    } else {
+        let guard = state.lock_key(b_id, key).await;
+        let stamp = state.version_stamp(b_id, key);
+        let dst_version_id = effective_version_id_for_stamp(stamp);
+        let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
+        let pair = match crate::sse::resolve_write_sse_v3(
+            &dst_sse_req,
+            dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
+            state.sse_master_key.as_deref(),
+            state.sse_kms_store.as_deref(),
+            &dst_ctx,
+            false,
+            false,
+            src_size,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Ok(sse_error_response(e, key, false)),
+        };
+        (guard, stamp, pair)
+    };
     if copy_is_notarized && state.sample_clock().1 {
         return Ok(crate::s3_api::clock_guard_frozen_response(key));
     }
@@ -1938,22 +2023,8 @@ pub async fn copy_object(
         .get_object(b_id, key.as_bytes())
         .ok()
         .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
-    let stamp = state.version_stamp(b_id, key);
     let dst_version_id = effective_version_id_for_stamp(stamp);
     let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
-    let dst_sse_pair = match crate::sse::resolve_write_sse_v3(
-        &dst_sse_req,
-        dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-        &dst_ctx,
-        false,
-        false,
-        src_size,
-    ) {
-        Ok(p) => p,
-        Err(e) => return Ok(sse_error_response(e, key, false)),
-    };
     if let Some((ref attr, _)) = dst_sse_pair {
         copy_attrs_obj.set_sse(attr);
     }
@@ -2550,17 +2621,34 @@ where
         expected_len.map(|n| n as u64)
     };
     if let Some(len) = stream_len.filter(|&n| n > STREAM_PUT_MIN) {
-        let init_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
-        let resolved_sse = match crate::sse::resolve_write_sse_v3(
+        let is_kms_stream = matches!(write_sse_req, crate::sse::WriteSseRequest::SseKms { .. })
+            || (matches!(write_sse_req, crate::sse::WriteSseRequest::None)
+                && matches!(
+                    bkt_cfg.as_deref().and_then(|c| c.encryption()).map(|e| &e.default_sse),
+                    Some(crate::sse::BucketDefaultSse::AwsKms { .. })
+                ));
+        let (reserved_stream_stamp, stream_init_vid, deferred_ver) = if is_kms_stream {
+            let reserved = state.reserve_version_stamp(b_id, key);
+            let vid = effective_version_id_for_stamp(reserved);
+            (Some(reserved), vid, false)
+        } else {
+            (None, 0u64, true)
+        };
+        let init_ctx = crate::sse::SseObjectContext::new(b_id, key, stream_init_vid);
+        let kms_provider = state.kms_provider();
+        let resolved_sse = match crate::kms::resolve_write_sse_v3_async(
             &write_sse_req,
             bkt_cfg.as_deref().and_then(|c| c.encryption()),
             state.sse_master_key.as_deref(),
-            state.sse_kms_store.as_deref(),
+            kms_provider.as_ref(),
+            &state.kms_metrics,
             &init_ctx,
             false,
-            true,
+            deferred_ver,
             len,
-        ) {
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => return Ok(sse_error_response(e, key, false)),
         };
@@ -2592,7 +2680,10 @@ where
             Err(code) => return Ok(engine_error_response(code, key)),
         };
         let ticket = state.streams.enter(b_id, key);
-        let begin_flags = base_flags | state.version_stamp(b_id, key).map_or(0, |s| s.0);
+        let begin_flags = base_flags
+            | reserved_stream_stamp
+                .unwrap_or_else(|| state.version_stamp(b_id, key))
+                .map_or(0, |s| s.0);
         let mut writer = match state.begin_needle_on_active(b_id, key, &final_put_attrs, disk_payload_len, begin_flags) {
             Ok(w) => w,
             Err(e) => return Ok(internal_error_response(key, &format!("could not store the object: {:?}", e))),
@@ -2655,7 +2746,10 @@ where
         let (recycle_tx, recycle_rx) = tokio::sync::mpsc::channel::<crate::work::InflightBuf>(2);
         drop(recycle_tx.try_send(crate::work::InflightBuf::with_capacity(&state.work, COALESCE_CAP)));
         let sse_nonce_prefix_v3 = stream_sse_attr.as_ref().map(|a| a.nonce_prefix_v3()).unwrap_or([0; 8]);
-        let sse_chunk_ver_id = stream_sse_attr.as_ref().map(|a| a.chunk_aad_version_id(0)).unwrap_or(0);
+        let sse_chunk_ver_id = stream_sse_attr
+            .as_ref()
+            .map(|a| a.chunk_aad_version_id(stream_init_vid))
+            .unwrap_or(0);
         let stream_key_owned = key.to_string();
         let writer_task = tokio::task::spawn_blocking(
             move || -> WriterTaskResult {
@@ -3028,31 +3122,54 @@ where
             .get_object(b_id, key.as_bytes())
             .ok()
             .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
-        let stamp = state.version_stamp(b_id, key);
-        let final_version_id = effective_version_id_for_stamp(stamp);
-        if let (Some(ref mut sse_attr), Some(dek)) = (&mut stream_sse_attr, stream_dek_commit) {
-            let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
-            let rebound = match sse_attr.rebind_for_commit(
-                &dek,
-                &write_sse_req,
-                state.sse_master_key.as_deref(),
-                state.sse_kms_store.as_deref(),
-                &final_ctx,
-                len,
-            ) {
-                Ok(a) => a,
-                Err(e) => return Ok(sse_error_response(e, key, false)),
-            };
-            drop(dek);
-            *sse_attr = rebound;
-            put_attrs_map.set_sse(sse_attr);
-            let updated_attrs = match put_attrs_map.encode() {
-                Ok(a) => a,
-                Err(_) => return Ok(internal_error_response(key, "could not encode finalized SSE attributes")),
-            };
-            if let Err(e) = writer.update_attrs(&updated_attrs) {
-                return Ok(internal_error_response(key, &format!("could not update finalized SSE attributes: {:?}", e)));
+        let stamp = if let Some(reserved) = reserved_stream_stamp {
+            if !state.validate_reserved_version_stamp(b_id, key, reserved) {
+                // Drop unfinished needle cleanly without indexing or committing; S3 client retries cleanly.
+                drop(writer);
+                let xml = s3_error_xml(
+                    "OperationAborted",
+                    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                    key,
+                    "req-put-stream",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
             }
+            reserved
+        } else {
+            state.version_stamp(b_id, key)
+        };
+        let final_version_id = effective_version_id_for_stamp(stamp);
+        if reserved_stream_stamp.is_none() {
+            if let (Some(ref mut sse_attr), Some(dek)) = (&mut stream_sse_attr, stream_dek_commit) {
+                let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
+                let rebound = match sse_attr.rebind_for_commit(
+                    &dek,
+                    &write_sse_req,
+                    state.sse_master_key.as_deref(),
+                    state.sse_kms_store.as_deref(),
+                    &final_ctx,
+                    len,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(sse_error_response(e, key, false)),
+                };
+                drop(dek);
+                *sse_attr = rebound;
+                put_attrs_map.set_sse(sse_attr);
+                let updated_attrs = match put_attrs_map.encode() {
+                    Ok(a) => a,
+                    Err(_) => return Ok(internal_error_response(key, "could not encode finalized SSE attributes")),
+                };
+                if let Err(e) = writer.update_attrs(&updated_attrs) {
+                    return Ok(internal_error_response(key, &format!("could not update finalized SSE attributes: {:?}", e)));
+                }
+            }
+        } else {
+            drop(stream_dek_commit);
         }
         let attrs_flag = if final_put_attrs.is_empty() { 0 } else { crate::meta_index::FLAG_ATTRS };
         let flags = base_flags | attrs_flag | stamp.map_or(0, |s| s.0);
@@ -3386,22 +3503,6 @@ where
         AWAN_FLAG_ACTIVE
     };
 
-    let _key_guard = state.lock_key(b_id, key).await;
-    if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
-        return Ok(resp);
-    }
-    let reservation = match CapacityReservation::acquire(&state.engine, b_id, key.as_bytes()) {
-        Ok(r) => r,
-        Err(code) => return Ok(engine_error_response(code, key)),
-    };
-    let old_info = {
-        let engine = state.engine.read();
-        engine
-            .get_object(b_id, key.as_bytes())
-            .ok()
-            .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)))
-    };
-
     let buf_cksum_out = if let Some((alg, expected_opt)) = req_checksum {
         let mut h = crate::checksum::Checksum::new(alg);
         h.update(&decoded_bytes);
@@ -3445,6 +3546,83 @@ where
             .ok()
             .flatten()
             .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    let buf_plain_sha256: Option<String> = buf_is_notarized.then(|| crate::sha256_hex(&decoded_bytes));
+    if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut buf_attrs_map) {
+        return Ok(resp);
+    }
+
+    let is_kms_buf_write = matches!(write_sse_req, crate::sse::WriteSseRequest::SseKms { .. })
+        || (matches!(write_sse_req, crate::sse::WriteSseRequest::None)
+            && matches!(
+                bkt_cfg.as_deref().and_then(|c| c.encryption()).map(|e| &e.default_sse),
+                Some(crate::sse::BucketDefaultSse::AwsKms { .. })
+            ));
+    let (_key_guard, stamp, resolved_buf_sse) = if is_kms_buf_write {
+        let kms_provider = state.kms_provider();
+        let mut acquired = None;
+        for _attempt in 0..3 {
+            let reserved = state.reserve_version_stamp(b_id, key);
+            let version_id = effective_version_id_for_stamp(reserved);
+            let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
+            let resolved = match crate::kms::resolve_write_sse_v3_async(
+                &write_sse_req,
+                bkt_cfg.as_deref().and_then(|c| c.encryption()),
+                state.sse_master_key.as_deref(),
+                kms_provider.as_ref(),
+                &state.kms_metrics,
+                &buf_ctx,
+                false,
+                false,
+                payload_len,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return Ok(sse_error_response(e, key, false)),
+            };
+            let guard = state.lock_key(b_id, key).await;
+            if state.validate_reserved_version_stamp(b_id, key, reserved) {
+                acquired = Some((guard, reserved, resolved));
+                break;
+            }
+            drop(guard);
+        }
+        match acquired {
+            Some(v) => v,
+            None => {
+                let xml = s3_error_xml(
+                    "OperationAborted",
+                    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                    key,
+                    "req-put",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
+            }
+        }
+    } else {
+        let guard = state.lock_key(b_id, key).await;
+        let stamp = state.version_stamp(b_id, key);
+        let version_id = effective_version_id_for_stamp(stamp);
+        let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
+        let resolved = match crate::sse::resolve_write_sse_v3(
+            &write_sse_req,
+            bkt_cfg.as_deref().and_then(|c| c.encryption()),
+            state.sse_master_key.as_deref(),
+            state.sse_kms_store.as_deref(),
+            &buf_ctx,
+            false,
+            false,
+            payload_len,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Ok(sse_error_response(e, key, false)),
+        };
+        (guard, stamp, resolved)
+    };
     if buf_is_notarized && state.sample_clock().1 {
         return Ok(crate::s3_api::clock_guard_frozen_response(key));
     }
@@ -3453,26 +3631,22 @@ where
     } else {
         None
     };
-    let buf_plain_sha256: Option<String> = buf_is_notarized.then(|| crate::sha256_hex(&decoded_bytes));
-    if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut buf_attrs_map) {
+    if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
         return Ok(resp);
     }
-    let stamp = state.version_stamp(b_id, key);
+    let reservation = match CapacityReservation::acquire(&state.engine, b_id, key.as_bytes()) {
+        Ok(r) => r,
+        Err(code) => return Ok(engine_error_response(code, key)),
+    };
+    let old_info = {
+        let engine = state.engine.read();
+        engine
+            .get_object(b_id, key.as_bytes())
+            .ok()
+            .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)))
+    };
     let version_id = effective_version_id_for_stamp(stamp);
     let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
-    let resolved_buf_sse = match crate::sse::resolve_write_sse_v3(
-        &write_sse_req,
-        bkt_cfg.as_deref().and_then(|c| c.encryption()),
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-        &buf_ctx,
-        false,
-        false,
-        payload_len,
-    ) {
-        Ok(r) => r,
-        Err(e) => return Ok(sse_error_response(e, key, false)),
-    };
     let (buf_sse_attr, stored_bytes, etag_hi, etag_lo, final_etag_hex, flags) = if let Some((attr, dek)) = resolved_buf_sse {
         let (ct, ct_md5) = match crate::sse::encrypt_full_awe2(&dek, &buf_ctx, attr.nonce_prefix_v3(), 0, &decoded_bytes) {
             Ok(r) => r,
@@ -3692,7 +3866,7 @@ pub async fn get_or_head_object(
     let vid = query_map.get("versionId").map(|s| s.as_str());
     if vid.is_some() || state.versions.read().has(b_id, key) {
         let range = headers.get("Range").and_then(|v| v.to_str().ok());
-        return Ok(version_get_response(&state, b_id, bucket, key, vid, is_head, range, part_num, headers, &overrides, allow_sendfile));
+        return Ok(version_get_response(&state, b_id, bucket, key, vid, is_head, range, part_num, headers, &overrides, allow_sendfile).await);
     }
     let (meta, is_multipart) = {
         let engine = state.engine.read();
@@ -3805,13 +3979,18 @@ pub async fn get_or_head_object(
     };
 
     let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
-    let sse_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let sse_dek = match crate::kms::authorize_read_sse_async(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &obj_ctx,
-    ) {
+        is_head,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
     };
@@ -4155,14 +4334,14 @@ pub async fn get_or_head_object(
                 let content_range = format!("bytes {}-{}/{}", range.start, range.end, meta.size);
                 let body = if is_head { empty_body() } else { full_body(sub_bytes) };
 
-                return Ok(with_expiration_header(with_tagging_count(Response::builder()
+                return Ok(with_sse_headers(with_expiration_header(with_tagging_count(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .with_object_metadata(&view, &overrides)
                     .header(ETAG, etag_val)
                     .header(ACCEPT_RANGES, "bytes")
                     .header(CONTENT_RANGE, content_range)
                     .header(CONTENT_LENGTH, u64_header_value(range.end - range.start + 1))
-                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
+                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
                     .body(body)
                     .or_500());
             }
@@ -4445,13 +4624,13 @@ pub async fn get_or_head_object(
         return Ok(internal_error_response(key, "the object's bytes could not be read or failed verification"));
     }
     let body = if is_head { empty_body() } else { full_body(payload) };
-    Ok(with_expiration_header(with_tagging_count(with_checksum_headers(Response::builder()
+    Ok(with_sse_headers(with_expiration_header(with_tagging_count(with_checksum_headers(Response::builder()
         .status(StatusCode::OK)
         .with_object_metadata(&view, &overrides)
         .header(ETAG, etag_val)
         .header(ACCEPT_RANGES, "bytes")
         .header(CONTENT_LENGTH, u64_header_value(meta.size))
-        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
         .body(body)
         .or_500())
 }
@@ -4508,6 +4687,21 @@ pub async fn delete_object(
             ));
         }
         Err(crate::s3_api::DeleteError::AccessDenied) => {
+            if state.has_security_audit() {
+                let bucket_name = state.bucket_name_by_id(b_id);
+                let ev = crate::security_audit::SecurityAuditEvent::new(
+                    crate::security_audit::SecurityAuditCategory::ObjectLock,
+                    "compliance_delete_refused",
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Denied,
+                )
+                .with_operation("DeleteObject")
+                .with_bucket(bucket_name.as_deref())
+                .with_key(Some(key))
+                .with_http_status(403)
+                .with_error_code("AccessDenied");
+                state.emit_security_audit(ev, &[]);
+            }
             let xml = s3_error_xml("AccessDenied", "Access Denied", key, "req-lock");
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)
@@ -4689,13 +4883,18 @@ pub async fn get_object_attributes(
         Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
     };
     let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, target_vid);
-    if let Err(e) = crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    if let Err(e) = crate::kms::authorize_read_sse_async(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &obj_ctx,
-    ) {
+        true,
+    )
+    .await
+    {
         return Ok(sse_error_response(e, key, false));
     }
 

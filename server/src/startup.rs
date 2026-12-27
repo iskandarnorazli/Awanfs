@@ -61,6 +61,19 @@ pub struct Options {
     pub allow_ssec_over_http: bool,
     pub sse_master_key_file: Option<PathBuf>,
     pub sse_kms_keys_file: Option<PathBuf>,
+    pub sse_kms_provider: Option<String>,
+    pub sse_kms_endpoint: Option<String>,
+    pub sse_kms_tls_ca: Option<PathBuf>,
+    pub sse_kms_tls_cert: Option<PathBuf>,
+    pub sse_kms_tls_key: Option<PathBuf>,
+    pub sse_kms_tls_server_name: Option<String>,
+    pub sse_kms_unix_allow_group: bool,
+    pub sse_kms_kmip_cipher: String,
+    pub sse_kms_timeout: Duration,
+    pub sse_kms_max_concurrency: usize,
+    pub sse_kms_cache_ttl: Duration,
+    pub sse_kms_cache_max_entries: usize,
+    pub sse_kms_allow_local_file_in_production: bool,
     pub worm_notary_key: Option<PathBuf>,
     pub per_bucket_metrics: bool,
     pub verify_payloads_at_boot: bool,
@@ -76,6 +89,13 @@ pub struct Options {
     pub event_sink_cert: Option<PathBuf>,
     pub event_sink_key: Option<PathBuf>,
     pub event_sink_queue_size: Option<usize>,
+    pub security_audit_sink: Option<String>,
+    pub security_audit_strict: bool,
+    pub security_audit_queue_capacity: Option<usize>,
+    pub security_audit_webhook_secret_file: Option<PathBuf>,
+    pub security_audit_tls_ca_file: Option<PathBuf>,
+    pub security_audit_tls_cert_file: Option<PathBuf>,
+    pub security_audit_tls_key_file: Option<PathBuf>,
     pub raw_args: Vec<String>,
     /// Problems found while reading a flag's value (a malformed number, a missing value).
     pub parse_errors: Vec<Problem>,
@@ -122,6 +142,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         allow_ssec_over_http: std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1"),
         sse_master_key_file: std::env::var("AWANFS_SSE_MASTER_KEY_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         sse_kms_keys_file: std::env::var("AWANFS_SSE_KMS_KEYS_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        sse_kms_provider: std::env::var("AWANFS_SSE_KMS_PROVIDER").ok().filter(|s| !s.is_empty()),
+        sse_kms_endpoint: std::env::var("AWANFS_SSE_KMS_ENDPOINT").ok().filter(|s| !s.is_empty()),
+        sse_kms_tls_ca: std::env::var("AWANFS_SSE_KMS_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        sse_kms_tls_cert: std::env::var("AWANFS_SSE_KMS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        sse_kms_tls_key: std::env::var("AWANFS_SSE_KMS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        sse_kms_tls_server_name: std::env::var("AWANFS_SSE_KMS_TLS_SERVER_NAME").ok().filter(|s| !s.is_empty()),
+        sse_kms_unix_allow_group: std::env::var("AWANFS_SSE_KMS_UNIX_ALLOW_GROUP").ok().as_deref() == Some("1"),
+        sse_kms_kmip_cipher: std::env::var("AWANFS_SSE_KMS_KMIP_CIPHER")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "aes-gcm".to_string()),
+        sse_kms_timeout: Duration::from_secs(5),
+        sse_kms_max_concurrency: 64,
+        sse_kms_cache_ttl: Duration::from_secs(60),
+        sse_kms_cache_max_entries: 4096,
+        sse_kms_allow_local_file_in_production: std::env::var("AWANFS_SSE_KMS_ALLOW_LOCAL_FILE_IN_PRODUCTION")
+            .ok()
+            .as_deref()
+            == Some("1"),
         worm_notary_key: std::env::var("AWANFS_WORM_NOTARY_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         per_bucket_metrics: std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1"),
         verify_payloads_at_boot: std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1"),
@@ -141,9 +180,58 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         event_sink_cert: std::env::var("AWANFS_EVENT_SINK_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         event_sink_key: std::env::var("AWANFS_EVENT_SINK_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         event_sink_queue_size: None,
+        security_audit_sink: std::env::var("AWANFS_SECURITY_AUDIT_SINK").ok().filter(|s| !s.is_empty()),
+        security_audit_strict: false,
+        security_audit_queue_capacity: None,
+        security_audit_webhook_secret_file: std::env::var("AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        security_audit_tls_ca_file: std::env::var("AWANFS_SECURITY_AUDIT_TLS_CA_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        security_audit_tls_cert_file: std::env::var("AWANFS_SECURITY_AUDIT_TLS_CERT_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        security_audit_tls_key_file: std::env::var("AWANFS_SECURITY_AUDIT_TLS_KEY_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
         raw_args: raw_args.clone(),
         parse_errors: Vec::new(),
     };
+    if let Some(raw) = std::env::var("AWANFS_SSE_KMS_TIMEOUT").ok().filter(|s| !s.is_empty()) {
+        match parse_kms_duration_allow_zero(&raw) {
+            Ok(d) => o.sse_kms_timeout = d,
+            Err(e) => errors.push(problem("sse-kms-timeout", format!("AWANFS_SSE_KMS_TIMEOUT: {}", e))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SSE_KMS_MAX_CONCURRENCY").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) => o.sse_kms_max_concurrency = n,
+            Err(_) => errors.push(problem(
+                "sse-kms-max-concurrency",
+                format!("AWANFS_SSE_KMS_MAX_CONCURRENCY must be an integer, not {:?}", raw),
+            )),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SSE_KMS_CACHE_TTL").ok().filter(|s| !s.is_empty()) {
+        match parse_kms_duration_allow_zero(&raw) {
+            Ok(d) => o.sse_kms_cache_ttl = d,
+            Err(e) => errors.push(problem("sse-kms-cache-ttl", format!("AWANFS_SSE_KMS_CACHE_TTL: {}", e))),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SSE_KMS_CACHE_MAX_ENTRIES").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) => o.sse_kms_cache_max_entries = n,
+            Err(_) => errors.push(problem(
+                "sse-kms-cache-max-entries",
+                format!("AWANFS_SSE_KMS_CACHE_MAX_ENTRIES must be an integer, not {:?}", raw),
+            )),
+        }
+    }
     if let Some((var_name, raw)) = std::env::var("S3_PORT")
         .ok()
         .filter(|s| !s.is_empty())
@@ -200,6 +288,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             _ => errors.push(problem(
                 "event-sink-queue-size",
                 format!("AWANFS_EVENT_SINK_QUEUE_SIZE must be a positive integer (>= 1), not {:?}", raw),
+            )),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SECURITY_AUDIT_STRICT").ok().filter(|s| !s.is_empty()) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => o.security_audit_strict = true,
+            "0" | "false" | "no" => o.security_audit_strict = false,
+            _ => errors.push(problem(
+                "security-audit-strict",
+                format!(
+                    "AWANFS_SECURITY_AUDIT_STRICT must be 1/true/yes or 0/false/no, not {:?}",
+                    raw
+                ),
+            )),
+        }
+    }
+    if let Some(raw) = std::env::var("AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY").ok().filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => o.security_audit_queue_capacity = Some(n),
+            _ => errors.push(problem(
+                "security-audit-queue-capacity",
+                format!(
+                    "AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY must be a positive integer (>= 1), not {:?}",
+                    raw
+                ),
             )),
         }
     }
@@ -377,6 +490,83 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 None => errors.push(problem("sse-kms-keys-file", "--sse-kms-keys-file requires a file path")),
                 Some(p) => o.sse_kms_keys_file = Some(PathBuf::from(p)),
             }
+        } else if arg == "--sse-kms-provider" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-provider", "--sse-kms-provider requires local-file, helper-rpc, or kmip")),
+                Some(v) => o.sse_kms_provider = Some(v),
+            }
+        } else if arg == "--sse-kms-endpoint" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-endpoint", "--sse-kms-endpoint requires an endpoint URI or host:port")),
+                Some(v) => o.sse_kms_endpoint = Some(v),
+            }
+        } else if arg == "--sse-kms-tls-ca" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-tls-ca", "--sse-kms-tls-ca requires a PEM CA bundle file path")),
+                Some(p) => o.sse_kms_tls_ca = Some(PathBuf::from(p)),
+            }
+        } else if arg == "--sse-kms-tls-cert" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-tls-cert", "--sse-kms-tls-cert requires a PEM client certificate path")),
+                Some(p) => o.sse_kms_tls_cert = Some(PathBuf::from(p)),
+            }
+        } else if arg == "--sse-kms-tls-key" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-tls-key", "--sse-kms-tls-key requires a PEM client private key path")),
+                Some(p) => o.sse_kms_tls_key = Some(PathBuf::from(p)),
+            }
+        } else if arg == "--sse-kms-tls-server-name" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-tls-server-name", "--sse-kms-tls-server-name requires a DNS name or IP")),
+                Some(v) => o.sse_kms_tls_server_name = Some(v),
+            }
+        } else if arg == "--sse-kms-unix-allow-group" {
+            o.sse_kms_unix_allow_group = true;
+        } else if arg == "--sse-kms-kmip-cipher" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-kmip-cipher", "--sse-kms-kmip-cipher requires aes-gcm or aes-kwp")),
+                Some(v) => o.sse_kms_kmip_cipher = v,
+            }
+        } else if arg == "--sse-kms-timeout" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-timeout", "--sse-kms-timeout requires a duration such as 5s")),
+                Some(v) => match parse_kms_duration_allow_zero(&v) {
+                    Ok(d) => o.sse_kms_timeout = d,
+                    Err(e) => errors.push(problem("sse-kms-timeout", format!("--sse-kms-timeout: {}", e))),
+                },
+            }
+        } else if arg == "--sse-kms-max-concurrency" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-max-concurrency", "--sse-kms-max-concurrency requires an integer in 1..=1024")),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => o.sse_kms_max_concurrency = n,
+                    Err(_) => errors.push(problem(
+                        "sse-kms-max-concurrency",
+                        format!("--sse-kms-max-concurrency must be an integer, not {:?}", v),
+                    )),
+                },
+            }
+        } else if arg == "--sse-kms-cache-ttl" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-cache-ttl", "--sse-kms-cache-ttl requires a duration such as 60s or 0s")),
+                Some(v) => match parse_kms_duration_allow_zero(&v) {
+                    Ok(d) => o.sse_kms_cache_ttl = d,
+                    Err(e) => errors.push(problem("sse-kms-cache-ttl", format!("--sse-kms-cache-ttl: {}", e))),
+                },
+            }
+        } else if arg == "--sse-kms-cache-max-entries" {
+            match take_val(&mut args) {
+                None => errors.push(problem("sse-kms-cache-max-entries", "--sse-kms-cache-max-entries requires an integer in 0..=65536")),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => o.sse_kms_cache_max_entries = n,
+                    Err(_) => errors.push(problem(
+                        "sse-kms-cache-max-entries",
+                        format!("--sse-kms-cache-max-entries must be an integer, not {:?}", v),
+                    )),
+                },
+            }
+        } else if arg == "--sse-kms-allow-local-file-in-production" {
+            o.sse_kms_allow_local_file_in_production = true;
         } else if arg == "--worm-notary-key" {
             match take_val(&mut args) {
                 None => errors.push(problem("worm-notary-key", "--worm-notary-key requires a notary private key JSON path")),
@@ -510,12 +700,86 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                     )),
                 },
             }
+        } else if arg == "--security-audit-sink" {
+            match take_val(&mut args) {
+                Some(v) => o.security_audit_sink = Some(v),
+                None => errors.push(problem(
+                    "security-audit-sink",
+                    "--security-audit-sink requires a URI (file:///path, ndjson+file:///path, http(s)://host/path, or syslog+tls://host[:port])",
+                )),
+            }
+        } else if arg == "--security-audit-strict" {
+            o.security_audit_strict = true;
+        } else if arg == "--security-audit-queue-capacity" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "security-audit-queue-capacity",
+                    "--security-audit-queue-capacity requires a positive integer (>= 1)",
+                )),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => o.security_audit_queue_capacity = Some(n),
+                    _ => errors.push(problem(
+                        "security-audit-queue-capacity",
+                        format!("--security-audit-queue-capacity must be a positive integer (>= 1), not {:?}", v),
+                    )),
+                },
+            }
+        } else if arg == "--security-audit-webhook-secret-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_webhook_secret_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-webhook-secret-file",
+                    "--security-audit-webhook-secret-file requires a secret file path",
+                )),
+            }
+        } else if arg == "--security-audit-tls-ca-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_tls_ca_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-tls-ca-file",
+                    "--security-audit-tls-ca-file requires a PEM CA file path",
+                )),
+            }
+        } else if arg == "--security-audit-tls-cert-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_tls_cert_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-tls-cert-file",
+                    "--security-audit-tls-cert-file requires a PEM certificate file path",
+                )),
+            }
+        } else if arg == "--security-audit-tls-key-file" {
+            match take_val(&mut args) {
+                Some(p) => o.security_audit_tls_key_file = Some(PathBuf::from(p)),
+                None => errors.push(problem(
+                    "security-audit-tls-key-file",
+                    "--security-audit-tls-key-file requires a PEM private key file path",
+                )),
+            }
         } else {
             errors.push(problem("cli", format!("unknown argument {:?}; run `awanfs --help` for usage", arg)));
         }
     }
     o.parse_errors = errors;
     o
+}
+
+/// Validated SSE-KMS provider configuration produced by [`check`] (#899).
+pub enum CheckedKmsProvider {
+    None,
+    LocalFile(Arc<crate::sse::SseKmsStore>),
+    #[cfg(feature = "kms-external")]
+    HelperRpc {
+        provider: Arc<crate::kms::helper_rpc::HelperRpcKmsProvider>,
+        tls_reload: Option<(Arc<crate::tls::ReloadingCert>, Arc<crate::tls::ReloadingServerCa>)>,
+        cache_cfg: crate::kms::cache::DekLeaseCacheConfig,
+    },
+    #[cfg(feature = "kms-external")]
+    Kmip21 {
+        provider: Arc<crate::kms::kmip::Kmip21KmsProvider>,
+        tls_reload: (Arc<crate::tls::ReloadingCert>, Arc<crate::tls::ReloadingServerCa>),
+        cache_cfg: crate::kms::cache::DekLeaseCacheConfig,
+    },
 }
 
 /// Everything `check` loaded and decided, for the daemon to use.
@@ -531,6 +795,7 @@ pub struct Checked {
     pub website_addr: Option<SocketAddr>,
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
+    pub sse_kms: CheckedKmsProvider,
     pub default_bucket_ownership: crate::acl::BucketOwnership,
     pub etag_mode: crate::EtagMode,
     pub sendfile_min: u64,
@@ -541,6 +806,7 @@ pub struct Checked {
     #[cfg(feature = "worm-notary")]
     pub worm_notary_signer: Option<Arc<crate::notary::NotarySigner>>,
     pub event_sink: Option<crate::sink::ValidatedSinkConfig>,
+    pub security_audit_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub profile: Profile,
     pub warnings: Vec<Problem>,
 }
@@ -552,9 +818,47 @@ pub struct Report {
     pub checked: Option<Checked>,
 }
 
+/// Parses a duration in `ms`, `s`, `m`, or bare seconds, allowing zero (`0s` / `0`).
+pub(crate) fn parse_kms_duration_allow_zero(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+    if let Some(ms) = s.strip_suffix("ms") {
+        let n: u64 = ms
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid millisecond duration {:?}", raw))?;
+        Ok(Duration::from_millis(n))
+    } else if let Some(mins) = s.strip_suffix('m') {
+        let n: u64 = mins
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid minute duration {:?}", raw))?;
+        Ok(Duration::from_secs(n.saturating_mul(60)))
+    } else if let Some(secs) = s.strip_suffix('s') {
+        let n: u64 = secs
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid second duration {:?}", raw))?;
+        Ok(Duration::from_secs(n))
+    } else {
+        let n: u64 = s
+            .parse()
+            .map_err(|_| format!("invalid duration {:?}", raw))?;
+        Ok(Duration::from_secs(n))
+    }
+}
+
 /// Every rule that refuses a start, applied to `o`. Reads the files the settings name (the
 /// config, the TLS certificate and key, the SSE key files) and opens nothing else.
 pub fn check(o: &Options) -> Report {
+    check_with_kms_external_compiled(o, cfg!(feature = "kms-external"))
+}
+
+/// Variant of [`check`] taking `kms_external_compiled` explicitly so tests can verify the
+/// default-build fail-closed refusal even when integration tests unify `kms-external` (#899).
+pub fn check_with_kms_external_compiled(o: &Options, kms_external_compiled: bool) -> Report {
     let mut errors = o.parse_errors.clone();
     let mut warnings = Vec::new();
     let available = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -679,16 +983,257 @@ pub fn check(o: &Options) -> Report {
         },
         None => None,
     };
-    let sse_kms_store = match o.sse_kms_keys_file {
-        Some(ref path) => match crate::sse::SseKmsStore::from_file(path) {
-            Ok(k) => Some(Arc::new(k)),
-            Err(e) => {
-                errors.push(problem("sse-kms-keys-file", e));
-                None
+
+    // SSE-KMS provider validation (#121, #899).
+    let effective_kms_provider: &str = match o.sse_kms_provider.as_deref() {
+        Some(p) => p,
+        None if o.sse_kms_keys_file.is_some() => "local-file",
+        None => "none",
+    };
+    if !matches!(effective_kms_provider, "none" | "local-file" | "helper-rpc" | "kmip") {
+        errors.push(problem(
+            "sse-kms-provider",
+            format!(
+                "--sse-kms-provider must be local-file, helper-rpc, or kmip, not {:?}",
+                effective_kms_provider
+            ),
+        ));
+    }
+    if o.sse_kms_timeout < Duration::from_millis(100) || o.sse_kms_timeout > Duration::from_secs(60) {
+        errors.push(problem(
+            "sse-kms-timeout",
+            format!(
+                "--sse-kms-timeout must be between 100ms and 60s, got {:?}",
+                o.sse_kms_timeout
+            ),
+        ));
+    }
+    if o.sse_kms_max_concurrency == 0 || o.sse_kms_max_concurrency > 1024 {
+        errors.push(problem(
+            "sse-kms-max-concurrency",
+            format!(
+                "--sse-kms-max-concurrency must be 1..=1024, got {}",
+                o.sse_kms_max_concurrency
+            ),
+        ));
+    }
+    if o.sse_kms_cache_ttl > Duration::from_secs(300) {
+        errors.push(problem(
+            "sse-kms-cache-ttl",
+            format!(
+                "--sse-kms-cache-ttl must be at most 300s, got {:?}",
+                o.sse_kms_cache_ttl
+            ),
+        ));
+    }
+    if o.sse_kms_cache_max_entries > 65_536 {
+        errors.push(problem(
+            "sse-kms-cache-max-entries",
+            format!(
+                "--sse-kms-cache-max-entries must be at most 65536, got {}",
+                o.sse_kms_cache_max_entries
+            ),
+        ));
+    }
+    if !matches!(o.sse_kms_kmip_cipher.as_str(), "aes-gcm" | "aes-kwp") {
+        errors.push(problem(
+            "sse-kms-kmip-cipher",
+            format!(
+                "--sse-kms-kmip-cipher must be aes-gcm or aes-kwp, not {:?}",
+                o.sse_kms_kmip_cipher
+            ),
+        ));
+    }
+    if matches!(effective_kms_provider, "helper-rpc" | "kmip") && o.sse_kms_keys_file.is_some() {
+        errors.push(problem(
+            "sse-kms-provider",
+            "--sse-kms-keys-file cannot be combined with --sse-kms-provider helper-rpc or kmip",
+        ));
+    }
+
+    let mut sse_kms_store: Option<Arc<crate::sse::SseKmsStore>> = None;
+    let mut sse_kms = CheckedKmsProvider::None;
+
+    match effective_kms_provider {
+        "none" => {}
+        "local-file" => match o.sse_kms_keys_file {
+            Some(ref path) => match crate::sse::SseKmsStore::from_file(path) {
+                Ok(k) => {
+                    let arc = Arc::new(k);
+                    sse_kms_store = Some(Arc::clone(&arc));
+                    sse_kms = CheckedKmsProvider::LocalFile(arc);
+                }
+                Err(e) => {
+                    errors.push(problem("sse-kms-keys-file", e));
+                }
+            },
+            None => {
+                errors.push(problem(
+                    "sse-kms-keys-file",
+                    "--sse-kms-provider local-file requires --sse-kms-keys-file",
+                ));
             }
         },
-        None => None,
-    };
+        "helper-rpc" | "kmip" => {
+            if !kms_external_compiled {
+                errors.push(problem(
+                    "sse-kms-provider",
+                    format!(
+                        "--sse-kms-provider {} requires a binary compiled with --features kms-external (this binary was compiled without --features kms-external)",
+                        effective_kms_provider
+                    ),
+                ));
+            } else {
+                #[cfg(feature = "kms-external")]
+                {
+                    let cache_cfg = crate::kms::cache::DekLeaseCacheConfig {
+                        ttl: o.sse_kms_cache_ttl,
+                        max_entries: o.sse_kms_cache_max_entries,
+                    };
+                    let open_mtls = |errors: &mut Vec<Problem>| -> Option<(Arc<crate::tls::ReloadingCert>, Arc<crate::tls::ReloadingServerCa>)> {
+                        let ca_res = match o.sse_kms_tls_ca.as_ref() {
+                            Some(p) => match crate::tls::ReloadingServerCa::open(p) {
+                                Ok(ca) => Some(ca),
+                                Err(e) => {
+                                    errors.push(problem("sse-kms-tls-ca", format!("cannot load KMS CA: {}", e)));
+                                    None
+                                }
+                            },
+                            None => {
+                                errors.push(problem("sse-kms-tls-ca", "--sse-kms-tls-ca is required for external KMS mTLS"));
+                                None
+                            }
+                        };
+                        let cert_res = match (o.sse_kms_tls_cert.as_ref(), o.sse_kms_tls_key.as_ref()) {
+                            (Some(c), Some(k)) => match crate::tls::ReloadingCert::open(c, k) {
+                                Ok(rc) => Some(rc),
+                                Err(e) => {
+                                    errors.push(problem("sse-kms-tls-cert", format!("cannot load KMS client certificate/key: {}", e)));
+                                    None
+                                }
+                            },
+                            (None, None) => {
+                                errors.push(problem("sse-kms-tls-cert", "--sse-kms-tls-cert is required for external KMS mTLS"));
+                                errors.push(problem("sse-kms-tls-key", "--sse-kms-tls-key is required for external KMS mTLS"));
+                                None
+                            }
+                            (None, Some(_)) => {
+                                errors.push(problem("sse-kms-tls-cert", "--sse-kms-tls-cert is required together with --sse-kms-tls-key"));
+                                None
+                            }
+                            (Some(_), None) => {
+                                errors.push(problem("sse-kms-tls-key", "--sse-kms-tls-key is required together with --sse-kms-tls-cert"));
+                                None
+                            }
+                        };
+                        cert_res.zip(ca_res)
+                    };
+                    match (effective_kms_provider, o.sse_kms_endpoint.as_deref()) {
+                        (_, None) => {
+                            errors.push(problem(
+                                "sse-kms-endpoint",
+                                format!(
+                                    "--sse-kms-provider {} requires --sse-kms-endpoint",
+                                    effective_kms_provider
+                                ),
+                            ));
+                            if effective_kms_provider == "kmip" {
+                                let _ = open_mtls(&mut errors);
+                            }
+                        }
+                        ("helper-rpc", Some(raw_ep)) => {
+                            match crate::kms::helper_rpc::parse_helper_endpoint(
+                                raw_ep,
+                                o.sse_kms_tls_server_name.as_deref(),
+                                o.sse_kms_unix_allow_group,
+                            ) {
+                                Ok(endpoint) => {
+                                    let needs_mtls = matches!(
+                                        endpoint,
+                                        crate::kms::helper_rpc::HelperEndpoint::Mtls { .. }
+                                    );
+                                    let tls_reload = if needs_mtls {
+                                        open_mtls(&mut errors)
+                                    } else {
+                                        None
+                                    };
+                                    if !needs_mtls || tls_reload.is_some() {
+                                        let cfg = crate::kms::helper_rpc::HelperRpcConfig {
+                                            endpoint,
+                                            timeout: o.sse_kms_timeout,
+                                            max_concurrency: o.sse_kms_max_concurrency,
+                                            tls_cert: tls_reload.as_ref().map(|(c, _)| Arc::clone(c)),
+                                            tls_ca: tls_reload.as_ref().map(|(_, ca)| Arc::clone(ca)),
+                                        };
+                                        match crate::kms::helper_rpc::HelperRpcKmsProvider::new(cfg) {
+                                            Ok(p) => {
+                                                sse_kms = CheckedKmsProvider::HelperRpc {
+                                                    provider: Arc::new(p),
+                                                    tls_reload,
+                                                    cache_cfg,
+                                                };
+                                            }
+                                            Err(e) => {
+                                                errors.push(problem("sse-kms-provider", e));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    errors.push(problem("sse-kms-endpoint", e));
+                                }
+                            }
+                        }
+                        ("kmip", Some(raw_ep)) => {
+                            let ep_res = crate::kms::kmip::parse_kmip_endpoint(
+                                raw_ep,
+                                o.sse_kms_tls_server_name.as_deref(),
+                            );
+                            let cipher_res = crate::kms::kmip::KmipCipherMode::parse(&o.sse_kms_kmip_cipher);
+                            let tls_reload = open_mtls(&mut errors);
+                            if let Err(ref e) = ep_res {
+                                errors.push(problem("sse-kms-endpoint", e.clone()));
+                            }
+                            if let (Ok((host, port, server_name)), Ok(cipher), Some((tls_cert, tls_ca))) =
+                                (ep_res, cipher_res, tls_reload)
+                            {
+                                let cfg = crate::kms::kmip::Kmip21Config {
+                                    host,
+                                    port,
+                                    server_name,
+                                    cipher,
+                                    timeout: o.sse_kms_timeout,
+                                    max_concurrency: o.sse_kms_max_concurrency,
+                                    tls_cert: Arc::clone(&tls_cert),
+                                    tls_ca: Arc::clone(&tls_ca),
+                                    default_lease_ttl_secs: if cache_cfg.ttl.is_zero() {
+                                        0
+                                    } else {
+                                        cache_cfg.ttl.as_secs().max(1)
+                                    },
+                                };
+                                match crate::kms::kmip::Kmip21KmsProvider::new(cfg) {
+                                    Ok(p) => {
+                                        sse_kms = CheckedKmsProvider::Kmip21 {
+                                            provider: Arc::new(p),
+                                            tls_reload: (tls_cert, tls_ca),
+                                            cache_cfg,
+                                        };
+                                    }
+                                    Err(e) => {
+                                        errors.push(problem("sse-kms-provider", e));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     let default_bucket_ownership = match crate::acl::parse_ownership_str(&o.default_ownership_raw) {
         Some(x) => Some(x),
         None => {
@@ -880,6 +1425,8 @@ pub fn check(o: &Options) -> Report {
             admin_listen: o.admin_listen.as_deref(),
             has_test_flags: o.lifecycle_day_seconds != 86_400 || o.allow_small_parts,
             allow_ssec_over_http: o.allow_ssec_over_http,
+            sse_kms_local_file_disallowed: effective_kms_provider == "local-file"
+                && !o.sse_kms_allow_local_file_in_production,
         };
         for p in crate::profile::production_problems(&facts) {
             errors.push(problem("profile", format!("--profile production: {}", p)));
@@ -973,6 +1520,126 @@ pub fn check(o: &Options) -> Report {
         },
     };
 
+    let security_audit_sink = match o.security_audit_sink.as_deref() {
+        None => {
+            if o.security_audit_strict {
+                errors.push(problem(
+                    "security-audit-strict",
+                    "--security-audit-strict requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_queue_capacity.is_some() {
+                errors.push(problem(
+                    "security-audit-queue-capacity",
+                    "--security-audit-queue-capacity requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_webhook_secret_file.is_some() {
+                errors.push(problem(
+                    "security-audit-webhook-secret-file",
+                    "--security-audit-webhook-secret-file requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_tls_ca_file.is_some() {
+                errors.push(problem(
+                    "security-audit-tls-ca-file",
+                    "--security-audit-tls-ca-file requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_tls_cert_file.is_some() {
+                errors.push(problem(
+                    "security-audit-tls-cert-file",
+                    "--security-audit-tls-cert-file requires --security-audit-sink",
+                ));
+            }
+            if o.security_audit_tls_key_file.is_some() {
+                errors.push(problem(
+                    "security-audit-tls-key-file",
+                    "--security-audit-tls-key-file requires --security-audit-sink",
+                ));
+            }
+            None
+        }
+        Some(raw) => match crate::sink::SinkTarget::parse_with_flag(raw, "--security-audit-sink") {
+            Err(e) => {
+                errors.push(problem("security-audit-sink", e));
+                None
+            }
+            Ok(target) => {
+                let mut hmac_secret = None;
+                let mut secret_ok = true;
+                if let Some(ref sec_path) = o.security_audit_webhook_secret_file {
+                    if !matches!(target, crate::sink::SinkTarget::Webhook { .. }) {
+                        errors.push(problem(
+                            "security-audit-webhook-secret-file",
+                            "--security-audit-webhook-secret-file is only supported with http:// or https:// webhook targets",
+                        ));
+                        secret_ok = false;
+                    } else {
+                        match crate::sink::load_secret_file(
+                            sec_path,
+                            "--security-audit-webhook-secret-file",
+                        ) {
+                            Ok(sec) => hmac_secret = Some(sec),
+                            Err(e) => {
+                                errors.push(problem("security-audit-webhook-secret-file", e));
+                                secret_ok = false;
+                            }
+                        }
+                    }
+                }
+                let mut cfg = crate::sink::SinkConfig::new(
+                    crate::security_audit::SECURITY_AUDIT_SINK_NAME,
+                    "--security-audit-sink",
+                    target,
+                );
+                cfg.flag_names = crate::sink::SinkFlagNames {
+                    hmac_secret: "--security-audit-webhook-secret-file".to_string(),
+                    ca: "--security-audit-tls-ca-file".to_string(),
+                    cert: "--security-audit-tls-cert-file".to_string(),
+                    key: "--security-audit-tls-key-file".to_string(),
+                    queue_size: "--security-audit-queue-capacity".to_string(),
+                };
+                cfg.hmac_secret = hmac_secret;
+                cfg.tls = crate::sink::SinkTlsConfig {
+                    ca_file: o.security_audit_tls_ca_file.clone(),
+                    client_cert_file: o.security_audit_tls_cert_file.clone(),
+                    client_key_file: o.security_audit_tls_key_file.clone(),
+                };
+                if let Some(q) = o.security_audit_queue_capacity {
+                    cfg.queue_capacity = q;
+                }
+                if o.security_audit_strict {
+                    cfg.delivery_mode = crate::sink::DeliveryMode::StrictFailClosed;
+                }
+                cfg.syslog_pri = crate::security_audit::SecurityAuditSeverity::Warning.syslog_pri();
+                match cfg.validate(profile.unwrap_or(Profile::Default)) {
+                    Ok(v) if secret_ok => Some(v),
+                    Ok(_) => None,
+                    Err(e) => {
+                        let setting = if e.contains("--security-audit-webhook-secret-file") {
+                            "security-audit-webhook-secret-file"
+                        } else if e.contains("--security-audit-queue-capacity") {
+                            "security-audit-queue-capacity"
+                        } else if e.contains("--security-audit-tls-cert-file") {
+                            "security-audit-tls-cert-file"
+                        } else if e.contains("--security-audit-tls-key-file") {
+                            "security-audit-tls-key-file"
+                        } else if e.contains("--security-audit-tls-ca-file") {
+                            "security-audit-tls-ca-file"
+                        } else if e.contains("--profile production") {
+                            "profile"
+                        } else {
+                            "security-audit-sink"
+                        };
+                        errors.push(problem(setting, e));
+                        None
+                    }
+                }
+            }
+        },
+    };
+
     let checked = match (workers, budget, durability, addr, default_bucket_ownership, etag_mode, sendfile_min, profile) {
         (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(etag_mode), Some(sendfile_min), Some(profile))
             if errors.is_empty() =>
@@ -989,6 +1656,7 @@ pub fn check(o: &Options) -> Report {
                 website_addr,
                 sse_master_key,
                 sse_kms_store,
+                sse_kms,
                 default_bucket_ownership: own,
                 etag_mode,
                 sendfile_min,
@@ -999,6 +1667,7 @@ pub fn check(o: &Options) -> Report {
                 #[cfg(feature = "worm-notary")]
                 worm_notary_signer,
                 event_sink,
+                security_audit_sink,
                 profile,
                 warnings: warnings.clone(),
             })
