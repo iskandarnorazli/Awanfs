@@ -32,6 +32,10 @@ jobs:
           "TMP=${{ runner.temp }}"  | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build and test the server
         run: cargo test --locked --no-fail-fast --manifest-path server/Cargo.toml
+      - name: Test external KMS (--features kms-external, #899)
+        run: |
+          cargo test --locked --features kms-external --manifest-path server/Cargo.toml --lib -- kms::
+          cargo test --locked --features kms-external --manifest-path server/Cargo.toml --test kms_external_test
       - name: Default dependency tree excludes post-quantum crates (#900)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -46,10 +50,11 @@ jobs:
           cargo test --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --lib -- tls_pq:: notary::
           cargo test --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --test pq_tls_test --test worm_notary_test --test admin_openapi_test --test v060_security_gates_test
       # #534 and #603: full-crate clippy -D warnings across all targets (and ops/ unwrap/expect deny).
-      - name: Clippy (-D warnings across the server crate, #534, #603)
+      - name: Clippy (-D warnings across the server crate, #534, #603, #899, #900)
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --features kms-external --manifest-path server/Cargo.toml --all-targets -- -D warnings -D clippy::await_holding_lock
           cargo clippy --locked --features pq-tls,worm-notary --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - name: Print CRC32C implementation path
         run: cargo test --locked --manifest-path server/Cargo.toml --test streaming_digest_test test_crc32c_implementation_path -- --nocapture

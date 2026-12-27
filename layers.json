@@ -144,6 +144,7 @@
         "server/src/auth.rs",
         "server/src/authz.rs",
         "server/src/iam.rs",
+        "server/src/kms/**",
         "server/src/notary.rs",
         "server/src/policy.rs",
         "server/src/sandbox.rs",

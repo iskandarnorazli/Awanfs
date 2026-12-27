@@ -4048,6 +4048,137 @@ pub fn single_flight_step(
     }
 }
 
+/// Lifecycle state of one cached plaintext DEK lease in `DekLeaseCache` (#899).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmsLeaseState {
+    Absent,
+    Valid { expires_mono_ns: u64, epoch: u64 },
+}
+
+/// Event driving one [`KmsLeaseState`] transition (#899).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmsLeaseEvent {
+    Insert {
+        now_mono_ns: u64,
+        ttl_ns: u64,
+        captured_epoch: u64,
+        current_epoch: u64,
+    },
+    Lookup {
+        now_mono_ns: u64,
+        current_epoch: u64,
+    },
+    Sweep {
+        now_mono_ns: u64,
+        current_epoch: u64,
+    },
+    RevokeKey,
+    Clear,
+}
+
+/// Action returned by [`kms_lease_step`] that `DekLeaseCache` MUST execute (#899).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmsLeaseAction {
+    Store { expires_mono_ns: u64, epoch: u64 },
+    Hit,
+    Miss,
+    EvictAndZeroize,
+}
+
+/// Pure transition function for a bounded monotonic-TTL, revocation-epoch KMS DEK lease cache
+/// (`server/src/kms/cache.rs`, #899).
+pub fn kms_lease_step(
+    state: KmsLeaseState,
+    event: KmsLeaseEvent,
+) -> (KmsLeaseState, KmsLeaseAction) {
+    match (state, event) {
+        (
+            _,
+            KmsLeaseEvent::Insert {
+                now_mono_ns,
+                ttl_ns,
+                captured_epoch,
+                current_epoch,
+            },
+        ) => {
+            if ttl_ns > 0 && captured_epoch == current_epoch {
+                let expires_mono_ns = now_mono_ns.saturating_add(ttl_ns);
+                (
+                    KmsLeaseState::Valid {
+                        expires_mono_ns,
+                        epoch: current_epoch,
+                    },
+                    KmsLeaseAction::Store {
+                        expires_mono_ns,
+                        epoch: current_epoch,
+                    },
+                )
+            } else {
+                match state {
+                    KmsLeaseState::Absent => (KmsLeaseState::Absent, KmsLeaseAction::Miss),
+                    KmsLeaseState::Valid { .. } => {
+                        (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+                    }
+                }
+            }
+        }
+        (KmsLeaseState::Absent, KmsLeaseEvent::Lookup { .. })
+        | (KmsLeaseState::Absent, KmsLeaseEvent::Sweep { .. })
+        | (KmsLeaseState::Absent, KmsLeaseEvent::RevokeKey)
+        | (KmsLeaseState::Absent, KmsLeaseEvent::Clear) => {
+            (KmsLeaseState::Absent, KmsLeaseAction::Miss)
+        }
+        (
+            KmsLeaseState::Valid {
+                expires_mono_ns,
+                epoch,
+            },
+            KmsLeaseEvent::Lookup {
+                now_mono_ns,
+                current_epoch,
+            },
+        ) => {
+            if now_mono_ns < expires_mono_ns && epoch == current_epoch {
+                (
+                    KmsLeaseState::Valid {
+                        expires_mono_ns,
+                        epoch,
+                    },
+                    KmsLeaseAction::Hit,
+                )
+            } else {
+                (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+            }
+        }
+        (
+            KmsLeaseState::Valid {
+                expires_mono_ns,
+                epoch,
+            },
+            KmsLeaseEvent::Sweep {
+                now_mono_ns,
+                current_epoch,
+            },
+        ) => {
+            if now_mono_ns < expires_mono_ns && epoch == current_epoch {
+                (
+                    KmsLeaseState::Valid {
+                        expires_mono_ns,
+                        epoch,
+                    },
+                    KmsLeaseAction::Hit,
+                )
+            } else {
+                (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+            }
+        }
+        (KmsLeaseState::Valid { .. }, KmsLeaseEvent::RevokeKey)
+        | (KmsLeaseState::Valid { .. }, KmsLeaseEvent::Clear) => {
+            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+        }
+    }
+}
+
 #[cfg(test)]
 mod extra_fsm_tests {
     use super::*;
@@ -4279,6 +4410,197 @@ mod extra_fsm_tests {
             }
         }
         assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn kms_lease_every_pair_is_decided() {
+        let states = [
+            KmsLeaseState::Absent,
+            KmsLeaseState::Valid {
+                expires_mono_ns: 1_000,
+                epoch: 2,
+            },
+        ];
+        let events = [
+            KmsLeaseEvent::Insert {
+                now_mono_ns: 500,
+                ttl_ns: 0,
+                captured_epoch: 2,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Insert {
+                now_mono_ns: 500,
+                ttl_ns: 200,
+                captured_epoch: 1,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Insert {
+                now_mono_ns: 500,
+                ttl_ns: 200,
+                captured_epoch: 2,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Lookup {
+                now_mono_ns: 999,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Lookup {
+                now_mono_ns: 1_000,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Lookup {
+                now_mono_ns: 999,
+                current_epoch: 3,
+            },
+            KmsLeaseEvent::Sweep {
+                now_mono_ns: 999,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Sweep {
+                now_mono_ns: 1_000,
+                current_epoch: 2,
+            },
+            KmsLeaseEvent::Sweep {
+                now_mono_ns: 999,
+                current_epoch: 3,
+            },
+            KmsLeaseEvent::RevokeKey,
+            KmsLeaseEvent::Clear,
+        ];
+        let mut count = 0usize;
+        for &s in &states {
+            for &e in &events {
+                let (next, action) = kms_lease_step(s, e);
+                match (s, e) {
+                    (
+                        _,
+                        KmsLeaseEvent::Insert {
+                            now_mono_ns,
+                            ttl_ns,
+                            captured_epoch,
+                            current_epoch,
+                        },
+                    ) if ttl_ns > 0 && captured_epoch == current_epoch => {
+                        let exp = now_mono_ns.saturating_add(ttl_ns);
+                        assert_eq!(
+                            next,
+                            KmsLeaseState::Valid {
+                                expires_mono_ns: exp,
+                                epoch: current_epoch,
+                            }
+                        );
+                        assert_eq!(
+                            action,
+                            KmsLeaseAction::Store {
+                                expires_mono_ns: exp,
+                                epoch: current_epoch,
+                            }
+                        );
+                    }
+                    (KmsLeaseState::Absent, KmsLeaseEvent::Insert { .. }) => {
+                        assert_eq!((next, action), (KmsLeaseState::Absent, KmsLeaseAction::Miss));
+                    }
+                    (KmsLeaseState::Valid { .. }, KmsLeaseEvent::Insert { .. }) => {
+                        assert_eq!(
+                            (next, action),
+                            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+                        );
+                    }
+                    (KmsLeaseState::Absent, _) => {
+                        assert_eq!((next, action), (KmsLeaseState::Absent, KmsLeaseAction::Miss));
+                    }
+                    (
+                        KmsLeaseState::Valid {
+                            expires_mono_ns,
+                            epoch,
+                        },
+                        KmsLeaseEvent::Lookup {
+                            now_mono_ns,
+                            current_epoch,
+                        },
+                    )
+                    | (
+                        KmsLeaseState::Valid {
+                            expires_mono_ns,
+                            epoch,
+                        },
+                        KmsLeaseEvent::Sweep {
+                            now_mono_ns,
+                            current_epoch,
+                        },
+                    ) => {
+                        if now_mono_ns < expires_mono_ns && epoch == current_epoch {
+                            assert_eq!((next, action), (s, KmsLeaseAction::Hit));
+                        } else {
+                            assert_eq!(
+                                (next, action),
+                                (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+                            );
+                        }
+                    }
+                    (KmsLeaseState::Valid { .. }, KmsLeaseEvent::RevokeKey | KmsLeaseEvent::Clear) => {
+                        assert_eq!(
+                            (next, action),
+                            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+                        );
+                    }
+                }
+                count += 1;
+            }
+        }
+        assert_eq!(count, states.len() * events.len());
+    }
+
+    #[test]
+    fn kms_lease_expired_or_revoked_never_hits() {
+        let valid = KmsLeaseState::Valid {
+            expires_mono_ns: 100,
+            epoch: 5,
+        };
+        // Exact boundary now == expires is expired.
+        assert_eq!(
+            kms_lease_step(
+                valid,
+                KmsLeaseEvent::Lookup {
+                    now_mono_ns: 100,
+                    current_epoch: 5,
+                }
+            ),
+            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+        );
+        // Revocation epoch bump immediately invalidates unexpired entry.
+        assert_eq!(
+            kms_lease_step(
+                valid,
+                KmsLeaseEvent::Lookup {
+                    now_mono_ns: 10,
+                    current_epoch: 6,
+                }
+            ),
+            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+        );
+        // Stale-epoch Insert after concurrent RevokeKey never stores.
+        assert_eq!(
+            kms_lease_step(
+                KmsLeaseState::Absent,
+                KmsLeaseEvent::Insert {
+                    now_mono_ns: 10,
+                    ttl_ns: 60_000_000_000,
+                    captured_epoch: 5,
+                    current_epoch: 6,
+                }
+            ),
+            (KmsLeaseState::Absent, KmsLeaseAction::Miss)
+        );
+        // Explicit RevokeKey and Clear always evict and zeroize.
+        assert_eq!(
+            kms_lease_step(valid, KmsLeaseEvent::RevokeKey),
+            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+        );
+        assert_eq!(
+            kms_lease_step(valid, KmsLeaseEvent::Clear),
+            (KmsLeaseState::Absent, KmsLeaseAction::EvictAndZeroize)
+        );
     }
 }
 

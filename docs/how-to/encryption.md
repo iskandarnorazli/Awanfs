@@ -170,3 +170,41 @@ aws --endpoint-url <endpoint> s3 rb s3://sse-guide-bkt
 ```
 
 Always back up `master.key` and `kms-keys.toml` separately from `--data-dir` snapshots (see [Backup and Restore](backup.md)): objects encrypted with SSE-S3 or SSE-KMS cannot be decrypted without their key files.
+
+## 6. External KMS / HSM Integration (`--features kms-external`)
+
+For deployments that keep KEKs in an external HSM or KMS instead of a local key file (`#899`), build `awanfs` with `--features kms-external` (default builds refuse `--sse-kms-provider helper-rpc` and `--sse-kms-provider kmip` at startup with exit code 2).
+
+### Native KMIP 2.1 (`--sse-kms-provider kmip`)
+
+Connects directly to any OASIS KMIP 2.1 server or HSM over strict TLS 1.3 mutual TLS (`--sse-kms-tls-ca`, `--sse-kms-tls-cert`, `--sse-kms-tls-key` with mode `0600` on Unix):
+
+```bash norun: starts awanfs against a KMIP 2.1 HSM over TLS 1.3 mTLS
+awanfs --profile production \
+  --data-dir /var/lib/awanfs \
+  --cert /etc/awanfs/server.pem --key /etc/awanfs/server.key \
+  --admin-listen 127.0.0.1:9001 \
+  --sse-kms-provider kmip \
+  --sse-kms-endpoint 10.0.0.20:5696 \
+  --sse-kms-tls-server-name hsm.internal \
+  --sse-kms-tls-ca /etc/awanfs/kms-ca.pem \
+  --sse-kms-tls-cert /etc/awanfs/kms-client.pem \
+  --sse-kms-tls-key /etc/awanfs/kms-client.key \
+  --sse-kms-kmip-cipher aes-gcm
+```
+
+- `--sse-kms-kmip-cipher` selects `aes-gcm` (default; binds the 32-byte AAD digest via KMIP GCM AAD with 96-bit HSM-generated IVs) or `aes-kwp` (RFC 5649 AES-256-KWP wrapping `aad_digest || dek`). Unwrap always follows the stored object envelope, so changing the cipher across restarts remains read-compatible.
+- At startup `awanfs` runs KMIP `DiscoverVersions` (`2.1`) and exits with code 2 before serving traffic if the server is unreachable or does not advertise KMIP 2.1.
+- On KEK rotation, KMIP `Locate` + `GetAttributes` automatically selects the `Active` symmetric key with the newest `ActivationDate` for new writes while older objects decrypt under their stored key UUID.
+
+### Out-of-process Helper RPC (`--sse-kms-provider helper-rpc`)
+
+For cloud KMS SDKs (AWS KMS, GCP KMS, Azure Key Vault, Vault Transit) or vendor C PKCS#11 modules, run a separate helper process speaking the 4-byte length-prefixed JSON v1 protocol over a `0600` Unix domain socket (`unix:///run/awanfs/kms.sock`), a Windows named pipe (`pipe://\\.\pipe\awanfs-kms`), or TLS 1.3 mTLS (`mtls://10.0.0.21:8443`). Plaintext `tcp://` and `http://` endpoints are refused. See `deploy/kms-helper-local/` for a reference helper implementation and wire specification.
+
+### DEK Lease Cache, Production Guard, and Sandbox
+
+- **DEK lease cache:** `--sse-kms-cache-ttl` (default `60s`, max `300s`, `0s` disables) and `--sse-kms-cache-max-entries` (default `4096`, max `65536`) bound in-memory unwrapped DEKs by monotonic clock and per-key revocation epoch. Any `KeyRevoked` / `KeyDisabled` response immediately evicts and zeroizes all cached DEKs for that key ID; sending `SIGHUP` flushes and zeroizes the entire cache and reloads mTLS certificates.
+- **`--profile production`:** Refuses `--sse-kms-keys-file` unless `--sse-kms-allow-local-file-in-production` is explicitly passed.
+- **`--sandbox`:** Permits `unix://` helper sockets and literal-IP `mtls://` / KMIP endpoints; non-IP KMS hostnames are refused under `--sandbox` because DNS resolution reads `/etc`.
+- **Metrics:** `/_awanfs/metrics` exposes `awanfs_kms_requests_total`, `awanfs_kms_auth_failures_total`, `awanfs_kms_cache_hits_total`, `awanfs_kms_cache_misses_total`, `awanfs_kms_cache_evictions_total`, `awanfs_kms_cache_entries`, and `awanfs_kms_cache_bytes`.
+
