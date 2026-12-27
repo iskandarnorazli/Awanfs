@@ -45,6 +45,7 @@ pub mod notary;
 pub mod object_lock;
 pub mod reactor;
 pub mod iam;
+pub mod kms;
 pub mod request_log;
 pub mod request_xml;
 pub mod sandbox;

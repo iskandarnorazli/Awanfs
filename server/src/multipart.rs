@@ -107,6 +107,17 @@ pub enum UploadSseOp {
     Complete,
 }
 
+/// Outcome of [`MultipartManager::check_upload_sse_fsm`]: either immediately ready (plaintext,
+/// SSE-C, SSE-S3) or requiring an async SSE-KMS unwrap outside all multipart locks (#899).
+pub enum UploadSseCheck {
+    Ready(Option<(crate::sse::SseAttr, crate::sse::SseDek)>),
+    NeedsKmsUnwrap {
+        bucket_id: u32,
+        key: String,
+        attr: crate::sse::SseAttr,
+    },
+}
+
 pub struct MultipartManager {
     pub uploads: RwLock<BTreeMap<String, MultipartUpload>>,
     /// Explicit upload state tracked via `crate::fsm::upload_step` (#111).
@@ -527,6 +538,74 @@ impl MultipartManager {
                 Ok(Some((attr.clone(), dek)))
             }
             (None, _) => Ok(None),
+        }
+    }
+
+    /// Runs `fsm::upload_step` under the multipart lock and returns either a locally derived DEK
+    /// (plaintext/SSE-C/SSE-S3) or `NeedsKmsUnwrap` so callers can unwrap SSE-KMS asynchronously
+    /// outside all multipart locks (#899).
+    pub fn check_upload_sse_fsm(
+        &self,
+        upload_id: &str,
+        op: UploadSseOp,
+        provided: &crate::sse::WriteSseRequest,
+        master_key: Option<&crate::sse::SseMasterKey>,
+    ) -> Result<UploadSseCheck, crate::fsm::Refusal> {
+        let st = self
+            .upload_states
+            .read()
+            .get(upload_id)
+            .copied()
+            .ok_or(crate::fsm::NO_SUCH_UPLOAD)?;
+        let (upload_b_id, upload_key, sse_attr) = {
+            let guard = self.uploads.read();
+            match guard.get(upload_id) {
+                Some(u) => (u.bucket_id, u.key.clone(), u.sse.clone()),
+                None => (0, String::new(), None),
+            }
+        };
+        let init_ctx = crate::sse::SseObjectContext::new(upload_b_id, &upload_key, 0);
+        let part_sse = match (&sse_attr, provided) {
+            (Some(attr @ crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::SseC(k)) => {
+                if attr.verify_ssec_key_with_context(k, &init_ctx) {
+                    crate::fsm::PartSseC::Matched
+                } else {
+                    crate::fsm::PartSseC::Mismatched
+                }
+            }
+            (Some(crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::None) => {
+                crate::fsm::PartSseC::Absent
+            }
+            (Some(crate::sse::SseAttr::SseC { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (
+                Some(crate::sse::SseAttr::SseS3 { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseS3,
+            ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseS3 { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (
+                Some(crate::sse::SseAttr::SseKms { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseKms { .. },
+            ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseKms { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (None, crate::sse::WriteSseRequest::None) => crate::fsm::PartSseC::Absent,
+            (None, _) => crate::fsm::PartSseC::Mismatched,
+        };
+        let event = match op {
+            UploadSseOp::UploadPart => crate::fsm::UploadEvent::UploadPart { sse_c: part_sse },
+            UploadSseOp::Complete => crate::fsm::UploadEvent::Complete { sse_c: part_sse },
+        };
+        let _next = crate::fsm::upload_step(st, event)?;
+        match (&sse_attr, provided) {
+            (Some(attr @ crate::sse::SseAttr::SseKms { .. }), _) => {
+                Ok(UploadSseCheck::NeedsKmsUnwrap {
+                    bucket_id: upload_b_id,
+                    key: upload_key,
+                    attr: attr.clone(),
+                })
+            }
+            _ => self
+                .check_upload_sse(upload_id, op, provided, master_key, None)
+                .map(UploadSseCheck::Ready),
         }
     }
 

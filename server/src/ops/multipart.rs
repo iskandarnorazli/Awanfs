@@ -41,6 +41,51 @@ fn upload_sse_refusal(r: crate::fsm::Refusal, key: &str, req_id: &str) -> Respon
         .or_500()
 }
 
+async fn check_upload_sse_async(
+    state: &S3ServiceState,
+    upload_id: &str,
+    op: crate::multipart::UploadSseOp,
+    req_sse: &crate::sse::WriteSseRequest,
+    key: &str,
+    req_id: &str,
+) -> Result<Option<(crate::sse::SseAttr, crate::sse::SseDek)>, Box<Response<ResponseBody>>> {
+    match state.multipart.check_upload_sse_fsm(
+        upload_id,
+        op,
+        req_sse,
+        state.sse_master_key.as_deref(),
+    ) {
+        Ok(crate::multipart::UploadSseCheck::Ready(pair)) => Ok(pair),
+        Ok(crate::multipart::UploadSseCheck::NeedsKmsUnwrap {
+            bucket_id,
+            key: upload_key,
+            attr,
+        }) => {
+            let init_ctx = crate::sse::SseObjectContext::new(bucket_id, &upload_key, 0);
+            let kms_provider = state.kms_provider();
+            match crate::kms::authorize_read_sse_async(
+                Some(&attr),
+                None,
+                state.sse_master_key.as_deref(),
+                kms_provider.as_ref(),
+                &state.kms_metrics,
+                &init_ctx,
+                false,
+            )
+            .await
+            {
+                Ok(Some(dek)) => Ok(Some((attr, dek))),
+                Ok(None) => Err(Box::new(internal_error_response(
+                    key,
+                    "SSE-KMS upload DEK missing after authorization",
+                ))),
+                Err(e) => Err(Box::new(sse_error_response(e, key, false))),
+            }
+        }
+        Err(r) => Err(Box::new(upload_sse_refusal(r, key, req_id))),
+    }
+}
+
 pub async fn list_multipart_uploads(
     state: Arc<S3ServiceState>,
     bucket: &str,
@@ -212,16 +257,20 @@ pub async fn create_multipart_upload(
     };
     let bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
     let init_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
-    let sse_attr = match crate::sse::resolve_write_sse_v3(
+    let kms_provider = state.kms_provider();
+    let sse_attr = match crate::kms::resolve_write_sse_v3_async(
         &write_sse_req,
         bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &init_ctx,
         true,
         true,
         0,
-    ) {
+    )
+    .await
+    {
         Ok(p) => p.map(|(a, _)| a),
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -323,15 +372,18 @@ pub async fn upload_part(
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
-    let upload_sse = match state.multipart.check_upload_sse(
+    let upload_sse = match check_upload_sse_async(
+        &state,
         upload_id,
         crate::multipart::UploadSseOp::UploadPart,
         &req_sse,
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
+        key,
+        "req-up-part",
+    )
+    .await
+    {
         Ok(s) => s,
-        Err(r) => return Ok(upload_sse_refusal(r, key, "req-up-part")),
+        Err(resp) => return Ok(*resp),
     };
     let upload_info = state.multipart.upload_checksum_info(upload_id);
     let req_checksum = match crate::checksum::requested_checksum(&signed_headers) {
@@ -1230,15 +1282,18 @@ pub async fn complete_multipart_upload(
         }
     }
 
-    let complete_sse = match state.multipart.check_upload_sse(
+    let complete_sse = match check_upload_sse_async(
+        &state,
         upload_id,
         crate::multipart::UploadSseOp::Complete,
         &req_sse,
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
+        key,
+        "req-cmp-part",
+    )
+    .await
+    {
         Ok(s) => s,
-        Err(r) => return Ok(upload_sse_refusal(r, key, "req-cmp-part")),
+        Err(resp) => return Ok(*resp),
     };
     let declared_pairs: Vec<(u32, String)> = declared_parts.iter().map(|(n, e, _)| (*n, e.clone())).collect();
     match state.multipart.prepare_complete(upload_id, &declared_pairs) {
@@ -1479,7 +1534,64 @@ pub async fn complete_multipart_upload(
             let hex_prefix = composite_etag.split('-').next().unwrap_or("");
             let hi = u64::from_str_radix(hex_prefix.get(0..16).unwrap_or("0"), 16).unwrap_or(0);
             let lo = u64::from_str_radix(hex_prefix.get(16..32).unwrap_or("0"), 16).unwrap_or(0);
-            let _key_guard = state.lock_key(b_id, key).await;
+            let is_kms_complete = matches!(
+                complete_sse.as_ref(),
+                Some((crate::sse::SseAttr::SseKms { .. }, _))
+            );
+            let (_key_guard, stamp, prebound_kms_sse) = if is_kms_complete {
+                let Some((ref sse_attr, ref dek)) = complete_sse else {
+                    unreachable!();
+                };
+                let kms_provider = state.kms_provider();
+                let mut acquired = None;
+                for _attempt in 0..3 {
+                    let reserved = state.reserve_version_stamp(b_id, key);
+                    let final_version_id =
+                        super::object::effective_version_id_for_stamp(reserved);
+                    let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
+                    let final_sse = match crate::kms::rebind_sse_for_commit_async(
+                        sse_attr,
+                        dek,
+                        &req_sse,
+                        state.sse_master_key.as_deref(),
+                        kms_provider.as_ref(),
+                        &state.kms_metrics,
+                        &final_ctx,
+                        total_size,
+                    )
+                    .await
+                    {
+                        Ok(a) => a,
+                        Err(e) => return Ok(sse_error_response(e, key, false)),
+                    };
+                    let guard = state.lock_key(b_id, key).await;
+                    if state.validate_reserved_version_stamp(b_id, key, reserved) {
+                        acquired = Some((guard, reserved, Some(final_sse)));
+                        break;
+                    }
+                    drop(guard);
+                }
+                match acquired {
+                    Some(v) => v,
+                    None => {
+                        let xml = s3_error_xml(
+                            "OperationAborted",
+                            "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                            key,
+                            "req-complete",
+                        );
+                        return Ok(Response::builder()
+                            .status(StatusCode::CONFLICT)
+                            .header(CONTENT_TYPE, "application/xml")
+                            .body(full_body(Bytes::from(xml)))
+                            .or_500());
+                    }
+                }
+            } else {
+                let guard = state.lock_key(b_id, key).await;
+                let stamp = state.version_stamp(b_id, key);
+                (guard, stamp, None)
+            };
             if mp_is_notarized && state.sample_clock().1 {
                 return Ok(crate::s3_api::clock_guard_frozen_response(key));
             }
@@ -1495,9 +1607,20 @@ pub async fn complete_multipart_upload(
                 Ok(r) => r,
                 Err(code) => return Ok(engine_error_response(code, key)),
             };
-            let stamp = state.version_stamp(b_id, key);
             let final_version_id = super::object::effective_version_id_for_stamp(stamp);
-            if let Some((ref sse_attr, ref dek)) = complete_sse {
+            if let Some(final_sse) = prebound_kms_sse {
+                attrs.set_sse(&final_sse);
+                attrs_bytes = match attrs.encode() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return Ok(bad_request(
+                            "MetadataTooLarge",
+                            "Your metadata headers exceed the maximum allowed metadata size.",
+                            key,
+                        ));
+                    }
+                };
+            } else if let Some((ref sse_attr, ref dek)) = complete_sse {
                 let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
                 let final_sse = match sse_attr.rebind_for_commit(
                     dek,
@@ -1885,15 +2008,18 @@ pub async fn upload_part_copy(
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
-    let dst_upload_sse = match state.multipart.check_upload_sse(
+    let dst_upload_sse = match check_upload_sse_async(
+        &state,
         upload_id,
         crate::multipart::UploadSseOp::UploadPart,
         &dst_sse_req,
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
+        key,
+        "req-upc",
+    )
+    .await
+    {
         Ok(s) => s,
-        Err(r) => return Ok(upload_sse_refusal(r, key, "req-upc")),
+        Err(resp) => return Ok(*resp),
     };
 
     let range_req = match headers.get("x-amz-copy-source-range").and_then(|v| v.to_str().ok()) {
@@ -2017,13 +2143,18 @@ pub async fn upload_part_copy(
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
     let src_ctx = crate::sse::SseObjectContext::new(src_b_id, src_key, src_version_id);
-    let src_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let src_dek = match crate::kms::authorize_read_sse_async(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &src_ctx,
-    ) {
+        false,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };

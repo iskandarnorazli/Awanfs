@@ -30,7 +30,10 @@ pub enum S3ErrorCode {
     InvalidRequest,
     InvalidURI,
     KeyTooLongError,
+    KmsDisabledException,
+    KmsInvalidCiphertextException,
     KmsNotFoundException,
+    KmsServiceUnavailableException,
     MalformedChunkHeader,
     MalformedXML,
     MetadataTooLarge,
@@ -79,7 +82,10 @@ impl S3ErrorCode {
             Self::InvalidRequest => "InvalidRequest",
             Self::InvalidURI => "InvalidURI",
             Self::KeyTooLongError => "KeyTooLongError",
+            Self::KmsDisabledException => "KMS.DisabledException",
+            Self::KmsInvalidCiphertextException => "KMS.InvalidCiphertextException",
             Self::KmsNotFoundException => "KMS.NotFoundException",
+            Self::KmsServiceUnavailableException => "KMS.ServiceUnavailableException",
             Self::MalformedChunkHeader => "MalformedChunkHeader",
             Self::MalformedXML => "MalformedXML",
             Self::MetadataTooLarge => "MetadataTooLarge",
@@ -128,7 +134,10 @@ impl S3ErrorCode {
             "InvalidRequest" => Some(Self::InvalidRequest),
             "InvalidURI" => Some(Self::InvalidURI),
             "KeyTooLongError" => Some(Self::KeyTooLongError),
+            "KMS.DisabledException" => Some(Self::KmsDisabledException),
+            "KMS.InvalidCiphertextException" => Some(Self::KmsInvalidCiphertextException),
             "KMS.NotFoundException" => Some(Self::KmsNotFoundException),
+            "KMS.ServiceUnavailableException" => Some(Self::KmsServiceUnavailableException),
             "MalformedChunkHeader" => Some(Self::MalformedChunkHeader),
             "MalformedXML" => Some(Self::MalformedXML),
             "MetadataTooLarge" => Some(Self::MetadataTooLarge),
@@ -168,6 +177,8 @@ impl S3ErrorCode {
             Self::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::AccessDenied
             | Self::InvalidAccessKeyId
+            | Self::KmsDisabledException
+            | Self::KmsInvalidCiphertextException
             | Self::SignatureDoesNotMatch
             | Self::RequestTimeTooSkewed => StatusCode::FORBIDDEN,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -175,9 +186,10 @@ impl S3ErrorCode {
             Self::MissingContentLength => StatusCode::LENGTH_REQUIRED,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
-            Self::SlowDown | Self::ServiceUnavailable | Self::ClockGuardFrozen => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::SlowDown
+            | Self::ServiceUnavailable
+            | Self::KmsServiceUnavailableException
+            | Self::ClockGuardFrozen => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         }
     }
@@ -188,6 +200,7 @@ impl S3ErrorCode {
             self,
             Self::SlowDown
                 | Self::ServiceUnavailable
+                | Self::KmsServiceUnavailableException
                 | Self::ClockGuardFrozen
                 | Self::InternalError
                 | Self::RequestTimeout
@@ -220,7 +233,10 @@ impl S3ErrorCode {
             Self::InvalidRequest => "The request is invalid or malformed.",
             Self::InvalidURI => "Couldn't parse the specified URI.",
             Self::KeyTooLongError => "Your key is too long.",
+            Self::KmsDisabledException => "The specified KMS key is disabled or revoked.",
+            Self::KmsInvalidCiphertextException => "The KMS ciphertext or AAD binding is invalid or belongs to a different provider.",
             Self::KmsNotFoundException => "The specified KMS key was not found.",
+            Self::KmsServiceUnavailableException => "The external KMS/HSM provider is temporarily unavailable.",
             Self::MalformedChunkHeader => "The aws-chunked transfer encoding header was malformed.",
             Self::MalformedXML => "The XML you provided was not well-formed or did not validate against our published schema.",
             Self::MetadataTooLarge => "Your metadata headers exceed the maximum allowed metadata size.",
@@ -248,7 +264,7 @@ impl S3ErrorCode {
 mod tests {
     use super::S3ErrorCode;
 
-    const ALL_VARIANTS: [S3ErrorCode; 44] = [
+    const ALL_VARIANTS: [S3ErrorCode; 47] = [
         S3ErrorCode::AccessDenied,
         S3ErrorCode::AuthorizationHeaderMalformed,
         S3ErrorCode::AuthorizationQueryParametersError,
@@ -273,7 +289,10 @@ mod tests {
         S3ErrorCode::InvalidRequest,
         S3ErrorCode::InvalidURI,
         S3ErrorCode::KeyTooLongError,
+        S3ErrorCode::KmsDisabledException,
+        S3ErrorCode::KmsInvalidCiphertextException,
         S3ErrorCode::KmsNotFoundException,
+        S3ErrorCode::KmsServiceUnavailableException,
         S3ErrorCode::MalformedChunkHeader,
         S3ErrorCode::MalformedXML,
         S3ErrorCode::MetadataTooLarge,
@@ -317,11 +336,14 @@ mod tests {
         );
         assert!(S3ErrorCode::SlowDown.is_retryable());
         assert!(S3ErrorCode::ServiceUnavailable.is_retryable());
+        assert!(S3ErrorCode::KmsServiceUnavailableException.is_retryable());
         assert!(S3ErrorCode::InternalError.is_retryable());
         assert!(S3ErrorCode::RequestTimeout.is_retryable());
         assert!(!S3ErrorCode::NoSuchKey.is_retryable());
         assert!(!S3ErrorCode::PreconditionFailed.is_retryable());
         assert!(!S3ErrorCode::InvalidRange.is_retryable());
         assert!(!S3ErrorCode::AccessDenied.is_retryable());
+        assert!(!S3ErrorCode::KmsDisabledException.is_retryable());
+        assert!(!S3ErrorCode::KmsInvalidCiphertextException.is_retryable());
     }
 }
