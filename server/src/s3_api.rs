@@ -832,6 +832,10 @@ pub struct S3ServiceState {
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     /// Optional named SSE-KMS keys loaded from `--sse-kms-keys-file` (#121 PR 3/3).
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
+    /// Active SSE-KMS provider (local file, external helper RPC, or KMIP 2.1, #899).
+    pub sse_kms_provider: Option<Arc<dyn crate::kms::SseKmsProvider>>,
+    /// Prometheus counters/gauges for SSE-KMS provider requests, auth failures, and DEK cache (#899).
+    pub kms_metrics: Arc<crate::kms::KmsMetrics>,
     /// Global default durability mode (`--durability` / `AWANFS_DURABILITY`, #359).
     default_durability: std::sync::atomic::AtomicU8,
     /// Optional multi-drive JBOD volume pool & Reed-Solomon erasure coding (#27).
@@ -1188,6 +1192,8 @@ impl S3ServiceState {
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
             sse_kms_store: None,
+            sse_kms_provider: None,
+            kms_metrics: Arc::new(crate::kms::KmsMetrics::default()),
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
@@ -1927,6 +1933,8 @@ impl S3ServiceState {
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
             sse_kms_store: None,
+            sse_kms_provider: None,
+            kms_metrics: Arc::new(crate::kms::KmsMetrics::default()),
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
@@ -2406,6 +2414,68 @@ impl S3ServiceState {
                 .next_ts(b_id, key, now)
                 .max(max_u.saturating_add(1)),
         ))
+    }
+
+    /// Reserves a candidate version stamp OUTSIDE the per-key lock so external KMS `wrap_dek`
+    /// RPCs can compute and authenticate the exact `(bucket_id, key, version_id)` AAD digest
+    /// without holding any lock across `.await` (#899).
+    pub fn reserve_version_stamp(&self, b_id: u32, key: &str) -> Option<(u16, u64)> {
+        self.version_stamp(b_id, key)
+    }
+
+    /// Validates under the per-key lock that a previously reserved version stamp is still
+    /// strictly newer than every existing version / attribute update and matches the bucket's
+    /// current versioning status (#899).
+    pub fn validate_reserved_version_stamp(
+        &self,
+        b_id: u32,
+        key: &str,
+        reserved: Option<(u16, u64)>,
+    ) -> bool {
+        let status = self.versioning.read().get(&b_id).copied().unwrap_or_default();
+        let expected_extra = match status {
+            crate::versions::Versioning::Unset => return reserved.is_none(),
+            crate::versions::Versioning::Enabled => crate::meta_index::FLAG_VERSIONED,
+            crate::versions::Versioning::Suspended => {
+                crate::meta_index::FLAG_VERSIONED | crate::meta_index::FLAG_NULL_ID
+            }
+        };
+        let Some((res_extra, res_ts)) = reserved else {
+            return false;
+        };
+        if res_extra != expected_extra {
+            return false;
+        }
+        let max_u = if expected_extra & crate::meta_index::FLAG_NULL_ID != 0 {
+            self.attr_updates.max_ts(b_id, key, 0).unwrap_or(0)
+        } else {
+            0
+        };
+        let min_required = self
+            .versions
+            .read()
+            .next_ts(b_id, key, 0)
+            .max(max_u.saturating_add(1));
+        res_ts >= min_required
+    }
+
+    /// Returns the active SSE-KMS provider, falling back to wrapping `sse_kms_store` in
+    /// `LocalFileKmsProvider` when only `--sse-kms-keys-file` (or direct test setup) is set (#899).
+    pub fn kms_provider(&self) -> Option<Arc<dyn crate::kms::SseKmsProvider>> {
+        if let Some(ref p) = self.sse_kms_provider {
+            return Some(Arc::clone(p));
+        }
+        self.sse_kms_store.as_ref().map(|s| {
+            Arc::new(crate::kms::local::LocalFileKmsProvider::new(Arc::clone(s)))
+                as Arc<dyn crate::kms::SseKmsProvider>
+        })
+    }
+
+    /// True when an external (non-local-file) KMS provider is active (#899).
+    pub fn has_external_kms(&self) -> bool {
+        self.sse_kms_provider.as_ref().is_some_and(|p| {
+            p.provider_kind() != crate::sse::SSE_KMS_PROVIDER_LOCAL_FILE
+        })
     }
 
     /// Records a durable version event: updates the history, drops the needles it made
@@ -7257,6 +7327,7 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     state.bucket_config_metrics.render(&mut out);
     state.events.render_metrics(&mut out);
     state.clock_guard.render_metrics(&mut out);
+    state.kms_metrics.render_metrics(&mut out);
     {
         let mut total_objects = 0u64;
         let mut total_bytes = 0u64;

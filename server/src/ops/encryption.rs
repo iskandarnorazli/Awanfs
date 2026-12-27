@@ -51,18 +51,22 @@ pub async fn put_bucket_encryption(
             bucket,
         ));
     }
-    // A default this server cannot apply is refused here, not on every later PUT (#614).
+    // A default this server cannot apply is refused here, not on every later PUT (#614, #899).
     // Malformed XML falls through to put_config, which answers it as before.
     if let Some(cfg) = std::str::from_utf8(&body_bytes)
         .ok()
         .and_then(|s| crate::sse::parse_bucket_encryption_xml(s).ok())
     {
-        if let Err(msg) = crate::sse::check_bucket_default_servable(
+        let kms_provider = state.kms_provider();
+        if let Err(err) = crate::kms::check_bucket_default_servable_async(
             &cfg,
             state.sse_master_key.as_deref(),
-            state.sse_kms_store.as_deref(),
-        ) {
-            return Ok(xml_error(StatusCode::BAD_REQUEST, "InvalidArgument", msg, bucket));
+            kms_provider.as_ref(),
+            &state.kms_metrics,
+        )
+        .await
+        {
+            return Ok(super::object::sse_error_response(err, bucket, false));
         }
     }
     let res = {

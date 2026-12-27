@@ -68,12 +68,21 @@ pub const SSE_S3_V3_ATTR_LEN: usize = 88;
 pub const SSE_S3_ATTR_LEN: usize = SSE_S3_V2_ATTR_LEN;
 pub const SSE_S3_KEY_FP_LEN: usize = 8;
 pub const SSE_KMS_MIN_ATTR_LEN: usize = 80;
+pub const SSE_KMS_KMIP_KWP_WRAPPED_LEN: usize = 72;
 pub const SSE_KMS_V3_LOCAL_MIN_ATTR_LEN: usize = 91;
 pub const SSE_KMS_PROVIDER_LOCAL_FILE: u8 = 0;
-/// Reserved for `#899` external KMS out-of-process helper RPC envelopes.
+/// Out-of-process helper RPC KMS provider (`--sse-kms-provider helper-rpc`, #899).
 pub const SSE_KMS_PROVIDER_HELPER_RPC: u8 = 1;
-/// Reserved for `#899` external KMIP 2.1 envelopes.
+/// Native KMIP 2.1 over TLS 1.3 mTLS provider (`--sse-kms-provider kmip`, #899).
 pub const SSE_KMS_PROVIDER_KMIP_2_1: u8 = 2;
+/// Opaque provider-defined wrapping (used by `local_file` and `helper_rpc`, #899).
+pub const SSE_KMS_WRAP_ALG_PROVIDER_OPAQUE: u8 = 0;
+/// KMIP 2.1 AES-256-GCM wrapping with 12-byte IV + 32-byte ciphertext + 16-byte tag (#899).
+pub const SSE_KMS_WRAP_ALG_KMIP_AES256_GCM: u8 = 1;
+/// KMIP 2.1 RFC 5649 AES-256-KWP wrapping of `aad_digest[32] || dek[32]` (72-byte wrapped output, #899).
+pub const SSE_KMS_WRAP_ALG_KMIP_AES256_KWP_AAD64: u8 = 2;
+/// Reserved encryption-context key prefix refused on user-supplied `x-amz-server-side-encryption-context` (#899).
+pub const SSE_KMS_RESERVED_CTX_PREFIX: &str = "awanfs:";
 pub const SSE_KMS_MAX_KEY_VERSION_LEN: usize = 256;
 pub const SSE_KMS_MAX_WRAP_IV_LEN: usize = 64;
 pub const SSE_KMS_MIN_WRAPPED_DEK_LEN: usize = 32;
@@ -237,15 +246,40 @@ pub struct SseHeaderError {
     pub status: u16,
     pub code: &'static str,
     pub message: &'static str,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl SseHeaderError {
-    const fn bad(code: &'static str, message: &'static str) -> Self {
-        Self { status: 400, code, message }
+    pub(crate) const fn bad(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: 400,
+            code,
+            message,
+            retry_after_secs: None,
+        }
     }
 
-    const fn with_status(status: u16, code: &'static str, message: &'static str) -> Self {
-        Self { status, code, message }
+    pub(crate) const fn with_status(status: u16, code: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+            retry_after_secs: None,
+        }
+    }
+
+    pub(crate) const fn with_status_retry_after(
+        status: u16,
+        code: &'static str,
+        message: &'static str,
+        retry_after_secs: u64,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message,
+            retry_after_secs: Some(retry_after_secs),
+        }
     }
 }
 
@@ -1224,6 +1258,10 @@ impl SseDek {
         Self { raw }
     }
 
+    pub fn raw_bytes(&self) -> &[u8; 32] {
+        &self.raw
+    }
+
     pub fn aead_key(&self) -> Result<LessSafeKey, SseError> {
         let unbound = UnboundKey::new(&AES_256_GCM, &self.raw)
             .map_err(|_| SseError::CryptoFailed("invalid AES-256-GCM key"))?;
@@ -1269,7 +1307,7 @@ fn pad_legacy_prefix(p: [u8; 4]) -> [u8; 8] {
     [p[0], p[1], p[2], p[3], 0, 0, 0, 0]
 }
 
-fn sse_flags_byte(multipart: bool, deferred_version: bool) -> u8 {
+pub(crate) fn sse_flags_byte(multipart: bool, deferred_version: bool) -> u8 {
     let mut f = 0u8;
     if multipart {
         f |= SSE_FLAG_MULTIPART;
@@ -1278,6 +1316,40 @@ fn sse_flags_byte(multipart: bool, deferred_version: bool) -> u8 {
         f |= SSE_FLAG_DEFERRED_VERSION;
     }
     f
+}
+
+/// Unambiguously derives the wrap algorithm from `(provider_kind, wrap_iv_len, wrapped_dek_len)`
+/// on the existing Format-4 `TAG_SSE v3` Mode 3 wire layout (zero stored-byte changes from #881, #899).
+pub fn derive_kms_v3_wrap_alg(
+    provider_kind: u8,
+    wrap_iv_len: usize,
+    wrapped_dek_len: usize,
+) -> Option<u8> {
+    match provider_kind {
+        SSE_KMS_PROVIDER_LOCAL_FILE
+            if wrap_iv_len == 12 && wrapped_dek_len == SSE_S3_WRAPPED_LEN =>
+        {
+            Some(SSE_KMS_WRAP_ALG_PROVIDER_OPAQUE)
+        }
+        SSE_KMS_PROVIDER_HELPER_RPC
+            if wrap_iv_len <= SSE_KMS_MAX_WRAP_IV_LEN
+                && (SSE_KMS_MIN_WRAPPED_DEK_LEN..=SSE_KMS_MAX_WRAPPED_DEK_LEN)
+                    .contains(&wrapped_dek_len) =>
+        {
+            Some(SSE_KMS_WRAP_ALG_PROVIDER_OPAQUE)
+        }
+        SSE_KMS_PROVIDER_KMIP_2_1
+            if wrap_iv_len == 12 && wrapped_dek_len == SSE_S3_WRAPPED_LEN =>
+        {
+            Some(SSE_KMS_WRAP_ALG_KMIP_AES256_GCM)
+        }
+        SSE_KMS_PROVIDER_KMIP_2_1
+            if wrap_iv_len == 0 && wrapped_dek_len == SSE_KMS_KMIP_KWP_WRAPPED_LEN =>
+        {
+            Some(SSE_KMS_WRAP_ALG_KMIP_AES256_KWP_AAD64)
+        }
+        _ => None,
+    }
 }
 
 /// Persisted encryption metadata stored under `TAG_SSE` (`0x0050`).
@@ -1491,6 +1563,46 @@ impl SseAttr {
             },
             dek,
         ))
+    }
+
+    /// Constructs a validated `TAG_SSE v3` Mode 3 (`SSE-KMS`) attribute from an already-wrapped
+    /// provider envelope (local file, out-of-process helper RPC, or KMIP 2.1, #899).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_ssekms_v3_from_envelope(
+        multipart: bool,
+        deferred_version: bool,
+        nonce_prefix: [u8; AWE2_PREFIX_LEN],
+        plaintext_size: u64,
+        provider_kind: u8,
+        wrap_alg: u8,
+        key_version: String,
+        wrap_nonce: Vec<u8>,
+        wrapped_dek: Vec<u8>,
+        key_id: String,
+        context_json: String,
+    ) -> Result<Self, SseKmsError> {
+        if key_id.is_empty()
+            || key_id.len() > SSE_KMS_MAX_KEY_ID_LEN
+            || key_version.len() > SSE_KMS_MAX_KEY_VERSION_LEN
+            || context_json.len() > SSE_KMS_MAX_CTX_LEN
+            || derive_kms_v3_wrap_alg(provider_kind, wrap_nonce.len(), wrapped_dek.len())
+                != Some(wrap_alg)
+        {
+            return Err(SseKmsError::WrapFailed);
+        }
+        Ok(Self::SseKms {
+            format: SseFormat::V3Awe2,
+            multipart,
+            deferred_version,
+            nonce_prefix,
+            plaintext_size,
+            provider_kind,
+            key_version,
+            wrap_nonce,
+            wrapped_dek,
+            key_id,
+            context_json,
+        })
     }
 
     /// Re-binds a provisional `TAG_SSE v3` attribute (created before the final `version_id` was
@@ -2167,11 +2279,12 @@ impl SseAttr {
                     let wrapped_dek =
                         read_slice(&mut pos, wd_len, "truncated SSE-KMS v3 wrapped_dek")?.to_vec();
 
-                    if provider_kind == SSE_KMS_PROVIDER_LOCAL_FILE
-                        && (wrap_nonce.len() != 12 || wrapped_dek.len() != SSE_S3_WRAPPED_LEN)
+                    if (provider_kind == SSE_KMS_PROVIDER_LOCAL_FILE && !key_version.is_empty())
+                        || derive_kms_v3_wrap_alg(provider_kind, wrap_nonce.len(), wrapped_dek.len())
+                            .is_none()
                     {
                         return Err(SseError::Corrupt(
-                            "invalid local SSE-KMS v3 wrap_iv or wrapped_dek length",
+                            "invalid SSE-KMS v3 key_version, wrap_iv, or wrapped_dek length for provider_kind",
                         ));
                     }
 
@@ -2350,48 +2463,40 @@ impl SseAttr {
                         false
                     } else {
                         let provider_kind = bytes[20];
-                        if provider_kind != SSE_KMS_PROVIDER_LOCAL_FILE
-                            && provider_kind != SSE_KMS_PROVIDER_HELPER_RPC
-                            && provider_kind != SSE_KMS_PROVIDER_KMIP_2_1
-                        {
-                            false
-                        } else {
-                            let step = |pos: &mut usize, min: usize, max: usize| -> Option<usize> {
-                                let hdr_end = pos.checked_add(2)?;
-                                if bytes.len() < hdr_end {
-                                    return None;
-                                }
-                                let n = u16::from_le_bytes(bytes[*pos..hdr_end].try_into().ok()?) as usize;
-                                if n < min || n > max {
-                                    return None;
-                                }
-                                let val_end = hdr_end.checked_add(n)?;
-                                if bytes.len() < val_end {
-                                    return None;
-                                }
-                                *pos = val_end;
-                                Some(n)
-                            };
-                            let mut pos = 21usize;
-                            let ok = (|| -> Option<bool> {
-                                let _kv = step(&mut pos, 0, SSE_KMS_MAX_KEY_VERSION_LEN)?;
-                                let iv = step(&mut pos, 0, SSE_KMS_MAX_WRAP_IV_LEN)?;
-                                let wd = step(
-                                    &mut pos,
-                                    SSE_KMS_MIN_WRAPPED_DEK_LEN,
-                                    SSE_KMS_MAX_WRAPPED_DEK_LEN,
-                                )?;
-                                if provider_kind == SSE_KMS_PROVIDER_LOCAL_FILE
-                                    && (iv != 12 || wd != SSE_S3_WRAPPED_LEN)
-                                {
-                                    return None;
-                                }
-                                let _kid = step(&mut pos, 1, SSE_KMS_MAX_KEY_ID_LEN)?;
-                                let _ctx = step(&mut pos, 0, SSE_KMS_MAX_CTX_LEN)?;
-                                Some(pos == bytes.len())
-                            })();
-                            ok.unwrap_or(false)
-                        }
+                        let step = |pos: &mut usize, min: usize, max: usize| -> Option<usize> {
+                            let hdr_end = pos.checked_add(2)?;
+                            if bytes.len() < hdr_end {
+                                return None;
+                            }
+                            let n = u16::from_le_bytes(bytes[*pos..hdr_end].try_into().ok()?) as usize;
+                            if n < min || n > max {
+                                return None;
+                            }
+                            let val_end = hdr_end.checked_add(n)?;
+                            if bytes.len() < val_end {
+                                return None;
+                            }
+                            *pos = val_end;
+                            Some(n)
+                        };
+                        let mut pos = 21usize;
+                        let ok = (|| -> Option<bool> {
+                            let kv = step(&mut pos, 0, SSE_KMS_MAX_KEY_VERSION_LEN)?;
+                            if provider_kind == SSE_KMS_PROVIDER_LOCAL_FILE && kv != 0 {
+                                return None;
+                            }
+                            let iv = step(&mut pos, 0, SSE_KMS_MAX_WRAP_IV_LEN)?;
+                            let wd = step(
+                                &mut pos,
+                                SSE_KMS_MIN_WRAPPED_DEK_LEN,
+                                SSE_KMS_MAX_WRAPPED_DEK_LEN,
+                            )?;
+                            derive_kms_v3_wrap_alg(provider_kind, iv, wd)?;
+                            let _kid = step(&mut pos, 1, SSE_KMS_MAX_KEY_ID_LEN)?;
+                            let _ctx = step(&mut pos, 0, SSE_KMS_MAX_CTX_LEN)?;
+                            Some(pos == bytes.len())
+                        })();
+                        ok.unwrap_or(false)
                     }
                 }
                 _ => false,
@@ -3681,6 +3786,12 @@ pub fn parse_kms_context(raw: &str) -> Result<String, SseHeaderError> {
             "x-amz-server-side-encryption-context must be a JSON map of strings.",
         )
     })?;
+    if map.keys().any(|k| k.starts_with(SSE_KMS_RESERVED_CTX_PREFIX)) {
+        return Err(SseHeaderError::bad(
+            "InvalidArgument",
+            "x-amz-server-side-encryption-context keys must not start with reserved prefix 'awanfs:'.",
+        ));
+    }
     let canon = serde_json::to_string(&map).map_err(|_| {
         SseHeaderError::bad(
             "InvalidArgument",

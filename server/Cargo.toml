@@ -25,6 +25,9 @@ sim = []
 cluster = ["dep:openraft"]
 # Enables negative-control fault-injection toggles in release builds (always on in debug/test, #860).
 fault-injection = []
+# External KMS/HSM providers (out-of-process helper RPC + pure-Rust KMIP 2.1, #899).
+# Excluded from default minimal builds until explicitly opted in.
+kms-external = []
 
 [lib]
 name = "s3_server"
