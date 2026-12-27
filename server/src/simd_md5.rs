@@ -48,13 +48,10 @@ pub const DEFAULT_MAX_LANES: usize = 8;
 /// fast path with zero SIMD batching or coordination overhead.
 pub const DEFAULT_MIN_BATCH_BYTES: usize = 65_536;
 
-/// Default blocks compressed per slice before polling for newly arrived lanes
-/// (512 blocks = 32 KiB, ~50 us per slice).
-pub const DEFAULT_SLICE_BLOCKS: usize = 512;
-
-/// Number of consecutive multi-lane slices before yielding cooperatively to Tokio even when
-/// no lane has retired yet (2 full 128 KiB slices ≈ 1.2 ms at 8L).
-const SLICES_PER_COOP_YIELD: usize = 2;
+/// Default blocks compressed per partial-batch slice before polling for newly arrived lanes
+/// (2048 blocks = 128 KiB, ~0.25 ms at 4L/8L). Full-width waves compress all `min_full`
+/// blocks in a single uninterrupted pass (~2.3 ms for 8 x 1 MiB, faster than 1 scalar 1 MiB).
+pub const DEFAULT_SLICE_BLOCKS: usize = 2048;
 
 /// Static zeroed block used as a placeholder initializer for unused lane pointers.
 static DUMMY_ZERO_BLOCK: [u8; 64] = [0u8; 64];
@@ -1894,7 +1891,7 @@ impl SimdMd5Batcher {
     ) -> Option<[u8; 16]> {
         let mut leader_digest: Option<[u8; 16]> = None;
         let width = self.max_lanes;
-        let mut slices_since_yield = 0usize;
+        let mut partial_join_yielded = false;
 
         loop {
             // Drop any cancelled followers before filling slots.
@@ -1947,15 +1944,23 @@ impl SimdMd5Batcher {
 
             if active_count == 1 {
                 let slot = active_slots[0];
+                let can_try_join = !partial_join_yielded
+                    && self.concurrency_hint() > 1
+                    && self.pending_count.load(Ordering::Relaxed) == 0;
                 let finished_job = if let Some(job) = guard.held_lanes[slot].as_mut() {
-                    if job.block_idx == 0 && job.total_blocks() <= self.slice_blocks {
+                    if job.block_idx == 0 && (!can_try_join || job.total_blocks() <= self.slice_blocks) {
+                        // Finish directly via `md-5` (`md5-asm`) with zero slice overhead.
                         let d = md5_scalar_crate(&job.data);
                         job.block_idx = job.total_blocks();
                         Some(d)
                     } else {
                         let full_rem = job.remaining_full();
                         let step = if full_rem > 0 {
-                            full_rem.min(self.slice_blocks)
+                            if can_try_join {
+                                full_rem.min(self.slice_blocks)
+                            } else {
+                                full_rem
+                            }
                         } else {
                             1
                         };
@@ -1984,8 +1989,6 @@ impl SimdMd5Batcher {
                         match job.reply {
                             Some(tx) => {
                                 let _ = tx.send(digest);
-                                slices_since_yield = 0;
-                                tokio::task::yield_now().await;
                             }
                             None => {
                                 leader_digest = Some(digest);
@@ -1993,29 +1996,29 @@ impl SimdMd5Batcher {
                             }
                         }
                     }
-                } else if self.concurrency_hint() > 1
-                    && self.pending_count.load(Ordering::Relaxed) == 0
-                {
-                    // One cooperative yield between 32 KiB slices while solo under concurrency
-                    // lets single-core Tokio finish reading concurrent TCP bodies so they join.
-                    slices_since_yield = 0;
+                } else if can_try_join {
+                    // Yield at most once while solo under concurrency so an in-flight TCP read
+                    // can enqueue into `pending` and join this wave.
+                    partial_join_yielded = true;
                     tokio::task::yield_now().await;
                 }
             } else {
                 // Multi-lane SIMD pass over `active_count >= 2` lanes.
+                // Full-width waves compress all `min_full` blocks in a single uninterrupted SIMD
+                // pass (~2.3 ms for 8 x 1 MiB, shorter than a single 1 MiB scalar MD5) so Tokio
+                // never stalls a wave mid-hash behind queued TCP readers.
                 let mut min_full = usize::MAX;
                 for &slot in active_slots.iter().take(active_count) {
                     if let Some(job) = guard.held_lanes[slot].as_ref() {
                         min_full = min_full.min(job.remaining_full());
                     }
                 }
-                let max_step = if active_count == width {
-                    self.slice_blocks.saturating_mul(4)
-                } else {
-                    self.slice_blocks
-                };
                 let step_blocks = if min_full > 0 {
-                    min_full.min(max_step)
+                    if active_count == width || partial_join_yielded {
+                        min_full
+                    } else {
+                        min_full.min(self.slice_blocks)
+                    }
                 } else {
                     1
                 };
@@ -2114,21 +2117,28 @@ impl SimdMd5Batcher {
                     break;
                 }
 
-                slices_since_yield += 1;
                 let remaining_active = (0..width)
                     .filter(|&s| guard.held_lanes[s].is_some())
                     .count();
-                let want_join_yield = remaining_active < width
+                if remaining_active == 0 {
+                    // Wave completed cleanly; reset partial-join flag for the next wave.
+                    partial_join_yielded = false;
+                    // In a background drain task, yield once between completed waves when more
+                    // jobs wait in `pending` so just-finished followers immediately enter disk I/O
+                    // without ever preempting an in-progress wave mid-hash.
+                    if !has_leader_job
+                        && any_follower_done
+                        && self.pending_count.load(Ordering::Relaxed) > 0
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                } else if !partial_join_yielded
+                    && remaining_active < width
                     && self.concurrency_hint() > remaining_active
-                    && self.pending_count.load(Ordering::Relaxed) == 0;
-                // Yield cooperatively whenever a follower completed (so it enters disk I/O
-                // immediately instead of waiting behind the next pending wave), whenever we
-                // have run several slices, or when waiting for another concurrent PUT to join.
-                if any_follower_done
-                    || slices_since_yield >= SLICES_PER_COOP_YIELD
-                    || want_join_yield
+                    && self.pending_count.load(Ordering::Relaxed) == 0
                 {
-                    slices_since_yield = 0;
+                    // Allow at most one cooperative join yield on a partial wave.
+                    partial_join_yielded = true;
                     tokio::task::yield_now().await;
                 }
             }

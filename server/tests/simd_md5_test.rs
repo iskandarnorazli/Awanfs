@@ -5,7 +5,7 @@ use bytes::Bytes;
 use md5::{Digest, Md5};
 use s3_server::simd_md5::{
     available_backends, detect_best_backend, hash_batch_slices, hash_batch_with_backend,
-    SimdBackend, SimdMd5Batcher, DEFAULT_MAX_LANES, DEFAULT_MIN_BATCH_BYTES,
+    SimdBackend, SimdMd5Batcher, DEFAULT_MAX_LANES, DEFAULT_MIN_BATCH_BYTES, DEFAULT_SLICE_BLOCKS,
 };
 use std::sync::Arc;
 
@@ -891,7 +891,7 @@ fn bench_async_batcher_8l_vs_16l() {
                 let per_task = (total_ops / conc).max(1);
                 let run_cfg = |label: &str, max_lanes: Option<usize>| {
                     let batcher = max_lanes.map(|ml| {
-                        SimdMd5Batcher::with_config(ml, DEFAULT_MIN_BATCH_BYTES, 512, workers)
+                        SimdMd5Batcher::with_config(ml, DEFAULT_MIN_BATCH_BYTES, DEFAULT_SLICE_BLOCKS, workers)
                     });
                     let t0 = Instant::now();
                     let lats_us: Vec<u64> = rt.block_on(async {
