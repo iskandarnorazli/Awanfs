@@ -1064,7 +1064,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
     let wrong_key = certs_dir.join("wrong_spiffe.key");
     copy_key_0600(&fdir.join("wrong_spiffe.key"), &wrong_key);
     let wrong_cert = ReloadingCert::open(&fdir.join("wrong_spiffe.pem"), &wrong_key).unwrap();
-    let server_ca = ReloadingServerCa::open(&ca_pem, None).unwrap();
+    let server_ca = ReloadingServerCa::open(&ca_pem).unwrap();
     let client_ca = ReloadingClientCa::open(&ca_pem, ClientCertMode::Required).unwrap();
     let rogue_auth = ClusterRpcAuth::mtls_spiffe(
         client_config_mtls(Arc::clone(&wrong_cert), Arc::clone(&server_ca)),

@@ -64,8 +64,8 @@ jobs:
           key: miri-nightly-2026-12-01
       - name: Install pinned nightly with Miri
         run: rustup toolchain install nightly-2026-12-01 --profile minimal --component miri --component rust-src
-      - name: Run Miri over bucket_config, direct_io, and sse unsafe tests
-        run: cargo +nightly-2026-12-01 miri test --locked --manifest-path server/Cargo.toml --lib -- bucket_config::tests direct_io::tests sse::miri_tests
+      - name: Run Miri over bucket_config, direct_io, sse, and simd_md5 unsafe tests
+        run: cargo +nightly-2026-12-01 miri test --locked --manifest-path server/Cargo.toml --lib -- bucket_config::tests direct_io::tests sse::miri_tests simd_md5::miri_tests
 
   tsan:
     name: TSan (race tests)

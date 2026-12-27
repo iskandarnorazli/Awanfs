@@ -163,6 +163,9 @@ class PointResult:
     client_procs: Optional[int] = None
     concurrency: Optional[int] = None
     work: Optional[PhaseWork] = None
+    rss_mib: Optional[float] = None
+    sendfile_hits: Optional[float] = None
+    sendfile_mib: Optional[float] = None
 
     @property
     def measured(self) -> bool:
@@ -418,18 +421,33 @@ WORK_COUNTERS: Tuple[str, ...] = (
     "awanfs_disk_write_bytes_total",
     "awanfs_disk_writes_total",
     "awanfs_peak_inflight_bytes",
+    "awanfs_sendfile_hits_total",
+    "awanfs_sendfile_bytes_total",
 )
+
+SIMD_MD5_COUNTERS: Tuple[str, ...] = (
+    "awanfs_md5_simd_max_lanes",
+    "awanfs_md5_scalar_jobs_total",
+    "awanfs_md5_simd_jobs_total",
+    "awanfs_md5_simd_batches_total",
+    "awanfs_md5_simd_batch_lanes_total",
+    "awanfs_md5_simd_blocks_total",
+    "awanfs_md5_simd_batches_4_total",
+    "awanfs_md5_simd_batches_8_total",
+    "awanfs_md5_simd_batches_16_total",
+)
+_SCRAPED_COUNTERS: Tuple[str, ...] = WORK_COUNTERS + SIMD_MD5_COUNTERS
 
 
 def parse_awanfs_metrics(text: str) -> Dict[str, float]:
-    """The WORK_COUNTERS values in Prometheus text from `/_awanfs/metrics`."""
+    """The WORK_COUNTERS and SIMD_MD5_COUNTERS values in Prometheus text from `/_awanfs/metrics`."""
     out: Dict[str, float] = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) < 2 or parts[0] not in WORK_COUNTERS:
+        if len(parts) < 2 or parts[0] not in _SCRAPED_COUNTERS:
             continue
         try:
             out[parts[0]] = float(parts[1])
@@ -1119,6 +1137,27 @@ def process_cpu_times_total(pid: int) -> Tuple[float, float]:
         return 0.0, 0.0
 
 
+def process_rss_mib(pid: Optional[int]) -> Optional[float]:
+    """Returns current resident set size (MiB) for `pid` (psutil rss / Linux VmRSS)."""
+    if not pid:
+        return None
+    try:
+        import psutil  # type: ignore
+        return float(psutil.Process(pid).memory_info().rss) / float(MIB)
+    except Exception:
+        pass
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+    except OSError:
+        pass
+    return None
+
+
 def sum_processes_cpu_times(pids: Sequence[int]) -> Tuple[float, float]:
     """Sums `(user_s, system_s)` across distinct process IDs."""
     total_user = 0.0
@@ -1180,6 +1219,12 @@ def aggregate_runs(run_points: Sequence[PointResult]) -> PointResult:
     cli_cores_vals = [p.client_cores_given for p in measured if p.client_cores_given is not None]
     cli_procs_vals = [p.client_procs for p in measured if p.client_procs is not None]
     conc_vals = [p.concurrency for p in measured if p.concurrency is not None]
+    rss_vals = [p.rss_mib for p in measured if p.rss_mib is not None]
+    rss_med = statistics.median(rss_vals) if rss_vals else None
+    sf_hits_vals = [p.sendfile_hits for p in measured if p.sendfile_hits is not None]
+    sf_hits_med = statistics.median(sf_hits_vals) if sf_hits_vals else None
+    sf_mib_vals = [p.sendfile_mib for p in measured if p.sendfile_mib is not None]
+    sf_mib_med = statistics.median(sf_mib_vals) if sf_mib_vals else None
 
     thread_candidates = [p for p in measured if p.thread_cpu]
     rep = min(
@@ -1204,6 +1249,9 @@ def aggregate_runs(run_points: Sequence[PointResult]) -> PointResult:
         client_procs=cli_procs_vals[0] if cli_procs_vals else None,
         concurrency=conc_vals[0] if conc_vals else None,
         work=_median_work(measured),
+        rss_mib=rss_med,
+        sendfile_hits=sf_hits_med,
+        sendfile_mib=sf_mib_med,
     )
 
 
@@ -1662,6 +1710,17 @@ def _spawn_pinned_stdio(
     return proc
 
 
+def _warp_objects_for_size(size_bytes: int, concurrency: int) -> int:
+    """Bound warp object count on >1 MiB payloads so prepare/GET phases do not fill runner disk."""
+    if size_bytes <= 1 * MIB:
+        return max(256, concurrency * 4)
+    if size_bytes <= 16 * MIB:
+        return max(8, min(16, max(8, concurrency)))
+    if size_bytes <= 64 * MIB:
+        return 4
+    return 2
+
+
 def _run_warp_phase_with_cpu(
     warp_bin: str,
     host: str,
@@ -1688,6 +1747,9 @@ def _run_warp_phase_with_cpu(
     size_str = f"{size // MIB}MiB" if (size >= MIB and size % MIB == 0) else (
         f"{size // KIB}KiB" if (size >= KIB and size % KIB == 0) else f"{size}B"
     )
+    eff_objects = objects if (objects and objects > 0) else (
+        _warp_objects_for_size(size, concurrency) if size > MIB else objects
+    )
     with tempfile.NamedTemporaryFile(prefix="cs_warp_out_", suffix=".json", delete=False, dir=data_root) as tf:
         out_path = tf.name
     with tempfile.NamedTemporaryFile(prefix="cs_warp_err_", suffix=".log", delete=False, dir=data_root) as ef:
@@ -1703,7 +1765,7 @@ def _run_warp_phase_with_cpu(
         concurrent=concurrency,
         duration_sec=duration_sec,
         obj_size=size_str,
-        objects=objects,
+        objects=eff_objects,
         get_distrib=get_distrib,
         put_distrib=put_distrib,
         benchdata_path=bench_prefix,
@@ -1762,6 +1824,7 @@ def _start_awanfs(
     memory_budget: Optional[str] = None,
     durability: str = "group",
     auth: Optional[S3Auth] = None,
+    sendfile_min: Optional[str] = None,
 ) -> Tuple:
     if durability not in DURABILITIES:
         raise ValueError(f"invalid durability {durability!r}; expected one of {', '.join(DURABILITIES)}")
@@ -1783,6 +1846,8 @@ def _start_awanfs(
         argv.append("--allow-anonymous")
     if memory_budget:
         argv.extend(["--memory-budget", memory_budget])
+    if sendfile_min:
+        argv.extend(["--sendfile-min", sendfile_min])
     proc = _spawn_pinned(argv, n_cores, log_path, env=env) if env is not None else _spawn_pinned(argv, n_cores, log_path)
     err = _wait_port(proc, port)
     if err:
@@ -3703,11 +3768,38 @@ def measure_server_matrix_for_cores(
                             cli_cores=cli_cores,
                             data_root=data_root,
                         )
+                    pt.rss_mib = process_rss_mib(proc.pid)
                     if scrape_work:
                         elapsed = time.monotonic() - t0
                         after = scrape_awanfs_metrics("127.0.0.1", port)
                         if before is not None and after is not None and pt.measured:
                             pt.work = phase_work(before, after, elapsed, pt.ops_per_sec)
+                            pt.sendfile_hits = max(
+                                0.0,
+                                after.get("awanfs_sendfile_hits_total", 0.0)
+                                - before.get("awanfs_sendfile_hits_total", 0.0),
+                            )
+                            pt.sendfile_mib = max(
+                                0.0,
+                                after.get("awanfs_sendfile_bytes_total", 0.0)
+                                - before.get("awanfs_sendfile_bytes_total", 0.0),
+                            ) / float(MIB)
+                            if "awanfs_md5_simd_batches_total" in after:
+                                d_simd = int(max(0.0, after.get("awanfs_md5_simd_jobs_total", 0.0) - before.get("awanfs_md5_simd_jobs_total", 0.0)))
+                                d_scalar = int(max(0.0, after.get("awanfs_md5_scalar_jobs_total", 0.0) - before.get("awanfs_md5_scalar_jobs_total", 0.0)))
+                                d_batches = int(max(0.0, after.get("awanfs_md5_simd_batches_total", 0.0) - before.get("awanfs_md5_simd_batches_total", 0.0)))
+                                d_lanes = max(0.0, after.get("awanfs_md5_simd_batch_lanes_total", 0.0) - before.get("awanfs_md5_simd_batch_lanes_total", 0.0))
+                                d_b4 = int(max(0.0, after.get("awanfs_md5_simd_batches_4_total", 0.0) - before.get("awanfs_md5_simd_batches_4_total", 0.0)))
+                                d_b8 = int(max(0.0, after.get("awanfs_md5_simd_batches_8_total", 0.0) - before.get("awanfs_md5_simd_batches_8_total", 0.0)))
+                                d_b16 = int(max(0.0, after.get("awanfs_md5_simd_batches_16_total", 0.0) - before.get("awanfs_md5_simd_batches_16_total", 0.0)))
+                                max_l = int(after.get("awanfs_md5_simd_max_lanes", 0.0))
+                                avg_l = (d_lanes / d_batches) if d_batches > 0 else 0.0
+                                print(
+                                    f"      [simd-md5] {server_name} N={n_cores} {pat} {format_size(sz)} c={c}: "
+                                    f"max_lanes={max_l} simd_jobs={d_simd} scalar_jobs={d_scalar} "
+                                    f"batches={d_batches} (4L={d_b4},8L={d_b8},16L={d_b16}) avg_lanes={avg_l:.2f}",
+                                    flush=True,
+                                )
                     out[(pat, sz, c)] = pt
                     if sample_here and pt.thread_cpu:
                         _log_thread_samples(server_name, n_cores, c, pt.thread_cpu, pt.wall_sec)
@@ -4092,6 +4184,7 @@ def render_matrix_report(
     lines.extend(_render_work_lines(results, patterns, sizes, cores, concurrencies, durability, fast_sizes, put_pat))
     if BUILD_B in servers:
         lines.extend(_render_build_comparison_lines(results, patterns, sizes, cores, concurrencies, builds))
+        lines.extend(_render_sendfile_ab_lines(results, patterns, sizes, cores, concurrencies))
 
     if chart_paths:
         lines.extend(["", "## Charts", ""])
@@ -4111,6 +4204,66 @@ def _file_sha256(path: Optional[str]) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()[:12]
+
+
+def _render_sendfile_ab_lines(
+    results: Dict[str, Dict[int, Dict[str, Dict[int, Dict[int, PointResult]]]]],
+    patterns: Sequence[str],
+    sizes: Sequence[int],
+    cores: Sequence[int],
+    concurrencies: Sequence[int],
+) -> List[str]:
+    """Build A vs Build B detail table with MiB/s, P50/P99, CPU %, RSS, and sendfile counters (#767)."""
+    rows: List[str] = []
+    any_extra = False
+
+    def fmt_opt(val: Optional[float], fmt: str = "{:.1f}", suffix: str = "") -> str:
+        return (fmt.format(val) + suffix) if val is not None else "-"
+
+    for pat in patterns:
+        for sz in sizes:
+            for n in cores:
+                for c in concurrencies:
+                    pa = results.get(pat, {}).get(sz, {}).get("AwanFS", {}).get(n, {}).get(c)
+                    pb = results.get(pat, {}).get(sz, {}).get(BUILD_B, {}).get(n, {}).get(c)
+                    lbl = row_size_label(pat, sz)
+                    if not (pa and pa.measured and pb and pb.measured):
+                        continue
+                    if (
+                        pa.rss_mib is not None
+                        or pb.rss_mib is not None
+                        or pa.sendfile_hits is not None
+                        or pb.sendfile_hits is not None
+                    ):
+                        any_extra = True
+                    a_mib = pa.mib_per_sec
+                    b_mib = pb.mib_per_sec
+                    delta = (
+                        f"{(a_mib / b_mib - 1.0) * 100.0:+.1f}%"
+                        if (a_mib is not None and b_mib is not None and b_mib > 0)
+                        else "-"
+                    )
+                    rows.append(
+                        f"| {pat} | {lbl} | {n} | {c} | "
+                        f"{fmt_opt(a_mib, '{:,.1f}')} | {fmt_opt(b_mib, '{:,.1f}')} | {delta} | "
+                        f"{pa.p50_ms:.2f} | {pb.p50_ms:.2f} | {pa.p99_ms:.2f} | {pb.p99_ms:.2f} | "
+                        f"{fmt_opt(pa.cpu_pct, '{:.1f}', '%')} | {fmt_opt(pb.cpu_pct, '{:.1f}', '%')} | "
+                        f"{fmt_opt(pa.rss_mib, '{:.1f}')} | {fmt_opt(pb.rss_mib, '{:.1f}')} | "
+                        f"{fmt_opt(pa.sendfile_hits, '{:,.0f}')} | {fmt_opt(pa.sendfile_mib, '{:,.1f}')} | "
+                        f"{fmt_opt(pb.sendfile_hits, '{:,.0f}')} |"
+                    )
+    if not any_extra or not rows:
+        return []
+    return [
+        "",
+        "## Build A vs Build B Detail: Throughput, Latency, CPU, RSS & Sendfile Counters (#767)",
+        "",
+        "`A vs B` is `(A_MiB_s / B_MiB_s - 1) * 100%` (positive = Build A faster than Build B `main`).",
+        "",
+        "| Pattern | Size | Cores | Concurrency | A MiB/s | B MiB/s | A vs B | A P50 (ms) | B P50 (ms) | A P99 (ms) | B P99 (ms) | A CPU % | B CPU % | A RSS (MiB) | B RSS (MiB) | A sendfile hits | A sendfile MiB | B sendfile hits |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        *rows,
+    ]
 
 
 def _render_build_comparison_lines(
@@ -4649,11 +4802,15 @@ def _starter_for(
     durability: str = "group",
     awanfs_bin_b: Optional[str] = None,
     awanfs_auth: Optional[S3Auth] = None,
+    awanfs_sendfile_min: Optional[str] = None,
 ) -> Callable[[], Tuple]:
     if srv == "AwanFS":
+        kw: Dict[str, object] = {"memory_budget": memory_budget, "durability": durability}
         if awanfs_auth is not None:
-            return lambda: _start_awanfs(awanfs_bin, n, data_root, memory_budget=memory_budget, durability=durability, auth=awanfs_auth)
-        return lambda: _start_awanfs(awanfs_bin, n, data_root, memory_budget=memory_budget, durability=durability)
+            kw["auth"] = awanfs_auth
+        if awanfs_sendfile_min:
+            kw["sendfile_min"] = awanfs_sendfile_min
+        return lambda: _start_awanfs(awanfs_bin, n, data_root, **kw)  # type: ignore[arg-type]
     if srv == BUILD_B:
         if awanfs_auth is not None:
             return lambda: _start_awanfs(awanfs_bin_b, n, data_root, memory_budget=memory_budget, durability=durability, auth=awanfs_auth)
@@ -4696,6 +4853,7 @@ def _run_matrix_mode(
     servers = parse_servers(getattr(a, "servers", "") or "")
     fast_every = bool(getattr(a, "fast_every_concurrency", False))
     awanfs_bin_b = getattr(a, "server_bin_b", "") or None
+    awanfs_sendfile_min = getattr(a, "awanfs_sendfile_min", "") or None
     if awanfs_bin_b:
         if "AwanFS" not in servers:
             raise ValueError("--server-bin-b compares two AwanFS builds: --servers must include AwanFS")
@@ -4762,6 +4920,7 @@ def _run_matrix_mode(
                         srv, n, data_root, awanfs_bin, minio_bin, mc_bin, rustfs_bin,
                         garage_bin, seaweedfs_bin, memory_budget=a.memory_budget, durability=durability,
                         awanfs_bin_b=awanfs_bin_b, awanfs_auth=awanfs_auth,
+                        awanfs_sendfile_min=awanfs_sendfile_min,
                     )
                     srv_prof = prof_points if srv == "AwanFS" else None
 
@@ -4914,6 +5073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-fetch-minio", action="store_true", help="Do not auto-fetch missing MinIO/mc binaries from GitHub Releases")
     ap.add_argument("--server-bin", default="", help="Path to AwanFS release awanfs binary")
     ap.add_argument("--server-bin-b", default="", help="Matrix only: a second AwanFS build (B), run alternately with --server-bin (A) at every core count and compared in the report (#459)")
+    ap.add_argument("--awanfs-sendfile-min", default="", help="Matrix A/B only: optional --sendfile-min passed to Build A only (empty = defaults; #767)")
     ap.add_argument("--minio-bin", default="", help="Path to MinIO binary")
     ap.add_argument("--mc-bin", default="", help="Path to MinIO mc binary")
     ap.add_argument("--rustfs-bin", default="", help="Path to RustFS binary")

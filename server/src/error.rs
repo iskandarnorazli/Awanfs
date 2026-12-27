@@ -13,6 +13,7 @@ pub enum S3ErrorCode {
     BucketAlreadyExists,
     BucketAlreadyOwnedByYou,
     BucketNotEmpty,
+    ClockGuardFrozen,
     EntityTooLarge,
     EntityTooSmall,
     IncompleteBody,
@@ -29,7 +30,10 @@ pub enum S3ErrorCode {
     InvalidRequest,
     InvalidURI,
     KeyTooLongError,
+    KmsDisabledException,
+    KmsInvalidCiphertextException,
     KmsNotFoundException,
+    KmsServiceUnavailableException,
     MalformedChunkHeader,
     MalformedXML,
     MetadataTooLarge,
@@ -38,6 +42,7 @@ pub enum S3ErrorCode {
     NoSuchBucket,
     NoSuchKey,
     NoSuchLifecycleConfiguration,
+    NoSuchNotaryReceipt,
     NoSuchUpload,
     NoSuchVersion,
     NotImplemented,
@@ -60,6 +65,7 @@ impl S3ErrorCode {
             Self::BucketAlreadyExists => "BucketAlreadyExists",
             Self::BucketAlreadyOwnedByYou => "BucketAlreadyOwnedByYou",
             Self::BucketNotEmpty => "BucketNotEmpty",
+            Self::ClockGuardFrozen => "ClockGuardFrozen",
             Self::EntityTooLarge => "EntityTooLarge",
             Self::EntityTooSmall => "EntityTooSmall",
             Self::IncompleteBody => "IncompleteBody",
@@ -76,7 +82,10 @@ impl S3ErrorCode {
             Self::InvalidRequest => "InvalidRequest",
             Self::InvalidURI => "InvalidURI",
             Self::KeyTooLongError => "KeyTooLongError",
+            Self::KmsDisabledException => "KMS.DisabledException",
+            Self::KmsInvalidCiphertextException => "KMS.InvalidCiphertextException",
             Self::KmsNotFoundException => "KMS.NotFoundException",
+            Self::KmsServiceUnavailableException => "KMS.ServiceUnavailableException",
             Self::MalformedChunkHeader => "MalformedChunkHeader",
             Self::MalformedXML => "MalformedXML",
             Self::MetadataTooLarge => "MetadataTooLarge",
@@ -85,6 +94,7 @@ impl S3ErrorCode {
             Self::NoSuchBucket => "NoSuchBucket",
             Self::NoSuchKey => "NoSuchKey",
             Self::NoSuchLifecycleConfiguration => "NoSuchLifecycleConfiguration",
+            Self::NoSuchNotaryReceipt => "NoSuchNotaryReceipt",
             Self::NoSuchUpload => "NoSuchUpload",
             Self::NoSuchVersion => "NoSuchVersion",
             Self::NotImplemented => "NotImplemented",
@@ -107,6 +117,7 @@ impl S3ErrorCode {
             "BucketAlreadyExists" => Some(Self::BucketAlreadyExists),
             "BucketAlreadyOwnedByYou" => Some(Self::BucketAlreadyOwnedByYou),
             "BucketNotEmpty" => Some(Self::BucketNotEmpty),
+            "ClockGuardFrozen" => Some(Self::ClockGuardFrozen),
             "EntityTooLarge" => Some(Self::EntityTooLarge),
             "EntityTooSmall" => Some(Self::EntityTooSmall),
             "IncompleteBody" => Some(Self::IncompleteBody),
@@ -123,7 +134,10 @@ impl S3ErrorCode {
             "InvalidRequest" => Some(Self::InvalidRequest),
             "InvalidURI" => Some(Self::InvalidURI),
             "KeyTooLongError" => Some(Self::KeyTooLongError),
+            "KMS.DisabledException" => Some(Self::KmsDisabledException),
+            "KMS.InvalidCiphertextException" => Some(Self::KmsInvalidCiphertextException),
             "KMS.NotFoundException" => Some(Self::KmsNotFoundException),
+            "KMS.ServiceUnavailableException" => Some(Self::KmsServiceUnavailableException),
             "MalformedChunkHeader" => Some(Self::MalformedChunkHeader),
             "MalformedXML" => Some(Self::MalformedXML),
             "MetadataTooLarge" => Some(Self::MetadataTooLarge),
@@ -132,6 +146,7 @@ impl S3ErrorCode {
             "NoSuchBucket" => Some(Self::NoSuchBucket),
             "NoSuchKey" => Some(Self::NoSuchKey),
             "NoSuchLifecycleConfiguration" => Some(Self::NoSuchLifecycleConfiguration),
+            "NoSuchNotaryReceipt" => Some(Self::NoSuchNotaryReceipt),
             "NoSuchUpload" => Some(Self::NoSuchUpload),
             "NoSuchVersion" => Some(Self::NoSuchVersion),
             "NotImplemented" => Some(Self::NotImplemented),
@@ -151,6 +166,7 @@ impl S3ErrorCode {
             Self::NoSuchKey
             | Self::NoSuchBucket
             | Self::NoSuchLifecycleConfiguration
+            | Self::NoSuchNotaryReceipt
             | Self::NoSuchUpload
             | Self::NoSuchVersion => StatusCode::NOT_FOUND,
             Self::BucketNotEmpty
@@ -161,6 +177,8 @@ impl S3ErrorCode {
             Self::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::AccessDenied
             | Self::InvalidAccessKeyId
+            | Self::KmsDisabledException
+            | Self::KmsInvalidCiphertextException
             | Self::SignatureDoesNotMatch
             | Self::RequestTimeTooSkewed => StatusCode::FORBIDDEN,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -168,7 +186,10 @@ impl S3ErrorCode {
             Self::MissingContentLength => StatusCode::LENGTH_REQUIRED,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
-            Self::SlowDown | Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::SlowDown
+            | Self::ServiceUnavailable
+            | Self::KmsServiceUnavailableException
+            | Self::ClockGuardFrozen => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         }
     }
@@ -177,7 +198,12 @@ impl S3ErrorCode {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::SlowDown | Self::ServiceUnavailable | Self::InternalError | Self::RequestTimeout
+            Self::SlowDown
+                | Self::ServiceUnavailable
+                | Self::KmsServiceUnavailableException
+                | Self::ClockGuardFrozen
+                | Self::InternalError
+                | Self::RequestTimeout
         )
     }
 
@@ -190,6 +216,7 @@ impl S3ErrorCode {
             Self::BucketAlreadyExists => "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Please select a different name and try again.",
             Self::BucketAlreadyOwnedByYou => "Your previous request to create the named bucket succeeded and you already own it.",
             Self::BucketNotEmpty => "The bucket you tried to delete is not empty.",
+            Self::ClockGuardFrozen => "The server clock guard is frozen due to a forward wall-clock jump; notarized WORM COMPLIANCE writes are suspended until the clock recovers.",
             Self::EntityTooLarge => "Your proposed upload exceeds the maximum allowed object size.",
             Self::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed object size.",
             Self::IncompleteBody => "You did not provide the number of bytes specified by the Content-Length HTTP header.",
@@ -206,7 +233,10 @@ impl S3ErrorCode {
             Self::InvalidRequest => "The request is invalid or malformed.",
             Self::InvalidURI => "Couldn't parse the specified URI.",
             Self::KeyTooLongError => "Your key is too long.",
+            Self::KmsDisabledException => "The specified KMS key is disabled or revoked.",
+            Self::KmsInvalidCiphertextException => "The KMS ciphertext or AAD binding is invalid or belongs to a different provider.",
             Self::KmsNotFoundException => "The specified KMS key was not found.",
+            Self::KmsServiceUnavailableException => "The external KMS/HSM provider is temporarily unavailable.",
             Self::MalformedChunkHeader => "The aws-chunked transfer encoding header was malformed.",
             Self::MalformedXML => "The XML you provided was not well-formed or did not validate against our published schema.",
             Self::MetadataTooLarge => "Your metadata headers exceed the maximum allowed metadata size.",
@@ -215,6 +245,7 @@ impl S3ErrorCode {
             Self::NoSuchBucket => "The specified bucket does not exist.",
             Self::NoSuchKey => "The specified key does not exist.",
             Self::NoSuchLifecycleConfiguration => "The lifecycle configuration does not exist.",
+            Self::NoSuchNotaryReceipt => "The specified object does not have a WORM notary receipt.",
             Self::NoSuchUpload => "The specified multipart upload does not exist.",
             Self::NoSuchVersion => "The specified version does not exist.",
             Self::NotImplemented => "A header or sub-resource you provided implies functionality that is not implemented.",
@@ -233,7 +264,7 @@ impl S3ErrorCode {
 mod tests {
     use super::S3ErrorCode;
 
-    const ALL_VARIANTS: [S3ErrorCode; 42] = [
+    const ALL_VARIANTS: [S3ErrorCode; 47] = [
         S3ErrorCode::AccessDenied,
         S3ErrorCode::AuthorizationHeaderMalformed,
         S3ErrorCode::AuthorizationQueryParametersError,
@@ -241,6 +272,7 @@ mod tests {
         S3ErrorCode::BucketAlreadyExists,
         S3ErrorCode::BucketAlreadyOwnedByYou,
         S3ErrorCode::BucketNotEmpty,
+        S3ErrorCode::ClockGuardFrozen,
         S3ErrorCode::EntityTooLarge,
         S3ErrorCode::EntityTooSmall,
         S3ErrorCode::IncompleteBody,
@@ -257,7 +289,10 @@ mod tests {
         S3ErrorCode::InvalidRequest,
         S3ErrorCode::InvalidURI,
         S3ErrorCode::KeyTooLongError,
+        S3ErrorCode::KmsDisabledException,
+        S3ErrorCode::KmsInvalidCiphertextException,
         S3ErrorCode::KmsNotFoundException,
+        S3ErrorCode::KmsServiceUnavailableException,
         S3ErrorCode::MalformedChunkHeader,
         S3ErrorCode::MalformedXML,
         S3ErrorCode::MetadataTooLarge,
@@ -266,6 +301,7 @@ mod tests {
         S3ErrorCode::NoSuchBucket,
         S3ErrorCode::NoSuchKey,
         S3ErrorCode::NoSuchLifecycleConfiguration,
+        S3ErrorCode::NoSuchNotaryReceipt,
         S3ErrorCode::NoSuchUpload,
         S3ErrorCode::NoSuchVersion,
         S3ErrorCode::NotImplemented,
@@ -300,11 +336,14 @@ mod tests {
         );
         assert!(S3ErrorCode::SlowDown.is_retryable());
         assert!(S3ErrorCode::ServiceUnavailable.is_retryable());
+        assert!(S3ErrorCode::KmsServiceUnavailableException.is_retryable());
         assert!(S3ErrorCode::InternalError.is_retryable());
         assert!(S3ErrorCode::RequestTimeout.is_retryable());
         assert!(!S3ErrorCode::NoSuchKey.is_retryable());
         assert!(!S3ErrorCode::PreconditionFailed.is_retryable());
         assert!(!S3ErrorCode::InvalidRange.is_retryable());
         assert!(!S3ErrorCode::AccessDenied.is_retryable());
+        assert!(!S3ErrorCode::KmsDisabledException.is_retryable());
+        assert!(!S3ErrorCode::KmsInvalidCiphertextException.is_retryable());
     }
 }

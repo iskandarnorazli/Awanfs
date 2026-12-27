@@ -124,11 +124,13 @@ pub(crate) fn sse_error_response(
     } else {
         full_body(Bytes::from(s3_error_xml(err.code, err.message, resource, "req-sse")))
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, "application/xml")
-        .body(body)
-        .or_500()
+        .header(CONTENT_TYPE, "application/xml");
+    if let Some(secs) = err.retry_after_secs {
+        builder = builder.header("retry-after", secs.to_string());
+    }
+    builder.body(body).or_500()
 }
 
 pub(crate) fn with_sse_headers(
@@ -954,7 +956,7 @@ pub(crate) fn effective_version_id_for_stamp(stamp: Option<(u16, u64)>) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn version_get_response(
+async fn version_get_response(
     state: &S3ServiceState,
     b_id: u32,
     bucket: &str,
@@ -965,7 +967,10 @@ fn version_get_response(
     part_num: Option<u32>,
     headers: &HeaderMap,
     overrides: &ResponseOverrides<'_>,
+    allow_sendfile: bool,
 ) -> Response<ResponseBody> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = allow_sendfile;
     let read_sse = match crate::sse::parse_read_sse_headers(headers) {
         Ok(s) => s,
         Err(e) => return sse_error_response(e, key, head),
@@ -1047,13 +1052,18 @@ fn version_get_response(
         }
     };
     let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, v.id());
-    let sse_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let sse_dek = match crate::kms::authorize_read_sse_async(
         stored_sse.as_ref(),
         read_sse.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &obj_ctx,
-    ) {
+        head,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return sse_error_response(e, key, head),
     };
@@ -1394,6 +1404,85 @@ fn version_get_response(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if allow_sendfile && !head && !is_compressed && stored_sse.is_none() && v.size > VERIFY_WHILE_SENDING_MIN {
+        let what = format!("{}/{}", bucket, key);
+        if let Some(h) = range {
+            match parse_range_header(h, v.size) {
+                Ok(Some(r)) => {
+                    let len = r.end - r.start + 1;
+                    let spec_res = if is_multipart {
+                        match state
+                            .manifest_extents(b_id, v.vol_offset)
+                            .or_else(|| state.multipart.get_completed_extents(b_id, key))
+                        {
+                            Some(extents) => state.try_multipart_sendfile_spec(b_id, &what, &extents, r.start, len, true),
+                            None => return internal_error_response(key, "the multipart object's part list is missing"),
+                        }
+                    } else {
+                        state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, r.start, len, true)
+                    };
+                    match spec_res {
+                        Ok(Some(spec)) => {
+                            let mut resp = builder
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(CONTENT_RANGE, format!("bytes {}-{}/{}", r.start, r.end, v.size))
+                                .header(CONTENT_LENGTH, len.to_string())
+                                .body(empty_body())
+                                .or_500();
+                            resp.extensions_mut().insert(spec);
+                            return resp;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return internal_error_response(key, &format!("could not read the version: {:?}", e));
+                        }
+                    }
+                }
+                Err(()) => {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(CONTENT_TYPE, "application/xml")
+                        .header(CONTENT_RANGE, format!("bytes */{}", v.size))
+                        .body(full_body(Bytes::from(s3_error_xml(
+                            "InvalidRange",
+                            "The requested range cannot be satisfied.",
+                            key,
+                            "req-range-err",
+                        ))))
+                        .or_500();
+                }
+                Ok(None) => {}
+            }
+        } else {
+            let spec_res = if is_multipart {
+                match state
+                    .manifest_extents(b_id, v.vol_offset)
+                    .or_else(|| state.multipart.get_completed_extents(b_id, key))
+                {
+                    Some(extents) => state.try_multipart_sendfile_spec(b_id, &what, &extents, 0, v.size, false),
+                    None => return internal_error_response(key, "the multipart object's part list is missing"),
+                }
+            } else {
+                state.try_sendfile_spec(b_id, &what, v.vol_offset, v.size, 0, v.size, false)
+            };
+            match spec_res {
+                Ok(Some(spec)) => {
+                    let mut resp = with_checksum_headers(builder, &view.attrs, cksum_mode)
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, v.size.to_string())
+                        .body(empty_body())
+                        .or_500();
+                    resp.extensions_mut().insert(spec);
+                    return resp;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return internal_error_response(key, &format!("could not read the version: {:?}", e));
+                }
+            }
+        }
+    }
     if !head && !is_compressed && v.size > VERIFY_WHILE_SENDING_MIN {
         let what = format!("{}/{}", bucket, key);
         if let Some(h) = range {
@@ -1653,13 +1742,18 @@ pub async fn copy_object(
         Err(e) => return Ok(internal_error_response(key, &format!("could not read source encryption metadata: {:?}", e))),
     };
     let src_ctx = crate::sse::SseObjectContext::new(src_b_id, src_key, src_version_id);
-    let src_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let src_dek = match crate::kms::authorize_read_sse_async(
         src_sse.as_ref(),
         src_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &src_ctx,
-    ) {
+        false,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1679,12 +1773,15 @@ pub async fn copy_object(
         Some(_) => return Ok(bad_request("InvalidArgument", "Unknown tagging directive.", key)),
     };
     let dst_bkt_cfg = state.bucket_config_reader.load_bucket(b_id);
-    let dst_will_encrypt = match crate::sse::validate_write_sse_config(
+    let dst_will_encrypt = match crate::kms::validate_write_sse_config_async(
         &dst_sse_req,
         dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-    ) {
+        kms_provider.as_ref(),
+        &state.kms_metrics,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(e) => return Ok(sse_error_response(e, key, false)),
     };
@@ -1733,6 +1830,15 @@ pub async fn copy_object(
     copy_attrs_obj.remove(crate::attrs::TAG_ACL);
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, headers, writer_account, bucket_owner, iam, &mut copy_attrs_obj) {
         return Ok(resp);
+    }
+    let copy_is_notarized = state.is_notary_enabled()
+        && copy_attrs_obj
+            .retention()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    if copy_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
     }
 
     if src_size > MAX_OBJECT_BODY {
@@ -1786,7 +1892,124 @@ pub async fn copy_object(
             Err(e) => return Ok(internal_error_response(key, &format!("could not read the copy source: {:?}", e))),
         }
     };
-    let _key_guard = state.lock_key(b_id, key).await;
+    let copy_plain_sha256 = if !copy_is_notarized {
+        None
+    } else if stream_copy {
+        let st_c = Arc::clone(&state);
+        let src_key_s = src_key.to_string();
+        let src_sse_c = src_sse.clone();
+        let src_dek_c = src_dek.clone();
+        let digest = match tokio::task::spawn_blocking(move || {
+            let pair = src_sse_c.as_ref().zip(src_dek_c.as_ref());
+            st_c.stream_sha256_object_plaintext(
+                src_b_id,
+                &src_key_s,
+                src_version_id,
+                src_vol_offset,
+                src_size,
+                src_flags,
+                pair,
+            )
+        })
+        .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                return Ok(internal_error_response(
+                    key,
+                    &format!("could not hash copy source plaintext for notary: {:?}", e),
+                ))
+            }
+            Err(e) => {
+                return Ok(internal_error_response(
+                    key,
+                    &format!("copy source notary hash task failed: {:?}", e),
+                ))
+            }
+        };
+        Some(crate::s3_api::hex_lower_bytes(&digest))
+    } else {
+        Some(crate::sha256_hex(&plain_bytes))
+    };
+    let is_kms_dst = matches!(dst_sse_req, crate::sse::WriteSseRequest::SseKms { .. })
+        || (matches!(dst_sse_req, crate::sse::WriteSseRequest::None)
+            && matches!(
+                dst_bkt_cfg.as_deref().and_then(|c| c.encryption()).map(|e| &e.default_sse),
+                Some(crate::sse::BucketDefaultSse::AwsKms { .. })
+            ));
+    let (_key_guard, stamp, dst_sse_pair) = if is_kms_dst {
+        let mut acquired = None;
+        for _attempt in 0..3 {
+            let reserved = state.reserve_version_stamp(b_id, key);
+            let dst_version_id = effective_version_id_for_stamp(reserved);
+            let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
+            let pair = match crate::kms::resolve_write_sse_v3_async(
+                &dst_sse_req,
+                dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
+                state.sse_master_key.as_deref(),
+                kms_provider.as_ref(),
+                &state.kms_metrics,
+                &dst_ctx,
+                false,
+                false,
+                src_size,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => return Ok(sse_error_response(e, key, false)),
+            };
+            let guard = state.lock_key(b_id, key).await;
+            if state.validate_reserved_version_stamp(b_id, key, reserved) {
+                acquired = Some((guard, reserved, pair));
+                break;
+            }
+            drop(guard);
+        }
+        match acquired {
+            Some(v) => v,
+            None => {
+                let xml = s3_error_xml(
+                    "OperationAborted",
+                    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                    key,
+                    "req-copy",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
+            }
+        }
+    } else {
+        let guard = state.lock_key(b_id, key).await;
+        let stamp = state.version_stamp(b_id, key);
+        let dst_version_id = effective_version_id_for_stamp(stamp);
+        let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
+        let pair = match crate::sse::resolve_write_sse_v3(
+            &dst_sse_req,
+            dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
+            state.sse_master_key.as_deref(),
+            state.sse_kms_store.as_deref(),
+            &dst_ctx,
+            false,
+            false,
+            src_size,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Ok(sse_error_response(e, key, false)),
+        };
+        (guard, stamp, pair)
+    };
+    if copy_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
+    let _notary_flight = if copy_is_notarized {
+        state.begin_notary_write_flight()
+    } else {
+        None
+    };
     if let Some(resp) = check_write_precondition(&state, b_id, key, headers) {
         return Ok(resp);
     }
@@ -1800,22 +2023,8 @@ pub async fn copy_object(
         .get_object(b_id, key.as_bytes())
         .ok()
         .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
-    let stamp = state.version_stamp(b_id, key);
     let dst_version_id = effective_version_id_for_stamp(stamp);
     let dst_ctx = crate::sse::SseObjectContext::new(b_id, key, dst_version_id);
-    let dst_sse_pair = match crate::sse::resolve_write_sse_v3(
-        &dst_sse_req,
-        dst_bkt_cfg.as_deref().and_then(|c| c.encryption()),
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-        &dst_ctx,
-        false,
-        false,
-        src_size,
-    ) {
-        Ok(p) => p,
-        Err(e) => return Ok(sse_error_response(e, key, false)),
-    };
     if let Some((ref attr, _)) = dst_sse_pair {
         copy_attrs_obj.set_sse(attr);
     }
@@ -1856,6 +2065,15 @@ pub async fn copy_object(
     };
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+    if state.etag_mode == crate::EtagMode::WriteUnique && !(stream_copy && any_encrypted) {
+        match state.finalize_write_etag(b_id, key, created_ns, dst_etag_hi, dst_etag_lo) {
+            Ok((hi, lo)) => {
+                dst_etag_hi = hi;
+                dst_etag_lo = lo;
+            }
+            Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+        }
+    }
     let dst_ec_vid = ec_version_id_for_stamp(stamp);
     if let Some(ref pool) = state.pool {
         if src_size >= pool.erasure_threshold()
@@ -2047,7 +2265,7 @@ pub async fn copy_object(
         }
     }
     let dst_sse_attr = dst_sse_pair.as_ref().map(|(a, _)| a);
-    if let Some((_, ts)) = stamp {
+    if let Some((extra, ts)) = stamp {
         let vid = match finish_version_put(
             &state,
             b_id,
@@ -2070,7 +2288,31 @@ pub async fn copy_object(
         if let Some(e) = late.take() {
             return Ok(internal_error_response(key, &format!("could not store the copy: {:?}", e)));
         }
-        let resp = with_sse_headers(
+        let notary_headers = if let Some(ref sha_hex) = copy_plain_sha256 {
+            let vid_u64 = if extra & crate::meta_index::FLAG_NULL_ID != 0 { 0 } else { ts };
+            let (vol_id, local_off, crc) = match state.needle_provenance(b_id, vol_offset) {
+                Ok(p) => p,
+                Err(e) => return Ok(internal_error_response(key, &format!("could not read needle provenance for notary: {:?}", e))),
+            };
+            match state.issue_object_notary_receipt_for_commit(
+                b_id,
+                bucket,
+                key,
+                vid_u64,
+                sha_hex,
+                src_size,
+                &copy_attrs_obj,
+                vol_id,
+                local_off,
+                crc,
+            ) {
+                Ok(h) => h,
+                Err(e) => return Ok(internal_error_response(key, &format!("object committed on disk, but WORM notary receipt failed: {}", e))),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut resp = with_sse_headers(
             Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
@@ -2078,10 +2320,12 @@ pub async fn copy_object(
                 .header("x-amz-version-id", vid),
             dst_sse_attr,
         );
-        let resp = match &copied_vid {
-            Some(v) => resp.header("x-amz-copy-source-version-id", v.as_str()),
-            None => resp,
-        };
+        if let Some(v) = &copied_vid {
+            resp = resp.header("x-amz-copy-source-version-id", v.as_str());
+        }
+        for (k, v) in notary_headers {
+            resp = resp.header(k, v);
+        }
         return Ok(resp
             .body(full_body(Bytes::from(copy_object_result_xml(&etag_hex, &crate::versions::iso8601(ts)))))
             .or_500());
@@ -2108,18 +2352,43 @@ pub async fn copy_object(
     if let Some(e) = late {
         return Ok(internal_error_response(key, &format!("could not store the copy: {:?}", e)));
     }
+    let notary_headers = if let Some(ref sha_hex) = copy_plain_sha256 {
+        let (vol_id, local_off, crc) = match state.needle_provenance(b_id, vol_offset) {
+            Ok(p) => p,
+            Err(e) => return Ok(internal_error_response(key, &format!("could not read needle provenance for notary: {:?}", e))),
+        };
+        match state.issue_object_notary_receipt_for_commit(
+            b_id,
+            bucket,
+            key,
+            0,
+            sha_hex,
+            src_size,
+            &copy_attrs_obj,
+            vol_id,
+            local_off,
+            crc,
+        ) {
+            Ok(h) => h,
+            Err(e) => return Ok(internal_error_response(key, &format!("object committed on disk, but WORM notary receipt failed: {}", e))),
+        }
+    } else {
+        Vec::new()
+    };
     let xml = copy_object_result_xml(&etag_hex, &crate::versions::iso8601(created_ns));
-    let resp = with_sse_headers(
+    let mut resp = with_sse_headers(
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml")
             .header(ETAG, format!("\"{}\"", etag_hex)),
         dst_sse_attr,
     );
-    let resp = match &copied_vid {
-        Some(v) => resp.header("x-amz-copy-source-version-id", v.as_str()),
-        None => resp,
-    };
+    if let Some(v) = &copied_vid {
+        resp = resp.header("x-amz-copy-source-version-id", v.as_str());
+    }
+    for (k, v) in notary_headers {
+        resp = resp.header(k, v);
+    }
     Ok(resp.body(full_body(Bytes::from(xml))).or_500())
 }
 
@@ -2327,6 +2596,15 @@ where
     if let Err(resp) = apply_lock_headers_and_default(&state, b_id, key, &signed_headers, &mut put_attrs_map, true, true) {
         return Ok(resp);
     }
+    let put_is_notarized = state.is_notary_enabled()
+        && put_attrs_map
+            .retention()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    if put_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut put_attrs_map) {
         return Ok(resp);
     }
@@ -2343,17 +2621,34 @@ where
         expected_len.map(|n| n as u64)
     };
     if let Some(len) = stream_len.filter(|&n| n > STREAM_PUT_MIN) {
-        let init_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
-        let resolved_sse = match crate::sse::resolve_write_sse_v3(
+        let is_kms_stream = matches!(write_sse_req, crate::sse::WriteSseRequest::SseKms { .. })
+            || (matches!(write_sse_req, crate::sse::WriteSseRequest::None)
+                && matches!(
+                    bkt_cfg.as_deref().and_then(|c| c.encryption()).map(|e| &e.default_sse),
+                    Some(crate::sse::BucketDefaultSse::AwsKms { .. })
+                ));
+        let (reserved_stream_stamp, stream_init_vid, deferred_ver) = if is_kms_stream {
+            let reserved = state.reserve_version_stamp(b_id, key);
+            let vid = effective_version_id_for_stamp(reserved);
+            (Some(reserved), vid, false)
+        } else {
+            (None, 0u64, true)
+        };
+        let init_ctx = crate::sse::SseObjectContext::new(b_id, key, stream_init_vid);
+        let kms_provider = state.kms_provider();
+        let resolved_sse = match crate::kms::resolve_write_sse_v3_async(
             &write_sse_req,
             bkt_cfg.as_deref().and_then(|c| c.encryption()),
             state.sse_master_key.as_deref(),
-            state.sse_kms_store.as_deref(),
+            kms_provider.as_ref(),
+            &state.kms_metrics,
             &init_ctx,
             false,
-            true,
+            deferred_ver,
             len,
-        ) {
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => return Ok(sse_error_response(e, key, false)),
         };
@@ -2385,7 +2680,10 @@ where
             Err(code) => return Ok(engine_error_response(code, key)),
         };
         let ticket = state.streams.enter(b_id, key);
-        let begin_flags = base_flags | state.version_stamp(b_id, key).map_or(0, |s| s.0);
+        let begin_flags = base_flags
+            | reserved_stream_stamp
+                .unwrap_or_else(|| state.version_stamp(b_id, key))
+                .map_or(0, |s| s.0);
         let mut writer = match state.begin_needle_on_active(b_id, key, &final_put_attrs, disk_payload_len, begin_flags) {
             Ok(w) => w,
             Err(e) => return Ok(internal_error_response(key, &format!("could not store the object: {:?}", e))),
@@ -2419,6 +2717,7 @@ where
             None => None,
         };
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
+        let mut notary_plain_sha = put_is_notarized.then(sha2::Sha256::new);
         let mut digest = Some(crate::digest::StreamingDigest::new_md5_only());
         let mut cksum_hasher = req_checksum.as_ref().map(|(alg, _)| crate::checksum::Checksum::new(*alg));
         let trailer_cksum_slot: std::sync::Arc<parking_lot::Mutex<Option<(crate::checksum::ChecksumAlgorithm, String)>>> =
@@ -2447,7 +2746,10 @@ where
         let (recycle_tx, recycle_rx) = tokio::sync::mpsc::channel::<crate::work::InflightBuf>(2);
         drop(recycle_tx.try_send(crate::work::InflightBuf::with_capacity(&state.work, COALESCE_CAP)));
         let sse_nonce_prefix_v3 = stream_sse_attr.as_ref().map(|a| a.nonce_prefix_v3()).unwrap_or([0; 8]);
-        let sse_chunk_ver_id = stream_sse_attr.as_ref().map(|a| a.chunk_aad_version_id(0)).unwrap_or(0);
+        let sse_chunk_ver_id = stream_sse_attr
+            .as_ref()
+            .map(|a| a.chunk_aad_version_id(stream_init_vid))
+            .unwrap_or(0);
         let stream_key_owned = key.to_string();
         let writer_task = tokio::task::spawn_blocking(
             move || -> WriterTaskResult {
@@ -2559,6 +2861,9 @@ where
                             }
                             total_fed += d.len() as u64;
                             digest_ref.update(d);
+                            if let Some(h) = notary_plain_sha.as_mut() {
+                                h.update(d);
+                            }
                             if let Some(h) = cksum_hasher.as_mut() {
                                 h.update(d);
                             }
@@ -2792,7 +3097,19 @@ where
         let Some((mut writer, etag_hi, etag_lo, etag_hex, stream_cksum_out)) = outcome else {
             return Ok(internal_error_response(key, "the PUT pipeline finished without an outcome"));
         };
+        let stream_plain_sha256: Option<String> = notary_plain_sha
+            .take()
+            .map(|h| crate::s3_api::hex_lower_bytes(&h.finalize()));
         let _key_guard = state.lock_key(b_id, key).await;
+        if put_is_notarized && state.sample_clock().1 {
+            drop(writer);
+            return Ok(crate::s3_api::clock_guard_frozen_response(key));
+        }
+        let _notary_flight = if put_is_notarized {
+            state.begin_notary_write_flight()
+        } else {
+            None
+        };
         if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
             return Ok(resp);
         }
@@ -2805,31 +3122,54 @@ where
             .get_object(b_id, key.as_bytes())
             .ok()
             .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)));
-        let stamp = state.version_stamp(b_id, key);
-        let final_version_id = effective_version_id_for_stamp(stamp);
-        if let (Some(ref mut sse_attr), Some(dek)) = (&mut stream_sse_attr, stream_dek_commit) {
-            let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
-            let rebound = match sse_attr.rebind_for_commit(
-                &dek,
-                &write_sse_req,
-                state.sse_master_key.as_deref(),
-                state.sse_kms_store.as_deref(),
-                &final_ctx,
-                len,
-            ) {
-                Ok(a) => a,
-                Err(e) => return Ok(sse_error_response(e, key, false)),
-            };
-            drop(dek);
-            *sse_attr = rebound;
-            put_attrs_map.set_sse(sse_attr);
-            let updated_attrs = match put_attrs_map.encode() {
-                Ok(a) => a,
-                Err(_) => return Ok(internal_error_response(key, "could not encode finalized SSE attributes")),
-            };
-            if let Err(e) = writer.update_attrs(&updated_attrs) {
-                return Ok(internal_error_response(key, &format!("could not update finalized SSE attributes: {:?}", e)));
+        let stamp = if let Some(reserved) = reserved_stream_stamp {
+            if !state.validate_reserved_version_stamp(b_id, key, reserved) {
+                // Drop unfinished needle cleanly without indexing or committing; S3 client retries cleanly.
+                drop(writer);
+                let xml = s3_error_xml(
+                    "OperationAborted",
+                    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                    key,
+                    "req-put-stream",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
             }
+            reserved
+        } else {
+            state.version_stamp(b_id, key)
+        };
+        let final_version_id = effective_version_id_for_stamp(stamp);
+        if reserved_stream_stamp.is_none() {
+            if let (Some(ref mut sse_attr), Some(dek)) = (&mut stream_sse_attr, stream_dek_commit) {
+                let final_ctx = crate::sse::SseObjectContext::new(b_id, key, final_version_id);
+                let rebound = match sse_attr.rebind_for_commit(
+                    &dek,
+                    &write_sse_req,
+                    state.sse_master_key.as_deref(),
+                    state.sse_kms_store.as_deref(),
+                    &final_ctx,
+                    len,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(sse_error_response(e, key, false)),
+                };
+                drop(dek);
+                *sse_attr = rebound;
+                put_attrs_map.set_sse(sse_attr);
+                let updated_attrs = match put_attrs_map.encode() {
+                    Ok(a) => a,
+                    Err(_) => return Ok(internal_error_response(key, "could not encode finalized SSE attributes")),
+                };
+                if let Err(e) = writer.update_attrs(&updated_attrs) {
+                    return Ok(internal_error_response(key, &format!("could not update finalized SSE attributes: {:?}", e)));
+                }
+            }
+        } else {
+            drop(stream_dek_commit);
         }
         let attrs_flag = if final_put_attrs.is_empty() { 0 } else { crate::meta_index::FLAG_ATTRS };
         let flags = base_flags | attrs_flag | stamp.map_or(0, |s| s.0);
@@ -2841,6 +3181,15 @@ where
         }
         writer.set_flags(flags);
         let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+        let (etag_hi, etag_lo, etag_hex) = if state.etag_mode == crate::EtagMode::WriteUnique {
+            let (hi, lo) = match state.finalize_write_etag(b_id, key, created_ns, etag_hi, etag_lo) {
+                Ok(pair) => pair,
+                Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+            };
+            (hi, lo, md5_to_etag_hex(hi, lo))
+        } else {
+            (etag_hi, etag_lo, etag_hex)
+        };
         if let Some(ref pool) = state.pool {
             if len >= pool.erasure_threshold() && stream_sse_attr.is_none() {
                 let k = pool.erasure_config().data_shards;
@@ -2947,7 +3296,8 @@ where
             && stream_cksum_out.is_some()
             && req_checksum.as_ref().is_some_and(|(_, exp)| exp.is_none());
         let mut committed_vid_for_cksum: Option<String> = None;
-        let answer = if let Some((extra, ts)) = stamp {
+        let mut committed_vid_u64 = 0u64;
+        let mut answer = if let Some((extra, ts)) = stamp {
             match finish_version_put(
                 &state,
                 b_id,
@@ -2966,6 +3316,9 @@ where
             ) {
                 Ok(vid) => {
                     committed_vid_for_cksum = Some(vid.clone());
+                    if extra & crate::meta_index::FLAG_NULL_ID == 0 {
+                        committed_vid_u64 = ts;
+                    }
                     let resp_vid = (extra & crate::meta_index::FLAG_NULL_ID == 0).then_some(vid.as_str());
                     let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, len, &put_attrs_map, created_ns);
                     with_expiration(put_ok_response(&etag_hex, resp_vid, stream_cksum_ref, stream_sse_attr.as_ref()), exp)
@@ -2999,8 +3352,39 @@ where
                 }
             }
         }
+        if late.is_none() && answer.status() == StatusCode::OK {
+            if let Some(ref sha_hex) = stream_plain_sha256 {
+                match state.issue_object_notary_receipt_for_commit(
+                    b_id,
+                    bucket,
+                    key,
+                    committed_vid_u64,
+                    sha_hex,
+                    len,
+                    &put_attrs_map,
+                    loc.volume_id,
+                    loc.offset,
+                    loc.payload_crc32c,
+                ) {
+                    Ok(hdrs) => {
+                        for (k, v) in hdrs {
+                            if let Ok(hv) = hyper::header::HeaderValue::from_str(&v) {
+                                answer.headers_mut().insert(k, hv);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Ok(internal_error_response(
+                            key,
+                            &format!("object committed on disk, but WORM notary receipt failed: {}", e),
+                        ));
+                    }
+                }
+            }
+        }
         return Ok(after_late_failure(key, late, answer));
     }
+    let _put_hash_guard = state.md5_batcher.enter_inflight_put_for_len(expected_len);
     let (raw_bytes, _body_guard) = match read_body_admitted(&state.body_budget, &state.work, body, MAX_OBJECT_BODY + CHUNK_FRAMING_SLACK, expected_len.map(|n| n as u64), state.body_idle_timeout(), path).await? {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
@@ -3092,9 +3476,10 @@ where
     }
 
     let payload_len = decoded_bytes.len() as u64;
-    let mut digest = crate::digest::StreamingDigest::new_md5_only();
-    digest.update(&decoded_bytes);
-    let (etag_hi, etag_lo, etag_hex, raw_md5, _) = digest.finalize();
+    let raw_md5 = state.md5_batcher.hash_bytes(&decoded_bytes).await;
+    drop(_put_hash_guard);
+    let (etag_hi, etag_lo) = super::md5_halves(&raw_md5);
+    let etag_hex = crate::s3_api::md5_to_etag_hex(etag_hi, etag_lo);
 
     if let Some(ref content_md5) = content_md5_hdr {
         let expected_b64 = crate::digest::base64_encode(&raw_md5);
@@ -3118,22 +3503,6 @@ where
         AWAN_FLAG_ACTIVE | AWAN_FLAG_ZERO_BYTE
     } else {
         AWAN_FLAG_ACTIVE
-    };
-
-    let _key_guard = state.lock_key(b_id, key).await;
-    if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
-        return Ok(resp);
-    }
-    let reservation = match CapacityReservation::acquire(&state.engine, b_id, key.as_bytes()) {
-        Ok(r) => r,
-        Err(code) => return Ok(engine_error_response(code, key)),
-    };
-    let old_info = {
-        let engine = state.engine.read();
-        engine
-            .get_object(b_id, key.as_bytes())
-            .ok()
-            .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)))
     };
 
     let buf_cksum_out = if let Some((alg, expected_opt)) = req_checksum {
@@ -3173,25 +3542,113 @@ where
     if let Err(resp) = apply_lock_headers_and_default(&state, b_id, key, &signed_headers, &mut buf_attrs_map, true, true) {
         return Ok(resp);
     }
+    let buf_is_notarized = state.is_notary_enabled()
+        && buf_attrs_map
+            .retention()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    let buf_plain_sha256: Option<String> = buf_is_notarized.then(|| crate::sha256_hex(&decoded_bytes));
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut buf_attrs_map) {
         return Ok(resp);
     }
-    let stamp = state.version_stamp(b_id, key);
+
+    let is_kms_buf_write = matches!(write_sse_req, crate::sse::WriteSseRequest::SseKms { .. })
+        || (matches!(write_sse_req, crate::sse::WriteSseRequest::None)
+            && matches!(
+                bkt_cfg.as_deref().and_then(|c| c.encryption()).map(|e| &e.default_sse),
+                Some(crate::sse::BucketDefaultSse::AwsKms { .. })
+            ));
+    let (_key_guard, stamp, resolved_buf_sse) = if is_kms_buf_write {
+        let kms_provider = state.kms_provider();
+        let mut acquired = None;
+        for _attempt in 0..3 {
+            let reserved = state.reserve_version_stamp(b_id, key);
+            let version_id = effective_version_id_for_stamp(reserved);
+            let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
+            let resolved = match crate::kms::resolve_write_sse_v3_async(
+                &write_sse_req,
+                bkt_cfg.as_deref().and_then(|c| c.encryption()),
+                state.sse_master_key.as_deref(),
+                kms_provider.as_ref(),
+                &state.kms_metrics,
+                &buf_ctx,
+                false,
+                false,
+                payload_len,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return Ok(sse_error_response(e, key, false)),
+            };
+            let guard = state.lock_key(b_id, key).await;
+            if state.validate_reserved_version_stamp(b_id, key, reserved) {
+                acquired = Some((guard, reserved, resolved));
+                break;
+            }
+            drop(guard);
+        }
+        match acquired {
+            Some(v) => v,
+            None => {
+                let xml = s3_error_xml(
+                    "OperationAborted",
+                    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+                    key,
+                    "req-put",
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(full_body(Bytes::from(xml)))
+                    .or_500());
+            }
+        }
+    } else {
+        let guard = state.lock_key(b_id, key).await;
+        let stamp = state.version_stamp(b_id, key);
+        let version_id = effective_version_id_for_stamp(stamp);
+        let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
+        let resolved = match crate::sse::resolve_write_sse_v3(
+            &write_sse_req,
+            bkt_cfg.as_deref().and_then(|c| c.encryption()),
+            state.sse_master_key.as_deref(),
+            state.sse_kms_store.as_deref(),
+            &buf_ctx,
+            false,
+            false,
+            payload_len,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Ok(sse_error_response(e, key, false)),
+        };
+        (guard, stamp, resolved)
+    };
+    if buf_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
+    let _notary_flight = if buf_is_notarized {
+        state.begin_notary_write_flight()
+    } else {
+        None
+    };
+    if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
+        return Ok(resp);
+    }
+    let reservation = match CapacityReservation::acquire(&state.engine, b_id, key.as_bytes()) {
+        Ok(r) => r,
+        Err(code) => return Ok(engine_error_response(code, key)),
+    };
+    let old_info = {
+        let engine = state.engine.read();
+        engine
+            .get_object(b_id, key.as_bytes())
+            .ok()
+            .map(|m| (m.vol_offset, m.size, unpack_flags(m.bucket_flags)))
+    };
     let version_id = effective_version_id_for_stamp(stamp);
     let buf_ctx = crate::sse::SseObjectContext::new(b_id, key, version_id);
-    let resolved_buf_sse = match crate::sse::resolve_write_sse_v3(
-        &write_sse_req,
-        bkt_cfg.as_deref().and_then(|c| c.encryption()),
-        state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
-        &buf_ctx,
-        false,
-        false,
-        payload_len,
-    ) {
-        Ok(r) => r,
-        Err(e) => return Ok(sse_error_response(e, key, false)),
-    };
     let (buf_sse_attr, stored_bytes, etag_hi, etag_lo, final_etag_hex, flags) = if let Some((attr, dek)) = resolved_buf_sse {
         let (ct, ct_md5) = match crate::sse::encrypt_full_awe2(&dek, &buf_ctx, attr.nonce_prefix_v3(), 0, &decoded_bytes) {
             Ok(r) => r,
@@ -3215,6 +3672,15 @@ where
     };
     let flags = flags | stamp.map_or(0, |s| s.0);
     let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| state.unversioned_write_ts(b_id, key));
+    let (etag_hi, etag_lo, final_etag_hex) = if state.etag_mode == crate::EtagMode::WriteUnique {
+        let (hi, lo) = match state.finalize_write_etag(b_id, key, created_ns, etag_hi, etag_lo) {
+            Ok(pair) => pair,
+            Err(e) => return Ok(internal_error_response(key, &format!("could not derive ETag: {}", e))),
+        };
+        (hi, lo, md5_to_etag_hex(hi, lo))
+    } else {
+        (etag_hi, etag_lo, final_etag_hex)
+    };
     let ec_vid = ec_version_id_for_stamp(stamp);
     if let Some(ref pool) = state.pool {
         if payload_len >= pool.erasure_threshold()
@@ -3272,7 +3738,8 @@ where
     }
     state.hook("put_stored", key);
     let buf_cksum_ref = buf_cksum_out.as_ref().map(|(a, v)| (*a, v.as_str()));
-    let answer = if let Some((extra, ts)) = stamp {
+    let mut committed_vid_u64 = 0u64;
+    let mut answer = if let Some((extra, ts)) = stamp {
         match finish_version_put(
             &state,
             b_id,
@@ -3290,6 +3757,9 @@ where
             late.is_none(),
         ) {
             Ok(vid) => {
+                if extra & crate::meta_index::FLAG_NULL_ID == 0 {
+                    committed_vid_u64 = ts;
+                }
                 let resp_vid = (extra & crate::meta_index::FLAG_NULL_ID == 0).then_some(vid.as_str());
                 let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, payload_len, &buf_attrs_map, created_ns);
                 with_expiration(put_ok_response(&final_etag_hex, resp_vid, buf_cksum_ref, buf_sse_attr.as_ref()), exp)
@@ -3301,6 +3771,45 @@ where
         let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, payload_len, &buf_attrs_map, created_ns);
         with_expiration(resp, exp)
     };
+    if late.is_none() && answer.status() == StatusCode::OK {
+        if let Some(ref sha_hex) = buf_plain_sha256 {
+            let (vol_id, local_off, crc) = match state.needle_provenance(b_id, vol_offset) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("could not read needle provenance for notary: {:?}", e),
+                    ));
+                }
+            };
+            match state.issue_object_notary_receipt_for_commit(
+                b_id,
+                bucket,
+                key,
+                committed_vid_u64,
+                sha_hex,
+                payload_len,
+                &buf_attrs_map,
+                vol_id,
+                local_off,
+                crc,
+            ) {
+                Ok(hdrs) => {
+                    for (k, v) in hdrs {
+                        if let Ok(hv) = hyper::header::HeaderValue::from_str(&v) {
+                            answer.headers_mut().insert(k, hv);
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("object committed on disk, but WORM notary receipt failed: {}", e),
+                    ));
+                }
+            }
+        }
+    }
     Ok(after_late_failure(key, late, answer))
 }
 
@@ -3314,7 +3823,10 @@ pub async fn get_or_head_object(
     headers: &HeaderMap,
     is_head: bool,
     is_anon_with_auth: bool,
+    allow_sendfile: bool,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = allow_sendfile;
     let read_sse_key = match crate::sse::parse_read_sse_headers(headers) {
         Ok(k) => k,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
@@ -3356,7 +3868,7 @@ pub async fn get_or_head_object(
     let vid = query_map.get("versionId").map(|s| s.as_str());
     if vid.is_some() || state.versions.read().has(b_id, key) {
         let range = headers.get("Range").and_then(|v| v.to_str().ok());
-        return Ok(version_get_response(&state, b_id, bucket, key, vid, is_head, range, part_num, headers, &overrides));
+        return Ok(version_get_response(&state, b_id, bucket, key, vid, is_head, range, part_num, headers, &overrides, allow_sendfile).await);
     }
     let (meta, is_multipart) = {
         let engine = state.engine.read();
@@ -3469,13 +3981,18 @@ pub async fn get_or_head_object(
     };
 
     let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, 0);
-    let sse_dek = match crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    let sse_dek = match crate::kms::authorize_read_sse_async(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &obj_ctx,
-    ) {
+        is_head,
+    )
+    .await
+    {
         Ok(d) => d,
         Err(e) => return Ok(sse_error_response(e, key, is_head)),
     };
@@ -3664,6 +4181,43 @@ pub async fn get_or_head_object(
                         }
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if allow_sendfile && !is_head && !is_compressed && stored_sse.is_none() && meta.size > VERIFY_WHILE_SENDING_MIN {
+                    let len = range.end - range.start + 1;
+                    let what = format!("{}/{}", bucket, key);
+                    let spec_res = if is_multipart {
+                        match state.multipart.get_completed_extents(b_id, key) {
+                            Some(extents) => state.try_multipart_sendfile_spec(b_id, &what, &extents, range.start, len, true),
+                            None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
+                        }
+                    } else {
+                        state.try_sendfile_spec(b_id, &what, meta.vol_offset, meta.size, range.start, len, true)
+                    };
+                    match spec_res {
+                        Ok(Some(spec)) => {
+                            let mut resp = with_expiration_header(
+                                with_tagging_count(
+                                    Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .with_object_metadata(&view, &overrides)
+                                        .header(ETAG, etag_val)
+                                        .header(ACCEPT_RANGES, "bytes")
+                                        .header(CONTENT_RANGE, format!("bytes {}-{}/{}", range.start, range.end, meta.size))
+                                        .header(CONTENT_LENGTH, u64_header_value(len))
+                                        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
+                                    tag_count,
+                                ),
+                                exp_hdr.as_deref(),
+                            )
+                            .body(empty_body())
+                            .or_500();
+                            resp.extensions_mut().insert(spec);
+                            return Ok(resp);
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
+                    }
+                }
                 if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {
                     let len = range.end - range.start + 1;
                     let what = format!("{}/{}", bucket, key);
@@ -3782,14 +4336,14 @@ pub async fn get_or_head_object(
                 let content_range = format!("bytes {}-{}/{}", range.start, range.end, meta.size);
                 let body = if is_head { empty_body() } else { full_body(sub_bytes) };
 
-                return Ok(with_expiration_header(with_tagging_count(Response::builder()
+                return Ok(with_sse_headers(with_expiration_header(with_tagging_count(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .with_object_metadata(&view, &overrides)
                     .header(ETAG, etag_val)
                     .header(ACCEPT_RANGES, "bytes")
                     .header(CONTENT_RANGE, content_range)
                     .header(CONTENT_LENGTH, u64_header_value(range.end - range.start + 1))
-                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref())
+                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
                     .body(body)
                     .or_500());
             }
@@ -3888,6 +4442,37 @@ pub async fn get_or_head_object(
             Some(e) => e,
             None => return Ok(internal_error_response(key, "the multipart object's part list is missing")),
         };
+        #[cfg(target_os = "linux")]
+        if allow_sendfile && !is_compressed && stored_sse.is_none() && meta.size > VERIFY_WHILE_SENDING_MIN {
+            let what = format!("{}/{}", bucket, key);
+            match state.try_multipart_sendfile_spec(b_id, &what, &extents, 0, meta.size, false) {
+                Ok(Some(spec)) => {
+                    let mut resp = with_expiration_header(
+                        with_tagging_count(
+                            with_checksum_headers(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .with_object_metadata(&view, &overrides)
+                                    .header(ETAG, etag_val)
+                                    .header(ACCEPT_RANGES, "bytes")
+                                    .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                                    .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
+                                &view.attrs,
+                                cksum_mode,
+                            ),
+                            tag_count,
+                        ),
+                        exp_hdr.as_deref(),
+                    )
+                    .body(empty_body())
+                    .or_500();
+                    resp.extensions_mut().insert(spec);
+                    return Ok(resp);
+                }
+                Ok(None) => {}
+                Err(e) => return Ok(internal_error_response(key, &format!("could not read a part: {:?}", e))),
+            }
+        }
         if meta.size > VERIFY_WHILE_SENDING_MIN {
             // Parts read from their files, not their mappings (#155 requirement 5).
             let body = match state.multipart_body(b_id, format!("{}/{}", bucket, key), &extents, 0, meta.size, true) {
@@ -3925,6 +4510,38 @@ pub async fn get_or_head_object(
             .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
             .body(ChunksBody(chunks).boxed())
             .or_500());
+    }
+
+    #[cfg(target_os = "linux")]
+    if allow_sendfile && !is_head && !is_compressed && !is_multipart && stored_sse.is_none() && meta.size > VERIFY_WHILE_SENDING_MIN {
+        let what = format!("{}/{}", bucket, key);
+        match state.try_sendfile_spec(b_id, &what, meta.vol_offset, meta.size, 0, meta.size, false) {
+            Ok(Some(spec)) => {
+                let mut resp = with_expiration_header(
+                    with_tagging_count(
+                        with_checksum_headers(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .with_object_metadata(&view, &overrides)
+                                .header(ETAG, etag_val)
+                                .header(ACCEPT_RANGES, "bytes")
+                                .header(CONTENT_LENGTH, u64_header_value(meta.size))
+                                .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)),
+                            &view.attrs,
+                            cksum_mode,
+                        ),
+                        tag_count,
+                    ),
+                    exp_hdr.as_deref(),
+                )
+                .body(empty_body())
+                .or_500();
+                resp.extensions_mut().insert(spec);
+                return Ok(resp);
+            }
+            Ok(None) => {}
+            Err(e) => return Ok(internal_error_response(key, &format!("could not read the object: {:?}", e))),
+        }
     }
 
     if !is_head && !is_compressed && meta.size > VERIFY_WHILE_SENDING_MIN {
@@ -4009,13 +4626,13 @@ pub async fn get_or_head_object(
         return Ok(internal_error_response(key, "the object's bytes could not be read or failed verification"));
     }
     let body = if is_head { empty_body() } else { full_body(payload) };
-    Ok(with_expiration_header(with_tagging_count(with_checksum_headers(Response::builder()
+    Ok(with_sse_headers(with_expiration_header(with_tagging_count(with_checksum_headers(Response::builder()
         .status(StatusCode::OK)
         .with_object_metadata(&view, &overrides)
         .header(ETAG, etag_val)
         .header(ACCEPT_RANGES, "bytes")
         .header(CONTENT_LENGTH, u64_header_value(meta.size))
-        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref())
+        .header(LAST_MODIFIED, http_date_ms_header_value(meta.created_at)), &view.attrs, cksum_mode), tag_count), exp_hdr.as_deref()), stored_sse.as_ref())
         .body(body)
         .or_500())
 }
@@ -4072,6 +4689,21 @@ pub async fn delete_object(
             ));
         }
         Err(crate::s3_api::DeleteError::AccessDenied) => {
+            if state.has_security_audit() {
+                let bucket_name = state.bucket_name_by_id(b_id);
+                let ev = crate::security_audit::SecurityAuditEvent::new(
+                    crate::security_audit::SecurityAuditCategory::ObjectLock,
+                    "compliance_delete_refused",
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Denied,
+                )
+                .with_operation("DeleteObject")
+                .with_bucket(bucket_name.as_deref())
+                .with_key(Some(key))
+                .with_http_status(403)
+                .with_error_code("AccessDenied");
+                state.emit_security_audit(ev, &[]);
+            }
             let xml = s3_error_xml("AccessDenied", "Access Denied", key, "req-lock");
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)
@@ -4253,13 +4885,18 @@ pub async fn get_object_attributes(
         Err(e) => return Ok(internal_error_response(key, &format!("could not decode SSE attribute: {:?}", e))),
     };
     let obj_ctx = crate::sse::SseObjectContext::new(b_id, key, target_vid);
-    if let Err(e) = crate::sse::authorize_read_sse_with_context(
+    let kms_provider = state.kms_provider();
+    if let Err(e) = crate::kms::authorize_read_sse_async(
         stored_sse.as_ref(),
         read_sse_key.as_ref(),
         state.sse_master_key.as_deref(),
-        state.sse_kms_store.as_deref(),
+        kms_provider.as_ref(),
+        &state.kms_metrics,
         &obj_ctx,
-    ) {
+        true,
+    )
+    .await
+    {
         return Ok(sse_error_response(e, key, false));
     }
 

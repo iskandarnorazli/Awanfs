@@ -830,7 +830,7 @@
         "models": [
           "ResumableStream.tla"
         ],
-        "sha256": "531688db1682f575773f608b0573bd9514f204802869f3bd05c320ab676f72c5"
+        "sha256": "d579f77f66f87977450dec16361112dd97d9c73e0c5b20ddd181015d94e8d4bd"
       }
     },
     "server/src/clock.rs": {

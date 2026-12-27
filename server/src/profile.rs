@@ -104,6 +104,9 @@ pub struct StartupFacts<'a> {
     pub cluster_replication_factor: usize,
     /// Number of configured peers in `--cluster-peers` (must be >= 3 in production).
     pub cluster_peer_count: usize,
+    /// True when local-file SSE-KMS (`--sse-kms-keys-file`) is active without
+    /// `--sse-kms-allow-local-file-in-production` (#899).
+    pub sse_kms_local_file_disallowed: bool,
 }
 
 pub(crate) fn secret_problem(who: &str, secret: &str) -> Option<String> {
@@ -209,6 +212,12 @@ pub fn production_problems(facts: &StartupFacts) -> Vec<String> {
             ));
         }
     }
+    if facts.sse_kms_local_file_disallowed {
+        out.push(
+            "local-file SSE-KMS (--sse-kms-keys-file) is forbidden in production without --sse-kms-allow-local-file-in-production; configure an external KMS (--sse-kms-provider helper-rpc or kmip)"
+                .to_string(),
+        );
+    }
     out
 }
 
@@ -237,6 +246,7 @@ mod tests {
             cluster_insecure_loopback: false,
             cluster_replication_factor: 3,
             cluster_peer_count: 3,
+            sse_kms_local_file_disallowed: false,
         }
     }
 
@@ -278,6 +288,7 @@ mod tests {
             })
             .contains("--cluster-replication-factor")
         );
+        assert!(one(StartupFacts { sse_kms_local_file_disallowed: true, ..safe() }).contains("--sse-kms-allow-local-file-in-production"));
     }
 
     #[test]

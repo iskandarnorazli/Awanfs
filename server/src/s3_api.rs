@@ -350,6 +350,47 @@ impl hyper::body::Body for EcStreamBody {
 /// one is not checksummed (#155, decision 46). It is the largest payload the cache holds.
 pub const VERIFY_WHILE_SENDING_MIN: u64 = 4 * 1024 * 1024;
 
+/// Exclusive lower floor for Linux `sendfile(2)` transfers (`4 MiB`): objects and ranges
+/// `<= 4 MiB` stay on `payload_cache` / pre-verified reads (#767, Decision 46).
+pub const SENDFILE_FLOOR: u64 = VERIFY_WHILE_SENDING_MIN;
+
+/// Default minimum Full GET transfer size for Linux `sendfile(2)` zero-copy (`u64::MAX` = OFF by
+/// default so Decision 46 per-read payload CRC32C verification remains strict on Full GETs; #767).
+pub const DEFAULT_SENDFILE_MIN: u64 = u64::MAX;
+
+/// Parses `--sendfile-min` / `AWAN_SENDFILE_MIN`: `"off"` disables Full GET `sendfile(2)`
+/// (`u64::MAX`, matching the default); otherwise requires a byte size strictly greater than
+/// `4 MiB` (e.g. `5MiB`, `16MiB`, `4194305`). Values `<= 4 MiB` or invalid sizes fail closed (#767).
+pub fn parse_sendfile_min(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("off") {
+        return Ok(DEFAULT_SENDFILE_MIN);
+    }
+    let n = crate::memory::parse_size(s).ok_or_else(|| {
+        format!(
+            "--sendfile-min {:?}: give \"off\" or a byte size strictly greater than 4MiB (for example 5MiB or 16MiB)",
+            raw
+        )
+    })?;
+    if n <= SENDFILE_FLOOR {
+        return Err(format!(
+            "--sendfile-min {:?} ({} bytes) must be strictly greater than 4MiB ({} bytes) to preserve payload_cache and Decision 46 small-object verification",
+            raw, n, SENDFILE_FLOOR
+        ));
+    }
+    Ok(n)
+}
+
+/// Reads `AWAN_SENDFILE_MIN` for library-level `S3ServiceState` constructors, failing closed to
+/// `DEFAULT_SENDFILE_MIN` (`u64::MAX`, OFF) when unset or invalid. The `awanfs` binary validates
+/// `AWAN_SENDFILE_MIN` and `--sendfile-min` fail-closed (exit 2) via `startup::check` (#767).
+pub fn sendfile_min_from_env() -> u64 {
+    match std::env::var("AWAN_SENDFILE_MIN") {
+        Ok(raw) => parse_sendfile_min(&raw).unwrap_or(DEFAULT_SENDFILE_MIN),
+        Err(_) => DEFAULT_SENDFILE_MIN,
+    }
+}
+
 /// PUT bodies above this size are written to the volume as they arrive instead of being held
 /// in memory (#36). Smaller ones are collected, and cached after the write.
 pub const STREAM_PUT_MIN: u64 = 4 * 1024 * 1024;
@@ -691,6 +732,66 @@ pub fn compute_md5(data: &[u8]) -> (u64, u64, String, [u8; 16]) {
     (hi, lo, hex, bytes)
 }
 
+/// How AwanFS computes ETags on object writes (`--etag-mode` / `AWANFS_ETAG_MODE`, #898).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EtagMode {
+    /// Standard S3 content MD5 ETag (default; preserves full compatibility with S3 clients and Ceph s3-tests).
+    #[default]
+    Md5,
+    /// Derive a strong RFC 9110 write-unique opaque 128-bit ETag per write incorporating a
+    /// monotonic write generation counter and a 128-bit CSPRNG salt, preventing `A -> B -> A`
+    /// `If-Match` CAS collisions when identical payload bytes are rewritten across generations.
+    WriteUnique,
+}
+
+impl EtagMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "md5" => Some(Self::Md5),
+            "write-unique" => Some(Self::WriteUnique),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Md5 => "md5",
+            Self::WriteUnique => "write-unique",
+        }
+    }
+}
+
+/// Pure RFC 9110 write-unique opaque ETag derivation (#898).
+///
+/// Combines a domain separator, `(bucket_id, key)`, a monotonic write generation, the write
+/// timestamp, the base 128-bit content/ciphertext/composite digest, and a 128-bit per-write
+/// CSPRNG salt via SHA-256, taking the first 16 bytes as `(etag_hi, etag_lo)` in big-endian order.
+pub fn derive_write_unique_etag(
+    bucket_id: u32,
+    key: &str,
+    write_gen: u64,
+    created_ns: u64,
+    base_hi: u64,
+    base_lo: u64,
+    salt: &[u8; 16],
+) -> (u64, u64) {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"awanfs-write-unique-etag-v1\0");
+    h.update(bucket_id.to_le_bytes());
+    h.update((key.len() as u64).to_le_bytes());
+    h.update(key.as_bytes());
+    h.update(write_gen.to_le_bytes());
+    h.update(created_ns.to_le_bytes());
+    h.update(base_hi.to_be_bytes());
+    h.update(base_lo.to_be_bytes());
+    h.update(salt);
+    let out = h.finalize();
+    let hi = u64::from_be_bytes([out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]);
+    let lo = u64::from_be_bytes([out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]]);
+    (hi, lo)
+}
+
 pub fn validate_s3_key(key: &str) -> Result<(), crate::error::S3ErrorCode> {
     if key.is_empty() {
         return Err(crate::error::S3ErrorCode::InvalidObjectName);
@@ -788,6 +889,11 @@ pub struct S3ServiceState {
     /// GETs of at least this many bytes are read with direct I/O; smaller ones through the
     /// page cache (owner decision 1C, 2026-11-15, #155). `AWAN_DIRECT_READ_MIN`.
     pub direct_read_min: AtomicU64,
+    /// Minimum Full GET transfer size for Linux `sendfile(2)` zero-copy (`u64::MAX` = OFF by
+    /// default so Decision 46 read-CRC remains strict on Full GETs; Range GETs > 4 MiB use
+    /// `sendfile(2)` by default on Linux plain HTTP/1.1; #767). Set via `--sendfile-min` /
+    /// `AWAN_SENDFILE_MIN` (`> 4 MiB`).
+    pub sendfile_min: AtomicU64,
     /// Streamed PUTs in flight, and what was appended for their keys meanwhile (#154).
     pub streams: Arc<StreamsInFlight>,
     /// Streamed PUTs written a second time because their key was written or deleted while
@@ -801,8 +907,8 @@ pub struct S3ServiceState {
     pub is_https: bool,
     /// Why the server is not ready yet (`None` when it is); see `/_awanfs/health/ready` (#44).
     pub not_ready: Arc<RwLock<Option<&'static str>>>,
-    /// Optional multi-node `--cluster` S3 request dispatcher (#897). `None` in single-node mode.
-    pub cluster_dispatcher: Arc<RwLock<Option<Arc<dyn ClusterS3Dispatcher>>>>,
+    /// Optional multi-node `--cluster` S3 request dispatcher (#897). Unset in single-node mode (zero lock/RMW overhead via `OnceLock`).
+    pub cluster_dispatcher: std::sync::OnceLock<Arc<dyn ClusterS3Dispatcher>>,
     /// Request counts, latencies and bytes for `/_awanfs/metrics` (#42).
     pub metrics: Arc<crate::metrics::Metrics>,
     /// Where the per-request JSON log lines go; `None` logs nothing (#41).
@@ -861,6 +967,10 @@ pub struct S3ServiceState {
     pub sse_master_key: Option<Arc<crate::sse::SseMasterKey>>,
     /// Optional named SSE-KMS keys loaded from `--sse-kms-keys-file` (#121 PR 3/3).
     pub sse_kms_store: Option<Arc<crate::sse::SseKmsStore>>,
+    /// Active SSE-KMS provider (local file, external helper RPC, or KMIP 2.1, #899).
+    pub sse_kms_provider: Option<Arc<dyn crate::kms::SseKmsProvider>>,
+    /// Prometheus counters/gauges for SSE-KMS provider requests, auth failures, and DEK cache (#899).
+    pub kms_metrics: Arc<crate::kms::KmsMetrics>,
     /// Global default durability mode (`--durability` / `AWANFS_DURABILITY`, #359).
     default_durability: std::sync::atomic::AtomicU8,
     /// Optional multi-drive JBOD volume pool & Reed-Solomon erasure coding (#27).
@@ -871,6 +981,19 @@ pub struct S3ServiceState {
     pool_write_ts: Arc<AtomicU64>,
     /// Centralized DNS-rebinding `Host`/`:authority` + `Origin` guard for `/_awanfs/*` admin routes.
     pub admin_hostcheck: Arc<crate::hostcheck::HostCheck>,
+    /// Optional real-time security & compliance audit sink (`--security-audit-sink`, `#901`).
+    pub security_audit: Arc<RwLock<Option<Arc<crate::security_audit::SecurityAuditSink>>>>,
+    /// Last observed `ClockGuard::is_frozen()` state for emitting transition audit events (`#901`).
+    last_clock_frozen: Arc<AtomicBool>,
+    /// Optional detached WORM Object-Lock notary signer & store (`--worm-notary-key`, #900).
+    #[cfg(feature = "worm-notary")]
+    pub notary: Option<Arc<crate::notary::WormNotary>>,
+    /// ETag derivation mode for object writes (`--etag-mode` / `AWANFS_ETAG_MODE`, #898).
+    pub etag_mode: EtagMode,
+    /// Monotonic per-process write counter mixed into `EtagMode::WriteUnique` ETags (#898).
+    etag_write_gen: AtomicU64,
+    /// Multi-buffer SIMD MD5 batcher for concurrent PUT ETags (#490).
+    pub md5_batcher: Arc<crate::simd_md5::SimdMd5Batcher>,
 }
 
 pub use crate::attr_updates::{key_hash_of, AttrUpdateStore};
@@ -1001,13 +1124,14 @@ impl S3ServiceState {
             key_locks: Arc::new((0..256).map(|_| tokio::sync::Mutex::new(())).collect()),
             read_checksum_failures: Arc::new(AtomicU64::new(0)),
             direct_read_min: AtomicU64::new(crate::stream_read::direct_read_min_from_env()),
+            sendfile_min: AtomicU64::new(sendfile_min_from_env()),
             streams: Arc::new(StreamsInFlight::default()),
             stream_relocations: Arc::new(AtomicU64::new(0)),
             auth: crate::auth::AuthConfig::open(),
             default_bucket_ownership: crate::authz::DEFAULT_BUCKET_OWNERSHIP,
             is_https: false,
             not_ready: Arc::new(RwLock::new(None)),
-            cluster_dispatcher: Arc::new(RwLock::new(None)),
+            cluster_dispatcher: std::sync::OnceLock::new(),
             metrics,
             access_log: Arc::new(RwLock::new(None)),
             log_lines_dropped: Arc::new(AtomicU64::new(0)),
@@ -1040,10 +1164,19 @@ impl S3ServiceState {
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
             sse_kms_store: None,
+            sse_kms_provider: None,
+            kms_metrics: Arc::new(crate::kms::KmsMetrics::default()),
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool: None,
             pool_write_ts: Arc::new(AtomicU64::new(0)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            security_audit: Arc::new(RwLock::new(None)),
+            last_clock_frozen: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "worm-notary")]
+            notary: None,
+            etag_mode: EtagMode::Md5,
+            etag_write_gen: AtomicU64::new(1),
+            md5_batcher: crate::simd_md5::SimdMd5Batcher::new(),
         }
     }
 
@@ -1745,13 +1878,14 @@ impl S3ServiceState {
             key_locks: Arc::new((0..256).map(|_| tokio::sync::Mutex::new(())).collect()),
             read_checksum_failures: Arc::new(AtomicU64::new(0)),
             direct_read_min: AtomicU64::new(crate::stream_read::direct_read_min_from_env()),
+            sendfile_min: AtomicU64::new(sendfile_min_from_env()),
             streams: Arc::new(StreamsInFlight::default()),
             stream_relocations: Arc::new(AtomicU64::new(0)),
             auth: crate::auth::AuthConfig::open(),
             default_bucket_ownership: crate::authz::DEFAULT_BUCKET_OWNERSHIP,
             is_https: false,
             not_ready: Arc::new(RwLock::new(None)),
-            cluster_dispatcher: Arc::new(RwLock::new(None)),
+            cluster_dispatcher: std::sync::OnceLock::new(),
             metrics,
             access_log: Arc::new(RwLock::new(None)),
             log_lines_dropped: Arc::new(AtomicU64::new(0)),
@@ -1780,11 +1914,526 @@ impl S3ServiceState {
             per_bucket_metrics: Arc::new(AtomicBool::new(false)),
             sse_master_key: None,
             sse_kms_store: None,
+            sse_kms_provider: None,
+            kms_metrics: Arc::new(crate::kms::KmsMetrics::default()),
             default_durability: std::sync::atomic::AtomicU8::new(Durability::Group.code()),
             pool,
             pool_write_ts: Arc::new(AtomicU64::new(pool_max_replayed_ts)),
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
+            security_audit: Arc::new(RwLock::new(None)),
+            last_clock_frozen: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "worm-notary")]
+            notary: None,
+            etag_mode: EtagMode::Md5,
+            etag_write_gen: AtomicU64::new(1),
+            md5_batcher: crate::simd_md5::SimdMd5Batcher::new(),
         })
+    }
+
+    /// Attaches a live [`crate::security_audit::SecurityAuditSink`], wires background/read-path
+    /// scrub corruption notifications, and immediately audits any boot-detected `ClockGuard`
+    /// freeze (`#901`).
+    pub fn attach_security_audit_sink(&self, sink: Arc<crate::security_audit::SecurityAuditSink>) {
+        *self.security_audit.write() = Some(Arc::clone(&sink));
+        let sink_for_scrub = Arc::clone(&sink);
+        self.scrub.set_on_corrupt(Some(Arc::new(move |bad, source| {
+            let event_type = match source {
+                "read_path" => "read_corrupt_needle",
+                "background_ec_scrub" => "scrub_corrupt_ec_shard",
+                _ => "scrub_corrupt_needle",
+            };
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ScrubIntegrity,
+                event_type,
+                crate::security_audit::SecurityAuditSeverity::Critical,
+                crate::security_audit::SecurityAuditOutcome::Detected,
+            )
+            .with_key(Some(&bad.key))
+            .with_reason(bad.error.clone())
+            .with_detail("volume_id", serde_json::json!(bad.volume_id))
+            .with_detail("offset", serde_json::json!(bad.offset))
+            .with_detail("source", serde_json::json!(source));
+            let _ = sink_for_scrub.emit(ev, &[]);
+        })));
+        if self.clock_guard.is_frozen() {
+            self.last_clock_frozen.store(true, Ordering::Release);
+            self.emit_clock_guard_audit(self.clock.now_ns(), true, true);
+        }
+    }
+
+    /// Returns whether a security audit sink is attached.
+    #[inline]
+    pub fn has_security_audit(&self) -> bool {
+        self.security_audit.read().is_some()
+    }
+
+    /// Emits a structured security audit event non-blockingly when `--security-audit-sink` is active.
+    pub fn emit_security_audit(
+        &self,
+        event: crate::security_audit::SecurityAuditEvent,
+        extra_secrets: &[&str],
+    ) {
+        let sink = self.security_audit.read().clone();
+        if let Some(sink) = sink {
+            let _ = sink.emit(event, extra_secrets);
+        }
+    }
+
+    /// Emits a structured security audit event scrubbing per-request secrets when active.
+    pub fn emit_security_audit_with_secrets(
+        &self,
+        event: crate::security_audit::SecurityAuditEvent,
+        req_secrets: &crate::security_audit::RequestSecrets,
+    ) {
+        let sink = self.security_audit.read().clone();
+        if let Some(sink) = sink {
+            let _ = sink.emit_with_request_secrets(event, req_secrets);
+        }
+    }
+
+    /// Pre-mutation fail-closed admission check for `--security-audit-strict` (`#901`).
+    /// Returns `Ok(())` when no sink is attached or when running in default bounded-drop mode.
+    /// In strict mode, returns `Err(503 ServiceUnavailable)` when the sink is degraded or full.
+    #[allow(clippy::result_large_err)]
+    pub fn check_security_audit_strict(&self, resource: &str) -> Result<(), Response<ResponseBody>> {
+        let sink = self.security_audit.read().clone();
+        let Some(sink) = sink else {
+            return Ok(());
+        };
+        if let Err(err) = sink.check_strict_admission() {
+            return Err(Self::strict_audit_503(resource, &err));
+        }
+        Ok(())
+    }
+
+    /// Reserves `slots` real bounded-channel permits pre-mutation in `--security-audit-strict`
+    /// mode and installs them into the current request task via an RAII guard (`#901`).
+    /// Guarantees zero TOCTOU post-commit audit drops and zero unused-permit lag drift.
+    #[allow(clippy::result_large_err)]
+    pub fn reserve_security_audit_strict(
+        &self,
+        resource: &str,
+        slots: usize,
+    ) -> Result<Option<crate::request_log::StrictPermitGuard>, Response<ResponseBody>> {
+        let sink = self.security_audit.read().clone();
+        let Some(sink) = sink else {
+            return Ok(None);
+        };
+        match sink.reserve_strict_admission(slots) {
+            Ok(Some(res)) => Ok(Some(crate::request_log::install_strict_reservation(res))),
+            Ok(None) => Ok(None),
+            Err(err) => Err(Self::strict_audit_503(resource, &err)),
+        }
+    }
+
+    fn strict_audit_503(
+        resource: &str,
+        err: &crate::sink::SinkEmitError,
+    ) -> Response<ResponseBody> {
+        let msg = format!(
+            "Security audit sink unavailable in strict fail-closed mode ({}).",
+            err
+        );
+        let xml = s3_error_xml("ServiceUnavailable", &msg, resource, "req-audit-strict");
+        let mut resp = Response::new(full_body(Bytes::from(xml)));
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/xml"),
+        );
+        resp
+    }
+
+    /// Looks up a bucket name by its numeric id for audit event attribution.
+    pub fn bucket_name_by_id(&self, b_id: u32) -> Option<String> {
+        self.engine.read().buckets.get(&b_id).map(|b| b.name.clone())
+    }
+
+    fn emit_clock_guard_audit(&self, now_ns: u64, frozen: bool, boot_detected: bool) {
+        let (event_type, severity, outcome, reason) = if frozen {
+            (
+                "clock_guard_freeze",
+                crate::security_audit::SecurityAuditSeverity::Critical,
+                crate::security_audit::SecurityAuditOutcome::Frozen,
+                "forward wall-clock jump exceeded 900s; freezing lifecycle expiration and Object Lock COMPLIANCE release",
+            )
+        } else {
+            (
+                "clock_guard_recovered",
+                crate::security_audit::SecurityAuditSeverity::Notice,
+                crate::security_audit::SecurityAuditOutcome::Recovered,
+                "wall clock returned within 900s of monotonic anchor; resuming normal operation",
+            )
+        };
+        let mut ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::ClockGuard,
+            event_type,
+            severity,
+            outcome,
+        )
+        .with_reason(reason)
+        .with_detail("boot_detected", serde_json::json!(boot_detected))
+        .with_detail(
+            "jump_events_total",
+            serde_json::json!(self.clock_guard.jump_events_total()),
+        )
+        .with_detail(
+            "threshold_secs",
+            serde_json::json!(crate::fsm::CLOCK_JUMP_THRESHOLD_NS / 1_000_000_000),
+        );
+        ev.timestamp_ns = now_ns;
+        self.emit_security_audit(ev, &[]);
+    }
+
+    /// Returns true iff WORM Object-Lock notary receipt issuance is active (`--worm-notary-key`).
+    pub fn is_notary_enabled(&self) -> bool {
+        #[cfg(feature = "worm-notary")]
+        {
+            self.notary.is_some()
+        }
+        #[cfg(not(feature = "worm-notary"))]
+        {
+            false
+        }
+    }
+
+    /// Attaches a configured [`crate::notary::WormNotary`] store to this service state (#900).
+    #[cfg(feature = "worm-notary")]
+    pub fn set_notary(&mut self, notary: Arc<crate::notary::WormNotary>) {
+        let pending = notary.discover_unsealed_indexed_volumes();
+        let active_id = self.active_volume_id.load(Ordering::SeqCst);
+        let vols = self.volumes.read();
+        for vol_id in pending {
+            if vol_id != active_id {
+                if let Some(vm) = vols.get(&vol_id) {
+                    let count = notary.enqueue_pending_volume_root(vol_id, vm.committed_end());
+                    self.metrics.set_notary_pending_volume_roots(count);
+                }
+            }
+        }
+        drop(vols);
+        self.notary = Some(notary);
+    }
+
+    /// Acquires an owned flight guard spanning needle commit -> detached receipt persistence
+    /// so post-rollover `sealed_volume_root` issuance waits for every in-flight notarized write.
+    #[cfg(feature = "worm-notary")]
+    pub fn begin_notary_write_flight(&self) -> Option<crate::notary::NotaryWriteFlightGuard> {
+        self.notary.as_ref().map(|n| n.begin_write_flight())
+    }
+
+    /// No-op when compiled without `--features worm-notary`.
+    #[cfg(not(feature = "worm-notary"))]
+    pub fn begin_notary_write_flight(&self) -> Option<()> {
+        None
+    }
+
+    /// Returns `(volume_id, local_needle_offset, payload_crc32c)` for the base needle at `vol_offset`.
+    pub fn needle_provenance(&self, b_id: u32, vol_offset: u64) -> Result<(u32, u64, u32), VolumeError> {
+        let (vm, local) = self.volume_for(vol_offset)?;
+        let (_, _, crc) = vm.payload_extent_with_crc(b_id, local)?;
+        Ok((vm.id(), local, crc))
+    }
+
+    /// Streams an object's plaintext bytes into SHA-256 (handling plain, compressed, SSE-S3/SSE-KMS/SSE-C
+    /// under AWE1 or AWE2, and multipart objects without loading multi-GiB payloads into RAM, #900).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_sha256_object_plaintext(
+        &self,
+        b_id: u32,
+        key: &str,
+        version_id: u64,
+        vol_offset: u64,
+        size: u64,
+        flags: u16,
+        sse_and_dek: Option<(&crate::sse::SseAttr, &crate::sse::SseDek)>,
+    ) -> Result<[u8; 32], VolumeError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        if size == 0 {
+            return Ok(Sha256::digest([]).into());
+        }
+        let mut hasher = Sha256::new();
+        if let Some((sse, dek)) = sse_and_dek {
+            let step = crate::volume::STREAM_CHUNK as u64;
+            let mut pos = 0u64;
+            while pos < size {
+                let n = step.min(size - pos);
+                let chunk = self.read_encrypted_object_range(b_id, key, version_id, vol_offset, flags, sse, dek, pos, n)?;
+                hasher.update(&chunk);
+                pos += n;
+            }
+            return Ok(hasher.finalize().into());
+        }
+        if flags & AWAN_FLAG_MULTIPART != 0 {
+            let extents = self
+                .manifest_extents(b_id, vol_offset)
+                .or_else(|| self.multipart.get_completed_extents(b_id, key))
+                .ok_or(VolumeError::CorruptIndex)?;
+            let chunk_len = crate::stream_read::read_chunk();
+            let mut buf = vec![0u8; chunk_len];
+            for ext in &extents {
+                if let Some(ref path) = ext.staged_path {
+                    let file = std::fs::File::open(path)?;
+                    let mut pos = 0u64;
+                    while pos < ext.part_size {
+                        let n = (chunk_len as u64).min(ext.part_size - pos) as usize;
+                        self.work.disk_read();
+                        crate::direct_io::read_exact_at(&file, pos, &mut buf[..n])?;
+                        hasher.update(&buf[..n]);
+                        pos += n as u64;
+                    }
+                } else {
+                    let (vm, local) = self.volume_for(ext.vol_offset)?;
+                    let mut reader = vm.open_needle_payload_reader(b_id, local)?;
+                    loop {
+                        let n = reader.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                }
+            }
+            return Ok(hasher.finalize().into());
+        }
+        if flags & crate::meta_index::FLAG_COMPRESSED != 0 {
+            let (vm, local) = self.volume_for(vol_offset)?;
+            let reader = vm.open_needle_payload_reader(b_id, local)?;
+            let mut dec = zstd::stream::read::Decoder::new(reader).map_err(VolumeError::Io)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = dec.read(&mut buf).map_err(VolumeError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            return Ok(hasher.finalize().into());
+        }
+        let (vm, local) = self.volume_for(vol_offset)?;
+        let mut reader = vm.open_needle_payload_reader(b_id, local)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    /// Issues and persists a detached `object_compliance` notary receipt for a freshly committed
+    /// object version when `--worm-notary-key` is configured and `attrs` carries `COMPLIANCE`
+    /// retention (#900). Returns the additive `x-awanfs-notary-*` headers on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_object_notary_receipt_for_commit(
+        &self,
+        b_id: u32,
+        bucket: &str,
+        key: &str,
+        version_id_u64: u64,
+        payload_sha256_hex: &str,
+        payload_size: u64,
+        attrs: &crate::attrs::Attrs,
+        volume_id: u32,
+        needle_offset: u64,
+        needle_payload_crc32c: u32,
+    ) -> Result<Vec<(&'static str, String)>, String> {
+        #[cfg(feature = "worm-notary")]
+        {
+            let Some(ref notary) = self.notary else {
+                return Ok(Vec::new());
+            };
+            let ret = match attrs.retention() {
+                Ok(Some(r)) if r.mode == crate::fsm::RetentionMode::Compliance => r,
+                Ok(_) => return Ok(Vec::new()),
+                Err(e) => return Err(format!("corrupt retention attribute: {:?}", e)),
+            };
+            let legal_hold = attrs.legal_hold().ok().flatten().unwrap_or(false);
+            let retain_until_ns = ret
+                .retain_until_epoch
+                .checked_mul(1_000_000_000)
+                .ok_or_else(|| "retain_until_epoch overflow".to_string())?;
+            let (issued_at_wall_ns, _) = self.sample_clock();
+            let checkpoint = self.clock_guard.current_checkpoint_snapshot(&*self.clock);
+            let claim = crate::notary::ObjectComplianceClaim {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version_id: crate::versions::id_string(version_id_u64),
+                version_id_u64,
+                payload_sha256: payload_sha256_hex.to_string(),
+                payload_size,
+                retain_until_ns,
+                retain_until_iso8601: ret.retain_until_date,
+                lock_mode: "COMPLIANCE".to_string(),
+                legal_hold,
+                volume_id,
+                needle_offset,
+                needle_payload_crc32c,
+            };
+            match notary.issue_and_persist_object_receipt(b_id, issued_at_wall_ns, claim, &checkpoint) {
+                Ok(receipt) => Ok(crate::notary::WormNotary::response_headers(&receipt)),
+                Err(e) => {
+                    self.metrics.record_notary_unattested_compliance();
+                    notary.mark_volume_unattested(volume_id);
+                    eprintln!(
+                        "{{\"level\":\"ERROR\",\"event\":\"notary_receipt_persist_failed\",\"bucket\":{:?},\"key\":{:?},\"version_id\":{:?},\"volume_id\":{},\"error\":{:?}}}",
+                        bucket,
+                        key,
+                        crate::versions::id_string(version_id_u64),
+                        volume_id,
+                        e
+                    );
+                    Err(e)
+                }
+            }
+        }
+        #[cfg(not(feature = "worm-notary"))]
+        {
+            let _ = (
+                b_id,
+                bucket,
+                key,
+                version_id_u64,
+                payload_sha256_hex,
+                payload_size,
+                attrs,
+                volume_id,
+                needle_offset,
+                needle_payload_crc32c,
+            );
+            Ok(Vec::new())
+        }
+    }
+
+    /// Asynchronously awaits `writers_in_flight == 0` and in-flight notary writes on `full`,
+    /// then emits `<data-dir>/notary/volumes/volume_<id:04>.receipt.json` (#900).
+    #[cfg(feature = "worm-notary")]
+    fn schedule_sealed_volume_notary_root(&self, full: Arc<VolumeManager>) {
+        let Some(ref notary) = self.notary else {
+            return;
+        };
+        let count = notary.enqueue_pending_volume_root(full.id(), full.committed_end());
+        self.metrics.set_notary_pending_volume_roots(count);
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let notary = Arc::clone(notary);
+        let clock = Arc::clone(&self.clock);
+        let clock_guard = Arc::clone(&self.clock_guard);
+        let metrics = Arc::clone(&self.metrics);
+        rt.spawn(async move {
+            while full.writers_in_flight() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            notary.wait_volume_drained(full.id()).await;
+            let vol_id = full.id();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = full.flush_if_dirty();
+                let committed_end = full.committed_end();
+                let (issued_at_wall_ns, _) = clock_guard.sample(&*clock);
+                let cp = clock_guard.current_checkpoint_snapshot(&*clock);
+                if let Err(e) = notary.try_issue_sealed_volume_root(
+                    vol_id,
+                    committed_end,
+                    issued_at_wall_ns,
+                    &cp,
+                ) {
+                    eprintln!(
+                        "{{\"level\":\"WARN\",\"event\":\"notary_volume_root_deferred\",\"volume_id\":{},\"error\":{:?}}}",
+                        vol_id, e
+                    );
+                }
+                metrics.set_notary_pending_volume_roots(notary.pending_volume_roots_count());
+            })
+            .await;
+        });
+    }
+
+    /// Idempotently emits any pending `sealed_volume_root` receipts (for rolled volumes deferred
+    /// during `ClockGuardFrozen` or before compaction unlinks a sealed volume, #900).
+    pub async fn flush_pending_notary_volume_roots(&self) {
+        #[cfg(feature = "worm-notary")]
+        {
+            let Some(ref notary) = self.notary else {
+                return;
+            };
+            let active_id = self.active_volume_id.load(Ordering::SeqCst);
+            let mut candidates: BTreeMap<u32, u64> = notary.pending_volume_roots().into_iter().collect();
+            for vol_id in notary.discover_unsealed_indexed_volumes() {
+                if vol_id != active_id {
+                    let end = self
+                        .volumes
+                        .read()
+                        .get(&vol_id)
+                        .map(|vm| vm.committed_end())
+                        .unwrap_or(0);
+                    candidates.entry(vol_id).or_insert(end);
+                }
+            }
+            for (vol_id, fallback_end) in candidates {
+                if vol_id == active_id {
+                    continue;
+                }
+                let vm_opt = self.volumes.read().get(&vol_id).cloned();
+                if let Some(ref vm) = vm_opt {
+                    while vm.writers_in_flight() > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                }
+                notary.wait_volume_drained(vol_id).await;
+                let notary_c = Arc::clone(notary);
+                let clock = Arc::clone(&self.clock);
+                let clock_guard = Arc::clone(&self.clock_guard);
+                let metrics = Arc::clone(&self.metrics);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let committed_end = if let Some(vm) = vm_opt {
+                        let _ = vm.flush_if_dirty();
+                        vm.committed_end()
+                    } else {
+                        fallback_end
+                    };
+                    let (issued_at_wall_ns, _) = clock_guard.sample(&*clock);
+                    let cp = clock_guard.current_checkpoint_snapshot(&*clock);
+                    if let Err(e) = notary_c.try_issue_sealed_volume_root(
+                        vol_id,
+                        committed_end,
+                        issued_at_wall_ns,
+                        &cp,
+                    ) {
+                        eprintln!(
+                            "{{\"level\":\"WARN\",\"event\":\"notary_volume_root_deferred\",\"volume_id\":{},\"error\":{:?}}}",
+                            vol_id, e
+                        );
+                    }
+                    metrics.set_notary_pending_volume_roots(notary_c.pending_volume_roots_count());
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Finalizes the 128-bit `(etag_hi, etag_lo)` for an object write (#898).
+    ///
+    /// Under `EtagMode::Md5` (the default), returns `(base_hi, base_lo)` unchanged.
+    /// Under `EtagMode::WriteUnique`, derives a strong RFC 9110 write-unique opaque ETag
+    /// mixing a monotonic write generation counter and a 128-bit CSPRNG salt into `(base_hi, base_lo)`.
+    pub fn finalize_write_etag(
+        &self,
+        bucket_id: u32,
+        key: &str,
+        created_ns: u64,
+        base_hi: u64,
+        base_lo: u64,
+    ) -> Result<(u64, u64), crate::sse::SseError> {
+        if self.etag_mode == EtagMode::Md5 {
+            return Ok((base_hi, base_lo));
+        }
+        let salt = crate::sse::random_bytes::<16>()?;
+        let gen = self.etag_write_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(derive_write_unique_etag(bucket_id, key, gen, created_ns, base_hi, base_lo, &salt))
     }
 
     pub fn header_idle_timeout(&self) -> std::time::Duration {
@@ -2193,6 +2842,7 @@ impl S3ServiceState {
         let Some(target) = target else {
             return Ok(None);
         };
+        let mut used_governance_bypass = false;
         if !target.marker {
             let lock = self.version_lock_for(b_id, key, &target)?;
             let (now_ns, clock_frozen) = self.sample_clock();
@@ -2201,7 +2851,48 @@ impl S3ServiceState {
                 .may_delete_with_clock(now_sec, bypass_governance, clock_frozen)
                 .is_err()
             {
+                if self.has_security_audit() {
+                    let ret_mode = lock.retention.map(|(m, _)| m);
+                    let event_type = if ret_mode == Some(crate::fsm::RetentionMode::Compliance) {
+                        "compliance_delete_refused"
+                    } else if lock.legal_hold {
+                        "legal_hold_delete_refused"
+                    } else {
+                        "governance_delete_refused"
+                    };
+                    let mode_label = match ret_mode {
+                        Some(crate::fsm::RetentionMode::Compliance) => "COMPLIANCE",
+                        Some(crate::fsm::RetentionMode::Governance) => "GOVERNANCE",
+                        None => "NONE",
+                    };
+                    let bucket_name = self.bucket_name_by_id(b_id);
+                    let vid_str = target.id_string();
+                    let ev = crate::security_audit::SecurityAuditEvent::new(
+                        crate::security_audit::SecurityAuditCategory::ObjectLock,
+                        event_type,
+                        crate::security_audit::SecurityAuditSeverity::Warning,
+                        crate::security_audit::SecurityAuditOutcome::Denied,
+                    )
+                    .with_operation("DeleteObject")
+                    .with_bucket(bucket_name.as_deref())
+                    .with_key(Some(key))
+                    .with_version_id(Some(&vid_str))
+                    .with_http_status(403)
+                    .with_error_code("AccessDenied")
+                    .with_detail("lock_mode", serde_json::json!(mode_label))
+                    .with_detail("legal_hold", serde_json::json!(lock.legal_hold))
+                    .with_detail("clock_frozen", serde_json::json!(clock_frozen))
+                    .with_detail("bypass_governance", serde_json::json!(bypass_governance));
+                    self.emit_security_audit(ev, &[]);
+                }
                 return Err(DeleteError::AccessDenied);
+            }
+            if bypass_governance
+                && lock
+                    .may_delete_with_clock(now_sec, false, clock_frozen)
+                    .is_err()
+            {
+                used_governance_bypass = true;
             }
         }
         if !conds.is_empty() {
@@ -2234,6 +2925,24 @@ impl S3ServiceState {
             self.versions.write().start(b_id, key, before);
         }
         self.remove_version_commit_locked(b_id, key, target, uncovers_object).await?;
+        if used_governance_bypass && self.has_security_audit() {
+            let bucket_name = self.bucket_name_by_id(b_id);
+            let vid_str = target.id_string();
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::ObjectLock,
+                "governance_bypass_used",
+                crate::security_audit::SecurityAuditSeverity::Warning,
+                crate::security_audit::SecurityAuditOutcome::Allowed,
+            )
+            .with_operation("DeleteObject")
+            .with_bucket(bucket_name.as_deref())
+            .with_key(Some(key))
+            .with_version_id(Some(&vid_str))
+            .with_http_status(204)
+            .with_detail("lock_mode", serde_json::json!("GOVERNANCE"))
+            .with_detail("bypass_governance", serde_json::json!(true));
+            self.emit_security_audit(ev, &[]);
+        }
         Ok(Some(target))
     }
 
@@ -2259,6 +2968,68 @@ impl S3ServiceState {
                 .next_ts(b_id, key, now)
                 .max(max_u.saturating_add(1)),
         ))
+    }
+
+    /// Reserves a candidate version stamp OUTSIDE the per-key lock so external KMS `wrap_dek`
+    /// RPCs can compute and authenticate the exact `(bucket_id, key, version_id)` AAD digest
+    /// without holding any lock across `.await` (#899).
+    pub fn reserve_version_stamp(&self, b_id: u32, key: &str) -> Option<(u16, u64)> {
+        self.version_stamp(b_id, key)
+    }
+
+    /// Validates under the per-key lock that a previously reserved version stamp is still
+    /// strictly newer than every existing version / attribute update and matches the bucket's
+    /// current versioning status (#899).
+    pub fn validate_reserved_version_stamp(
+        &self,
+        b_id: u32,
+        key: &str,
+        reserved: Option<(u16, u64)>,
+    ) -> bool {
+        let status = self.versioning.read().get(&b_id).copied().unwrap_or_default();
+        let expected_extra = match status {
+            crate::versions::Versioning::Unset => return reserved.is_none(),
+            crate::versions::Versioning::Enabled => crate::meta_index::FLAG_VERSIONED,
+            crate::versions::Versioning::Suspended => {
+                crate::meta_index::FLAG_VERSIONED | crate::meta_index::FLAG_NULL_ID
+            }
+        };
+        let Some((res_extra, res_ts)) = reserved else {
+            return false;
+        };
+        if res_extra != expected_extra {
+            return false;
+        }
+        let max_u = if expected_extra & crate::meta_index::FLAG_NULL_ID != 0 {
+            self.attr_updates.max_ts(b_id, key, 0).unwrap_or(0)
+        } else {
+            0
+        };
+        let min_required = self
+            .versions
+            .read()
+            .next_ts(b_id, key, 0)
+            .max(max_u.saturating_add(1));
+        res_ts >= min_required
+    }
+
+    /// Returns the active SSE-KMS provider, falling back to wrapping `sse_kms_store` in
+    /// `LocalFileKmsProvider` when only `--sse-kms-keys-file` (or direct test setup) is set (#899).
+    pub fn kms_provider(&self) -> Option<Arc<dyn crate::kms::SseKmsProvider>> {
+        if let Some(ref p) = self.sse_kms_provider {
+            return Some(Arc::clone(p));
+        }
+        self.sse_kms_store.as_ref().map(|s| {
+            Arc::new(crate::kms::local::LocalFileKmsProvider::new(Arc::clone(s)))
+                as Arc<dyn crate::kms::SseKmsProvider>
+        })
+    }
+
+    /// True when an external (non-local-file) KMS provider is active (#899).
+    pub fn has_external_kms(&self) -> bool {
+        self.sse_kms_provider.as_ref().is_some_and(|p| {
+            p.provider_kind() != crate::sse::SSE_KMS_PROVIDER_LOCAL_FILE
+        })
     }
 
     /// Records a durable version event: updates the history, drops the needles it made
@@ -2803,6 +3574,7 @@ impl S3ServiceState {
         if self.volumes.read().keys().next() == Some(&active.id()) {
             self.roll_volume(&active)?;
         }
+        self.flush_pending_notary_volume_roots().await;
         self.compact_oldest_volume().await
     }
 
@@ -3115,6 +3887,14 @@ impl S3ServiceState {
         let stamp = self.version_stamp(b_id, key);
         let flags = AWAN_FLAG_ACTIVE | stamp.map_or(0, |s| s.0);
         let created_ns = stamp.map(|s| s.1).unwrap_or_else(|| self.unversioned_write_ts(b_id, key));
+        let (etag_hi, etag_lo, etag_hex) = if self.etag_mode == EtagMode::WriteUnique {
+            let (hi, lo) = self
+                .finalize_write_etag(b_id, key, created_ns, etag_hi, etag_lo)
+                .map_err(|e| format!("could not derive ETag: {}", e))?;
+            (hi, lo, md5_to_etag_hex(hi, lo))
+        } else {
+            (etag_hi, etag_lo, etag_hex)
+        };
         let (vol_offset, eff_flags) = self
             .store_object(b_id, bucket, key, &attrs, &payload, flags, etag_hi, etag_lo, Some(created_ns))
             .await
@@ -3199,7 +3979,12 @@ impl S3ServiceState {
     /// Atomically reads `wall_now = clock.now_ns()` and evaluates `fsm::clock_guard_step` on that
     /// exact reading, returning `(now_ns, is_frozen)` with no TOCTOU gap (#800).
     pub fn sample_clock(&self) -> (u64, bool) {
-        self.clock_guard.sample(&*self.clock)
+        let (now_ns, is_frozen) = self.clock_guard.sample(&*self.clock);
+        let prev = self.last_clock_frozen.swap(is_frozen, Ordering::AcqRel);
+        if prev != is_frozen {
+            self.emit_clock_guard_audit(now_ns, is_frozen, false);
+        }
+        (now_ns, is_frozen)
     }
 
     /// Samples the wall clock against the monotonic anchor via `fsm::clock_guard_step` (#800).
@@ -3215,7 +4000,13 @@ impl S3ServiceState {
 
     /// Samples the clock guard and atomically persists `<data-dir>/clock.checkpoint` (#800).
     pub fn persist_clock_checkpoint(&self) -> std::io::Result<()> {
-        self.clock_guard.persist_checkpoint(&*self.clock)
+        let res = self.clock_guard.persist_checkpoint(&*self.clock);
+        let is_frozen = self.clock_guard.is_frozen();
+        let prev = self.last_clock_frozen.swap(is_frozen, Ordering::AcqRel);
+        if prev != is_frozen {
+            self.emit_clock_guard_audit(self.clock.now_ns(), is_frozen, false);
+        }
+        res
     }
 
     /// Registers the periodic clock-jump check and `clock.checkpoint` persistence task (#800).
@@ -3225,6 +4016,17 @@ impl S3ServiceState {
             let Some(state) = weak.upgrade() else { return Ok(false) };
             if let Err(e) = state.persist_clock_checkpoint() {
                 eprintln!("clock checkpoint tick failed: {}", e);
+            }
+            #[cfg(feature = "worm-notary")]
+            if state.notary.as_ref().is_some_and(|n| n.pending_volume_roots_count() > 0)
+                && !state.clock_guard.is_frozen()
+            {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let st = Arc::clone(&state);
+                    rt.spawn(async move {
+                        st.flush_pending_notary_volume_roots().await;
+                    });
+                }
             }
             Ok(false)
         });
@@ -3963,10 +4765,14 @@ impl S3ServiceState {
                     if res.is_ok() && copied != src_size {
                         res = Err(VolumeError::CorruptIndex);
                     }
-                    let raw: [u8; 16] = plain_md5.finalize().into();
-                    let hi = u64::from_be_bytes(raw[0..8].try_into().unwrap());
-                    let lo = u64::from_be_bytes(raw[8..16].try_into().unwrap());
-                    (res, hi, lo)
+                    if state.etag_mode == EtagMode::WriteUnique {
+                        (res, etag_hi, etag_lo)
+                    } else {
+                        let raw: [u8; 16] = plain_md5.finalize().into();
+                        let hi = u64::from_be_bytes(raw[0..8].try_into().unwrap());
+                        let lo = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+                        (res, hi, lo)
+                    }
                 };
 
             copy_res?;
@@ -4414,7 +5220,7 @@ impl S3ServiceState {
                     return Ok(None);
                 }
 
-                let (final_etag_hi, final_etag_lo) = if is_mp {
+                let (final_etag_hi, final_etag_lo) = if is_mp && state.etag_mode == EtagMode::Md5 {
                     let raw: [u8; 16] = plain_md5.finalize().into();
                     (
                         u64::from_be_bytes(raw[0..8].try_into().unwrap()),
@@ -4900,6 +5706,8 @@ impl S3ServiceState {
         if full.volume_event(crate::fsm::VolumeEvent::Roll).is_err() {
             full.retire_write_buffers();
         }
+        #[cfg(feature = "worm-notary")]
+        self.schedule_sealed_volume_notary_root(Arc::clone(full));
         Ok(())
     }
 
@@ -5148,84 +5956,402 @@ impl S3ServiceState {
     /// Validates an object lock transition through `fsm::lock_step` under the per-key lock and
     /// atomically appends the corresponding `0x200` attribute-update needle (`#120`).
     pub async fn update_object_lock(
-        &self,
+        self: &Arc<Self>,
         b_id: u32,
         key: &str,
         vid: Option<&str>,
         event: crate::fsm::LockEvent,
         retention: Option<&crate::object_lock::Retention>,
     ) -> Result<SetAttrOutcome, SetAttrError> {
+        self.update_object_lock_with_notary(b_id, key, vid, event, retention)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Like [`Self::update_object_lock`], also enforcing WORM notary invariants (`ClockGuardFrozen`
+    /// fail-closed, post-hoc SSE-C refusal, Case 1 verified receipt reuse / Case 2 non-blocking
+    /// `spawn_blocking` plaintext stream-hash outside `_key_guard` with post-hash target & clock
+    /// re-check, and updated detached receipt issuance for `PutObjectRetention` and
+    /// `PutObjectLegalHold` on `COMPLIANCE` objects, #900).
+    pub async fn update_object_lock_with_notary(
+        self: &Arc<Self>,
+        b_id: u32,
+        key: &str,
+        vid: Option<&str>,
+        event: crate::fsm::LockEvent,
+        retention: Option<&crate::object_lock::Retention>,
+    ) -> Result<(SetAttrOutcome, Vec<(&'static str, String)>), SetAttrError> {
+        const CLOCK_FROZEN_REFUSAL: crate::fsm::Refusal = crate::fsm::Refusal {
+            code: "ClockGuardFrozen",
+            status: 503,
+            why: "The server clock guard is frozen due to a forward wall-clock jump; notarized WORM COMPLIANCE writes are suspended until the clock recovers.",
+        };
+        const SSEC_UPGRADE_REFUSAL: crate::fsm::Refusal = crate::fsm::Refusal {
+            code: "InvalidRequest",
+            status: 400,
+            why: "Post-hoc COMPLIANCE retention upgrade on an un-notarized SSE-C object is refused when --worm-notary-key is enabled; set COMPLIANCE retention at PutObject, CopyObject, or CompleteMultipartUpload time.",
+        };
+
         let group = match event {
             crate::fsm::LockEvent::PutRetention { .. } | crate::fsm::LockEvent::ClearRetention { .. } => {
                 crate::attrs::AttrGroup::Retention
             }
             crate::fsm::LockEvent::PutLegalHold { .. } => crate::attrs::AttrGroup::LegalHold,
         };
-        let _key_guard = self.lock_key(b_id, key).await;
-        let (key_state, target_vid, resp_vid, base_upper_ns, dm_info, target_loc) =
-            self.resolve_attr_target_locked(b_id, key, vid)?;
 
-        // Refuse missing target or delete marker via `fsm::key_step` before loading view.
-        if let Err(refusal) = crate::fsm::key_step(
-            key_state.clone(),
-            crate::fsm::KeyRecord::AttrUpdate {
-                target_version_id: target_vid,
-                group,
-                created_at_ns: base_upper_ns.saturating_add(1),
-                vol_offset: 1,
-                total_len: 1,
-            },
-        ) {
-            return Err(SetAttrError::Refused {
-                refusal,
-                delete_marker: dm_info,
-            });
+        #[cfg(feature = "worm-notary")]
+        struct Case2HashedTarget {
+            target_vid: u64,
+            vol_offset: u64,
+            flags: u16,
+            payload_sha256: String,
+            payload_size: u64,
+            base_vol_id: u32,
+            base_offset: u64,
+            base_crc: u32,
         }
+        #[cfg(feature = "worm-notary")]
+        let mut cached_case2: Option<Case2HashedTarget> = None;
+        #[cfg(feature = "worm-notary")]
+        let mut case2_attempts: u8 = 0;
 
-        let Some((vol_offset, flags)) = target_loc else {
-            return Err(SetAttrError::Refused {
-                refusal: crate::fsm::NO_SUCH_KEY,
-                delete_marker: dm_info,
-            });
-        };
-        let view = self
-            .object_view_for(b_id, key, target_vid, vol_offset, flags)
-            .map_err(|e| SetAttrError::Internal {
-                detail: format!("could not read the object's lock state: {:?}", e),
+        #[cfg_attr(not(feature = "worm-notary"), allow(clippy::never_loop))]
+        loop {
+            let key_guard = self.lock_key(b_id, key).await;
+            let (key_state, target_vid, resp_vid, base_upper_ns, dm_info, target_loc) =
+                self.resolve_attr_target_locked(b_id, key, vid)?;
+
+            // Refuse missing target or delete marker via `fsm::key_step` before loading view.
+            if let Err(refusal) = crate::fsm::key_step(
+                key_state.clone(),
+                crate::fsm::KeyRecord::AttrUpdate {
+                    target_version_id: target_vid,
+                    group,
+                    created_at_ns: base_upper_ns.saturating_add(1),
+                    vol_offset: 1,
+                    total_len: 1,
+                },
+            ) {
+                return Err(SetAttrError::Refused {
+                    refusal,
+                    delete_marker: dm_info,
+                });
+            }
+
+            let Some((vol_offset, flags)) = target_loc else {
+                return Err(SetAttrError::Refused {
+                    refusal: crate::fsm::NO_SUCH_KEY,
+                    delete_marker: dm_info,
+                });
+            };
+            let view = self
+                .object_view_for(b_id, key, target_vid, vol_offset, flags)
+                .map_err(|e| SetAttrError::Internal {
+                    detail: format!("could not read the object's lock state: {:?}", e),
+                    after_record: false,
+                })?;
+            let current_lock = view.attrs.lock_state().map_err(|e| SetAttrError::Internal {
+                detail: format!("corrupt lock attribute: {:?}", e),
                 after_record: false,
             })?;
-        let current_lock = view.attrs.lock_state().map_err(|e| SetAttrError::Internal {
-            detail: format!("corrupt lock attribute: {:?}", e),
-            after_record: false,
-        })?;
-        let (now_ns, clock_frozen) = self.sample_clock();
-        let now_sec = now_ns / 1_000_000_000;
-        if let Err(refusal) =
-            crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
-        {
-            return Err(SetAttrError::Refused {
-                refusal,
-                delete_marker: dm_info,
-            });
-        }
+            let (now_ns, clock_frozen) = self.sample_clock();
+            let now_sec = now_ns / 1_000_000_000;
+            if let Err(refusal) =
+                crate::fsm::lock_step_with_clock(current_lock, event, now_sec, clock_frozen)
+            {
+                if self.has_security_audit() {
+                    let ret_mode = current_lock.retention.map(|(m, _)| m);
+                    let is_compliance = ret_mode == Some(crate::fsm::RetentionMode::Compliance);
+                    let (op_name, event_type) = match event {
+                        crate::fsm::LockEvent::PutLegalHold { .. } => {
+                            ("PutObjectLegalHold", "object_legal_hold_refused")
+                        }
+                        _ if is_compliance => ("PutObjectRetention", "compliance_overwrite_refused"),
+                        _ => ("PutObjectRetention", "object_retention_refused"),
+                    };
+                    let bucket_name = self.bucket_name_by_id(b_id);
+                    let ev = crate::security_audit::SecurityAuditEvent::new(
+                        crate::security_audit::SecurityAuditCategory::ObjectLock,
+                        event_type,
+                        crate::security_audit::SecurityAuditSeverity::Warning,
+                        crate::security_audit::SecurityAuditOutcome::Denied,
+                    )
+                    .with_operation(op_name)
+                    .with_bucket(bucket_name.as_deref())
+                    .with_key(Some(key))
+                    .with_version_id(resp_vid.as_deref().or(vid))
+                    .with_http_status(refusal.status)
+                    .with_error_code(refusal.code)
+                    .with_reason(refusal.why)
+                    .with_detail(
+                        "current_lock_mode",
+                        serde_json::json!(match ret_mode {
+                            Some(crate::fsm::RetentionMode::Compliance) => "COMPLIANCE",
+                            Some(crate::fsm::RetentionMode::Governance) => "GOVERNANCE",
+                            None => "NONE",
+                        }),
+                    )
+                    .with_detail("clock_frozen", serde_json::json!(clock_frozen));
+                    self.emit_security_audit(ev, &[]);
+                }
+                return Err(SetAttrError::Refused {
+                    refusal,
+                    delete_marker: dm_info,
+                });
+            }
 
-        let mut update_attrs = crate::attrs::Attrs::new();
-        match event {
-            crate::fsm::LockEvent::PutRetention { .. } => update_attrs.set_retention(retention),
-            crate::fsm::LockEvent::ClearRetention { .. } => update_attrs.set_retention(None),
-            crate::fsm::LockEvent::PutLegalHold { on } => update_attrs.set_legal_hold(on),
+            // Pre-commit WORM notary preparation (when --worm-notary-key is active and resulting
+            // lock state has COMPLIANCE retention, #900).
+            #[cfg(feature = "worm-notary")]
+            let pending_notary_claim: Option<(String, crate::notary::ObjectComplianceClaim)> =
+                if let Some(ref notary) = self.notary {
+                    let effective_retention = match event {
+                        crate::fsm::LockEvent::PutRetention { .. } => retention.cloned(),
+                        crate::fsm::LockEvent::ClearRetention { .. } => None,
+                        crate::fsm::LockEvent::PutLegalHold { .. } => {
+                            view.attrs.retention().map_err(|e| SetAttrError::Internal {
+                                detail: format!("corrupt retention attribute: {:?}", e),
+                                after_record: false,
+                            })?
+                        }
+                    };
+                    if let Some(eff_ret) = effective_retention.filter(|r| r.mode == crate::fsm::RetentionMode::Compliance) {
+                        if clock_frozen {
+                            return Err(SetAttrError::Refused {
+                                refusal: CLOCK_FROZEN_REFUSAL,
+                                delete_marker: None,
+                            });
+                        }
+                        let effective_legal_hold = match event {
+                            crate::fsm::LockEvent::PutLegalHold { on } => on,
+                            _ => view.attrs.legal_hold().ok().flatten().unwrap_or(false),
+                        };
+                        let bucket_name = self
+                            .engine
+                            .read()
+                            .buckets
+                            .get(&b_id)
+                            .map(|e| e.name.clone())
+                            .ok_or_else(|| SetAttrError::Internal {
+                                detail: "bucket vanished during lock update".to_string(),
+                                after_record: false,
+                            })?;
+                        let retain_until_ns = eff_ret
+                            .retain_until_epoch
+                            .checked_mul(1_000_000_000)
+                            .ok_or_else(|| SetAttrError::Internal {
+                                detail: "retain_until_epoch overflow".to_string(),
+                                after_record: false,
+                            })?;
+
+                        // Case 1: Reuse verified payload_sha256 + base needle provenance if already notarized.
+                        let existing = notary
+                            .read_latest_verified_object_receipt(b_id, key, target_vid)
+                            .map_err(|e| SetAttrError::Internal {
+                                detail: e,
+                                after_record: false,
+                            })?;
+
+                        let (payload_sha256, payload_size, base_vol_id, base_offset, base_crc) =
+                            if let Some(prev_obj) = existing.and_then(|r| r.object) {
+                                (
+                                    prev_obj.payload_sha256,
+                                    prev_obj.payload_size,
+                                    prev_obj.volume_id,
+                                    prev_obj.needle_offset,
+                                    prev_obj.needle_payload_crc32c,
+                                )
+                            } else if let Some(hit) = cached_case2
+                                .take()
+                                .filter(|c| c.target_vid == target_vid && c.vol_offset == vol_offset && c.flags == flags)
+                            {
+                                (
+                                    hit.payload_sha256,
+                                    hit.payload_size,
+                                    hit.base_vol_id,
+                                    hit.base_offset,
+                                    hit.base_crc,
+                                )
+                            } else {
+                                // Case 2: Un-notarized object being upgraded to COMPLIANCE.
+                                // Fail closed for SSE-C (no customer key available on PutObjectRetention).
+                                let stored_sse = view.attrs.sse().map_err(|e| SetAttrError::Internal {
+                                    detail: format!("corrupt SSE attribute: {:?}", e),
+                                    after_record: false,
+                                })?;
+                                if matches!(stored_sse, Some(crate::sse::SseAttr::SseC { .. })) {
+                                    return Err(SetAttrError::Refused {
+                                        refusal: SSEC_UPGRADE_REFUSAL,
+                                        delete_marker: None,
+                                    });
+                                }
+                                let sse_ctx = crate::sse::SseObjectContext::new(b_id, key, target_vid);
+                                let read_dek = crate::sse::authorize_read_sse_with_context(
+                                    stored_sse.as_ref(),
+                                    None,
+                                    self.sse_master_key.as_deref(),
+                                    self.sse_kms_store.as_deref(),
+                                    &sse_ctx,
+                                )
+                                .map_err(|e| SetAttrError::Internal {
+                                    detail: format!("cannot unwrap server-side SSE key for notary hashing: {:?}", e),
+                                    after_record: false,
+                                })?;
+                                let obj_size = {
+                                    let vs = self.versions.read();
+                                    if vs.has(b_id, key) {
+                                        vs.find(b_id, key, target_vid).map(|v| v.size)
+                                    } else {
+                                        self.engine.read().get_object(b_id, key.as_bytes()).ok().map(|m| m.size)
+                                    }
+                                }
+                                .ok_or_else(|| SetAttrError::Internal {
+                                    detail: "could not determine object size for notary hashing".to_string(),
+                                    after_record: false,
+                                })?;
+                                let (base_vol_id, base_offset, base_crc) = self
+                                    .needle_provenance(b_id, vol_offset)
+                                    .map_err(|e| SetAttrError::Internal {
+                                        detail: format!("could not read base needle provenance: {:?}", e),
+                                        after_record: false,
+                                    })?;
+
+                                case2_attempts += 1;
+                                if case2_attempts > 2 {
+                                    return Err(SetAttrError::Internal {
+                                        detail: "object changed repeatedly while streaming plaintext SHA-256 for WORM notary".to_string(),
+                                        after_record: false,
+                                    });
+                                }
+
+                                // Release per-key lock BEFORE offloading disk I/O + decryption + SHA-256
+                                // onto Tokio's blocking pool so worker threads and concurrent keys are
+                                // never stalled, then re-acquire and re-validate target + ClockGuard.
+                                drop(key_guard);
+                                let st_bg = Arc::clone(self);
+                                let key_bg = key.to_string();
+                                let digest = tokio::task::spawn_blocking(move || {
+                                    let sse_pair = stored_sse.as_ref().zip(read_dek.as_ref());
+                                    st_bg.stream_sha256_object_plaintext(
+                                        b_id,
+                                        &key_bg,
+                                        target_vid,
+                                        vol_offset,
+                                        obj_size,
+                                        flags,
+                                        sse_pair,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| SetAttrError::Internal {
+                                    detail: format!("notary plaintext hashing task failed: {}", e),
+                                    after_record: false,
+                                })?
+                                .map_err(|e| SetAttrError::Internal {
+                                    detail: format!("could not hash object plaintext for notary receipt: {:?}", e),
+                                    after_record: false,
+                                })?;
+
+                                cached_case2 = Some(Case2HashedTarget {
+                                    target_vid,
+                                    vol_offset,
+                                    flags,
+                                    payload_sha256: crate::notary::hex_lower(&digest),
+                                    payload_size: obj_size,
+                                    base_vol_id,
+                                    base_offset,
+                                    base_crc,
+                                });
+                                continue;
+                            };
+
+                        Some((
+                            bucket_name.clone(),
+                            crate::notary::ObjectComplianceClaim {
+                                bucket: bucket_name,
+                                key: key.to_string(),
+                                version_id: crate::versions::id_string(target_vid),
+                                version_id_u64: target_vid,
+                                payload_sha256,
+                                payload_size,
+                                retain_until_ns,
+                                retain_until_iso8601: eff_ret.retain_until_date,
+                                lock_mode: "COMPLIANCE".to_string(),
+                                legal_hold: effective_legal_hold,
+                                volume_id: base_vol_id,
+                                needle_offset: base_offset,
+                                needle_payload_crc32c: base_crc,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            #[cfg(not(feature = "worm-notary"))]
+            let _ = (&CLOCK_FROZEN_REFUSAL, &SSEC_UPGRADE_REFUSAL);
+
+            #[cfg(feature = "worm-notary")]
+            let _notary_flight = if pending_notary_claim.is_some() {
+                self.begin_notary_write_flight()
+            } else {
+                None
+            };
+
+            let mut update_attrs = crate::attrs::Attrs::new();
+            match event {
+                crate::fsm::LockEvent::PutRetention { .. } => update_attrs.set_retention(retention),
+                crate::fsm::LockEvent::ClearRetention { .. } => update_attrs.set_retention(None),
+                crate::fsm::LockEvent::PutLegalHold { on } => update_attrs.set_legal_hold(on),
+            }
+            let outcome = self
+                .set_attribute_group_locked(
+                    b_id,
+                    key,
+                    key_state,
+                    target_vid,
+                    resp_vid,
+                    base_upper_ns,
+                    dm_info,
+                    update_attrs,
+                )
+                .await?;
+
+            #[cfg(feature = "worm-notary")]
+            let notary_headers = if let (Some(ref notary), Some((bucket_name, claim))) =
+                (&self.notary, pending_notary_claim)
+            {
+                let vol_id = claim.volume_id;
+                let (issued_at_wall_ns, _) = self.sample_clock();
+                let cp = self.clock_guard.current_checkpoint_snapshot(&*self.clock);
+                match notary.issue_and_persist_object_receipt(b_id, issued_at_wall_ns, claim, &cp) {
+                    Ok(receipt) => crate::notary::WormNotary::response_headers(&receipt),
+                    Err(e) => {
+                        self.metrics.record_notary_unattested_compliance();
+                        notary.mark_volume_unattested(vol_id);
+                        eprintln!(
+                            "{{\"level\":\"ERROR\",\"event\":\"notary_receipt_persist_failed\",\"bucket\":{:?},\"key\":{:?},\"version_id\":{:?},\"volume_id\":{},\"error\":{:?}}}",
+                            bucket_name,
+                            key,
+                            crate::versions::id_string(target_vid),
+                            vol_id,
+                            e
+                        );
+                        return Err(SetAttrError::Internal {
+                            detail: format!("lock updated on disk, but WORM notary receipt persistence failed: {}", e),
+                            after_record: true,
+                        });
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(feature = "worm-notary"))]
+            let notary_headers: Vec<(&'static str, String)> = Vec::new();
+            drop(key_guard);
+            return Ok((outcome, notary_headers));
         }
-        self.set_attribute_group_locked(
-            b_id,
-            key,
-            key_state,
-            target_vid,
-            resp_vid,
-            base_upper_ns,
-            dm_info,
-            update_attrs,
-        )
-        .await
     }
 
     pub(crate) fn resolve_attr_target_locked(
@@ -5625,6 +6751,177 @@ impl S3ServiceState {
         })
     }
 
+    /// Option B eligibility gate (#767):
+    /// - Enforces hard floor `len > 4 MiB` (`SENDFILE_FLOOR`) and respects `direct_read_min`.
+    /// - Range GETs `> 4 MiB` are enabled by default on Linux plain HTTP/1.1 (already exempt
+    ///   from per-read payload CRC under `ARCHITECTURE.md` Decision 46).
+    /// - Full GETs stay OFF by default (`sendfile_min == u64::MAX`) and opt in only when
+    ///   `--sendfile-min` / `AWAN_SENDFILE_MIN` is set (`> 4 MiB`).
+    #[cfg(target_os = "linux")]
+    fn sendfile_eligible_len(&self, len: u64, is_range: bool) -> bool {
+        if len <= SENDFILE_FLOOR || len >= self.direct_read_min.load(Ordering::Relaxed) {
+            return false;
+        }
+        if usize::try_from(len).is_err() {
+            return false;
+        }
+        if is_range {
+            true
+        } else {
+            let min = self.sendfile_min.load(Ordering::Relaxed);
+            min > SENDFILE_FLOOR && len >= min
+        }
+    }
+
+    /// Evaluates strict eligibility for the Linux `sendfile(2)` zero-copy fast path (#767).
+    /// Returns `Ok(Some(spec))` with a pinned `Arc<DiskFile>` after verifying the 64-byte needle
+    /// header CRC32C, magic, bucket id, and payload bounds; returns `Ok(None)` when ineligible
+    /// (below floor/threshold, Full GET disabled by default, direct-read override, or scrub-marked
+    /// bad); returns `Err(e)` when the needle header itself is corrupt or unreadable.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_sendfile_spec(
+        &self,
+        b_id: u32,
+        what: &str,
+        vol_offset: u64,
+        size: u64,
+        start: u64,
+        len: u64,
+        is_range: bool,
+    ) -> Result<Option<crate::reactor::SendfileSpec>, VolumeError> {
+        if !self.sendfile_eligible_len(len, is_range) {
+            return Ok(None);
+        }
+        if vol_offset == 0 || start.checked_add(len).is_none_or(|end| end > size) {
+            return Err(VolumeError::CorruptIndex);
+        }
+        let (vm, local) = self.volume_for(vol_offset)?;
+        if self.scrub.is_bad(vm.id(), local) {
+            return Ok(None);
+        }
+        let (payload_at, stored, _expected_crc) = match vm.payload_extent_cached(b_id, local) {
+            Ok(x) => x,
+            Err(e) => {
+                self.record_read_corruption(vol_offset, what, &e);
+                return Err(e);
+            }
+        };
+        if stored != size {
+            return Err(VolumeError::CorruptIndex);
+        }
+        let Some(file_offset) = payload_at.checked_add(start) else {
+            return Err(VolumeError::CorruptIndex);
+        };
+        let Some(file_end) = file_offset.checked_add(len) else {
+            return Err(VolumeError::CorruptIndex);
+        };
+        if libc::off_t::try_from(file_offset).is_err() || libc::off_t::try_from(file_end).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(crate::reactor::SendfileSpec {
+            extents: vec![crate::reactor::SendfileExtent {
+                fd: crate::reactor::SendfileFd::Volume(vm.file()),
+                offset: file_offset,
+                len,
+            }],
+            len,
+            work: Arc::clone(&self.work),
+        }))
+    }
+
+    /// Evaluates strict eligibility for multi-extent Linux `sendfile(2)` over an unencrypted,
+    /// uncompressed multipart object (#767). Pins every touched part file / volume fd and checks
+    /// every needle header + scrub marker before response headers are sent.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_multipart_sendfile_spec(
+        &self,
+        b_id: u32,
+        what: &str,
+        extents: &[crate::multipart::PartExtent],
+        start: u64,
+        len: u64,
+        is_range: bool,
+    ) -> Result<Option<crate::reactor::SendfileSpec>, VolumeError> {
+        if !self.sendfile_eligible_len(len, is_range) {
+            return Ok(None);
+        }
+        let Some(end) = start.checked_add(len) else {
+            return Err(VolumeError::CorruptIndex);
+        };
+        let mut out = Vec::with_capacity(extents.len());
+        let mut covered = 0u64;
+        for ext in extents {
+            let p_start = ext.cumulative_end.saturating_sub(ext.part_size);
+            let lo = start.max(p_start);
+            let hi = end.min(ext.cumulative_end);
+            if lo >= hi {
+                continue;
+            }
+            let in_part = lo - p_start;
+            let seg_len = hi - lo;
+            match &ext.staged_path {
+                Some(path) => {
+                    let file = std::fs::File::open(path)?;
+                    if file.metadata()?.len() < ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let Some(file_end) = in_part.checked_add(seg_len) else {
+                        return Err(VolumeError::CorruptIndex);
+                    };
+                    if libc::off_t::try_from(in_part).is_err() || libc::off_t::try_from(file_end).is_err() {
+                        return Ok(None);
+                    }
+                    out.push(crate::reactor::SendfileExtent {
+                        fd: crate::reactor::SendfileFd::File(Arc::new(file)),
+                        offset: in_part,
+                        len: seg_len,
+                    });
+                }
+                None => {
+                    let (vm, local) = self.volume_for(ext.vol_offset)?;
+                    if self.scrub.is_bad(vm.id(), local) {
+                        return Ok(None);
+                    }
+                    let (payload_at, stored, _expected_crc) = match vm.payload_extent_cached(b_id, local) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            self.record_read_corruption(ext.vol_offset, what, &e);
+                            return Err(e);
+                        }
+                    };
+                    if stored != ext.part_size {
+                        return Err(VolumeError::CorruptIndex);
+                    }
+                    let Some(file_offset) = payload_at.checked_add(in_part) else {
+                        return Err(VolumeError::CorruptIndex);
+                    };
+                    let Some(file_end) = file_offset.checked_add(seg_len) else {
+                        return Err(VolumeError::CorruptIndex);
+                    };
+                    if libc::off_t::try_from(file_offset).is_err() || libc::off_t::try_from(file_end).is_err() {
+                        return Ok(None);
+                    }
+                    out.push(crate::reactor::SendfileExtent {
+                        fd: crate::reactor::SendfileFd::Volume(vm.file()),
+                        offset: file_offset,
+                        len: seg_len,
+                    });
+                }
+            }
+            covered = covered.saturating_add(seg_len);
+        }
+        if covered != len || out.is_empty() {
+            return Err(VolumeError::CorruptIndex);
+        }
+        Ok(Some(crate::reactor::SendfileSpec {
+            extents: out,
+            len,
+            work: Arc::clone(&self.work),
+        }))
+    }
+
     /// A body that sends `len` bytes from payload offset `start` of a large object with
     /// positioned reads (`stream_read`, #155), checking the payload CRC when `verify` (a full
     /// GET). The header is read and checked against the index now, before any response
@@ -5894,6 +7191,9 @@ impl S3ServiceState {
                     let (hi, lo, _, _, _) = plain_digest.take().expect("plain_digest").finalize();
                     (hi, lo)
                 };
+                let (etag_hi, etag_lo) = state
+                    .finalize_write_etag(dst_b_id, &dst_key_s, created_at, etag_hi, etag_lo)
+                    .map_err(sse_error)?;
 
                 let vm = Arc::clone(writer.volume());
                 let g = global_offset(vm.id(), writer.offset());
@@ -6732,7 +8032,7 @@ impl S3ServiceState {
         if let Some(r) = *self.not_ready.read() {
             return Some(r.to_string());
         }
-        if let Some(ref d) = *self.cluster_dispatcher.read() {
+        if let Some(d) = self.cluster_dispatcher.get() {
             if let Some(err) = d.readiness_error() {
                 return Some(err);
             }
@@ -7035,12 +8335,38 @@ impl S3ServiceState {
 
     /// Install the multi-node `--cluster` S3 request dispatcher (#897).
     pub fn set_cluster_dispatcher(&self, dispatcher: Arc<dyn ClusterS3Dispatcher>) {
-        *self.cluster_dispatcher.write() = Some(dispatcher);
+        let _ = self.cluster_dispatcher.set(dispatcher);
     }
 
-    pub fn cluster_dispatcher(&self) -> Option<Arc<dyn ClusterS3Dispatcher>> {
-        self.cluster_dispatcher.read().clone()
+    pub fn cluster_dispatcher(&self) -> Option<&Arc<dyn ClusterS3Dispatcher>> {
+        self.cluster_dispatcher.get()
     }
+}
+
+/// Lowercase hexadecimal encoding of raw bytes (always available regardless of cargo features).
+pub fn hex_lower_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Returns HTTP `503 Service Unavailable` with S3 XML `<Code>ClockGuardFrozen</Code>` (#900).
+pub fn clock_guard_frozen_response(resource: &str) -> Response<ResponseBody> {
+    let xml = s3_error_xml(
+        "ClockGuardFrozen",
+        "The server clock guard is frozen due to a forward wall-clock jump; notarized WORM COMPLIANCE writes are suspended until the clock recovers.",
+        resource,
+        "req-clock-frozen",
+    );
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(CONTENT_TYPE, "application/xml")
+        .body(full_body(Bytes::from(xml)))
+        .unwrap()
 }
 
 /// One endpoint under `/_awanfs/` (#661).
@@ -7050,6 +8376,7 @@ pub enum AdminRoute {
     Ready,
     Metrics,
     Scrub,
+    NotaryPubkey,
 }
 
 /// Every endpoint under `/_awanfs/`: the router serves exactly these, and
@@ -7059,9 +8386,11 @@ pub const ADMIN_ROUTES: &[(&str, AdminRoute)] = &[
     ("/_awanfs/health/ready", AdminRoute::Ready),
     ("/_awanfs/metrics", AdminRoute::Metrics),
     ("/_awanfs/scrub", AdminRoute::Scrub),
+    ("/_awanfs/notary/pubkey", AdminRoute::NotaryPubkey),
 ];
 
-/// `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, and `/_awanfs/scrub`.
+/// `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/metrics`, `/_awanfs/scrub`,
+/// and `/_awanfs/notary/pubkey`.
 /// Protected against DNS-rebinding (`Host`/`Origin` `403` allowlist) and caching (`no-store`).
 fn admin_response(
     state: &S3ServiceState,
@@ -7069,8 +8398,24 @@ fn admin_response(
     path: &str,
     headers: &hyper::HeaderMap,
     authority: Option<&str>,
+    source_ip: Option<String>,
 ) -> Response<ResponseBody> {
     if let Err(refusal) = state.admin_hostcheck.check_request(headers, authority) {
+        if state.has_security_audit() {
+            let ev = crate::security_audit::SecurityAuditEvent::new(
+                crate::security_audit::SecurityAuditCategory::AuthDenial,
+                "admin_hostcheck_denied",
+                crate::security_audit::SecurityAuditSeverity::Warning,
+                crate::security_audit::SecurityAuditOutcome::Denied,
+            )
+            .with_method(method.as_str())
+            .with_key(Some(path))
+            .with_source_ip(source_ip)
+            .with_http_status(403)
+            .with_error_code("AccessDenied")
+            .with_reason(refusal.label());
+            state.emit_security_audit(ev, &[]);
+        }
         return crate::hostcheck::with_no_store(plain(StatusCode::FORBIDDEN, refusal.label()));
     }
     if method != Method::GET && method != Method::HEAD {
@@ -7107,6 +8452,20 @@ fn admin_response(
                 .body(full_body(Bytes::from(body)))
                 .unwrap()
         }
+        AdminRoute::NotaryPubkey => {
+            #[cfg(feature = "worm-notary")]
+            let body = match state.notary.as_ref() {
+                Some(n) => n.signer().admin_pubkey_json(),
+                None => "{\"configured\":false}".to_string(),
+            };
+            #[cfg(not(feature = "worm-notary"))]
+            let body = "{\"configured\":false}".to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(full_body(Bytes::from(body)))
+                .unwrap()
+        }
     };
     crate::hostcheck::with_no_store(resp)
 }
@@ -7130,6 +8489,8 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     state.bucket_config_metrics.render(&mut out);
     state.events.render_metrics(&mut out);
     state.clock_guard.render_metrics(&mut out);
+    state.kms_metrics.render_metrics(&mut out);
+    state.md5_batcher.render_metrics(&mut out);
     {
         let mut total_objects = 0u64;
         let mut total_bytes = 0u64;
@@ -7216,6 +8577,11 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     let (hits, misses) = state.payload_cache.hit_counts();
     let w = state.work.snapshot();
     let budget = crate::memory::effective();
+    let strict_audit_rejections = state
+        .security_audit
+        .read()
+        .as_ref()
+        .map_or(0, |s| s.strict_rejections());
     let gauges: &[(&str, &str, &str, u64)] = &[
         ("awanfs_volume_used_bytes", "gauge", "Bytes written into all open volumes, including dead needles.", used),
         ("awanfs_volume_free_span_bytes", "gauge", "Span left in the active volume before it rolls over.", free),
@@ -7232,6 +8598,8 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
         ("awanfs_disk_reads_total", "counter", "Disk read calls (not mmap page faults).", w.disk_reads),
         ("awanfs_payload_copies_total", "counter", "Copies of payload bytes into server buffers.", w.payload_copies),
         ("awanfs_payload_copy_bytes_total", "counter", "Payload bytes copied.", w.payload_copy_bytes),
+        ("awanfs_sendfile_hits_total", "counter", "Completed GET responses served via Linux sendfile(2) zero-copy (#767).", state.work.sendfile_hits()),
+        ("awanfs_sendfile_bytes_total", "counter", "Payload bytes transmitted via Linux sendfile(2) zero-copy (#767).", state.work.sendfile_bytes()),
         ("awanfs_inflight_bytes", "gauge", "Bytes currently held in memory by in-flight requests.", state.work.inflight_bytes()),
         ("awanfs_peak_inflight_bytes", "gauge", "Peak bytes held in memory concurrently by in-flight requests.", state.work.peak_inflight_bytes()),
         ("awanfs_ready", "gauge", "1 when /_awanfs/health/ready answers 200.", state.readiness().is_none() as u64),
@@ -7294,6 +8662,12 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
             "counter",
             "Incomplete multipart uploads aborted by the lifecycle sweep (#118).",
             state.lifecycle.uploads_aborted(),
+        ),
+        (
+            "awanfs_security_audit_strict_rejections_total",
+            "counter",
+            "S3 requests refused with 503 ServiceUnavailable because --security-audit-strict failed closed while the audit sink was degraded or full (#901).",
+            strict_audit_rejections,
         ),
     ];
     for (name, kind, help, v) in gauges {
@@ -7382,6 +8756,22 @@ pub async fn handle_s3_request(
                 .admin_hostcheck
                 .check_request(req.headers(), req.uri().authority().map(|a| a.as_str()))
             {
+                if state.has_security_audit() {
+                    let src_ip = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string());
+                    let ev = crate::security_audit::SecurityAuditEvent::new(
+                        crate::security_audit::SecurityAuditCategory::AuthDenial,
+                        "admin_hostcheck_denied",
+                        crate::security_audit::SecurityAuditSeverity::Warning,
+                        crate::security_audit::SecurityAuditOutcome::Denied,
+                    )
+                    .with_method(req.method().as_str())
+                    .with_key(Some(req.uri().path()))
+                    .with_source_ip(src_ip)
+                    .with_http_status(403)
+                    .with_error_code("AccessDenied")
+                    .with_reason(refusal.label());
+                    state.emit_security_audit(ev, &[]);
+                }
                 return Ok(crate::hostcheck::with_no_store(plain(
                     StatusCode::FORBIDDEN,
                     refusal.label(),
@@ -7394,12 +8784,14 @@ pub async fn handle_s3_request(
         }
         (crate::reactor::ListenerRole::S3Only, _) => {}
         (_, true) => {
+            let src_ip = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string());
             return Ok(admin_response(
                 &state,
                 req.method(),
                 req.uri().path(),
                 req.headers(),
                 req.uri().authority().map(|a| a.as_str()),
+                src_ip,
             ));
         }
         (_, false) => {}
@@ -7605,6 +8997,13 @@ async fn handle_s3_inner(
     state: Arc<S3ServiceState>,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ResponseBody>, hyper::Error> {
+    if state.has_security_audit() {
+        let req_secrets = crate::security_audit::RequestSecrets::from_request(
+            req.headers(),
+            req.uri().query().unwrap_or(""),
+        );
+        crate::request_log::note_request_secrets(req_secrets.into_vec());
+    }
     let classified = match crate::ops::classify_request(req) {
         Ok(c) => c,
         Err(resp) => return Ok(resp),
@@ -7622,7 +9021,8 @@ async fn handle_s3_inner(
         Ok(a) => a,
         Err(resp) => return Ok(resp),
     };
-    if let Some(dispatcher) = state.cluster_dispatcher() {
+    let cluster_dispatcher = state.cluster_dispatcher();
+    if let Some(dispatcher) = cluster_dispatcher {
         dispatcher
             .prepare_bucket_catalog(
                 authenticated.classified.op,
@@ -7638,11 +9038,12 @@ async fn handle_s3_inner(
         Ok(a) => a,
         Err(resp) => return Ok(resp),
     };
-    let validated = match crate::ops::validate(authorized) {
+    let validated = match crate::ops::validate(&state, authorized) {
         Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
-    if let Some(dispatcher) = state.cluster_dispatcher() {
+    if let Some(dispatcher) = cluster_dispatcher {
+        let dispatcher = Arc::clone(dispatcher);
         return dispatcher.execute_validated(state, validated).await;
     }
     crate::ops::execute(state, validated).await
@@ -7665,6 +9066,15 @@ async fn handle_website_listener_request(
         .get("origin")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let source_ip = req.extensions().get::<RemoteAddr>().map(|r| r.0.ip().to_string());
+    let req_secrets = if state.has_security_audit() {
+        Some(crate::security_audit::RequestSecrets::from_request(
+            req.headers(),
+            req.uri().query().unwrap_or(""),
+        ))
+    } else {
+        None
+    };
     let request_id = crate::request_log::new_request_id();
     let (outcome_res, _err, authz_reason) = crate::request_log::with_request_id(
         request_id.clone(),
@@ -7673,6 +9083,32 @@ async fn handle_website_listener_request(
     .await;
     let outcome = outcome_res?;
     let mut resp = outcome.response;
+    if resp.status() == StatusCode::FORBIDDEN && state.has_security_audit() {
+        let mut ev = crate::security_audit::SecurityAuditEvent::new(
+            crate::security_audit::SecurityAuditCategory::AuthDenial,
+            "website_authz_denied",
+            crate::security_audit::SecurityAuditSeverity::Warning,
+            crate::security_audit::SecurityAuditOutcome::Denied,
+        )
+        .with_operation(op)
+        .with_method(method.as_str())
+        .with_bucket(Some(&outcome.bucket))
+        .with_key(Some(&outcome.key))
+        .with_principal(Some("anonymous".to_string()))
+        .with_source_ip(source_ip)
+        .with_auth_type("anonymous")
+        .with_http_status(403)
+        .with_error_code("AccessDenied");
+        ev.request_id = Some(request_id.clone());
+        if let Some(reason) = authz_reason {
+            ev = ev.with_reason(reason);
+        }
+        if let Some(ref rs) = req_secrets {
+            state.emit_security_audit_with_secrets(ev, rs);
+        } else {
+            state.emit_security_audit(ev, &[]);
+        }
+    }
     if matches!(method, Method::GET | Method::HEAD) && !outcome.bucket.is_empty() {
         if let Some(ref origin) = cors_origin {
             let b_id = state.engine.read().lookup_bucket(&outcome.bucket).ok();

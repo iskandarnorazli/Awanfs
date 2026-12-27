@@ -6,13 +6,14 @@
 //! certificates, reloaded the same way. A verified client certificate's URI SANs ride on each
 //! request of its connection as a [`ClientCert`]; `ops::authenticate` maps them to an IAM user.
 
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ResolvesClientCert, WebPkiServerVerifier};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use crate::sse::FileStamp;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,34 @@ pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Ce
     let signing = rustls::crypto::ring::sign::any_supported_type(&key_der)
         .map_err(|e| format!("key PEM: {}", e))?;
     Ok(CertifiedKey::new(chain, signing))
+}
+
+/// Enforces Unix private-key file permission checks via `fstat` (`File::metadata`):
+/// rejects any group/world permissions (`mode & 0o077 != 0`) except root-owned read-only
+/// `0440` mounts whose group matches the process primary `egid` (F51 + F-01, #884, #900).
+#[cfg(unix)]
+pub fn check_private_key_mode(path: &Path, meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = meta.permissions().mode();
+    // SAFETY: libc::getegid() is thread-safe and has no preconditions.
+    let egid = unsafe { libc::getegid() };
+    let is_root_readonly_group_mount =
+        meta.uid() == 0 && meta.gid() == egid && (mode & 0o777) == 0o440;
+    if mode & 0o077 != 0 && !is_root_readonly_group_mount {
+        return Err(format!(
+            "{} holds {} and is readable by others (mode {:o}); chmod 600 it",
+            path.display(),
+            what,
+            mode & 0o777
+        ));
+    }
+    Ok(())
+}
+
+/// No-op on non-Unix platforms (Windows ACLs enforce file access).
+#[cfg(not(unix))]
+pub fn check_private_key_mode(_path: &Path, _meta: &std::fs::Metadata, _what: &str) -> Result<(), String> {
+    Ok(())
 }
 
 /// Loads a certificate chain and its private key from PEM files, enforcing Unix `0o077`
@@ -55,25 +84,7 @@ fn load_certified_key_with_stamps(
 
     let mut key_file = std::fs::File::open(key).map_err(|e| format!("{}: {}", key.display(), e))?;
     let key_meta = key_file.metadata().map_err(|e| format!("{}: {}", key.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = key_meta.permissions().mode();
-        // SAFETY: libc::getegid() is thread-safe and has no preconditions.
-        let egid = unsafe { libc::getegid() };
-        // Allow root-owned read-only 0440 key files whose group matches our primary egid
-        // (Kubernetes Secret volumes with fsGroup and standard root:<svc> read-only mounts);
-        // reject all other group/world-accessible modes (F51 + F-01, #884).
-        let is_root_readonly_group_mount =
-            key_meta.uid() == 0 && key_meta.gid() == egid && (mode & 0o777) == 0o440;
-        if mode & 0o077 != 0 && !is_root_readonly_group_mount {
-            return Err(format!(
-                "{} holds the TLS private key and is readable by others (mode {:o}); chmod 600 it",
-                key.display(),
-                mode & 0o777
-            ));
-        }
-    }
+    check_private_key_mode(key, &key_meta, "the TLS private key")?;
     let key_stamp = FileStamp::from_metadata(&key_meta);
     let mut key_bytes = crate::sse::ZeroizeBytes(Vec::new());
     key_file
@@ -101,6 +112,7 @@ pub struct ReloadingCert {
     key_path: PathBuf,
     current: RwLock<Arc<CertifiedKey>>,
     stamp: RwLock<Option<(FileStamp, FileStamp)>>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl ReloadingCert {
@@ -111,7 +123,13 @@ impl ReloadingCert {
             key_path: key.to_path_buf(),
             current: RwLock::new(Arc::new(ck)),
             stamp: RwLock::new(Some((cert_stamp, key_stamp))),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    /// Monotonically incremented each time `reload()` installs a new certificate/key pair.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Loads the files again. `Ok(true)` when the new certificate is in use.
@@ -119,6 +137,8 @@ impl ReloadingCert {
         let (ck, cert_stamp, key_stamp) = load_certified_key_with_stamps(&self.cert_path, &self.key_path)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ck);
         *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = Some((cert_stamp, key_stamp));
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(true)
     }
 
@@ -201,6 +221,30 @@ impl ResolvesServerCert for ReloadingCert {
     }
 }
 
+/// Hybrid post-quantum TLS 1.3 key-exchange policy (`--pq-tls` / `--require-pq-tls`, #900).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PqTlsMode {
+    /// Classical ring groups only (default when neither `--pq-tls` nor `--require-pq-tls` is set).
+    #[default]
+    Disabled,
+    /// Prefer `X25519MLKEM768` first, falling back to classical `X25519`/`P-256`/`P-384` (`--pq-tls`).
+    Prefer,
+    /// TLS 1.3 only with `X25519MLKEM768` only and PSK-only resumption disabled (`--require-pq-tls`).
+    Required,
+}
+
+/// Prometheus `kx_group` label for a negotiated TLS key-exchange group (#900).
+pub fn kx_group_label(group: Option<rustls::NamedGroup>) -> &'static str {
+    match group {
+        Some(rustls::NamedGroup::X25519MLKEM768) => "X25519MLKEM768",
+        Some(rustls::NamedGroup::X25519) => "X25519",
+        Some(rustls::NamedGroup::secp256r1) => "secp256r1",
+        Some(rustls::NamedGroup::secp384r1) => "secp384r1",
+        None => "none",
+        Some(_) => "other",
+    }
+}
+
 /// A rustls server config presenting `cert`, with ALPN h2 and http/1.1.
 pub fn server_config(cert: Arc<ReloadingCert>) -> Arc<rustls::ServerConfig> {
     server_config_with_clients(cert, None)
@@ -209,16 +253,66 @@ pub fn server_config(cert: Arc<ReloadingCert>) -> Arc<rustls::ServerConfig> {
 /// [`server_config`], verifying client certificates against `client_ca` when it is given
 /// (#360). Without it the config is exactly the one `server_config` built before #360.
 pub fn server_config_with_clients(cert: Arc<ReloadingCert>, client_ca: Option<Arc<ReloadingClientCa>>) -> Arc<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions");
+    server_config_with_options(cert, client_ca, PqTlsMode::Disabled)
+        .expect("ring supports the default TLS versions")
+}
+
+/// Builds a rustls `ServerConfig` with optional client CA verification and [`PqTlsMode`] (#900).
+pub fn server_config_with_options(
+    cert: Arc<ReloadingCert>,
+    client_ca: Option<Arc<ReloadingClientCa>>,
+    pq_mode: PqTlsMode,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let builder = match pq_mode {
+        PqTlsMode::Disabled => {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol versions: {}", e))?
+        }
+        PqTlsMode::Prefer => {
+            #[cfg(feature = "pq-tls")]
+            {
+                let provider = Arc::new(crate::tls_pq::ring_with_x25519mlkem768());
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| format!("TLS protocol versions: {}", e))?
+            }
+            #[cfg(not(feature = "pq-tls"))]
+            {
+                return Err(
+                    "--pq-tls requires building awanfs with --features pq-tls".to_string(),
+                );
+            }
+        }
+        PqTlsMode::Required => {
+            #[cfg(feature = "pq-tls")]
+            {
+                let provider = Arc::new(crate::tls_pq::ring_only_x25519mlkem768());
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|e| format!("TLS 1.3 protocol version: {}", e))?
+            }
+            #[cfg(not(feature = "pq-tls"))]
+            {
+                return Err(
+                    "--require-pq-tls requires building awanfs with --features pq-tls".to_string(),
+                );
+            }
+        }
+    };
     let mut cfg = match client_ca {
         Some(ca) => builder.with_client_cert_verifier(ca).with_cert_resolver(cert),
         None => builder.with_no_client_auth().with_cert_resolver(cert),
     };
+    if pq_mode == PqTlsMode::Required {
+        // Disable TLS 1.3 session tickets and server-side PSK resumption so every handshake
+        // must execute a fresh X25519MLKEM768 key exchange (#900).
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+    }
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Arc::new(cfg)
+    Ok(Arc::new(cfg))
 }
 
 /// Whether a connection must present a client certificate (`--client-cert`, #360).
@@ -463,7 +557,7 @@ impl SpiffeSanMatcher {
     }
 }
 
-impl rustls::client::ResolvesClientCert for ReloadingCert {
+impl ResolvesClientCert for ReloadingCert {
     fn resolve(
         &self,
         _root_hint_subjects: &[&[u8]],
@@ -497,7 +591,7 @@ fn load_roots_with_stamp(path: &Path) -> Result<(Arc<RootCertStore>, FileStamp),
     Ok((Arc::new(roots), stamp))
 }
 
-/// Hot-reloading server CA verifier for outbound mTLS peer connections (#360, #897, shared with #899).
+/// Hot-reloading outbound server CA verifier shared by `#897` cluster mTLS and `#899` external KMS.
 ///
 /// Verifies the peer's X.509 certificate chain against the reloaded CA bundle AND (when
 /// `spiffe_matcher` is set) enforces `SpiffeSanMatcher` on the peer's URI SANs without requiring
@@ -506,8 +600,9 @@ pub struct ReloadingServerCa {
     path: PathBuf,
     spiffe_matcher: Option<SpiffeSanMatcher>,
     roots: RwLock<Arc<RootCertStore>>,
-    standard_verifier: RwLock<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+    standard_verifier: RwLock<Arc<dyn ServerCertVerifier>>,
     stamp: RwLock<Option<FileStamp>>,
+    generation: std::sync::atomic::AtomicU64,
     supported: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
@@ -521,14 +616,18 @@ impl std::fmt::Debug for ReloadingServerCa {
 }
 
 impl ReloadingServerCa {
-    pub fn open(
+    pub fn open(path: &Path) -> Result<Arc<Self>, String> {
+        Self::open_with_spiffe(path, None)
+    }
+
+    pub fn open_with_spiffe(
         path: &Path,
         spiffe_matcher: Option<SpiffeSanMatcher>,
     ) -> Result<Arc<Self>, String> {
         let (roots, stamp) = load_roots_with_stamp(path)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let supported = provider.signature_verification_algorithms;
-        let standard_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        let standard_verifier = WebPkiServerVerifier::builder_with_provider(
             Arc::clone(&roots),
             provider,
         )
@@ -540,6 +639,7 @@ impl ReloadingServerCa {
             roots: RwLock::new(roots),
             standard_verifier: RwLock::new(standard_verifier),
             stamp: RwLock::new(Some(stamp)),
+            generation: std::sync::atomic::AtomicU64::new(0),
             supported,
         }))
     }
@@ -561,7 +661,7 @@ impl ReloadingServerCa {
         let roots = Arc::new(roots);
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let supported = provider.signature_verification_algorithms;
-        let standard_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        let standard_verifier = WebPkiServerVerifier::builder_with_provider(
             Arc::clone(&roots),
             provider,
         )
@@ -573,8 +673,23 @@ impl ReloadingServerCa {
             roots: RwLock::new(roots),
             standard_verifier: RwLock::new(standard_verifier),
             stamp: RwLock::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
             supported,
         }))
+    }
+
+    /// Monotonically incremented each time `reload()` installs a new server CA bundle.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn verifier(&self) -> Arc<dyn ServerCertVerifier> {
+        Arc::clone(
+            &self
+                .standard_verifier
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 }
 
@@ -585,7 +700,7 @@ impl Reloadable for ReloadingServerCa {
         }
         let (roots, stamp) = load_roots_with_stamp(&self.path)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let standard_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        let standard_verifier = WebPkiServerVerifier::builder_with_provider(
             Arc::clone(&roots),
             provider,
         )
@@ -597,6 +712,8 @@ impl Reloadable for ReloadingServerCa {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = standard_verifier;
         *self.stamp.write().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(true)
     }
 
@@ -612,19 +729,23 @@ impl Reloadable for ReloadingServerCa {
     }
 
     fn what(&self) -> &'static str {
-        "cluster server CA"
+        if self.spiffe_matcher.is_some() {
+            "cluster server CA"
+        } else {
+            "outbound server CA"
+        }
     }
 }
 
-impl rustls::client::danger::ServerCertVerifier for ReloadingServerCa {
+impl ServerCertVerifier for ReloadingServerCa {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &rustls_pki_types::ServerName<'_>,
+        server_name: &ServerName<'_>,
         ocsp_response: &[u8],
         now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+    ) -> Result<ServerCertVerified, rustls::Error> {
         if let Some(ref matcher) = self.spiffe_matcher {
             let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
             let roots = Arc::clone(&self.roots.read().unwrap_or_else(|e| e.into_inner()));
@@ -641,15 +762,15 @@ impl rustls::client::danger::ServerCertVerifier for ReloadingServerCa {
                     rustls::CertificateError::ApplicationVerificationFailure,
                 ));
             }
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
+            Ok(ServerCertVerified::assertion())
         } else {
-            let v = Arc::clone(
-                &self
-                    .standard_verifier
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-            v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            self.verifier().verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            )
         }
     }
 
@@ -659,7 +780,11 @@ impl rustls::client::danger::ServerCertVerifier for ReloadingServerCa {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+        if self.spiffe_matcher.is_some() {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+        } else {
+            self.verifier().verify_tls12_signature(message, cert, dss)
+        }
     }
 
     fn verify_tls13_signature(
@@ -668,16 +793,24 @@ impl rustls::client::danger::ServerCertVerifier for ReloadingServerCa {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+        if self.spiffe_matcher.is_some() {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+        } else {
+            self.verifier().verify_tls13_signature(message, cert, dss)
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.supported.supported_schemes()
+        if self.spiffe_matcher.is_some() {
+            self.supported.supported_schemes()
+        } else {
+            self.verifier().supported_verify_schemes()
+        }
     }
 }
 
 /// Builds a hot-reloading outbound mTLS [`rustls::ClientConfig`] presenting `cert` and verifying
-/// peer server certificates against `server_ca` (shared between `#897` cluster RPC and `#899`).
+/// peer server certificates against `server_ca` (`#897` cluster RPC).
 pub fn client_config_mtls(
     cert: Arc<ReloadingCert>,
     server_ca: Arc<ReloadingServerCa>,
@@ -691,6 +824,98 @@ pub fn client_config_mtls(
         .with_client_cert_resolver(cert);
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
+}
+
+/// Builds a strict TLS 1.3-only outbound mTLS `ClientConfig` backed by reloadable client cert
+/// and server CA files (`--sse-kms-tls-{ca,cert,key}`, #899).
+pub fn outbound_mtls_tls13_config(
+    cert: Arc<ReloadingCert>,
+    server_ca: Arc<ReloadingServerCa>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TLS 1.3 outbound config: {}", e))?
+        .dangerous()
+        .with_custom_certificate_verifier(server_ca)
+        .with_client_cert_resolver(cert);
+    Ok(Arc::new(cfg))
+}
+
+/// Starts background polling + Unix `SIGHUP` hot-reloading for an outbound mTLS client cert
+/// and server CA pair (#899).
+pub fn watch_mtls_client(
+    cert: &Arc<ReloadingCert>,
+    server_ca: &Arc<ReloadingServerCa>,
+    every: std::time::Duration,
+) {
+    watch_reloadable(Arc::clone(cert), every);
+    watch_reloadable(Arc::clone(server_ca), every);
+}
+
+/// Returns `(effective_uid, effective_gid)` on Unix (centralized here so `kms/` stays
+/// `#![forbid(unsafe_code)]`, #899).
+#[cfg(unix)]
+pub fn effective_uid_gid() -> (u32, u32) {
+    // SAFETY: `libc::geteuid` and `libc::getegid` are thread-safe and have no preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// Verifies that `path` is a non-symlink Unix domain socket owned by the current effective UID
+/// (or `root`) with no world bits (`mode & 0o007 == 0`) and, unless `allow_group` is set with a
+/// matching effective GID, no group bits (`mode & 0o077 == 0`, #899).
+#[cfg(unix)]
+pub fn check_unix_socket_mode(path: &Path, allow_group: bool) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("KMS Unix socket {}: {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "KMS Unix socket {} must not be a symlink",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "KMS Unix socket {} is not a Unix domain socket",
+            path.display()
+        ));
+    }
+    let (euid, egid) = effective_uid_gid();
+    if meta.uid() != euid && meta.uid() != 0 {
+        return Err(format!(
+            "KMS Unix socket {} is owned by uid {} (expected {} or root)",
+            path.display(),
+            meta.uid(),
+            euid
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o007 != 0 {
+        return Err(format!(
+            "KMS Unix socket {} is world-accessible (mode {:04o}); chmod 0600 it",
+            path.display(),
+            mode
+        ));
+    }
+    if mode & 0o070 != 0 {
+        if !allow_group {
+            return Err(format!(
+                "KMS Unix socket {} is group-accessible (mode {:04o}); chmod 0600 it or pass --sse-kms-unix-allow-group",
+                path.display(),
+                mode
+            ));
+        }
+        if meta.gid() != egid {
+            return Err(format!(
+                "KMS Unix socket {} group gid {} does not match process egid {}",
+                path.display(),
+                meta.gid(),
+                egid
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Loads a client certificate chain and private key from PEM files for outbound mTLS,

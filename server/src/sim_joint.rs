@@ -662,12 +662,15 @@ impl JointHarness {
                 }
             }
         }
-        // Sync remaining volumes and commit metadata past `old_id` before removing `old_id`.
-        for (&id, vm) in &self.volumes {
-            if id != old_id && vm.sync_now().is_err() {
-                self.push_u8(20);
-                return Ok(());
-            }
+        // Sync all volumes (including `old_id` and its `.idx` journal) before committing metadata
+        // past `old_id` and removing `old_id` (#919). While `old_id` remains on disk, `meta.flush`
+        // records entries from `self.memtable` (such as deletes written to `old_id`) and writes a
+        // manifest whose `replay_from` skips `old_id`; if `manifest` sync fails or a crash hits
+        // before unlink, an unsynced or poisoned `old_id` could drop a newer delete/overwrite and
+        // diverge from the checkpoint.
+        if self.sync_all_volumes().is_err() {
+            self.push_u8(20);
+            return Ok(());
         }
         if !self.memtable.is_empty() {
             let rf = ReplayFrom {
@@ -1382,5 +1385,18 @@ mod tests {
                 panic!("joint routed fuzz smoke case {} failed: {}", case, err);
             }
         }
+    }
+
+    #[test]
+    fn regression_issue_919_routed_46_byte_crash() {
+        let bytes: [u8; 46] = [
+            93, 1, 0, 0, 0, 0, 0, 26, 0, 4, 0, 31, 7, 41, 0, 0, 42, 0, 3, 7, 30, 7, 30, 3, 255,
+            255, 0, 0, 4, 0, 31, 7, 41, 0, 0, 42, 0, 3, 7, 30, 7, 255, 255, 3, 9, 1,
+        ];
+        let r1 = run_joint_fuzz_input_routed(&bytes, None)
+            .expect("46-byte #919 crash input must recover without divergence");
+        let r2 = run_joint_fuzz_input_routed(&bytes, None)
+            .expect("46-byte #919 crash input repeat must succeed");
+        assert_eq!(r1, r2);
     }
 }

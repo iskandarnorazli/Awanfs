@@ -75,6 +75,30 @@ pub struct CompletedUploadResult {
     pub version_id: Option<String>,
     pub checksum: Option<(crate::checksum::ChecksumAlgorithm, String, String)>,
     pub sse_headers: Vec<(&'static str, String)>,
+    /// Additive `x-awanfs-notary-*` headers persisted with this completed upload (#900).
+    pub notary_headers: Vec<(&'static str, String)>,
+}
+
+/// Post-commit multipart upload metadata retained when detached WORM notary receipt persistence
+/// failed (e.g. `ENOSPC`) after the `AWNMPU1` manifest committed, enabling an idempotent
+/// `CompleteMultipartUpload` retry to lazily issue the receipt and promote to `completed_results` (#900).
+#[derive(Clone, Debug)]
+pub struct PendingNotaryComplete {
+    pub b_id: u32,
+    pub bucket: String,
+    pub key: String,
+    pub composite_etag: String,
+    pub location: String,
+    pub version_id: Option<String>,
+    pub committed_vid_u64: u64,
+    pub plain_sha256: String,
+    pub total_size: u64,
+    pub attrs: crate::attrs::Attrs,
+    pub manifest_vol_id: u32,
+    pub manifest_local_off: u64,
+    pub manifest_crc32c: u32,
+    pub checksum: Option<(crate::checksum::ChecksumAlgorithm, String, String)>,
+    pub sse_headers: Vec<(&'static str, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,12 +107,25 @@ pub enum UploadSseOp {
     Complete,
 }
 
+/// Outcome of [`MultipartManager::check_upload_sse_fsm`]: either immediately ready (plaintext,
+/// SSE-C, SSE-S3) or requiring an async SSE-KMS unwrap outside all multipart locks (#899).
+pub enum UploadSseCheck {
+    Ready(Option<(crate::sse::SseAttr, crate::sse::SseDek)>),
+    NeedsKmsUnwrap {
+        bucket_id: u32,
+        key: String,
+        attr: crate::sse::SseAttr,
+    },
+}
+
 pub struct MultipartManager {
     pub uploads: RwLock<BTreeMap<String, MultipartUpload>>,
     /// Explicit upload state tracked via `crate::fsm::upload_step` (#111).
     pub upload_states: RwLock<HashMap<String, crate::fsm::UploadState>>,
     /// Cached result for idempotent CompleteMultipartUpload (#111).
     pub completed_results: RwLock<HashMap<String, CompletedUploadResult>>,
+    /// Post-commit uploads awaiting lazy WORM notary receipt retry after persistence failure (#900).
+    pub pending_notary_completes: RwLock<HashMap<String, PendingNotaryComplete>>,
     /// Completed multipart extents: (bucket_id, key) -> Vec<PartExtent>
     pub completed_extents: RwLock<BTreeMap<(u32, String), Vec<PartExtent>>>,
     pub next_upload_id: RwLock<u64>,
@@ -152,6 +189,7 @@ impl MultipartManager {
             uploads: RwLock::new(BTreeMap::new()),
             upload_states: RwLock::new(HashMap::new()),
             completed_results: RwLock::new(HashMap::new()),
+            pending_notary_completes: RwLock::new(HashMap::new()),
             completed_extents: RwLock::new(BTreeMap::new()),
             next_upload_id: RwLock::new(next_id),
             enforce_min_part_size: AtomicBool::new(false),
@@ -503,6 +541,74 @@ impl MultipartManager {
         }
     }
 
+    /// Runs `fsm::upload_step` under the multipart lock and returns either a locally derived DEK
+    /// (plaintext/SSE-C/SSE-S3) or `NeedsKmsUnwrap` so callers can unwrap SSE-KMS asynchronously
+    /// outside all multipart locks (#899).
+    pub fn check_upload_sse_fsm(
+        &self,
+        upload_id: &str,
+        op: UploadSseOp,
+        provided: &crate::sse::WriteSseRequest,
+        master_key: Option<&crate::sse::SseMasterKey>,
+    ) -> Result<UploadSseCheck, crate::fsm::Refusal> {
+        let st = self
+            .upload_states
+            .read()
+            .get(upload_id)
+            .copied()
+            .ok_or(crate::fsm::NO_SUCH_UPLOAD)?;
+        let (upload_b_id, upload_key, sse_attr) = {
+            let guard = self.uploads.read();
+            match guard.get(upload_id) {
+                Some(u) => (u.bucket_id, u.key.clone(), u.sse.clone()),
+                None => (0, String::new(), None),
+            }
+        };
+        let init_ctx = crate::sse::SseObjectContext::new(upload_b_id, &upload_key, 0);
+        let part_sse = match (&sse_attr, provided) {
+            (Some(attr @ crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::SseC(k)) => {
+                if attr.verify_ssec_key_with_context(k, &init_ctx) {
+                    crate::fsm::PartSseC::Matched
+                } else {
+                    crate::fsm::PartSseC::Mismatched
+                }
+            }
+            (Some(crate::sse::SseAttr::SseC { .. }), crate::sse::WriteSseRequest::None) => {
+                crate::fsm::PartSseC::Absent
+            }
+            (Some(crate::sse::SseAttr::SseC { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (
+                Some(crate::sse::SseAttr::SseS3 { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseS3,
+            ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseS3 { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (
+                Some(crate::sse::SseAttr::SseKms { .. }),
+                crate::sse::WriteSseRequest::None | crate::sse::WriteSseRequest::SseKms { .. },
+            ) => crate::fsm::PartSseC::Absent,
+            (Some(crate::sse::SseAttr::SseKms { .. }), _) => crate::fsm::PartSseC::Mismatched,
+            (None, crate::sse::WriteSseRequest::None) => crate::fsm::PartSseC::Absent,
+            (None, _) => crate::fsm::PartSseC::Mismatched,
+        };
+        let event = match op {
+            UploadSseOp::UploadPart => crate::fsm::UploadEvent::UploadPart { sse_c: part_sse },
+            UploadSseOp::Complete => crate::fsm::UploadEvent::Complete { sse_c: part_sse },
+        };
+        let _next = crate::fsm::upload_step(st, event)?;
+        match (&sse_attr, provided) {
+            (Some(attr @ crate::sse::SseAttr::SseKms { .. }), _) => {
+                Ok(UploadSseCheck::NeedsKmsUnwrap {
+                    bucket_id: upload_b_id,
+                    key: upload_key,
+                    attr: attr.clone(),
+                })
+            }
+            _ => self
+                .check_upload_sse(upload_id, op, provided, master_key, None)
+                .map(UploadSseCheck::Ready),
+        }
+    }
+
     /// Writes a part to a temporary file, syncs it and renames it into place, so a failed
     /// re-upload of a part number leaves the earlier, acknowledged part intact.
     pub fn write_staged_part(
@@ -558,6 +664,13 @@ impl MultipartManager {
         }
         if let Some(c) = self.completed_results.read().get(upload_id) {
             return if c.bucket == bucket && c.key == key {
+                Ok(())
+            } else {
+                Err("NoSuchUpload")
+            };
+        }
+        if let Some(p) = self.pending_notary_completes.read().get(upload_id) {
+            return if p.bucket == bucket && p.key == key {
                 Ok(())
             } else {
                 Err("NoSuchUpload")
@@ -828,6 +941,27 @@ impl MultipartManager {
         } else {
             None
         }
+    }
+
+    pub fn record_pending_notary_complete(&self, upload_id: &str, pending: PendingNotaryComplete) {
+        self.pending_notary_completes
+            .write()
+            .insert(upload_id.to_string(), pending);
+    }
+
+    pub fn get_pending_notary_complete(&self, upload_id: &str) -> Option<PendingNotaryComplete> {
+        let st = self.upload_states.read().get(upload_id).copied()?;
+        if st != crate::fsm::UploadState::Completed {
+            return None;
+        }
+        self.pending_notary_completes.read().get(upload_id).cloned()
+    }
+
+    pub fn promote_pending_notary_complete(&self, upload_id: &str, result: CompletedUploadResult) {
+        self.completed_results
+            .write()
+            .insert(upload_id.to_string(), result);
+        self.pending_notary_completes.write().remove(upload_id);
     }
 
     pub fn get_completed_extents(&self, bucket_id: u32, key: &str) -> Option<Vec<PartExtent>> {

@@ -393,6 +393,7 @@ impl ClusterS3Bridge {
                 tls: self.state.is_https,
                 allow_ssec_over_http: false,
                 role: crate::reactor::ListenerRole::All,
+                sendfile_capable: false,
             });
 
         // Finding #2: Verify `x-amz-content-sha256` / streaming `ChunkVerifier` against the
@@ -4537,6 +4538,7 @@ impl ForwardedS3Handler for ClusterS3Bridge {
                 tls: meta.ingress_tls,
                 allow_ssec_over_http: meta.ingress_allow_ssec_over_http,
                 role: crate::reactor::ListenerRole::All,
+                sendfile_capable: false,
             };
 
             // Sync Raft bucket catalog before resolving bucket on leader.
@@ -4652,7 +4654,7 @@ impl ForwardedS3Handler for ClusterS3Bridge {
                 Ok(a) => a,
                 Err(resp) => return response_to_forward(resp).await,
             };
-            let validated = match crate::ops::validate(authorized) {
+            let validated = match crate::ops::validate(&self.state, authorized) {
                 Ok(v) => v,
                 Err(resp) => return response_to_forward(resp).await,
             };
