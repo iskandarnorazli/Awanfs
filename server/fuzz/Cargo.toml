@@ -268,3 +268,9 @@ name = "bucket_logging_xml"
 path = "fuzz_targets/bucket_logging_xml.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "simd_md5"
+path = "fuzz_targets/simd_md5.rs"
+test = false
+doc = false

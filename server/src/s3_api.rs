@@ -906,6 +906,8 @@ pub struct S3ServiceState {
     pub etag_mode: EtagMode,
     /// Monotonic per-process write counter mixed into `EtagMode::WriteUnique` ETags (#898).
     etag_write_gen: AtomicU64,
+    /// Multi-buffer SIMD MD5 batcher for concurrent PUT ETags (#490).
+    pub md5_batcher: Arc<crate::simd_md5::SimdMd5Batcher>,
 }
 
 #[inline]
@@ -1258,6 +1260,7 @@ impl S3ServiceState {
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
             etag_mode: EtagMode::Md5,
             etag_write_gen: AtomicU64::new(1),
+            md5_batcher: crate::simd_md5::SimdMd5Batcher::new(),
         }
     }
 
@@ -1999,6 +2002,7 @@ impl S3ServiceState {
             admin_hostcheck: Arc::new(crate::hostcheck::HostCheck::from_env()),
             etag_mode: EtagMode::Md5,
             etag_write_gen: AtomicU64::new(1),
+            md5_batcher: crate::simd_md5::SimdMd5Batcher::new(),
         })
     }
 
@@ -7366,6 +7370,7 @@ pub fn render_metrics(state: &S3ServiceState) -> String {
     state.bucket_config_metrics.render(&mut out);
     state.events.render_metrics(&mut out);
     state.clock_guard.render_metrics(&mut out);
+    state.md5_batcher.render_metrics(&mut out);
     {
         let mut total_objects = 0u64;
         let mut total_bytes = 0u64;

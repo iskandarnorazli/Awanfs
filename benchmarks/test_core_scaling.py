@@ -2231,6 +2231,24 @@ class PostMortemMatrixTests(unittest.TestCase):
         self.assertEqual(got["awanfs_peak_inflight_bytes"], 67108864.0)
         self.assertNotIn("awanfs_requests_total", got)
 
+    def test_metrics_text_parses_simd_md5_counters(self):
+        sample = SAMPLE_METRICS + (
+            "awanfs_md5_simd_max_lanes 8\n"
+            "awanfs_md5_scalar_jobs_total 12\n"
+            "awanfs_md5_simd_jobs_total 128\n"
+            "awanfs_md5_simd_batches_total 16\n"
+            "awanfs_md5_simd_batch_lanes_total 128\n"
+            "awanfs_md5_simd_blocks_total 262144\n"
+            "awanfs_md5_simd_batches_4_total 2\n"
+            "awanfs_md5_simd_batches_8_total 14\n"
+            "awanfs_md5_simd_batches_16_total 0\n"
+        )
+        got = cs.parse_awanfs_metrics(sample)
+        self.assertEqual(got["awanfs_md5_simd_max_lanes"], 8.0)
+        self.assertEqual(got["awanfs_md5_simd_jobs_total"], 128.0)
+        self.assertEqual(got["awanfs_md5_simd_batches_8_total"], 14.0)
+        self.assertEqual(got["awanfs_md5_simd_batches_16_total"], 0.0)
+
     def test_phase_work_derives_rates_from_before_and_after(self):
         before = {"awanfs_disk_syncs_total": 100.0, "awanfs_disk_write_bytes_total": 0.0, "awanfs_peak_inflight_bytes": 0.0}
         after = {"awanfs_disk_syncs_total": 150.0, "awanfs_disk_write_bytes_total": 100.0 * cs.MIB, "awanfs_peak_inflight_bytes": 8.0 * cs.MIB}

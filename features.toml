@@ -1780,13 +1780,25 @@ server_tests = [
   "server/tests/streaming_put_test.rs::a_body_cut_short_stores_nothing_and_later_objects_survive_a_restart",
   "server/tests/streaming_put_test.rs::a_streamed_body_with_a_wrong_hash_or_md5_is_refused_and_not_stored",
   "server/tests/streaming_put_test.rs::a_streamed_chunked_body_shorter_or_longer_than_declared_is_refused_and_releases_stream",
+  "server/tests/simd_md5_test.rs::default_config_enforces_64kib_threshold_and_8_lane_cap",
+  "server/tests/simd_md5_test.rs::four_kib_concurrent_puts_stay_strictly_scalar_with_zero_simd_jobs",
+  "server/tests/simd_md5_test.rs::differential_all_lengths_0_to_4096_every_available_backend",
+  "server/tests/simd_md5_test.rs::differential_block_boundaries_and_rfc1321_vectors",
+  "server/tests/simd_md5_test.rs::differential_mixed_length_lanes_in_same_batch_up_to_2mib",
+  "server/tests/simd_md5_test.rs::hash_batch_with_backend_safely_falls_back_for_unsupported_backends",
+  "server/tests/simd_md5_test.rs::negative_control_bit_flip_in_any_lane_fails_differential_check",
+  "server/tests/simd_md5_test.rs::batcher_fires_multi_lane_simd_under_concurrency_and_stays_scalar_at_c1",
+  "server/tests/simd_md5_test.rs::batcher_fires_multi_lane_simd_on_single_core_tokio_runtime",
+  "server/tests/simd_md5_test.rs::batcher_is_cancellation_safe_when_leader_or_followers_drop",
+  "server/tests/simd_md5_test.rs::live_http_concurrent_puts_return_exact_md5_etags_and_expose_simd_metrics",
+  "server/tests/simd_md5_test.rs::put_inflight_guard_drops_before_store_object_and_small_puts_do_not_inflate",
   "server/tests/test_aws_cli.py::test_aws_cli_mb_cp_ls_rb",
   "server/tests/test_boto3_compat.py::test_02_put_and_get_odd_sizes",
   "server/tests/test_boto3_compat.py::test_07_corrupted_etag_negative_control",
   "server/tests/test_boto3_compat.py::test_08_batch_delete_and_bucket_cleanup",
 ]
 drive = ["objects"]
-fuzz = ["request_xml", "s3_target"]
+fuzz = ["request_xml", "s3_target", "simd_md5"]
 
 [[feature]]
 id = "restart"

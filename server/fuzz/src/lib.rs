@@ -2332,6 +2332,117 @@ pub fn fuzz_bucket_logging_xml(data: &[u8]) {
     check_bucket_logging_xml(data);
 }
 
+fn ref_md5_via_crate(data: &[u8]) -> [u8; 16] {
+    let mut d = s3_server::digest::StreamingDigest::new_md5_only();
+    d.update(data);
+    d.finalize().3
+}
+
+/// Differential oracle for `simd_md5` (#490):
+/// - Partitions arbitrary fuzzer bytes into 1..=20 mixed-length slices (covering 1L, partial/full
+///   4L/8L/16L waves, dynamic lane refilling, empty slices, and unaligned sub-slices).
+/// - Asserts bit-exact equality against `md-5` (`StreamingDigest::new_md5_only`) for
+///   `hash_batch_slices` (forward and reversed order) and every `SimdBackend` variant
+///   (verifying both all supported host ISA kernels and safe fallback on unsupported ISAs).
+pub fn check_simd_md5(data: &[u8]) {
+    use s3_server::simd_md5::{hash_batch_slices, hash_batch_with_backend, SimdBackend};
+
+    let all_backends = [
+        SimdBackend::Scalar,
+        SimdBackend::Sse2,
+        SimdBackend::Avx2,
+        SimdBackend::Avx512Vl4,
+        SimdBackend::Avx512Vl8,
+        SimdBackend::Avx512F16,
+        SimdBackend::Neon,
+    ];
+
+    if data.is_empty() {
+        let slices: [&[u8]; 1] = [b""];
+        let expected = [ref_md5_via_crate(b"")];
+        assert_eq!(hash_batch_slices(&slices), expected);
+        for backend in all_backends {
+            assert_eq!(hash_batch_with_backend(&slices, backend), expected);
+        }
+        return;
+    }
+
+    // First byte selects 1..=20 lanes; subsequent bytes encode per-lane lengths (including
+    // explicit 0-byte lanes and MD5 55/56/63/64-byte padding boundary lengths when space permits).
+    let lane_count = (data[0] as usize % 20) + 1;
+    let body = &data[1..];
+    let header_len = lane_count.min(body.len());
+    let (len_bytes, payload) = body.split_at(header_len);
+
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(lane_count + 1);
+    let mut cursor = 0usize;
+    for i in 0..lane_count {
+        let b = len_bytes.get(i).copied().unwrap_or(0) as usize;
+        let rem = payload.len().saturating_sub(cursor);
+        let slice_len = if rem == 0 {
+            0
+        } else if i + 1 == lane_count {
+            // Final lane absorbs remaining bytes so long multi-block inputs are always exercised.
+            rem
+        } else {
+            match b {
+                0 => 0,
+                1 => 55.min(rem),
+                2 => 56.min(rem),
+                3 => 63.min(rem),
+                4 => 64.min(rem),
+                5 => 65.min(rem),
+                6 => 119.min(rem),
+                7 => 120.min(rem),
+                8 => 128.min(rem),
+                other => {
+                    // Mix short (< 256B) and scaled multi-block lengths.
+                    let raw = if other & 1 == 0 { other } else { other * 4 };
+                    raw.min(rem)
+                }
+            }
+        };
+        slices.push(&payload[cursor..cursor + slice_len]);
+        cursor += slice_len;
+    }
+    // Also include the full raw input slice so single-buffer boundaries and unaligned offsets
+    // are always checked alongside the mixed-length batch.
+    slices.push(data);
+
+    let expected: Vec<[u8; 16]> = slices.iter().map(|s| ref_md5_via_crate(s)).collect();
+    assert_eq!(
+        hash_batch_slices(&slices),
+        expected,
+        "hash_batch_slices diverged from md-5 (lanes={})",
+        slices.len()
+    );
+
+    for backend in all_backends {
+        let got = hash_batch_with_backend(&slices, backend);
+        assert_eq!(
+            got, expected,
+            "hash_batch_with_backend({:?}) diverged from md-5 (lanes={})",
+            backend,
+            slices.len()
+        );
+    }
+
+    // Reversed lane order stresses slot-0 early retirement vs tail-slot retirement.
+    let mut rev_slices = slices;
+    rev_slices.reverse();
+    let mut rev_expected = expected;
+    rev_expected.reverse();
+    assert_eq!(
+        hash_batch_slices(&rev_slices),
+        rev_expected,
+        "reversed hash_batch_slices diverged from md-5"
+    );
+}
+
+pub fn fuzz_simd_md5(data: &[u8]) {
+    check_simd_md5(data);
+}
+
 fn format_iso8601_epoch_check(epoch: u64) -> Option<String> {
     let days = (epoch / 86_400) as i64;
     let rem = epoch % 86_400;
@@ -4508,6 +4619,7 @@ mod tests {
             ("cluster_rpc", super::check_cluster_rpc, super::fuzz_cluster_rpc),
             ("clock_checkpoint", super::check_clock_checkpoint, super::fuzz_clock_checkpoint),
             ("bucket_logging_xml", super::check_bucket_logging_xml, super::fuzz_bucket_logging_xml),
+            ("simd_md5", super::check_simd_md5, super::fuzz_simd_md5),
         ];
         for &(name, check_fn, fuzz_fn) in targets {
             let corpus_dir = format!("{}/corpus/{}", env!("CARGO_MANIFEST_DIR"), name);
