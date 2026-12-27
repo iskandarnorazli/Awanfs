@@ -1734,6 +1734,15 @@ pub async fn copy_object(
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, headers, writer_account, bucket_owner, iam, &mut copy_attrs_obj) {
         return Ok(resp);
     }
+    let copy_is_notarized = state.is_notary_enabled()
+        && copy_attrs_obj
+            .retention()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    if copy_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
 
     if src_size > MAX_OBJECT_BODY {
         return Ok(crate::s3_api::entity_too_large(key, MAX_OBJECT_BODY));
@@ -1786,7 +1795,54 @@ pub async fn copy_object(
             Err(e) => return Ok(internal_error_response(key, &format!("could not read the copy source: {:?}", e))),
         }
     };
+    let copy_plain_sha256 = if !copy_is_notarized {
+        None
+    } else if stream_copy {
+        let st_c = Arc::clone(&state);
+        let src_key_s = src_key.to_string();
+        let src_sse_c = src_sse.clone();
+        let src_dek_c = src_dek.clone();
+        let digest = match tokio::task::spawn_blocking(move || {
+            let pair = src_sse_c.as_ref().zip(src_dek_c.as_ref());
+            st_c.stream_sha256_object_plaintext(
+                src_b_id,
+                &src_key_s,
+                src_version_id,
+                src_vol_offset,
+                src_size,
+                src_flags,
+                pair,
+            )
+        })
+        .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                return Ok(internal_error_response(
+                    key,
+                    &format!("could not hash copy source plaintext for notary: {:?}", e),
+                ))
+            }
+            Err(e) => {
+                return Ok(internal_error_response(
+                    key,
+                    &format!("copy source notary hash task failed: {:?}", e),
+                ))
+            }
+        };
+        Some(crate::s3_api::hex_lower_bytes(&digest))
+    } else {
+        Some(crate::sha256_hex(&plain_bytes))
+    };
     let _key_guard = state.lock_key(b_id, key).await;
+    if copy_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
+    let _notary_flight = if copy_is_notarized {
+        state.begin_notary_write_flight()
+    } else {
+        None
+    };
     if let Some(resp) = check_write_precondition(&state, b_id, key, headers) {
         return Ok(resp);
     }
@@ -2056,7 +2112,7 @@ pub async fn copy_object(
         }
     }
     let dst_sse_attr = dst_sse_pair.as_ref().map(|(a, _)| a);
-    if let Some((_, ts)) = stamp {
+    if let Some((extra, ts)) = stamp {
         let vid = match finish_version_put(
             &state,
             b_id,
@@ -2079,7 +2135,31 @@ pub async fn copy_object(
         if let Some(e) = late.take() {
             return Ok(internal_error_response(key, &format!("could not store the copy: {:?}", e)));
         }
-        let resp = with_sse_headers(
+        let notary_headers = if let Some(ref sha_hex) = copy_plain_sha256 {
+            let vid_u64 = if extra & crate::meta_index::FLAG_NULL_ID != 0 { 0 } else { ts };
+            let (vol_id, local_off, crc) = match state.needle_provenance(b_id, vol_offset) {
+                Ok(p) => p,
+                Err(e) => return Ok(internal_error_response(key, &format!("could not read needle provenance for notary: {:?}", e))),
+            };
+            match state.issue_object_notary_receipt_for_commit(
+                b_id,
+                bucket,
+                key,
+                vid_u64,
+                sha_hex,
+                src_size,
+                &copy_attrs_obj,
+                vol_id,
+                local_off,
+                crc,
+            ) {
+                Ok(h) => h,
+                Err(e) => return Ok(internal_error_response(key, &format!("object committed on disk, but WORM notary receipt failed: {}", e))),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut resp = with_sse_headers(
             Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
@@ -2087,10 +2167,12 @@ pub async fn copy_object(
                 .header("x-amz-version-id", vid),
             dst_sse_attr,
         );
-        let resp = match &copied_vid {
-            Some(v) => resp.header("x-amz-copy-source-version-id", v.as_str()),
-            None => resp,
-        };
+        if let Some(v) = &copied_vid {
+            resp = resp.header("x-amz-copy-source-version-id", v.as_str());
+        }
+        for (k, v) in notary_headers {
+            resp = resp.header(k, v);
+        }
         return Ok(resp
             .body(full_body(Bytes::from(copy_object_result_xml(&etag_hex, &crate::versions::iso8601(ts)))))
             .or_500());
@@ -2117,18 +2199,43 @@ pub async fn copy_object(
     if let Some(e) = late {
         return Ok(internal_error_response(key, &format!("could not store the copy: {:?}", e)));
     }
+    let notary_headers = if let Some(ref sha_hex) = copy_plain_sha256 {
+        let (vol_id, local_off, crc) = match state.needle_provenance(b_id, vol_offset) {
+            Ok(p) => p,
+            Err(e) => return Ok(internal_error_response(key, &format!("could not read needle provenance for notary: {:?}", e))),
+        };
+        match state.issue_object_notary_receipt_for_commit(
+            b_id,
+            bucket,
+            key,
+            0,
+            sha_hex,
+            src_size,
+            &copy_attrs_obj,
+            vol_id,
+            local_off,
+            crc,
+        ) {
+            Ok(h) => h,
+            Err(e) => return Ok(internal_error_response(key, &format!("object committed on disk, but WORM notary receipt failed: {}", e))),
+        }
+    } else {
+        Vec::new()
+    };
     let xml = copy_object_result_xml(&etag_hex, &crate::versions::iso8601(created_ns));
-    let resp = with_sse_headers(
+    let mut resp = with_sse_headers(
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml")
             .header(ETAG, format!("\"{}\"", etag_hex)),
         dst_sse_attr,
     );
-    let resp = match &copied_vid {
-        Some(v) => resp.header("x-amz-copy-source-version-id", v.as_str()),
-        None => resp,
-    };
+    if let Some(v) = &copied_vid {
+        resp = resp.header("x-amz-copy-source-version-id", v.as_str());
+    }
+    for (k, v) in notary_headers {
+        resp = resp.header(k, v);
+    }
     Ok(resp.body(full_body(Bytes::from(xml))).or_500())
 }
 
@@ -2336,6 +2443,15 @@ where
     if let Err(resp) = apply_lock_headers_and_default(&state, b_id, key, &signed_headers, &mut put_attrs_map, true, true) {
         return Ok(resp);
     }
+    let put_is_notarized = state.is_notary_enabled()
+        && put_attrs_map
+            .retention()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    if put_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut put_attrs_map) {
         return Ok(resp);
     }
@@ -2428,6 +2544,7 @@ where
             None => None,
         };
         let mut sha = declared_sha.as_ref().map(|_| sha2::Sha256::new());
+        let mut notary_plain_sha = put_is_notarized.then(sha2::Sha256::new);
         let mut digest = Some(crate::digest::StreamingDigest::new_md5_only());
         let mut cksum_hasher = req_checksum.as_ref().map(|(alg, _)| crate::checksum::Checksum::new(*alg));
         let trailer_cksum_slot: std::sync::Arc<parking_lot::Mutex<Option<(crate::checksum::ChecksumAlgorithm, String)>>> =
@@ -2568,6 +2685,9 @@ where
                             }
                             total_fed += d.len() as u64;
                             digest_ref.update(d);
+                            if let Some(h) = notary_plain_sha.as_mut() {
+                                h.update(d);
+                            }
                             if let Some(h) = cksum_hasher.as_mut() {
                                 h.update(d);
                             }
@@ -2801,7 +2921,19 @@ where
         let Some((mut writer, etag_hi, etag_lo, etag_hex, stream_cksum_out)) = outcome else {
             return Ok(internal_error_response(key, "the PUT pipeline finished without an outcome"));
         };
+        let stream_plain_sha256: Option<String> = notary_plain_sha
+            .take()
+            .map(|h| crate::s3_api::hex_lower_bytes(&h.finalize()));
         let _key_guard = state.lock_key(b_id, key).await;
+        if put_is_notarized && state.sample_clock().1 {
+            drop(writer);
+            return Ok(crate::s3_api::clock_guard_frozen_response(key));
+        }
+        let _notary_flight = if put_is_notarized {
+            state.begin_notary_write_flight()
+        } else {
+            None
+        };
         if let Some(resp) = check_write_precondition(&state, b_id, key, &signed_headers) {
             return Ok(resp);
         }
@@ -2965,7 +3097,8 @@ where
             && stream_cksum_out.is_some()
             && req_checksum.as_ref().is_some_and(|(_, exp)| exp.is_none());
         let mut committed_vid_for_cksum: Option<String> = None;
-        let answer = if let Some((extra, ts)) = stamp {
+        let mut committed_vid_u64 = 0u64;
+        let mut answer = if let Some((extra, ts)) = stamp {
             match finish_version_put(
                 &state,
                 b_id,
@@ -2984,6 +3117,9 @@ where
             ) {
                 Ok(vid) => {
                     committed_vid_for_cksum = Some(vid.clone());
+                    if extra & crate::meta_index::FLAG_NULL_ID == 0 {
+                        committed_vid_u64 = ts;
+                    }
                     let resp_vid = (extra & crate::meta_index::FLAG_NULL_ID == 0).then_some(vid.as_str());
                     let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, len, &put_attrs_map, created_ns);
                     with_expiration(put_ok_response(&etag_hex, resp_vid, stream_cksum_ref, stream_sse_attr.as_ref()), exp)
@@ -3014,6 +3150,36 @@ where
                             ck_update,
                         )
                         .await;
+                }
+            }
+        }
+        if late.is_none() && answer.status() == StatusCode::OK {
+            if let Some(ref sha_hex) = stream_plain_sha256 {
+                match state.issue_object_notary_receipt_for_commit(
+                    b_id,
+                    bucket,
+                    key,
+                    committed_vid_u64,
+                    sha_hex,
+                    len,
+                    &put_attrs_map,
+                    loc.volume_id,
+                    loc.offset,
+                    loc.payload_crc32c,
+                ) {
+                    Ok(hdrs) => {
+                        for (k, v) in hdrs {
+                            if let Ok(hv) = hyper::header::HeaderValue::from_str(&v) {
+                                answer.headers_mut().insert(k, hv);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Ok(internal_error_response(
+                            key,
+                            &format!("object committed on disk, but WORM notary receipt failed: {}", e),
+                        ));
+                    }
                 }
             }
         }
@@ -3191,6 +3357,21 @@ where
     if let Err(resp) = apply_lock_headers_and_default(&state, b_id, key, &signed_headers, &mut buf_attrs_map, true, true) {
         return Ok(resp);
     }
+    let buf_is_notarized = state.is_notary_enabled()
+        && buf_attrs_map
+            .retention()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == crate::fsm::RetentionMode::Compliance);
+    if buf_is_notarized && state.sample_clock().1 {
+        return Ok(crate::s3_api::clock_guard_frozen_response(key));
+    }
+    let _notary_flight = if buf_is_notarized {
+        state.begin_notary_write_flight()
+    } else {
+        None
+    };
+    let buf_plain_sha256: Option<String> = buf_is_notarized.then(|| crate::sha256_hex(&decoded_bytes));
     if let Err(resp) = apply_object_ownership_and_acl(&state, b_id, key, &signed_headers, writer_account, bucket_owner, iam, &mut buf_attrs_map) {
         return Ok(resp);
     }
@@ -3299,7 +3480,8 @@ where
     }
     state.hook("put_stored", key);
     let buf_cksum_ref = buf_cksum_out.as_ref().map(|(a, v)| (*a, v.as_str()));
-    let answer = if let Some((extra, ts)) = stamp {
+    let mut committed_vid_u64 = 0u64;
+    let mut answer = if let Some((extra, ts)) = stamp {
         match finish_version_put(
             &state,
             b_id,
@@ -3317,6 +3499,9 @@ where
             late.is_none(),
         ) {
             Ok(vid) => {
+                if extra & crate::meta_index::FLAG_NULL_ID == 0 {
+                    committed_vid_u64 = ts;
+                }
                 let resp_vid = (extra & crate::meta_index::FLAG_NULL_ID == 0).then_some(vid.as_str());
                 let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, payload_len, &buf_attrs_map, created_ns);
                 with_expiration(put_ok_response(&final_etag_hex, resp_vid, buf_cksum_ref, buf_sse_attr.as_ref()), exp)
@@ -3328,6 +3513,45 @@ where
         let exp = crate::lifecycle::expiration_header_for_attrs(&state, b_id, key, payload_len, &buf_attrs_map, created_ns);
         with_expiration(resp, exp)
     };
+    if late.is_none() && answer.status() == StatusCode::OK {
+        if let Some(ref sha_hex) = buf_plain_sha256 {
+            let (vol_id, local_off, crc) = match state.needle_provenance(b_id, vol_offset) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("could not read needle provenance for notary: {:?}", e),
+                    ));
+                }
+            };
+            match state.issue_object_notary_receipt_for_commit(
+                b_id,
+                bucket,
+                key,
+                committed_vid_u64,
+                sha_hex,
+                payload_len,
+                &buf_attrs_map,
+                vol_id,
+                local_off,
+                crc,
+            ) {
+                Ok(hdrs) => {
+                    for (k, v) in hdrs {
+                        if let Ok(hv) = hyper::header::HeaderValue::from_str(&v) {
+                            answer.headers_mut().insert(k, hv);
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Ok(internal_error_response(
+                        key,
+                        &format!("object committed on disk, but WORM notary receipt failed: {}", e),
+                    ));
+                }
+            }
+        }
+    }
     Ok(after_late_failure(key, late, answer))
 }
 
