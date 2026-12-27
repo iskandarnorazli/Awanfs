@@ -86,6 +86,17 @@ Options:
                                    (or AWANFS_RECLAIM_WITHIN; default: off)
       --scrub-mib-per-sec <MIB/S>  Background needle scrub rate in MiB/s, 0 = off (default: 10, or AWANFS_SCRUB_MIB_PER_SEC)
       --otlp-endpoint <URL>        OpenTelemetry OTLP/HTTP trace endpoint (or OTEL_EXPORTER_OTLP_ENDPOINT)
+      --event-sink <URI>           External commit-event sink: file:///path (or file:<path>), http(s):// webhook,
+                                   or syslog+tls://host[:port] RFC 5424 (or AWANFS_EVENT_SINK)
+      --event-sink-hmac-secret <S> Optional HMAC-SHA256 shared secret for HTTP/HTTPS --event-sink webhook signing
+                                   in X-AwanFS-Signature-256 (or AWANFS_EVENT_SINK_HMAC_SECRET)
+      --event-sink-ca <PATH>       PEM CA bundle for verifying https:// or syslog+tls:// --event-sink servers
+                                   (or AWANFS_EVENT_SINK_CA)
+      --event-sink-cert <PATH>     Client certificate PEM for mTLS to https:// or syslog+tls:// --event-sink
+                                   (or AWANFS_EVENT_SINK_CERT; goes with --event-sink-key)
+      --event-sink-key <PATH>      Client private key PEM for mTLS to https:// or syslog+tls:// --event-sink
+                                   (or AWANFS_EVENT_SINK_KEY; goes with --event-sink-cert)
+      --event-sink-queue-size <N>  Bounded async queue depth for --event-sink (default: 4096, or AWANFS_EVENT_SINK_QUEUE_SIZE)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
       --config <PATH>              TOML config for users/policies/buckets (or AWANFS_CONFIG)
       --memory-budget <SIZE>       Total cache + in-flight body memory budget (or AWANFS_MEMORY_BUDGET)
@@ -550,6 +561,29 @@ async fn serve_inner(
         ks.watch(std::time::Duration::from_secs(60));
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());
     }
+    // External EventBus commit-event sink (#870, Owner Decision Option A aligned with #901).
+    let event_sink_handle = match c.event_sink {
+        Some(validated) => {
+            let sink_name = validated.config.name.clone();
+            let sink_metrics = state.metrics.register_sink(&sink_name);
+            let subscriber = state.subscribe_events("event-sink");
+            match s3_server::sink::attach_commit_subscriber(
+                validated,
+                subscriber,
+                sink_metrics,
+                Arc::clone(&state.clock),
+            ) {
+                Ok(h) => {
+                    println!("Event sink: enabled (sink={})", sink_name);
+                    Some(h)
+                }
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot start event sink: {}", e)));
+                }
+            }
+        }
+        None => None,
+    };
     let handle = s3_server::reactor::start_s3_reactor_with_config(
         addr,
         Arc::clone(&state),
@@ -634,6 +668,11 @@ async fn serve_inner(
         }
     }
     let _ = state_for_stop.flush_bucket_logs().await;
+    if let Some(sink_h) = event_sink_handle {
+        if !sink_h.shutdown(std::time::Duration::from_secs(5)).await {
+            eprintln!("event sink did not finish flushing within 5 s");
+        }
+    }
     if let Err(e) = state_for_stop.persist_clock_checkpoint() {
         eprintln!("final clock checkpoint write failed: {}", e);
     }
