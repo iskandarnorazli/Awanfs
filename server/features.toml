@@ -1639,6 +1639,11 @@ server_tests = [
   "server/tests/wire_test.rs::test_range_clamping_negative_control",
   "server/tests/property_tests.rs::prop_rfc9110_range_slicing_matches_reference",
   "server/tests/property_tests.rs::test_negative_control_range_shrink_on_fault",
+  "server/tests/sendfile_test.rs::range_get_over_4mib_uses_sendfile_by_default_and_full_get_preserves_decision_46_crc",
+  "server/tests/sendfile_test.rs::opt_in_sendfile_min_enables_full_get_single_and_multipart_with_keep_alive_and_cork",
+  "server/tests/sendfile_test.rs::non_eligible_paths_strictly_bypass_sendfile",
+  "server/tests/sendfile_test.rs::sendfile_pins_volume_fd_across_rollover_and_compaction",
+  "server/tests/sendfile_test.rs::cli_and_env_sendfile_min_fail_closed_and_live_binary_e2e",
   "server/tests/test_boto3_compat.py::test_03_range_requests",
 ]
 drive = ["ranges"]
@@ -3221,3 +3226,20 @@ test = [
   "server/tests/etag_mode_test.rs::cli_and_env_etag_mode_parsing_and_live_binary_e2e",
   "server/tests/etag_mode_test.rs::etag_mode_parse_derivation_and_twin_surfaces",
 ]
+
+[[setting]]
+id = "sendfile-min"
+flags = ["--sendfile-min"]
+env = ["AWAN_SENDFILE_MIN"]
+default = "off: Full GETs stay on Decision 46 CRC32C-verifying positioned reads (Linux plain-HTTP/1.1 Range GETs > 4 MiB use sendfile(2) by default)"
+feature = "ranges"
+what = "Linux only: opt-in minimum size (> 4 MiB, or 'off') for zero-copy sendfile(2) on unencrypted, uncompressed plain-HTTP/1.1 Full GETs (needle header magic, header_crc32c, bucket_id, and scrub.is_bad stay checked before headers; #767)"
+derives = ["values <= 4 MiB or invalid sizes are refused fail-closed with exit 2", "on non-Linux platforms validates fail-closed and logs a startup warning with no runtime effect"]
+test = [
+  "server/tests/sendfile_test.rs::range_get_over_4mib_uses_sendfile_by_default_and_full_get_preserves_decision_46_crc",
+  "server/tests/sendfile_test.rs::opt_in_sendfile_min_enables_full_get_single_and_multipart_with_keep_alive_and_cork",
+  "server/tests/sendfile_test.rs::non_eligible_paths_strictly_bypass_sendfile",
+  "server/tests/sendfile_test.rs::sendfile_pins_volume_fd_across_rollover_and_compaction",
+  "server/tests/sendfile_test.rs::cli_and_env_sendfile_min_fail_closed_and_live_binary_e2e",
+]
+

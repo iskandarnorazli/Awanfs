@@ -79,6 +79,7 @@ pub struct Options {
     pub verify_payloads_at_boot: bool,
     pub default_ownership_raw: String,
     pub etag_mode_raw: String,
+    pub sendfile_min_raw: Option<String>,
     pub max_connections: usize,
     pub worker_threads: Option<String>,
     pub sandbox: bool,
@@ -169,6 +170,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         etag_mode_raw: std::env::var("AWANFS_ETAG_MODE")
             .ok()
             .unwrap_or_else(|| "md5".to_string()),
+        sendfile_min_raw: std::env::var("AWAN_SENDFILE_MIN").ok(),
         max_connections: 0,
         worker_threads: None,
         sandbox,
@@ -613,6 +615,14 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 )),
                 Some(v) => o.etag_mode_raw = v,
             }
+        } else if arg == "--sendfile-min" {
+            match take_val(&mut args) {
+                None => errors.push(problem(
+                    "sendfile-min",
+                    "--sendfile-min requires \"off\" or a byte size strictly greater than 4MiB (for example 5MiB or 16MiB)",
+                )),
+                Some(v) => o.sendfile_min_raw = Some(v),
+            }
         } else if arg == "--data-dir" || arg == "-d" {
             match take_val(&mut args) {
                 None => errors.push(problem("data-dir", "--data-dir requires a directory path")),
@@ -788,6 +798,7 @@ pub struct Checked {
     pub sse_kms: CheckedKmsProvider,
     pub default_bucket_ownership: crate::acl::BucketOwnership,
     pub etag_mode: crate::EtagMode,
+    pub sendfile_min: u64,
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
     pub pq_tls_mode: crate::tls::PqTlsMode,
@@ -1246,6 +1257,23 @@ pub fn check_with_kms_external_compiled(o: &Options, kms_external_compiled: bool
             None
         }
     };
+    let sendfile_min = match o.sendfile_min_raw.as_deref() {
+        None => Some(crate::s3_api::DEFAULT_SENDFILE_MIN),
+        Some(raw) => match crate::s3_api::parse_sendfile_min(raw) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                errors.push(problem("sendfile-min", e));
+                None
+            }
+        },
+    };
+    #[cfg(not(target_os = "linux"))]
+    if sendfile_min.is_some_and(|n| n != crate::s3_api::DEFAULT_SENDFILE_MIN) {
+        warnings.push(problem(
+            "sendfile-min",
+            "--sendfile-min is a Linux-only optimization and has no effect on this platform; continuing with positioned reads",
+        ));
+    }
     if o.lifecycle_day_seconds != 86_400 {
         warnings.push(problem(
             "lifecycle-day-seconds",
@@ -1612,8 +1640,8 @@ pub fn check_with_kms_external_compiled(o: &Options, kms_external_compiled: bool
         },
     };
 
-    let checked = match (workers, budget, durability, addr, default_bucket_ownership, etag_mode, profile) {
-        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(etag_mode), Some(profile))
+    let checked = match (workers, budget, durability, addr, default_bucket_ownership, etag_mode, sendfile_min, profile) {
+        (Some((workers, worker_source)), Some(budget), Some(durability), Some(addr), Some(own), Some(etag_mode), Some(sendfile_min), Some(profile))
             if errors.is_empty() =>
         {
             Some(Checked {
@@ -1631,6 +1659,7 @@ pub fn check_with_kms_external_compiled(o: &Options, kms_external_compiled: bool
                 sse_kms,
                 default_bucket_ownership: own,
                 etag_mode,
+                sendfile_min,
                 reclaim_within,
                 tls,
                 pq_tls_mode,

@@ -168,6 +168,7 @@ Options:
       --per-bucket-metrics         Always emit awanfs_bucket_* Prometheus gauges even above 1000 buckets (or AWANFS_PER_BUCKET_METRICS=1)
       --default-bucket-ownership <MODE>  Default ownership for new buckets: BucketOwnerEnforced (default), BucketOwnerPreferred, or ObjectWriter (or AWANFS_DEFAULT_BUCKET_OWNERSHIP)
       --etag-mode <MODE>           ETag derivation mode: md5 (default) or write-unique (opaque per-write ETags preventing ABA If-Match collisions; or AWANFS_ETAG_MODE)
+      --sendfile-min <SIZE>        Linux only: opt-in minimum size (> 4MiB, or 'off') for zero-copy sendfile(2) on unencrypted plain-HTTP/1.1 Full GETs (default: off to preserve Decision 46 read-CRC on Full GETs; Range GETs > 4MiB use sendfile(2) by default on Linux; needle header CRC32C, magic, bucket_id, and scrub.is_bad stay checked before headers; or AWAN_SENDFILE_MIN)
   -V, --version                    Print the version, commit, format and target, and exit
   -h, --help                       Print this help message and exit"
     );
@@ -581,6 +582,7 @@ async fn serve_inner(
     state.auth = c.auth;
     state.default_bucket_ownership = c.default_bucket_ownership;
     state.etag_mode = c.etag_mode;
+    state.sendfile_min.store(c.sendfile_min, std::sync::atomic::Ordering::Relaxed);
     state.region = o.region.clone();
     let reloading_iam = c.iam;
     if let Some(ref r) = reloading_iam {
@@ -711,6 +713,12 @@ async fn serve_inner(
     }
     if state.etag_mode == s3_server::EtagMode::WriteUnique {
         println!("ETag mode: {}", state.etag_mode.as_str());
+    }
+    if c.sendfile_min != s3_server::DEFAULT_SENDFILE_MIN {
+        println!(
+            "Sendfile Full GET min: {} bytes (Linux plain HTTP/1.1; Range GETs > 4MiB always enabled)",
+            c.sendfile_min
+        );
     }
     if let Some(ref mk) = state.sse_master_key {
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
