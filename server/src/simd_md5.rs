@@ -2234,20 +2234,91 @@ impl SimdMd5Batcher {
 mod miri_tests {
     use super::*;
 
-    fn ref_md5(data: &[u8]) -> [u8; 16] {
-        let mut h = Md5::new();
-        h.update(data);
-        h.finalize().into()
+    /// Pure-Rust, zero-`unsafe` RFC 1321 MD5 reference used under Miri (where `md-5`'s
+    /// `md5-asm` foreign assembly function `md5_compress` cannot be interpreted).
+    fn pure_rust_md5_ref(data: &[u8]) -> [u8; 16] {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        let mut padded = data.to_vec();
+        padded.push(0x80);
+        while padded.len() % 64 != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
+
+        let mut h = MD5_INIT;
+        for chunk in padded.as_chunks::<64>().0 {
+            let mut m = [0u32; 16];
+            for (i, w) in m.iter_mut().enumerate() {
+                *w = u32::from_le_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
+            for i in 0..64 {
+                let (f, g) = match i {
+                    0..=15 => ((b & c) | (!b & d), i),
+                    16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                    32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let tmp = d;
+                d = c;
+                c = b;
+                b = b.wrapping_add(
+                    a.wrapping_add(f)
+                        .wrapping_add(K[i])
+                        .wrapping_add(m[g])
+                        .rotate_left(S[i]),
+                );
+                a = tmp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+        }
+        state_to_digest(&h)
     }
 
     #[test]
     fn miri_padding_and_scalar_compression_exact_across_boundaries() {
+        // 1. Canonical RFC 1321 test vectors (pinned directly, zero FFI).
+        let rfc_cases: &[(&[u8], [u8; 16])] = &[
+            (b"", EMPTY_MD5),
+            (b"a", [0x0c, 0xc1, 0x75, 0xb9, 0xc0, 0xf1, 0xb6, 0xa8, 0x31, 0xc3, 0x99, 0xe2, 0x69, 0x77, 0x26, 0x61]),
+            (b"abc", [0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72]),
+            (b"message digest", [0xf9, 0x6b, 0x69, 0x7d, 0x7c, 0xb7, 0x93, 0x8d, 0x52, 0x5a, 0x2f, 0x31, 0xaa, 0xf1, 0x61, 0xd0]),
+            (b"abcdefghijklmnopqrstuvwxyz", [0xc3, 0xfc, 0xd3, 0xd7, 0x61, 0x92, 0xe4, 0x00, 0x7d, 0xfb, 0x49, 0x6c, 0xca, 0x67, 0xe1, 0x3b]),
+            (
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                [0xd1, 0x74, 0xab, 0x98, 0xd2, 0x77, 0xd9, 0xf5, 0xa5, 0x61, 0x1c, 0x2c, 0x9f, 0x41, 0x9d, 0x9f],
+            ),
+            (
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                [0x57, 0xed, 0xf4, 0xa2, 0x2b, 0xe3, 0xc9, 0x55, 0xac, 0x49, 0xda, 0x2e, 0x21, 0x07, 0xb6, 0x7a],
+            ),
+        ];
+        let rfc_inputs: Vec<&[u8]> = rfc_cases.iter().map(|(s, _)| *s).collect();
+        let rfc_expected: Vec<[u8; 16]> = rfc_cases.iter().map(|(_, d)| *d).collect();
+        for (input, exp) in rfc_cases {
+            assert_eq!(pure_rust_md5_ref(input), *exp);
+        }
+        assert_eq!(hash_batch_slices(&rfc_inputs), rfc_expected);
+
+        // 2. Aligned and unaligned (+1 byte) sub-slices across every MD5 block/padding boundary.
         let lens = [0usize, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255];
         let mut master = vec![0u8; 256];
         for (i, b) in master.iter_mut().enumerate() {
             *b = ((i * 73 + 19) & 0xFF) as u8;
         }
-        // Test both aligned and unaligned (+1 byte) sub-slices under Miri Stacked Borrows.
         let slices: Vec<&[u8]> = lens
             .iter()
             .enumerate()
@@ -2256,7 +2327,7 @@ mod miri_tests {
                 &master[start..start + n]
             })
             .collect();
-        let expected: Vec<[u8; 16]> = slices.iter().map(|s| ref_md5(s)).collect();
+        let expected: Vec<[u8; 16]> = slices.iter().map(|s| pure_rust_md5_ref(s)).collect();
 
         let all_variants = [
             SimdBackend::Scalar,
@@ -2276,6 +2347,15 @@ mod miri_tests {
             );
         }
         assert_eq!(hash_batch_slices(&slices), expected);
+
+        // 3. Negative control: flipping 1 bit changes that lane's digest without affecting others.
+        let mut flipped = master.clone();
+        flipped[64] ^= 0x01;
+        let pair: [&[u8]; 2] = [&master[..128], &flipped[..128]];
+        let got_pair = hash_batch_slices(&pair);
+        assert_eq!(got_pair[0], pure_rust_md5_ref(&master[..128]));
+        assert_eq!(got_pair[1], pure_rust_md5_ref(&flipped[..128]));
+        assert_ne!(got_pair[0], got_pair[1]);
     }
 
     #[test]
