@@ -40,6 +40,8 @@ pub mod pool;
 pub mod precondition;
 pub mod profile;
 pub mod names;
+#[cfg(feature = "worm-notary")]
+pub mod notary;
 pub mod object_lock;
 pub mod reactor;
 pub mod iam;
@@ -47,6 +49,8 @@ pub mod request_log;
 pub mod request_xml;
 pub mod sandbox;
 pub mod tls;
+#[cfg(feature = "pq-tls")]
+pub mod tls_pq;
 pub mod throttle;
 pub mod trace;
 pub mod update;

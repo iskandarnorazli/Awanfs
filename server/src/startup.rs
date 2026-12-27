@@ -40,6 +40,8 @@ pub struct Options {
     pub config_path: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub pq_tls: bool,
+    pub require_pq_tls: bool,
     pub client_ca: Option<PathBuf>,
     pub client_cert_mode: Option<String>,
     pub http_port: Option<u16>,
@@ -59,6 +61,7 @@ pub struct Options {
     pub allow_ssec_over_http: bool,
     pub sse_master_key_file: Option<PathBuf>,
     pub sse_kms_keys_file: Option<PathBuf>,
+    pub worm_notary_key: Option<PathBuf>,
     pub per_bucket_metrics: bool,
     pub verify_payloads_at_boot: bool,
     pub default_ownership_raw: String,
@@ -98,6 +101,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         config_path: None,
         tls_cert: std::env::var("AWANFS_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         tls_key: std::env::var("AWANFS_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        pq_tls: std::env::var("AWANFS_PQ_TLS").ok().as_deref() == Some("1"),
+        require_pq_tls: std::env::var("AWANFS_REQUIRE_PQ_TLS").ok().as_deref() == Some("1"),
         client_ca: std::env::var("AWANFS_CLIENT_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         client_cert_mode: std::env::var("AWANFS_CLIENT_CERT").ok().filter(|s| !s.is_empty()),
         http_port: None,
@@ -117,6 +122,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
         allow_ssec_over_http: std::env::var("AWANFS_ALLOW_SSEC_OVER_HTTP").ok().as_deref() == Some("1"),
         sse_master_key_file: std::env::var("AWANFS_SSE_MASTER_KEY_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         sse_kms_keys_file: std::env::var("AWANFS_SSE_KMS_KEYS_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        worm_notary_key: std::env::var("AWANFS_WORM_NOTARY_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         per_bucket_metrics: std::env::var("AWANFS_PER_BUCKET_METRICS").ok().as_deref() == Some("1"),
         verify_payloads_at_boot: std::env::var("AWANFS_VERIFY_PAYLOADS_AT_BOOT").ok().as_deref() == Some("1"),
         default_ownership_raw: std::env::var("AWANFS_DEFAULT_BUCKET_OWNERSHIP")
@@ -237,6 +243,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
                 Some(k) => o.tls_key = Some(PathBuf::from(k)),
                 None => errors.push(problem("tls-key", "--key requires a PEM file path")),
             }
+        } else if arg == "--pq-tls" {
+            o.pq_tls = true;
+        } else if arg == "--require-pq-tls" {
+            o.require_pq_tls = true;
         } else if arg == "--client-ca" {
             match take_val(&mut args) {
                 Some(p) => o.client_ca = Some(PathBuf::from(p)),
@@ -366,6 +376,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Options {
             match take_val(&mut args) {
                 None => errors.push(problem("sse-kms-keys-file", "--sse-kms-keys-file requires a file path")),
                 Some(p) => o.sse_kms_keys_file = Some(PathBuf::from(p)),
+            }
+        } else if arg == "--worm-notary-key" {
+            match take_val(&mut args) {
+                None => errors.push(problem("worm-notary-key", "--worm-notary-key requires a notary private key JSON path")),
+                Some(p) => o.worm_notary_key = Some(PathBuf::from(p)),
             }
         } else if arg == "--per-bucket-metrics" {
             o.per_bucket_metrics = true;
@@ -521,7 +536,10 @@ pub struct Checked {
     pub sendfile_min: u64,
     pub reclaim_within: Option<Duration>,
     pub tls: Option<Arc<crate::tls::ReloadingCert>>,
+    pub pq_tls_mode: crate::tls::PqTlsMode,
     pub client_verifier: Option<Arc<crate::tls::ReloadingClientCa>>,
+    #[cfg(feature = "worm-notary")]
+    pub worm_notary_signer: Option<Arc<crate::notary::NotarySigner>>,
     pub event_sink: Option<crate::sink::ValidatedSinkConfig>,
     pub profile: Profile,
     pub warnings: Vec<Problem>,
@@ -764,6 +782,65 @@ pub fn check(o: &Options) -> Report {
             None
         }
     };
+    let pq_tls_mode = if o.require_pq_tls {
+        crate::tls::PqTlsMode::Required
+    } else if o.pq_tls {
+        crate::tls::PqTlsMode::Prefer
+    } else {
+        crate::tls::PqTlsMode::Disabled
+    };
+    if pq_tls_mode != crate::tls::PqTlsMode::Disabled {
+        let setting = if o.require_pq_tls { "require-pq-tls" } else { "pq-tls" };
+        if !cfg!(feature = "pq-tls") {
+            errors.push(problem(
+                setting,
+                format!(
+                    "--{} requires an awanfs binary built with --features pq-tls",
+                    setting
+                ),
+            ));
+        }
+        if o.tls_cert.is_none() || o.tls_key.is_none() {
+            errors.push(problem(
+                setting,
+                format!("--{} requires TLS (--cert and --key)", setting),
+            ));
+        }
+    }
+    #[cfg(feature = "worm-notary")]
+    let mut worm_notary_signer: Option<Arc<crate::notary::NotarySigner>> = None;
+    if let Some(ref key_path) = o.worm_notary_key {
+        #[cfg(not(feature = "worm-notary"))]
+        {
+            let _ = key_path;
+            errors.push(problem(
+                "worm-notary-key",
+                "--worm-notary-key requires an awanfs binary built with --features worm-notary",
+            ));
+        }
+        #[cfg(feature = "worm-notary")]
+        {
+            if o.pool_dirs.len() >= 2 {
+                errors.push(problem(
+                    "worm-notary-key",
+                    "--worm-notary-key is not supported with --pool-dirs in v0.4; use a single --data-dir",
+                ));
+            } else if o.data_dir.is_none() {
+                errors.push(problem(
+                    "worm-notary-key",
+                    "--worm-notary-key requires --data-dir to persist detached WORM notary receipts",
+                ));
+            } else {
+                match crate::notary::NotarySigner::from_file(key_path) {
+                    Ok(signer) => worm_notary_signer = Some(Arc::new(signer)),
+                    Err(e) => errors.push(problem(
+                        "worm-notary-key",
+                        format!("cannot load WORM notary key: {}", e),
+                    )),
+                }
+            }
+        }
+    }
     let reclaim_within = match o.reclaim_within.as_deref() {
         None => None,
         Some(v) => match crate::compaction::parse_reclaim_within(v) {
@@ -917,7 +994,10 @@ pub fn check(o: &Options) -> Report {
                 sendfile_min,
                 reclaim_within,
                 tls,
+                pq_tls_mode,
                 client_verifier,
+                #[cfg(feature = "worm-notary")]
+                worm_notary_signer,
                 event_sink,
                 profile,
                 warnings: warnings.clone(),
