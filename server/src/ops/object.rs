@@ -4323,6 +4323,21 @@ pub async fn delete_object(
             ));
         }
         Err(crate::s3_api::DeleteError::AccessDenied) => {
+            if state.has_security_audit() {
+                let bucket_name = state.bucket_name_by_id(b_id);
+                let ev = crate::security_audit::SecurityAuditEvent::new(
+                    crate::security_audit::SecurityAuditCategory::ObjectLock,
+                    "compliance_delete_refused",
+                    crate::security_audit::SecurityAuditSeverity::Warning,
+                    crate::security_audit::SecurityAuditOutcome::Denied,
+                )
+                .with_operation("DeleteObject")
+                .with_bucket(bucket_name.as_deref())
+                .with_key(Some(key))
+                .with_http_status(403)
+                .with_error_code("AccessDenied");
+                state.emit_security_audit(ev, &[]);
+            }
             let xml = s3_error_xml("AccessDenied", "Access Denied", key, "req-lock");
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)

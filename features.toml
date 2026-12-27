@@ -2083,6 +2083,22 @@ server_tests = [
 ]
 
 [[feature]]
+id = "security-audit-sink"
+name = "Real-time security & compliance audit event sink (--security-audit-sink: NDJSON file, signed webhook, mTLS RFC 5424 Syslog, --security-audit-strict)"
+status = "done"
+gaps = { fuzz = "not needed: parses operator CLI URIs only, not untrusted S3 request input" }
+issue = "#901"
+user_visible = false
+server_tests = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_captures_auth_lock_ssec_corrupt_and_kms_over_signed_webhook",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_audits_cleartext_ssec_and_website_403_without_leaks",
+  "server/tests/security_audit_sink_test.rs::runtime_clock_guard_freeze_recovery_and_background_scrub_emit_audit_events",
+]
+
+[[feature]]
 id = "memory-budget"
 name = "Memory budget, body admission control, timeouts, and payload cache"
 status = "done"
@@ -2988,6 +3004,91 @@ what = "bounded async queue depth for --event-sink before excess CommitEvent rec
 test = [
   "server/tests/event_sink_test.rs::binary_event_sink_survives_stalled_consumer_without_blocking_s3_and_counts_lag_and_drops",
   "server/tests/event_sink_test.rs::binary_event_sink_fails_closed_on_invalid_config",
+]
+
+[[setting]]
+id = "security-audit-sink"
+flags = ["--security-audit-sink"]
+env = ["AWANFS_SECURITY_AUDIT_SINK"]
+default = "none: no external security audit sink"
+feature = "security-audit-sink"
+what = "external real-time security & compliance audit sink URI: file:///path (or ndjson+file:///path / file:<path>) for atomic NDJSON append, http(s)://host[:port][/path] for NDJSON webhooks, or syslog+tls://host[:port] for mTLS RFC 5424 Syslog (#901)"
+derives = ["--profile production refuses plain http:// to non-loopback hosts", "--sandbox allows file:// and ndjson+file:// sinks and refuses network sinks"]
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_captures_auth_lock_ssec_corrupt_and_kms_over_signed_webhook",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-strict"
+flags = ["--security-audit-strict"]
+env = ["AWANFS_SECURITY_AUDIT_STRICT"]
+default = "off: bounded-drop with Prometheus lag/drop counters"
+feature = "security-audit-sink"
+what = "fail-closed strict security audit mode (DeliveryMode::StrictFailClosed): refuse mutating S3 requests with 503 ServiceUnavailable when --security-audit-sink is degraded or full, recovering automatically when the collector returns (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-queue-capacity"
+flags = ["--security-audit-queue-capacity"]
+env = ["AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY"]
+default = "4096"
+feature = "security-audit-sink"
+what = "bounded async queue depth for --security-audit-sink before excess SecurityAuditEvent records are dropped (or refused with 503 under --security-audit-strict) (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_default_bounded_drop_vs_strict_fail_closed_and_recovery",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-webhook-secret-file"
+flags = ["--security-audit-webhook-secret-file"]
+env = ["AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE"]
+default = "none"
+feature = "security-audit-sink"
+what = "path to a secret file (Unix 0o077 permissions checked) holding the HMAC-SHA256 shared secret for signing HTTP/HTTPS --security-audit-sink webhook bodies in X-AwanFS-Signature-256 (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_captures_auth_lock_ssec_corrupt_and_kms_over_signed_webhook",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-tls-ca-file"
+flags = ["--security-audit-tls-ca-file"]
+env = ["AWANFS_SECURITY_AUDIT_TLS_CA_FILE"]
+default = "system native root CAs"
+feature = "security-audit-sink"
+what = "PEM CA bundle path for verifying https:// or syslog+tls:// --security-audit-sink servers (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-tls-cert-file"
+flags = ["--security-audit-tls-cert-file"]
+env = ["AWANFS_SECURITY_AUDIT_TLS_CERT_FILE"]
+default = "none"
+feature = "security-audit-sink"
+what = "client certificate PEM path for mTLS authentication to https:// or syslog+tls:// --security-audit-sink servers (goes with --security-audit-tls-key-file) (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
+]
+
+[[setting]]
+id = "security-audit-tls-key-file"
+flags = ["--security-audit-tls-key-file"]
+env = ["AWANFS_SECURITY_AUDIT_TLS_KEY_FILE"]
+default = "none"
+feature = "security-audit-sink"
+what = "client private key PEM path for mTLS authentication to https:// or syslog+tls:// --security-audit-sink servers (goes with --security-audit-tls-cert-file; Unix 0o077 permissions checked) (#901)"
+test = [
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_mtls_syslog_spiffe_denial_and_clock_guard_freeze",
+  "server/tests/security_audit_sink_test.rs::binary_security_audit_sink_fails_closed_on_invalid_config_and_documents_help",
 ]
 
 [[setting]]

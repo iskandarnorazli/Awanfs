@@ -41,12 +41,17 @@ struct ScrubInner {
     last_report: ScrubReport,
 }
 
+/// Callback invoked whenever a corrupt needle or EC shard is detected (`source` is
+/// `"read_path"`, `"background_scrub"`, or `"background_ec_scrub"`, `#901`).
+pub type CorruptHook = Arc<dyn Fn(&BadNeedle, &'static str) + Send + Sync>;
+
 /// Tracks needle integrity across scrub passes and read-path checksum failures.
 pub struct ScrubManager {
     inner: Mutex<ScrubInner>,
     corrupt_needles_total: AtomicU64,
     last_pass_duration_bits: AtomicU64,
     rate_mib_per_sec: AtomicU64,
+    on_corrupt: Mutex<Option<CorruptHook>>,
 }
 
 impl Default for ScrubManager {
@@ -62,6 +67,19 @@ impl ScrubManager {
             corrupt_needles_total: AtomicU64::new(0),
             last_pass_duration_bits: AtomicU64::new(0f64.to_bits()),
             rate_mib_per_sec: AtomicU64::new(DEFAULT_SCRUB_MIB_PER_SEC),
+            on_corrupt: Mutex::new(None),
+        }
+    }
+
+    /// Registers an optional hook invoked on corrupt needle or EC shard detection (`#901`).
+    pub fn set_on_corrupt(&self, hook: Option<CorruptHook>) {
+        *self.on_corrupt.lock() = hook;
+    }
+
+    fn notify_corrupt(&self, entry: &BadNeedle, source: &'static str) {
+        let hook = self.on_corrupt.lock().clone();
+        if let Some(cb) = hook {
+            cb(entry, source);
         }
     }
 
@@ -101,41 +119,45 @@ impl ScrubManager {
 
     /// Marks a needle as `Bad` after a read-path checksum or header mismatch (#155).
     pub fn mark_bad(&self, volume_id: u32, offset: u64, key: &str, error: String) {
-        let mut inner = self.inner.lock();
-        let cur = if inner.bad_in_pass.contains_key(&(volume_id, offset)) {
-            ScrubState::Bad
-        } else {
-            ScrubState::Unchecked
+        let entry = {
+            let mut inner = self.inner.lock();
+            let cur = if inner.bad_in_pass.contains_key(&(volume_id, offset)) {
+                ScrubState::Bad
+            } else {
+                ScrubState::Unchecked
+            };
+            let next = match scrub_step(cur, ScrubEvent::Corrupted) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            debug_assert_eq!(next, ScrubState::Bad);
+            let entry = BadNeedle {
+                key: key.to_string(),
+                volume_id,
+                offset,
+                error,
+            };
+            let is_new = inner
+                .bad_in_pass
+                .insert((volume_id, offset), entry.clone())
+                .is_none();
+            if is_new {
+                self.corrupt_needles_total.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(existing) = inner
+                .last_report
+                .bad_needles
+                .iter_mut()
+                .find(|b| b.volume_id == volume_id && b.offset == offset)
+            {
+                *existing = entry.clone();
+            } else {
+                inner.last_report.bad_needles.push(entry.clone());
+                inner.last_report.bad = inner.last_report.bad_needles.len() as u64;
+            }
+            entry
         };
-        let next = match scrub_step(cur, ScrubEvent::Corrupted) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        debug_assert_eq!(next, ScrubState::Bad);
-        let entry = BadNeedle {
-            key: key.to_string(),
-            volume_id,
-            offset,
-            error,
-        };
-        let is_new = inner
-            .bad_in_pass
-            .insert((volume_id, offset), entry.clone())
-            .is_none();
-        if is_new {
-            self.corrupt_needles_total.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(existing) = inner
-            .last_report
-            .bad_needles
-            .iter_mut()
-            .find(|b| b.volume_id == volume_id && b.offset == offset)
-        {
-            *existing = entry;
-        } else {
-            inner.last_report.bad_needles.push(entry);
-            inner.last_report.bad = inner.last_report.bad_needles.len() as u64;
-        }
+        self.notify_corrupt(&entry, "read_path");
     }
 
     /// Runs one complete pass across `volumes` at `rate_mib_per_sec` (0 = unlimited for tests).
@@ -217,25 +239,24 @@ impl ScrubManager {
                     Ok(ScrubState::Bad) => {
                         bad += 1;
                         let err = err_opt.unwrap_or_else(|| "corrupt needle".to_string());
+                        let entry = BadNeedle {
+                            key,
+                            volume_id: vol_id,
+                            offset,
+                            error: err,
+                        };
                         if !pre_bad {
                             self.corrupt_needles_total.fetch_add(1, Ordering::Relaxed);
                             tracing::error!(
                                 volume_id = vol_id,
                                 offset = offset,
-                                key = %key,
-                                error = %err,
+                                key = %entry.key,
+                                error = %entry.error,
                                 "background scrub detected corrupt needle"
                             );
+                            self.notify_corrupt(&entry, "background_scrub");
                         }
-                        pass_bad.insert(
-                            (vol_id, offset),
-                            BadNeedle {
-                                key,
-                                volume_id: vol_id,
-                                offset,
-                                error: err,
-                            },
-                        );
+                        pass_bad.insert((vol_id, offset), entry);
                     }
                     Ok(ScrubState::Unchecked) => {}
                     Err(_) => {
@@ -289,25 +310,24 @@ impl ScrubManager {
                         bad += 1;
                         let err = err_opt.unwrap_or_else(|| "corrupt EC shard".to_string());
                         let label = format!("ec:drive{}:{}:{}", drive_idx, obj_key, ec_id);
+                        let entry = BadNeedle {
+                            key: label,
+                            volume_id: synth_vol,
+                            offset: synth_off,
+                            error: err,
+                        };
                         if !pre_bad {
                             self.corrupt_needles_total.fetch_add(1, Ordering::Relaxed);
                             tracing::error!(
                                 drive_idx = drive_idx,
                                 ec_id = %ec_id,
                                 key = %obj_key,
-                                error = %err,
+                                error = %entry.error,
                                 "background scrub detected corrupt erasure-coded shard"
                             );
+                            self.notify_corrupt(&entry, "background_ec_scrub");
                         }
-                        pass_bad.insert(
-                            (synth_vol, synth_off),
-                            BadNeedle {
-                                key: label,
-                                volume_id: synth_vol,
-                                offset: synth_off,
-                                error: err,
-                            },
-                        );
+                        pass_bad.insert((synth_vol, synth_off), entry);
                     }
                     Ok(ScrubState::Unchecked) => {}
                     Err(_) => {

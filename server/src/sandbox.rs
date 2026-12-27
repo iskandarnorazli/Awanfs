@@ -69,6 +69,10 @@ const READ_FILE_FLAGS: &[(&str, &str)] = &[
     ("--event-sink-ca", "AWANFS_EVENT_SINK_CA"),
     ("--event-sink-cert", "AWANFS_EVENT_SINK_CERT"),
     ("--event-sink-key", "AWANFS_EVENT_SINK_KEY"),
+    ("--security-audit-webhook-secret-file", "AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE"),
+    ("--security-audit-tls-ca-file", "AWANFS_SECURITY_AUDIT_TLS_CA_FILE"),
+    ("--security-audit-tls-cert-file", "AWANFS_SECURITY_AUDIT_TLS_CERT_FILE"),
+    ("--security-audit-tls-key-file", "AWANFS_SECURITY_AUDIT_TLS_KEY_FILE"),
 ];
 
 /// The value of `--flag value` in `args` (the last one wins, as in `serve()`), else `env`.
@@ -161,6 +165,23 @@ pub fn plan(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
             Ok(target) if target.is_network() => {
                 return Err(
                     "--sandbox cannot be used with network --event-sink targets yet (name resolution and system TLS roots read files under /etc); use file:// or disable --sandbox".to_string(),
+                );
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if let Some(raw_audit) = flag_value(
+        args,
+        &["--security-audit-sink"],
+        env("AWANFS_SECURITY_AUDIT_SINK"),
+    ) {
+        match crate::sink::SinkTarget::parse_with_flag(&raw_audit, "--security-audit-sink") {
+            Ok(crate::sink::SinkTarget::NdjsonFile { path }) => {
+                extra_append_files.push(path);
+            }
+            Ok(target) if target.is_network() => {
+                return Err(
+                    "--sandbox cannot be used with network --security-audit-sink targets yet (name resolution and system TLS roots read files under /etc); use file:// or ndjson+file:// or disable --sandbox".to_string(),
                 );
             }
             Ok(_) | Err(_) => {}
@@ -390,6 +411,27 @@ mod tests {
         assert_eq!(p_ev.extra_append_files, vec![PathBuf::from("/var/log/events.ndjson")]);
         let e_ev = plan(&args(&["--sandbox", "-d", "/d", "--event-sink", "https://collector.example:443/hook"]), none).unwrap_err();
         assert!(e_ev.contains("--event-sink"), "{}", e_ev);
+        let p_aud = plan(
+            &args(&[
+                "--sandbox",
+                "-d",
+                "/d",
+                "--security-audit-sink",
+                "ndjson+file:///var/log/audit.ndjson",
+                "--security-audit-webhook-secret-file",
+                "/etc/awanfs/audit.secret",
+            ]),
+            none,
+        )
+        .unwrap();
+        assert_eq!(p_aud.extra_append_files, vec![PathBuf::from("/var/log/audit.ndjson")]);
+        assert_eq!(p_aud.read_files, vec![PathBuf::from("/etc/awanfs/audit.secret")]);
+        let e_aud = plan(
+            &args(&["--sandbox", "-d", "/d", "--security-audit-sink", "syslog+tls://siem.example:6514"]),
+            none,
+        )
+        .unwrap_err();
+        assert!(e_aud.contains("--security-audit-sink"), "{}", e_aud);
     }
 
     #[cfg(target_os = "linux")]

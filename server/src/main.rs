@@ -106,6 +106,24 @@ Options:
       --event-sink-key <PATH>      Client private key PEM for mTLS to https:// or syslog+tls:// --event-sink
                                    (or AWANFS_EVENT_SINK_KEY; goes with --event-sink-cert)
       --event-sink-queue-size <N>  Bounded async queue depth for --event-sink (default: 4096, or AWANFS_EVENT_SINK_QUEUE_SIZE)
+      --security-audit-sink <URI>  External security & compliance audit sink: file:///path (or ndjson+file:///path),
+                                   http(s):// webhook, or syslog+tls://host[:port] RFC 5424 (or AWANFS_SECURITY_AUDIT_SINK)
+      --security-audit-strict      Fail closed (503 ServiceUnavailable) on mutating S3 requests when --security-audit-sink
+                                   is degraded or full, recovering automatically when the collector returns (or AWANFS_SECURITY_AUDIT_STRICT)
+      --security-audit-queue-capacity <N>
+                                   Bounded async queue depth for --security-audit-sink (default: 4096, or AWANFS_SECURITY_AUDIT_QUEUE_CAPACITY)
+      --security-audit-webhook-secret-file <PATH>
+                                   File (chmod 600) holding the HMAC-SHA256 shared secret for HTTP/HTTPS --security-audit-sink
+                                   webhook signing in X-AwanFS-Signature-256 (or AWANFS_SECURITY_AUDIT_WEBHOOK_SECRET_FILE)
+      --security-audit-tls-ca-file <PATH>
+                                   PEM CA bundle for verifying https:// or syslog+tls:// --security-audit-sink servers
+                                   (or AWANFS_SECURITY_AUDIT_TLS_CA_FILE)
+      --security-audit-tls-cert-file <PATH>
+                                   Client certificate PEM for mTLS to https:// or syslog+tls:// --security-audit-sink
+                                   (or AWANFS_SECURITY_AUDIT_TLS_CERT_FILE; goes with --security-audit-tls-key-file)
+      --security-audit-tls-key-file <PATH>
+                                   Client private key PEM for mTLS to https:// or syslog+tls:// --security-audit-sink
+                                   (or AWANFS_SECURITY_AUDIT_TLS_KEY_FILE; goes with --security-audit-tls-cert-file)
       --access-log <PATH|->        Write S3 access log to file or '-' for stdout (or AWANFS_ACCESS_LOG)
       --config <PATH>              TOML config for users/policies/buckets (or AWANFS_CONFIG)
       --memory-budget <SIZE>       Total cache + in-flight body memory budget (or AWANFS_MEMORY_BUDGET)
@@ -474,15 +492,15 @@ async fn serve_inner(
     state.default_bucket_ownership = c.default_bucket_ownership;
     state.etag_mode = c.etag_mode;
     state.region = o.region.clone();
-    if let Some(r) = c.iam {
+    let reloading_iam = c.iam;
+    if let Some(ref r) = reloading_iam {
         let sigv4_cache = Arc::downgrade(&state.sigv4_cache);
         r.on_reload(move || {
             if let Some(cache) = sigv4_cache.upgrade() {
                 cache.clear();
             }
         });
-        r.watch(std::time::Duration::from_secs(60));
-        *state.iam.write() = Some(r);
+        *state.iam.write() = Some(Arc::clone(r));
     }
     state.set_durability(durability);
     state.set_body_idle_timeout(o.body_idle_timeout);
@@ -607,13 +625,121 @@ async fn serve_inner(
     if let Some(ref mk) = state.sse_master_key {
         println!("SSE-S3 master key: loaded ({} {})", mk.len(), if mk.len() == 1 { "key" } else { "keys" });
     }
+    // Build process-wide SecretRegistry for runtime scrubbing on emitted sink records (#901).
+    let secret_registry = Arc::new(s3_server::sink::SecretRegistry::new());
+    if let Some((_, ref sk)) = state.auth.credentials {
+        secret_registry.register(sk);
+    }
+    if let Some(ref r) = reloading_iam {
+        for u in r.current().users() {
+            secret_registry.register(&u.secret);
+        }
+    }
+    if let Some(ref ev_cfg) = c.event_sink {
+        if let Some(ref sec) = ev_cfg.config.hmac_secret {
+            if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                secret_registry.register(s);
+            }
+        }
+    }
+    if let Some(ref aud_cfg) = c.security_audit_sink {
+        if let Some(ref sec) = aud_cfg.config.hmac_secret {
+            if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                secret_registry.register(s);
+            }
+        }
+    }
+    // External security & compliance audit sink (#901, Owner Decision Option A aligned with #870).
+    let security_audit_handle = match c.security_audit_sink {
+        Some(validated) => {
+            let sink_name = validated.config.name.clone();
+            let strict_mode = validated.config.delivery_mode == s3_server::sink::DeliveryMode::StrictFailClosed;
+            let sink_metrics = state.metrics.register_sink(&sink_name);
+            match s3_server::security_audit::SecurityAuditSink::start(
+                validated,
+                sink_metrics,
+                Arc::clone(&state.clock),
+                Arc::clone(&secret_registry),
+            ) {
+                Ok(audit_sink) => {
+                    state.attach_security_audit_sink(Arc::clone(&audit_sink));
+                    println!(
+                        "Security audit sink: enabled (sink={}, mode={})",
+                        sink_name,
+                        if strict_mode { "strict" } else { "bounded-drop" }
+                    );
+                    Some(audit_sink)
+                }
+                Err(e) => {
+                    return Err(ServeError::exit(2, format!("cannot start security audit sink: {}", e)));
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(r) = reloading_iam {
+        let weak_state = Arc::downgrade(&state);
+        let reg = Arc::clone(&secret_registry);
+        let r_for_hook = Arc::clone(&r);
+        r.on_reload(move || {
+            let cur = r_for_hook.current();
+            let mut user_count = 0usize;
+            for u in cur.users() {
+                user_count += 1;
+                reg.register(&u.secret);
+            }
+            if let Some(st) = weak_state.upgrade() {
+                if st.has_security_audit() {
+                    let ev = s3_server::security_audit::SecurityAuditEvent::new(
+                        s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                        "iam_config_reloaded",
+                        s3_server::security_audit::SecurityAuditSeverity::Notice,
+                        s3_server::security_audit::SecurityAuditOutcome::Reloaded,
+                    )
+                    .with_detail("user_count", serde_json::json!(user_count))
+                    .with_detail("generation", serde_json::json!(r_for_hook.generation()));
+                    st.emit_security_audit(ev, &[]);
+                }
+            }
+        });
+        r.watch(std::time::Duration::from_secs(60));
+    }
     if let Some(ref ks) = state.sse_kms_store {
+        let weak_state = Arc::downgrade(&state);
+        ks.on_reload(move |res| {
+            let Some(st) = weak_state.upgrade() else {
+                return;
+            };
+            if !st.has_security_audit() {
+                return;
+            }
+            let ev = match res {
+                Ok(key_count) => s3_server::security_audit::SecurityAuditEvent::new(
+                    s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                    "sse_kms_keys_reloaded",
+                    s3_server::security_audit::SecurityAuditSeverity::Notice,
+                    s3_server::security_audit::SecurityAuditOutcome::Reloaded,
+                )
+                .with_detail("key_count", serde_json::json!(key_count))
+                .with_detail("source", serde_json::json!("sse_kms_keys_file")),
+                Err(err) => s3_server::security_audit::SecurityAuditEvent::new(
+                    s3_server::security_audit::SecurityAuditCategory::ConfigAndKeyChange,
+                    "sse_kms_keys_reload_failed",
+                    s3_server::security_audit::SecurityAuditSeverity::Error,
+                    s3_server::security_audit::SecurityAuditOutcome::Failed,
+                )
+                .with_reason(err)
+                .with_detail("source", serde_json::json!("sse_kms_keys_file")),
+            };
+            st.emit_security_audit(ev, &[]);
+        });
         ks.watch(std::time::Duration::from_secs(60));
         println!("SSE-KMS keys: loaded ({} keys)", ks.len());
     }
     // External EventBus commit-event sink (#870, Owner Decision Option A aligned with #901).
     let event_sink_handle = match c.event_sink {
-        Some(validated) => {
+        Some(mut validated) => {
+            validated.config.secret_registry = Some(Arc::clone(&secret_registry));
             let sink_name = validated.config.name.clone();
             let sink_metrics = state.metrics.register_sink(&sink_name);
             let subscriber = state.subscribe_events("event-sink");
@@ -752,6 +878,11 @@ async fn serve_inner(
     if let Some(sink_h) = event_sink_handle {
         if !sink_h.shutdown(std::time::Duration::from_secs(5)).await {
             eprintln!("event sink did not finish flushing within 5 s");
+        }
+    }
+    if let Some(audit_h) = security_audit_handle {
+        if !audit_h.shutdown(std::time::Duration::from_secs(5)).await {
+            eprintln!("security audit sink did not finish flushing within 5 s");
         }
     }
     if let Err(e) = state_for_stop.persist_clock_checkpoint() {
