@@ -5,14 +5,14 @@ class Awanfs < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.3.0/awanfs-aarch64-apple-darwin",
+      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.4.0/awanfs-aarch64-apple-darwin",
           using: :nounzip
-      sha256 "7021941a8b6965d1c1b7afdfa6bd37490a702c0e37cd9af5936f34a5160a32a7"
+      sha256 "95905d0301c56749365fa09423b52cf876ff6a1538b47eee029bb432df691914"
     end
 
     on_intel do
-      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.3.0/awanfs-0.3.0-src.tar.gz"
-      sha256 "a6ef81ee40ffa9b71a0ac7bb9fb80838e9d259d08616b0c0058aba4460daeb37"
+      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.4.0/awanfs-0.4.0-src.tar.gz"
+      sha256 "da76b35e8c652f371c422992b0e75a8d76f21ec9576ce8105b70e156973f509b"
 
       depends_on "rust" => :build
     end
@@ -20,15 +20,15 @@ class Awanfs < Formula
 
   on_linux do
     on_arm do
-      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.3.0/awanfs-aarch64-unknown-linux-musl",
+      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.4.0/awanfs-aarch64-unknown-linux-musl",
           using: :nounzip
-      sha256 "ecfdd759686fcf481a00f070cdbbeb83c23daf69f3920915994aed0a05deed7b"
+      sha256 "9366c51b8c4e4c0963bb89d7b394bf33e5e978ea3df5500cde563b13f85f1627"
     end
 
     on_intel do
-      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.3.0/awanfs-x86_64-unknown-linux-musl",
+      url "https://github.com/iskandarnorazli/Awanfs/releases/download/v0.4.0/awanfs-x86_64-unknown-linux-musl",
           using: :nounzip
-      sha256 "16cff60d4214cf47be0fac7dd79230e1188d1a53a4873a8bb6f84c9afd2e1d39"
+      sha256 "09cc5e03711dda81594c824a350c1ed4157bcb9d18b6f1f7117a7b624228e4c1"
     end
   end
 
