@@ -40,7 +40,8 @@ For SSE-S3 and SSE-KMS key files, rotation, health/metrics endpoints, and loggin
   - durable storage is off (neither `--data-dir` nor `--pool-dirs` is set — volatile RAM mode is forbidden);
   - `--listen` is non-loopback without a loopback `--admin-listen` (or `--admin-listen` binds a non-loopback address);
   - test-only flags (`--lifecycle-day-seconds` or `--allow-small-parts`) are set;
-  - `--allow-ssec-over-http` is set.
+  - `--allow-ssec-over-http` is set;
+  - `--sse-kms-keys-file` is set in `--features kms-external` builds without `--sse-kms-allow-local-file-in-production` (`#899`).
 
   The health endpoints answer `x-awanfs-profile`, and `/_awanfs/metrics` exports `awanfs_profile{profile="..."}` (#358).
 - For SSE-S3 (`--sse-master-key-file`) and SSE-KMS (`--sse-kms-keys-file`), see [Encryption Keys and Rotation](operations.md#encryption-keys-and-rotation).

@@ -24,7 +24,7 @@ Binaries installed via `install.sh`, `install.ps1`, or release archives can chec
 ```bash norun: requires published GitHub release and replaces running binary
 awanfs update --check
 awanfs update
-awanfs update --version v0.2.0
+awanfs update --version v0.4.0
 ```
 
 What `awanfs update` verifies before touching the executable:
@@ -100,11 +100,19 @@ Copy-Item .\server\target\release\awanfs.exe "C:\Program Files\awanfs\awanfs.exe
 & "C:\Program Files\awanfs\awanfs.exe" service start
 ```
 
-## 4. Upgrading from a Pre-#412 Build
+## 4. Upgrading to `v0.4.0` (Format 3 to Format 4)
+
+`v0.4.0` raises `FORMAT_VERSION` from `3` to `4` to write `AWE2` chunk framing and `TAG_SSE v3` object-bound encryption metadata (`#881`).
+
+- **In-place read compatibility:** Existing `format-1`, `format-2`, and `format-3` volumes (including legacy `AWE1` and `TAG_SSE v1–v2` encrypted objects) open and serve transparently with no offline conversion.
+- **New writes use Format 4:** Newly created volumes and newly written encrypted objects use Format 4 (`AWE2` + `TAG_SSE v3`).
+- **Take a pre-upgrade snapshot before upgrading:** Once `v0.4.0` creates a Format-4 volume or writes Format-4 metadata, `v0.3.x` binaries will refuse to open the directory (`format 4 > 3`). Rolling back to `v0.3.x` after writing Format-4 data requires restoring your pre-upgrade filesystem snapshot.
+
+## 5. Upgrading from a Pre-#412 Build
 
 If you are upgrading from a build older than `#412`: either stop the old server cleanly (`Ctrl-C` or `SIGTERM`) before upgrading, or start the new binary **once** with `--verify-payloads-at-boot`. Pre-`#412` builds wrote journal records before syncing payloads, so after an unclean crash a journal entry could point to a needle whose payload never reached disk whole.
 
-## 5. Downgrade and Rollback Caveats
+## 6. Downgrade and Rollback Caveats
 
 - Never downgrade directly across a stored format bump (`format <n>` printed by `awanfs --version`): an older binary cannot read volumes or manifests written in a newer format.
 - To roll back within the same `FORMAT_VERSION`, stop the service cleanly, downgrade the binary or package, inspect the volumes read-only while stopped, and start the service:

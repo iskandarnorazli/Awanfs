@@ -58,7 +58,7 @@ Compaction first seals the target volume so new reservations route to the active
 ## Related Documentation
 
 - [Architecture](../architecture.md): animated data-path walkthroughs, architectural invariants, and numbered design decisions.
-- [On-Disk Format](../format.md): byte layouts for `AWN3` needles, `.idx` records, `meta/seg_*.seg` files, `AWE1` encryption frames, and `buckets.manifest`.
+- [On-Disk Format](../format.md): byte layouts for `AWN3` needles, `.idx` records, `meta/seg_*.seg` files, `AWE2` (`AWE1` legacy) encryption frames, and `buckets.manifest`.
 - [State Machines](../state-machines.md): pure transition tables governing volumes, keys, group commit epochs, and compaction.
 - [Verification Map](../verification.md): TLA+ models, seeded crash simulation (`SimFs`), and fuzzers that verify these invariants.
 - [Durability, Compaction, Scrub, and Memory Budget](../how-to/memory-and-durability.md): operator guide for tuning `--durability`, `--reclaim-within`, `--scrub-mib-per-sec`, and `--memory-budget`.

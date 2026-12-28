@@ -18,9 +18,9 @@ Every command in the runnable migration block below is executed verbatim by [`sc
 ## What does NOT carry over
 
 - **Historical object versions and delete markers:** Neither `rclone sync` nor `mc mirror` migrates non-current object versions or delete markers across S3 endpoints. Only the latest live version of each key moves.
-- **Multi-node cluster state:** Single-node multi-drive JBOD + hybrid SIMD Reed-Solomon erasure coding (`--pool-dirs`, `#27`) is live today; multi-node cross-host replication (`#799`) is built behind `--features cluster` pending end-to-end CLI wiring.
+- **Multi-node cluster state:** Single-node multi-drive JBOD + hybrid SIMD Reed-Solomon erasure coding (`--pool-dirs`, `#27`) is enabled in default release binaries; multi-node cross-host replication (`#799`, `#897`) is available via `--cluster` when built with the opt-in `--features cluster` Cargo feature.
 - **MinIO web console and `mc admin`:** AwanFS has no web console or `mc admin` API. Use `/_awanfs/health/live`, `/_awanfs/health/ready`, `/_awanfs/scrub`, and `/_awanfs/metrics` instead ([Operations](operations.md#health-metrics-logs-and-traces)).
-- **MinIO KES (Key Encryption Service):** Replace KES with `--sse-master-key-file` (for SSE-S3) or `--sse-kms-keys-file` (for local SSE-KMS keys).
+- **MinIO KES (Key Encryption Service):** Replace KES with `--sse-master-key-file` (for SSE-S3), `--sse-kms-keys-file` (for local SSE-KMS keys), or opt-in `--features kms-external` (`--sse-kms-provider kmip|helper-rpc`, `#899`) for external OASIS KMIP 2.1 or out-of-process Helper RPC KMS integration.
 - **MinIO-specific extensions:** Bucket event notifications (`PutBucketNotification`), bucket replication (`PutBucketReplication`), S3 Select (`SelectObjectContent`), and `x-minio-*` headers return `501 NotImplemented` ([S3 Compatibility](s3-compatibility.md)).
 
 ## Prerequisites

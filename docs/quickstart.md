@@ -1,6 +1,6 @@
 # Quickstart, Operations Surface, and Testing
 
-`awanfs` is a standalone, single-node S3-compatible object storage daemon in Rust ([`server/src/main.rs`](../server/src/main.rs)). It stores payloads in 4096-byte sector-aligned format-3 WORM needle volumes (growing on write up to `32 GiB`, rolled over automatically), indexes hot rows in a 64-byte columnar `ObjectMeta` table with leveled [`SpillIndex`](../server/src/spill.rs) disk segments (`meta/`), and stages multipart upload parts in `.staging/` files.
+`awanfs` is a standalone, single-node S3-compatible object storage daemon in Rust ([`server/src/main.rs`](../server/src/main.rs)). It stores payloads in 4096-byte sector-aligned format-4 WORM needle volumes (growing on write up to `32 GiB`, rolled over automatically, read-compatible with format-1 through format-3), indexes hot rows in a 64-byte columnar `ObjectMeta` table with leveled [`SpillIndex`](../server/src/spill.rs) disk segments (`meta/`), and stages multipart upload parts in `.staging/` files.
 
 ## Build from Source and Release Binaries
 

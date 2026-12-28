@@ -11,7 +11,7 @@ Multi-node storage systems embed consensus engines, distributed metadata state, 
 AwanFS deliberately separates single-node storage durability from cluster availability:
 
 - **Single-node & multi-drive reliability today:** Crash recovery via `AWN3` volumes and `.idx` journals handles process kills and power loss on a single disk, RAID/ZFS array, or multi-drive `--pool-dirs` JBOD pool with hybrid Reed-Solomon erasure coding ([`#27`](https://github.com/iskandarnorazli/Awanfs/issues/27)), paired with snapshot-based backups ([Backup & Restore](../how-to/backup.md)) and forward wall-clock jump protection (`#800`).
-- **Multi-node clustering kept off the single-node critical path:** Cross-node Raft membership, partition replication, and failover routing ([Phase 4 clustering](https://github.com/iskandarnorazli/Awanfs/issues/799), Decision 64 in [Architecture](../architecture.md)) are gated behind the non-default `cluster` Cargo feature so default single-node release binaries do not pay distributed coordination or dependency costs.
+- **Multi-node clustering kept off the single-node critical path:** Cross-node Raft membership, per-partition `AWN3` volumes and `.rlog` replication, mTLS SPIFFE peer auth, and failover routing ([Phase 4 clustering](https://github.com/iskandarnorazli/Awanfs/issues/799), [`#897`](https://github.com/iskandarnorazli/Awanfs/issues/897), Decision 64 in [Architecture](../architecture.md)) are gated behind the opt-in `--features cluster` Cargo feature so default single-node release binaries pay zero distributed coordination or dependency costs.
 
 ## Concrete Non-Goals
 
@@ -40,14 +40,14 @@ In [S3 Compatibility](../s3-compatibility.md), 10 API groups are explicitly out 
 - **Bucket event notifications (`Put/Get/Delete/ListenBucketNotification`):** External notification pipelines are out of scope.
 - **Bucket replication configuration (`Put/Get/DeleteBucketReplication`):** Cross-region asynchronous replication configuration is out of scope.
 
-In [S3 Compatibility](../s3-compatibility.md), single-node multi-drive JBOD/EC (`--pool-dirs`, `#27`), static website hosting (`?website`, `#801`), buffered bucket access log delivery (`#802`), per-bucket durability (`#359`), and forward wall-clock jump freeze (`#800`) are now implemented. Multi-node cross-host clustering (`#799`) remains tracked behind `--features cluster` rather than wired into the default single-node server binary.
+In [S3 Compatibility](../s3-compatibility.md), single-node multi-drive JBOD/EC (`--pool-dirs`, `#27`), static website hosting (`?website` CRUD `#801` + opt-in `--website-listen` `#904`), buffered bucket access log delivery (`#802`), external commit/security audit sinks (`#870`, `#901`), per-bucket durability (`#359`), forward wall-clock jump freeze (`#800`), and opt-in multi-node clustering (`--features cluster`, `#799`, `#897`) are implemented. Default prebuilt release binaries stay single-node focused so single-host deployments do not carry cluster dependencies.
 
 ## Choosing AwanFS vs Alternatives
 
 | Need | Better Fit | Why |
 |---|---|---|
 | Single-node S3 with synced `PUT`s, predictable latency, low RAM (`--memory-budget`), and a `12.4 MiB` binary | AwanFS | Direct WORM volumes, group commit, and flat columnar metadata avoid multi-daemon or JVM/Go heap overhead |
-| Multi-node high availability across hosts or racks today | MinIO, Garage, SeaweedFS, or RustFS | Those systems implement cross-node replication today (AwanFS single-node `--pool-dirs` EC survives local drive failures, while cross-host `#799` clustering is not yet wired into `main.rs`) |
+| Multi-node high availability across hosts or racks | AwanFS (`--features cluster`), MinIO, Garage, SeaweedFS, or RustFS | AwanFS single-node `--pool-dirs` EC survives local drive failures in default binaries, while 3-node Raft quorum replication (`#799`, `#897`) is available via `--cluster` when compiled with `--features cluster` |
 | Embedded admin web UI or S3 Select / storage-class tiering | MinIO, RustFS, or cloud S3 | AwanFS keeps those subsystems out of the server binary |
 
 If you are evaluating a move from another store, the migration guides document exact API and workflow differences:
