@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Pure-Rust S3-compatible object storage</strong> built on 4096-byte WORM needle volumes, a 64-byte columnar <code>ObjectMeta</code> index, and group-commit fsync durability.<br>
-  Single-node binary, 4-drive JBOD with hybrid SIMD Reed-Solomon EC, and feature-gated (`--features cluster`) 3-node quorum core under Apache-2.0.
+  Single-node binary, 4-drive JBOD with hybrid SIMD Reed-Solomon EC, and opt-in (<code>--features cluster</code>) 3-node quorum cluster under Apache-2.0.
 </p>
 
 <p align="center">
@@ -31,20 +31,20 @@
   <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
-> **Latest release ([`v0.3.0`](https://github.com/iskandarnorazli/Awanfs/releases/tag/v0.3.0)):** Ships single-node Format-3 WORM storage, 4-drive JBOD with hybrid SIMD Reed-Solomon EC (`#27`), strict SigV4/admin/probe/deployment security hardening (`#882`, `#884`, `#905`), RFC 9110 `If-Range` & streaming EC/SSE/zstd paths, 87 TLA+ configs with 144 AST-pinned symbols, and a feature-gated (`--features cluster`) 3-node linearizable quorum replication core (`#799`, pending end-to-end CLI wiring).
+> **Latest release ([`v0.4.0`](https://github.com/iskandarnorazli/Awanfs/releases/tag/v0.4.0)):** Ships Format-4 WORM storage (`AWE2` + `TAG_SSE v3`, `#881`, read-compatible with Format-1 through Format-3), Linux `sendfile(2)` zero-copy large GETs (`#767`), multi-buffer SIMD MD5 batching (`#490`), SigV4 hot-path optimization (`#879`), `StorageEngine` slot/arena reclaim (`#849`), opt-in `--website-listen` static hosting (`#904`), `--event-sink` & `--security-audit-sink` (`#870`, `#901`), `--etag-mode write-unique` (`#898`), Homebrew packaging (`#658`), opt-in `--features cluster` end-to-end `--cluster` CLI with per-partition `AWN3` volumes and mTLS SPIFFE (`#897`), `--features kms-external` KMIP 2.1 + Helper RPC (`#899`), and `--features pq-tls` (`X25519MLKEM768`) + `--features worm-notary` (`Ed25519` + `ML-DSA-65`, `#900`).
 
 ---
 
 ## What AwanFS Ships Today
 
-| Layer | Implementation (`v0.3.0`) | Key Details |
+| Layer | Implementation (`v0.4.0`) | Key Details |
 | :--- | :--- | :--- |
-| **Single-Node Core** | Format-3 WORM volumes + 64-byte SoA index | 4096-byte aligned needles (`32 GiB` rollover, auto-compaction, `--reclaim-within`, background scrub), leveled metadata spill segments, group-commit fsync (`group` default, `fast`, `strict`), and per-bucket durability (`#359`: `x-awanfs-durability` and `?durability`). |
+| **Single-Node Core** | Format-4 WORM volumes + 64-byte SoA index | 4096-byte aligned needles (`32 GiB` rollover, auto-compaction, `--reclaim-within`, background scrub, Format-1..4 read compatibility), `StorageEngine` row/arena reclaim (`#849`), leveled metadata spill segments, Linux `sendfile(2)` large GETs (`#767`), multi-buffer SIMD MD5 (`#490`), group-commit fsync (`group` default, `fast`, `strict`), and per-bucket durability (`#359`: `x-awanfs-durability` and `?durability`). |
 | **4-Drive JBOD & Hybrid SIMD RS EC (`#27`)** | `--pool-dirs` / repeatable `--data-dir` | Small objects write whole needles across least-loaded drives with zero chunk-splitting write amplification. Objects `>= 5 MiB` stripe into per-drive CRC32C-verified `.ec` shards (`K+M`), transparently reconstruct on `GET`/`Range GET` across up to `M` drive dropouts, and return clean `503 ServiceUnavailable` on `M+1` failures. |
-| **3-Node Quorum & Failover CAS (`#799`, `--features cluster`)** | `openraft` control plane + partition log shipping (not enabled in default binary yet) | Rack-aware partition map, epoch-fenced leader leases, 3-replica quorum durability (`fast`/`group`/`strict`) under `<data-dir>/cluster/replication/`, leader forwarding, read-index follower reads, linearizable conditional `PUT`/`DELETE` CAS (`If-None-Match: *`, `If-Match`) across failover, and anti-entropy repair/rebalancing. |
-| **S3 Features & Compliance** | Static website config, access logs, clock-jump freeze | Bucket `?website` configuration CRUD (`#801`), buffered S3 server access-log object delivery into `TargetBucket`/`TargetPrefix` (`#802`), forward wall-clock jump freeze `> 15m` (`900s`) protecting lifecycle expiration and Object Lock `COMPLIANCE` retention (`#800`, `clock.checkpoint`), plus SSE-S3/KMS/C and versioning. |
-| **Security & Operations** | Sandboxed binary, mTLS SPIFFE IAM, native OS services | SigV4 header/query/`aws-chunked`, DNS-rebinding `Host`/`Origin` `403` guard & `Cache-Control: no-store` on `/_awanfs/*`, TOML IAM policies, mTLS + SPIFFE SAN URI mapping (`#360`, `--client-ca`, `--client-cert`, `client_cert_uri`), Linux Landlock + seccomp `--sandbox`, Distroless UID `10001` image, native Windows Service, Prometheus/Grafana, and OTLP traces. |
-| **Verification & Conformance** | Formal models, fuzzing, fault injection, S3 suites | `688` Ceph `s3-tests`, `109 / 110` client SDK tasks (10 clients), `9 / 9` ecosystem adapters, `522 / 656` MinIO Mint, `27` wired FSMs, `87` TLA+ configs (`9` specs + `9` live post-commit traces, `144` AST-pinned Rust symbols), `22/22` Kani proofs, `42` libFuzzers, `12`-layer fence check, SimFs & multi-node DST, `dm-flakey` crash harness, `ENOSPC` tmpfs recovery, Miri, and TSan. |
+| **3-Node Quorum & Failover CAS (`#799`, `#897`, `--features cluster`)** | `openraft` control plane + per-partition `AWN3` volumes & `.rlog` (opt-in feature) | End-to-end `--cluster` CLI, rack-aware partition map, epoch-fenced leader leases, 3-replica quorum durability (`fast`/`group`/`strict`) with binary `AWNA` needle streaming and sealed-volume catch-up, reloadable peer mTLS + SPIFFE identity, linearizable conditional `PUT`/`DELETE` CAS across failover, and `OnceLock` zero-overhead single-node dispatch. |
+| **S3 Features & Compliance** | Static website listener, SSE `AWE2`/KMS, WORM notary, clock-jump freeze | Bucket `?website` CRUD (`#801`) + opt-in `--website-listen` (`#904`), buffered S3 server access logs (`#802`), `--etag-mode write-unique` (`#898`), forward wall-clock jump freeze `> 15m` (`900s`) protecting lifecycle expiration and Object Lock `COMPLIANCE` (`#800`), `AWE2` + `TAG_SSE v3` encryption (`#881`), opt-in `--features kms-external` KMIP 2.1 / Helper RPC (`#899`), and `--features worm-notary` detached hybrid receipts (`#900`). |
+| **Security & Operations** | Sandboxed binary, PQ-TLS, audit sinks, Homebrew & native services | SigV4 header/query/`aws-chunked` (optimized `#879`), DNS-rebinding `Host`/`Origin` `403` guard & `Cache-Control: no-store` on `/_awanfs/*`, TOML IAM policies, mTLS + SPIFFE SAN URI mapping (`#360`), opt-in `--features pq-tls` (`X25519MLKEM768`, `#900`), `--event-sink` & `--security-audit-sink` (`#870`, `#901`), Linux Landlock + seccomp `--sandbox`, Homebrew (`#658`), Distroless UID `10001` image, native Windows Service, Prometheus/Grafana, and OTLP traces. |
+| **Verification & Conformance** | Formal models, fuzzing, fault injection, S3 suites | `688` Ceph `s3-tests`, `109 / 110` client SDK tasks (10 clients), `9 / 9` ecosystem adapters, `522 / 656` MinIO Mint, `29` wired FSMs, `87` TLA+ configs (`9` specs + `9` live post-commit traces, `146` AST-pinned Rust symbols), `22/22` Kani proofs, `43` libFuzzers, `266`-file `12`-layer fence check, SimFs & multi-node DST, `dm-flakey` crash harness, `ENOSPC` tmpfs recovery, Miri, and TSan. |
 
 ---
 
@@ -157,8 +157,8 @@ AWANFS_ACCESS_KEY=s3admin AWANFS_SECRET_KEY=s3secret awanfs --port 9000 --pool-d
 - **Debian / Ubuntu / Fedora packages (`.deb` / `.rpm`, `#655`):** installs `/usr/bin/awanfs`, systemd unit, `awanfs` user, `/var/lib/awanfs`, and commented `/etc/awanfs/awanfs.toml` (edit credentials before starting):
 
 ```bash norun: requires published .deb/.rpm packages, root, interactive editor, and systemd
-sudo apt install ./awanfs_0.3.0_amd64.deb        # or ..._arm64.deb
-sudo dnf install ./awanfs-0.3.0.x86_64.rpm       # or ...aarch64.rpm
+sudo apt install ./awanfs_0.4.0_amd64.deb        # or ..._arm64.deb
+sudo dnf install ./awanfs-0.4.0.x86_64.rpm       # or ...aarch64.rpm
 sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 ```
 
@@ -182,7 +182,7 @@ sudoedit /etc/awanfs/awanfs.toml && sudo systemctl enable --now awanfs
 | **Client & Ecosystem** | [`docs/client-compatibility.md`](docs/client-compatibility.md), [`docs/ecosystem-compatibility.md`](docs/ecosystem-compatibility.md) | Automated matrices across 10 S3 clients/SDKs (`109/110`), MinIO Mint (`522/656`), and 9 data/backup adapters (`9/9`). |
 | **Migration** | [`docs/migrate-from-minio.md`](docs/migrate-from-minio.md), [`docs/migrate-from-s3-stores.md`](docs/migrate-from-s3-stores.md) | CI-verified S3 API migration guides from MinIO, Garage, SeaweedFS, and RustFS. |
 | **Benchmarks** | [`docs/benchmarks.md`](docs/benchmarks.md) | Linux ratio vs MinIO, ARM64 edge footprint, 10M-object boot, and local benchmarking ([`benchmarks/README.md`](benchmarks/README.md)). |
-| **Architecture & Specs** | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`FORMAT.md`](FORMAT.md), [`CLUSTERING.md`](CLUSTERING.md), [`STATE_MACHINES.md`](STATE_MACHINES.md), [`VERIFICATION.md`](VERIFICATION.md), [`FEATURES.md`](FEATURES.md) | Numbered design decisions, on-disk formats, clustering spec, 27 pure FSMs, formal verification, and full feature index. |
+| **Architecture & Specs** | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`FORMAT.md`](FORMAT.md), [`CLUSTERING.md`](CLUSTERING.md), [`STATE_MACHINES.md`](STATE_MACHINES.md), [`VERIFICATION.md`](VERIFICATION.md), [`FEATURES.md`](FEATURES.md) | Numbered design decisions, on-disk formats, clustering spec, 29 pure FSMs, formal verification, and full feature index. |
 
 </details>
 

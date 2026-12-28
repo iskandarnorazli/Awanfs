@@ -44,7 +44,7 @@ icacls C:\ProgramData\awanfs\master.key /inheritance:r /grant:r "$($env:USERNAME
 "analytics-key" = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 ```
 
-The KMS keys file reloads automatically within 60 s of a change, or immediately on `SIGHUP` (`#860`). Lock permissions on Linux/macOS with `chmod 600 /etc/awanfs/kms-keys.toml` (or `icacls` on Windows).
+The KMS keys file reloads automatically within 60 s of a change, or immediately on `SIGHUP` (`#860`). Lock permissions on Linux/macOS with `chmod 600 /etc/awanfs/kms-keys.toml` (or `icacls` on Windows). For external HSM/KMS deployments, build with `--features kms-external` (`#899`) and configure `--sse-kms-provider kmip` (pure-Rust OASIS KMIP 2.1 over TLS 1.3 mTLS) or `--sse-kms-provider helper-rpc` (out-of-process `0600` Unix socket, Windows named pipe, or mTLS helper; see [Server Settings](../reference/settings.md)).
 
 ## 2. Start `awanfs` with Key Files
 
@@ -65,7 +65,7 @@ On Windows (PowerShell):
 $env:AWANFS_ACCESS_KEY="s3admin"; $env:AWANFS_SECRET_KEY="s3secret"; .\awanfs.exe --data-dir C:\ProgramData\awanfs\data --sse-master-key-file C:\ProgramData\awanfs\master.key --sse-kms-keys-file C:\ProgramData\awanfs\kms-keys.toml
 ```
 
-Without `--sse-master-key-file`, requests requiring SSE-S3 (`AES256`) return `501 NotImplemented`. Without `--sse-kms-keys-file`, requests requiring SSE-KMS (`aws:kms`) return `501 NotImplemented`.
+Without `--sse-master-key-file`, requests requiring SSE-S3 (`AES256`) return `501 NotImplemented`. Without `--sse-kms-keys-file` (or an external `--sse-kms-provider`), requests requiring SSE-KMS (`aws:kms`) return `501 NotImplemented`.
 
 ## 3. Enable Bucket Default Encryption and Encrypt Objects
 
@@ -92,7 +92,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket app-data --ke
 
 ## 4. Rotate the SSE-S3 Master Key Without Downtime
 
-Each SSE-S3 object stores a random per-object DEK wrapped under the primary master key using `TAG_SSE` mode 2 version 2 with an 8-byte key fingerprint bound into the wrap AAD (`#598`). Because `awanfs` checks the fingerprint against every key in `--sse-master-key-file`, you can rotate keys without losing access to existing objects:
+Each SSE-S3 object stores a random per-object DEK wrapped under the primary master key using `TAG_SSE` mode 2 version 3 (`AWE2`, `#881`; legacy v1 and v2 remain read-compatible) with an 8-byte key fingerprint bound into the object-specific wrap AAD (`#598`, `#881`). Because `awanfs` checks the fingerprint against every key in `--sse-master-key-file`, you can rotate keys without losing access to existing objects:
 
 1. **Generate the new 256-bit key** (64 hex chars or 44-char base64) and **prepend it as the first line** of `master.key`, keeping the previous key(s) on the lines below:
 
@@ -102,7 +102,7 @@ Each SSE-S3 object stores a random per-object DEK wrapped under the primary mast
    <previous-64-hex-key>
    ```
 
-2. **Restart `awanfs` cleanly** so it loads the updated key list. New uploads now wrap DEKs with the new primary key while existing v1 and v2 objects continue decrypting transparently.
+2. **Restart `awanfs` cleanly** so it loads the updated key list. New uploads now wrap DEKs with the new primary key while existing v1, v2, and v3 objects continue decrypting transparently.
 3. **Re-encrypt existing objects** onto the new primary key with `CopyObject`:
 
    ```bash norun: re-encrypts an existing object under the new primary master key

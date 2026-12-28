@@ -1467,8 +1467,8 @@
     <section class="hero">
       <div class="container">
         <div class="issue-masthead mono">
-          <span><strong>V0.3.0</strong> &middot; PURE RUST OBJECT STORAGE &middot; APACHE-2.0</span>
-          <span>4096-BYTE WORM &middot; FORMAT V3</span>
+          <span><strong>V0.4.0</strong> &middot; PURE RUST OBJECT STORAGE &middot; APACHE-2.0</span>
+          <span>4096-BYTE WORM &middot; FORMAT V4</span>
         </div>
 
         <div class="hero-head">
@@ -1669,7 +1669,7 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
 
         <div class="prose">
           <p>
-            Scaling an object store should not require migrating to a separate storage engine every time reliability requirements rise. AwanFS keeps one binary and one append-only needle format across single-disk deployments, 4-drive JBOD pools with SIMD Reed-Solomon erasure coding (<code>#27</code>), and a feature-gated (<code>--features cluster</code>) three-node linearizable quorum replication core with epoch-fenced failover compare-and-swap (<code>#799</code>, pending CLI wiring).
+            Scaling an object store should not require migrating to a separate storage engine every time reliability requirements rise. AwanFS keeps one binary and one append-only needle format across single-disk deployments, 4-drive JBOD pools with SIMD Reed-Solomon erasure coding (<code>#27</code>), and an opt-in (<code>--features cluster</code>) three-node linearizable quorum cluster with per-partition <code>AWN3</code> volumes, peer mTLS SPIFFE auth, and epoch-fenced failover compare-and-swap (<code>#799</code>, <code>#897</code>).
           </p>
         </div>
 
@@ -1684,7 +1684,7 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
               <span class="topo-name">4-Drive JBOD &amp; SIMD EC</span>
             </button>
             <button type="button" class="topo-tab" role="tab" aria-selected="false" data-topo="quorum">
-              <span class="topo-step mono">Topology 03 &middot; #799</span>
+              <span class="topo-step mono">Topology 03 &middot; #799/#897</span>
               <span class="topo-name">3-Node Linearizable Quorum</span>
             </button>
           </div>
@@ -1721,7 +1721,7 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
             <article class="proof-card">
               <div class="proof-num mono">87</div>
               <div class="proof-label">TLA+ Model Configs</div>
-              <p class="proof-desc">9 core specs and 9 live post-commit trace replays verifying versions, recovery, clock guard, erasure coding, and replication fencing (144 AST-pinned Rust symbols).</p>
+              <p class="proof-desc">9 core specs and 9 live post-commit trace replays verifying versions, recovery, clock guard, erasure coding, and replication fencing (146 AST-pinned Rust symbols).</p>
             </article>
 
             <article class="proof-card">
@@ -1731,15 +1731,15 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
             </article>
 
             <article class="proof-card">
-              <div class="proof-num mono">27</div>
+              <div class="proof-num mono">29</div>
               <div class="proof-label">Pure Wired FSMs</div>
               <p class="proof-desc">Every protocol and lifecycle transition lives as a pure function in <code>fsm.rs</code> tested across all state/event pairs.</p>
             </article>
 
             <article class="proof-card">
-              <div class="proof-num mono">42</div>
+              <div class="proof-num mono">43</div>
               <div class="proof-label">libFuzzer Targets</div>
-              <p class="proof-desc">Continuous fuzzing across SigV4 parsers, XML payloads, clock checkpoints, needle headers, and manifest readers.</p>
+              <p class="proof-desc">Continuous fuzzing across SigV4 parsers, XML payloads, clock checkpoints, SIMD MD5, needle headers, and manifest readers.</p>
             </article>
 
             <article class="proof-card">
@@ -1824,8 +1824,8 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
             </div>
             <div class="nongoal-item">
               <div class="nongoal-mark mono">Non-Goal 02</div>
-              <h3>External KMS Engines</h3>
-              <p>Supports SSE-S3, SSE-KMS key files, and SSE-C natively without embedding third-party Vault or cloud KMS clients inside the daemon.</p>
+              <h3>Vendor KMS SDK Bloat</h3>
+              <p>Supports SSE-S3, SSE-KMS key files, SSE-C, and opt-in <code>--features kms-external</code> (pure-Rust KMIP 2.1 or out-of-process Helper RPC) without linking C PKCS#11, Vault, or cloud SDKs into the daemon.</p>
             </div>
             <div class="nongoal-item">
               <div class="nongoal-mark mono">Non-Goal 03</div>
@@ -2252,15 +2252,15 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
           ].join('')
         },
         quorum: {
-          title: '3-Node Linearizable Quorum & Failover CAS (#799, --features cluster)',
-          summary: 'Implemented behind the non-default --features cluster Cargo feature pending CLI integration. Replication reuses the recovery log directly: an embedded Raft control plane grants partition leaders time-bounded leases and monotonic fencing epochs, shipping sequential frames to followers before acknowledging quorum writes.',
+          title: '3-Node Linearizable Quorum & Failover CAS (#799, #897, --features cluster)',
+          summary: 'Enabled via the opt-in --features cluster Cargo feature so default single-node binaries carry zero distributed overhead. Each partition stores real AWN3 volumes plus a bounded binary .rlog journal: an embedded Raft control plane grants time-bounded leases and monotonic fencing epochs, streaming AWNA needles over mTLS SPIFFE before acknowledging quorum writes.',
           guarantees: [
-            'Linearizable writes and ReadIndex reads per partition with monotonic epoch fencing.',
-            'Failover compare-and-swap promotes the follower holding the longest synced log.',
+            'Linearizable writes and ReadIndex reads per partition with monotonic epoch fencing and peer mTLS SPIFFE.',
+            'Failover compare-and-swap promotes the follower holding the longest synced log; lagged replicas catch up via sealed volumes.',
             'Majority side continues through single-node loss; minority leaders halt before lease expiry.'
           ],
-          cmdLabel: 'Cluster Quorum Model (#799)',
-          cmd: '# Raft control plane (ControlPlaneNode) + Epoch-fenced log shipping\n# Partition Leader -> ReplicateRequest(epoch, seq) -> Quorum ACK\n# Verified by ClusterReplication.tla + Multi-Node DST',
+          cmdLabel: 'Cluster Quorum CLI (#897, --features cluster)',
+          cmd: 'cargo build --release --features cluster --manifest-path server/Cargo.toml\nawanfs --cluster --cluster-node-id 1 --cluster-listen 10.0.0.1:9100 \\\n  --cluster-peers 1=10.0.0.1:9100,2=10.0.0.2:9100,3=10.0.0.3:9100 \\\n  --cluster-tls-ca /etc/awanfs/ca.pem --cluster-tls-cert /etc/awanfs/n1.crt \\\n  --cluster-tls-key /etc/awanfs/n1.key --cluster-tls-spiffe-id spiffe://prod/awanfs/ \\\n  --data-dir /var/lib/awanfs/node-1 --port 9443',
           svg: [
             '<svg viewBox="0 0 420 220" role="img" aria-label="3-Node Linearizable Quorum Topology Diagram">',
             '<rect x="135" y="12" width="150" height="54" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8"/>',
@@ -2318,7 +2318,7 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
       ================================================================= */
       const QS_RECIPES = {
         install: {
-          desc: 'Download the checksum-verified release binary on Linux/macOS or Windows, or build from crates.io.',
+          desc: 'Download the checksum-verified release binary on Linux/macOS or Windows, install via Homebrew (#658), or build from crates.io.',
           lang: 'bash / powershell',
           badge: 'SHA-256 verified',
           code: [
@@ -2368,7 +2368,7 @@ curl -X PUT "http://127.0.0.1:9000/audit-trail?durability" \
           ].join('\n')
         },
         quorum: {
-          desc: 'Harden production nodes with mTLS SPIFFE identity (#360), strict production profile validation, loopback --admin-listen, and JSON readiness checks (multi-node Raft quorum #799 lives behind --features cluster).',
+          desc: 'Harden production nodes with mTLS SPIFFE identity (#360), strict production profile validation, loopback --admin-listen, and JSON readiness checks (opt-in multi-node Raft quorum #799/#897 builds with --features cluster).',
           lang: 'bash',
           badge: 'mTLS + Production',
           code: [

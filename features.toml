@@ -2186,7 +2186,7 @@ fuzz = ["meta_segment", "sim_joint_storage"]
 
 [[feature]]
 id = "volume-format"
-name = "On-disk volume format v3, needle attributes block, and work counts"
+name = "On-disk volume format v4 (AWE2 + TAG_SSE v3), needle attributes block, and work counts"
 status = "done"
 issue = "#50"
 user_visible = false
@@ -2264,12 +2264,12 @@ server_tests = [
 
 [[feature]]
 id = "multi-node-clustering"
-name = "Multi-node Raft control plane, 3-replica quorum log shipping, and linearizable CAS failover (feature-gated cluster)"
-status = "planned"
+name = "Multi-node Raft control plane, 3-replica quorum AWN3 log shipping, and linearizable CAS failover (opt-in --features cluster)"
+status = "done"
 issue = "#799"
-tracking_issue = "#799"
-notes = "Core Raft control plane, log shipping, failover CAS, and repair modules are built behind --features cluster (not enabled in default release binaries yet)"
+notes = "Implemented end-to-end behind the opt-in --features cluster Cargo feature (#799, #897); kept out of default single-node release binaries"
 user_visible = false
+fuzz = ["cluster_rpc"]
 server_tests = [
   "server/tests/erasure_coding_test.rs::test_cluster_heartbeat_protocol_and_failure_detection",
   "server/tests/cluster_security_hardening_test.rs::replica_log_step_enforces_seq_gap_across_epoch_transitions",
