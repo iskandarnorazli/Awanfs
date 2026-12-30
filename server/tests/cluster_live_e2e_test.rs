@@ -486,7 +486,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
                 &root.join(format!("node{}", i + 1)),
                 &root.join(format!("node{}.log", i + 1)),
                 8,
-                2_000,
+                5_000,
                 Some((&node_certs[i].0, &node_certs[i].1, &ca_pem, spiffe)),
                 &ssec_env,
             )
@@ -1104,7 +1104,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         let _ = c.kill();
         let _ = c.wait();
     }
-    // Wait for automatic Raft + partition-lease failover (lease_ms = 2000ms) within a 20s ceiling
+    // Wait for automatic Raft + partition-lease failover (lease_ms = 5000ms) within a 20s ceiling
     // (gives Windows loopback SYN retry headroom if killed Node 1 was also Raft leader).
     let failover_deadline = kill_at + Duration::from_secs(20);
     let mut failover_get_ok = false;
@@ -1182,7 +1182,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         &root.join("node1"),
         &root.join("node1_restart.log"),
         8,
-        2_000,
+        5_000,
         Some((&node_certs[0].0, &node_certs[0].1, &ca_pem, spiffe)),
         &ssec_env,
     );
@@ -1431,7 +1431,7 @@ async fn exp_897_live_3node_rlog_rss_bounded() {
                 &root.join(format!("node{}", i + 1)),
                 &root.join(format!("node{}.log", i + 1)),
                 4,
-                2_000,
+                10_000,
                 None,
                 &extra_env,
             )
