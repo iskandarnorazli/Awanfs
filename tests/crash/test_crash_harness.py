@@ -327,6 +327,33 @@ class CrashHarnessUnitTests(unittest.TestCase):
         )
         self.assertEqual([v.kind for v in violations], ["silent_data_corruption"])
 
+    def test_oracle_classifies_missing_committed_key_with_inflight_put_as_lost_write(self):
+        v_prev = crash_harness.ObjectState(sha256="prev", size=10)
+        v_new = crash_harness.ObjectState(sha256="new", size=20)
+        v_bad = crash_harness.ObjectState(sha256="corrupt", size=20)
+
+        # Committed v_prev with an in-flight PUT (no pending DELETE): missing on disk
+        # must be classified as lost_acknowledged_write, not silent_data_corruption (#930).
+        oracle = crash_harness.KeyOracle()
+        oracle.begin_op("k", v_prev)
+        oracle.ack_op("k", v_prev)
+        oracle.begin_op("k", v_new)
+
+        violations = oracle.reconcile(observed_get={}, observed_list={})
+        self.assertEqual([v.kind for v in violations], ["lost_acknowledged_write"])
+
+        # Same state but with unexpected/corrupt bytes still reports silent_data_corruption.
+        oracle2 = crash_harness.KeyOracle()
+        oracle2.begin_op("k", v_prev)
+        oracle2.ack_op("k", v_prev)
+        oracle2.begin_op("k", v_new)
+
+        violations2 = oracle2.reconcile(
+            observed_get={"k": v_bad},
+            observed_list={"k": v_bad.size},
+        )
+        self.assertEqual([v.kind for v in violations2], ["silent_data_corruption"])
+
     def test_dm_flakey_power_cut_kills_process_before_drop_writes(self):
         events: List[str] = []
 

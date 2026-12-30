@@ -314,6 +314,17 @@ class KeyOracle:
                     valid_outcomes = [prev] + pending_states
                     if actual in valid_outcomes:
                         self.committed[key] = actual
+                    elif prev is not None and actual is None and None not in pending_states:
+                        violations.append(
+                            Violation(
+                                kind="lost_acknowledged_write",
+                                key=key,
+                                detail=(
+                                    f"in-flight key lost acknowledged write (no pending delete): "
+                                    f"prev={prev}, pending={pending_states}, observed=404/missing"
+                                ),
+                            )
+                        )
                     else:
                         violations.append(
                             Violation(
