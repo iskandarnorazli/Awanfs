@@ -82,7 +82,7 @@ jobs:
             --work-dir "${{ runner.temp }}/live-install-work" \
             --json-out "${{ runner.temp }}/live-install-dx.json" \
             --output "${{ runner.temp }}/live-install-dx.md" \
-            "${extra[@]}"
+            "${extra[@]+"${extra[@]}"}"
       - name: Publish report to job summary
         if: always()
         shell: bash
