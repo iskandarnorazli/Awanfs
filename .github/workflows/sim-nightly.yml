@@ -50,4 +50,4 @@ jobs:
       - name: Run volume, pool/multipart/clock, and cluster DST suites
         run: |
           cargo test --locked --release --manifest-path server/Cargo.toml --test sim_volume_test --test pool_multipart_clock_dst_test -- --nocapture
-          cargo test --locked --release --features cluster --manifest-path server/Cargo.toml --test cluster_dst_test -- --nocapture
+          cargo test --locked --release --features cluster,fault-injection --manifest-path server/Cargo.toml --test cluster_dst_test -- --nocapture
