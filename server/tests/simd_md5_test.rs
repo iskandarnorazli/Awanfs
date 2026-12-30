@@ -779,21 +779,33 @@ async fn put_inflight_guard_drops_before_store_object_and_small_puts_do_not_infl
         })
     };
 
-    // Wait until the PUT has finished hashing (scalar_jobs + simd_jobs == 1) while still
-    // parked on `key_lock`.
+    // Wait until the PUT has finished hashing (scalar_jobs + simd_jobs >= 1) and dropped
+    // `_put_hash_guard` (`inflight_puts == 0`) while still parked on `key_lock`.
+    // In `put_object`, `hash_bytes()` increments `scalar_jobs`/`simd_jobs` before returning
+    // and `drop(_put_hash_guard)` executes on the next statement, so breaking on the hash
+    // counter alone can race ahead of the drop on multi-core runners.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let st = state.md5_batcher.stats();
-        if st.scalar_jobs + st.simd_jobs >= 1 {
+        let inflight = state.md5_batcher.inflight_puts();
+        if st.scalar_jobs + st.simd_jobs >= 1 && inflight == 0 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "PUT did not finish hash_bytes within 5s while waiting on lock_key"
+            "PutInflightGuard must be dropped immediately after hash_bytes (before lock_key/store_object): \
+             scalar_jobs={}, simd_jobs={}, inflight_puts={}",
+            st.scalar_jobs,
+            st.simd_jobs,
+            inflight,
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
+    assert!(
+        !put_fut.is_finished(),
+        "PUT must still be blocked on key_lock when verifying PutInflightGuard drop"
+    );
     assert_eq!(
         state.md5_batcher.inflight_puts(),
         0,
