@@ -486,7 +486,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
                 &root.join(format!("node{}", i + 1)),
                 &root.join(format!("node{}.log", i + 1)),
                 8,
-                2_000,
+                5_000,
                 Some((&node_certs[i].0, &node_certs[i].1, &ca_pem, spiffe)),
                 &ssec_env,
             )
@@ -1104,7 +1104,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         let _ = c.kill();
         let _ = c.wait();
     }
-    // Wait for automatic Raft + partition-lease failover (lease_ms = 2000ms) within a 20s ceiling
+    // Wait for automatic Raft + partition-lease failover (lease_ms = 5000ms) within a 20s ceiling
     // (gives Windows loopback SYN retry headroom if killed Node 1 was also Raft leader).
     let failover_deadline = kill_at + Duration::from_secs(20);
     let mut failover_get_ok = false;
@@ -1134,18 +1134,32 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         "GET after Node 1 kill did not converge within 20s (last status: {last_st}, body: {last_body})"
     );
 
-    // SSE-C object also survives leader SIGKILL failover cleanly!
-    let (st, _, ssec_failover) = s3_signed(
-        &client,
-        s3_ports[2],
-        "GET",
-        "/cluster-alpha/ssec-secret.bin",
-        &ssec_key_a,
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200, "SSE-C GET after Node 1 SIGKILL must succeed");
-    assert_eq!(ssec_failover.as_slice(), ssec_plaintext);
+    // SSE-C object also survives leader SIGKILL failover cleanly (its key may hash to a
+    // different partition than docs/hello.txt, so converge within the same failover_deadline).
+    let mut failover_ssec_ok = false;
+    while Instant::now() < failover_deadline {
+        let (st, _, ssec_failover) = s3_signed(
+            &client,
+            s3_ports[2],
+            "GET",
+            "/cluster-alpha/ssec-secret.bin",
+            &ssec_key_a,
+            b"",
+        )
+        .await;
+        last_st = st;
+        if st == 200 {
+            assert_eq!(ssec_failover.as_slice(), ssec_plaintext);
+            failover_ssec_ok = true;
+            break;
+        }
+        last_body = String::from_utf8_lossy(&ssec_failover).to_string();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        failover_ssec_ok,
+        "SSE-C GET after Node 1 SIGKILL did not converge within 20s (last status: {last_st}, body: {last_body})"
+    );
 
     let mut failover_put_ok = false;
     while Instant::now() < failover_deadline {
@@ -1182,7 +1196,7 @@ async fn live_3node_mtls_spiffe_s3_crud_versioning_lock_multipart_list_failover_
         &root.join("node1"),
         &root.join("node1_restart.log"),
         8,
-        2_000,
+        5_000,
         Some((&node_certs[0].0, &node_certs[0].1, &ca_pem, spiffe)),
         &ssec_env,
     );
@@ -1431,7 +1445,7 @@ async fn exp_897_live_3node_rlog_rss_bounded() {
                 &root.join(format!("node{}", i + 1)),
                 &root.join(format!("node{}.log", i + 1)),
                 4,
-                2_000,
+                10_000,
                 None,
                 &extra_env,
             )

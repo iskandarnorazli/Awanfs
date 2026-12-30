@@ -127,6 +127,33 @@ fn find_node(nodes: &[ControlPlaneNode], id: NodeId) -> &ControlPlaneNode {
         .expect("node id must exist")
 }
 
+fn is_raft_leader_redirect_error(err: &str) -> bool {
+    err.contains("has to forward request to:")
+        || err.contains("ForwardToLeader")
+        || err.contains("not leader")
+}
+
+async fn write_to_raft_leader(
+    nodes: &[ControlPlaneNode],
+    cmd: ControlCommand,
+) -> Result<ControlResponse, String> {
+    let refs: Vec<&ControlPlaneNode> = nodes.iter().collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::from_millis(100));
+        let raft_leader_id = wait_for_raft_leader(&refs, remaining).await;
+        match find_node(nodes, raft_leader_id).write(cmd.clone()).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) if is_raft_leader_redirect_error(&e) && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn setup_cluster_with_leader(
     nodes: &[ControlPlaneNode],
     members: &BTreeMap<NodeId, BasicNode>,
@@ -135,31 +162,31 @@ async fn setup_cluster_with_leader(
     now_ms: u64,
     lease_duration_ms: u64,
 ) {
-    let refs: Vec<&ControlPlaneNode> = nodes.iter().collect();
-    let raft_leader_id = wait_for_raft_leader(&refs, Duration::from_secs(10)).await;
-    let raft_leader = find_node(nodes, raft_leader_id);
-
     let racks = ["rack-a", "rack-b", "rack-c"];
     for (idx, (&id, basic)) in members.iter().enumerate() {
-        let resp = raft_leader
-            .write(ControlCommand::RegisterNode(NodeInfo {
+        let resp = write_to_raft_leader(
+            nodes,
+            ControlCommand::RegisterNode(NodeInfo {
                 id,
                 addr: basic.addr.clone(),
                 rack: racks[idx].to_string(),
                 status: NodeStatus::Healthy,
-            }))
-            .await
-            .expect("register node");
+            }),
+        )
+        .await
+        .expect("register node");
         assert_eq!(resp, ControlResponse::Ok);
     }
 
-    let assigned = raft_leader
-        .write(ControlCommand::AssignPartitions {
+    let assigned = write_to_raft_leader(
+        nodes,
+        ControlCommand::AssignPartitions {
             num_partitions,
             replication_factor: 3,
-        })
-        .await
-        .expect("assign partitions");
+        },
+    )
+    .await
+    .expect("assign partitions");
     assert_eq!(
         assigned,
         ControlResponse::PartitionsAssigned {
@@ -168,15 +195,17 @@ async fn setup_cluster_with_leader(
     );
 
     for p in 0..num_partitions {
-        let grant = raft_leader
-            .write(ControlCommand::AcquireLease {
+        let grant = write_to_raft_leader(
+            nodes,
+            ControlCommand::AcquireLease {
                 partition: p,
                 candidate: partition_leader,
                 now_ms,
                 lease_duration_ms,
-            })
-            .await
-            .expect("acquire partition lease");
+            },
+        )
+        .await
+        .expect("acquire partition lease");
         assert!(matches!(
             grant,
             ControlResponse::LeaseGranted(ref a) if a.epoch == 1 && a.leader == Some(partition_leader)
@@ -1004,4 +1033,21 @@ async fn negative_control_disabling_lease_check_allows_expired_leader_commit() {
         n.shutdown().await.expect("shutdown node");
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn raft_redirect_retry_classifier_only_matches_leader_forwarding_errors() {
+    assert!(is_raft_leader_redirect_error(
+        "has to forward request to: Some(3), Some(BasicNode { addr: \"127.0.0.1:41241\" })"
+    ));
+    assert!(is_raft_leader_redirect_error(
+        "add_learner(4): has to forward request to: Some(2), None"
+    ));
+    assert!(is_raft_leader_redirect_error("ForwardToLeader(Some(1))"));
+    assert!(is_raft_leader_redirect_error("node is not leader"));
+
+    // Negative controls: non-forwarding errors must never be masked or retried.
+    assert!(!is_raft_leader_redirect_error("storage io error: disk full"));
+    assert!(!is_raft_leader_redirect_error("fatal raft state error"));
+    assert!(!is_raft_leader_redirect_error("permission denied"));
 }
